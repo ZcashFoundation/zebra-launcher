@@ -157,7 +157,8 @@ mod headless {
             eprintln!("zeal-headless: could not start the async runtime");
             return FAILED;
         };
-        let answers = runtime.block_on(notifier::send_test(&settings.alerts, &config.name));
+        let alerts = config.urls.over(settings.alerts);
+        let answers = runtime.block_on(notifier::send_test(&alerts, &config.name));
         let mut ok = answers.iter().any(Option::is_some);
         for (what, answer) in ["webhook", "heartbeat"].into_iter().zip(answers) {
             let said = match answer {
@@ -214,6 +215,7 @@ mod headless {
         let headless = Headless {
             name: config.name.clone(),
             keep: config.keep,
+            urls: config.urls.clone(),
             reconcile: Box::new({
                 let config = config.clone();
                 move |settings, nodes| config.reconcile(settings, nodes)

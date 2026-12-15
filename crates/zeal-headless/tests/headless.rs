@@ -284,6 +284,33 @@ fn runs_two_nodes_under_systemd_and_stops_them_on_sigterm() {
 }
 
 #[test]
+fn the_environments_webhook_is_never_saved() {
+    let mut setup = Setup::new(0, "");
+    // No [alerts]: launcher.json keeps its URLs.
+    setup.write("");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let doc = setup.status_until(|doc| doc["zeal"]["webhook"]["url_hash"].is_string());
+    assert_eq!(doc["zeal"]["webhook"]["url_hash"], url_hash(ENV_URL));
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(60)).code(), Some(0));
+    let saved = fs::read_to_string(setup.dir.path().join("data/launcher.json"));
+    let saved = saved.expect("launcher.json is written at the start");
+    assert!(!saved.contains(ENV_URL), "{saved}");
+
+    // The variable gone, so is the webhook: after two ticks the Notifier has spoken.
+    setup.webhook = String::new();
+    fs::remove_file(setup.dir.path().join("notify.sock")).expect("the old socket");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    assert_eq!([next(&notify), next(&notify)], ["WATCHDOG=1", "WATCHDOG=1"]);
+    let doc = setup.status_until(|doc| doc["nodes"].is_array());
+    assert!(doc["zeal"]["webhook"].is_null(), "{doc}");
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(60)).code(), Some(0));
+}
+
+#[test]
 fn an_empty_node_list_starts_and_stops() {
     let setup = Setup::new(0, "");
     let (mut child, notify) = setup.run("ok");

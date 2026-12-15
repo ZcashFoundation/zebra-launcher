@@ -10,7 +10,7 @@ use std::{
 };
 
 use launcher_core::{
-    alerts::status::url_hash,
+    alerts::{notifier::UrlOverride, status::url_hash},
     impls,
     nodes::{self, NodeLayout, NodeSpec, PeerCache},
     releases, supervisor,
@@ -105,8 +105,9 @@ pub struct Config {
     pub revive: bool,
     /// `None`: `launcher.json`'s.
     alerts: Option<AlertSettings>,
-    /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s.
-    env_urls: [Option<String>; 2],
+    /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
+    /// and never saved.
+    pub urls: UrlOverride,
     pub keep: usize,
     /// The file's nodes, each [`NodeSpec::from_file`].
     nodes: Vec<NodeSpec>,
@@ -164,12 +165,15 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         digest: alerts.digest.unwrap_or(headless.digest),
         unreachable: alerts.unreachable.unwrap_or(headless.unreachable),
     });
-    let env_urls = [env("ZEAL_WEBHOOK_URL"), env("ZEAL_HEARTBEAT_URL")];
+    let urls = UrlOverride {
+        webhook_url: env("ZEAL_WEBHOOK_URL"),
+        heartbeat_url: env("ZEAL_HEARTBEAT_URL"),
+    };
     let in_file = alerts
         .iter()
         .flat_map(|a| [&a.webhook_url, &a.heartbeat_url]);
     if !in_file
-        .chain(&env_urls)
+        .chain([&urls.webhook_url, &urls.heartbeat_url])
         .all(|url| url.as_deref().is_none_or(is_webhook_url))
     {
         return Err(BAD_URL.into());
@@ -192,7 +196,7 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         status_addr: status_addr.transpose()?,
         revive: file.revive.unwrap_or(true),
         alerts,
-        env_urls,
+        urls,
         keep,
         nodes,
     })
@@ -245,9 +249,10 @@ fn hostname() -> String {
 }
 
 impl Config {
-    /// Puts the file's settings and nodes in `launcher.json`'s. A node the file names takes its
-    /// program and the ports it gives; one it named before and no longer names leaves the list,
-    /// its data kept; one it never named stays as it is.
+    /// Puts the file's settings and nodes in `launcher.json`'s, without the environment's URLs
+    /// ([`Self::urls`]). A node the file names takes its program and the ports it gives; one it
+    /// named before and no longer names leaves the list, its data kept; one it never named stays
+    /// as it is.
     pub fn reconcile(
         &self,
         settings: &mut Settings,
@@ -259,9 +264,6 @@ impl Config {
         if let Some(alerts) = &self.alerts {
             settings.alerts = alerts.clone();
         }
-        let [webhook, heartbeat] = self.env_urls.clone();
-        settings.alerts.webhook_url = webhook.or(settings.alerts.webhook_url.take());
-        settings.alerts.heartbeat_url = heartbeat.or(settings.alerts.heartbeat_url.take());
         saved.retain(|old| !old.from_file || self.nodes.iter().any(|node| node.id == old.id));
         for node in &self.nodes {
             let Some(old) = saved.iter_mut().find(|old| old.id == node.id) else {
@@ -301,9 +303,8 @@ impl Config {
             None => saved.clone(),
         };
         let alerts = self.alerts.as_ref();
-        let [webhook, heartbeat] = &self.env_urls;
-        let webhook = url(webhook, alerts.map(|a| &a.webhook_url));
-        let heartbeat = url(heartbeat, alerts.map(|a| &a.heartbeat_url));
+        let webhook = url(&self.urls.webhook_url, alerts.map(|a| &a.webhook_url));
+        let heartbeat = url(&self.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
         let mut lines = vec![
             format!("config        {}", self.path.display()),
             format!("data_dir      {}", self.data_dir.display()),

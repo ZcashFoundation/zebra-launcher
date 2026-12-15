@@ -212,6 +212,7 @@ fn start_with(
         name: "bench".into(),
         timing,
         restarts: restarts.clone(),
+        urls: notifier::UrlOverride::default(),
     };
     let sources = notifier::Sources {
         status: status_rx,

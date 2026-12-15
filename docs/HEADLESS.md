@@ -89,8 +89,9 @@ prune = true                         # Zakura only
 | `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
-`ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs.
-The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
+`ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
+and `launcher.json`'s while Zeal runs. They are never saved: unset one and restart, and its URL
+is gone. The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
 digits of their sha256). Every `ZEAL_*` variable is removed from the nodes' environment.
 
 ### The file and launcher.json
@@ -145,8 +146,8 @@ SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
 ## systemd
 
 [`dist/zeal-headless.service`](../dist/zeal-headless.service) runs it as the user `zeal`, with its
-data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the webhook
-URLs) and the URLs in `/etc/zeal/secrets.env`:
+data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the file's
+webhook URLs) and the URLs in `/etc/zeal/secrets.env`:
 
 ```sh
 sudo install -m 755 zeal-headless /usr/local/bin/

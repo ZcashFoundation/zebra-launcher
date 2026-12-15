@@ -93,6 +93,8 @@ pub struct NotifierConfig {
     pub timing: Timing,
     /// The restarts of Zeal's tasks after a panic, which the rules read and the Notifier adds to.
     pub restarts: Arc<AtomicU64>,
+    /// URLs over the settings' ones.
+    pub urls: UrlOverride,
 }
 
 impl NotifierConfig {
@@ -103,6 +105,26 @@ impl NotifierConfig {
             name,
             timing,
             restarts,
+            urls: UrlOverride::default(),
+        }
+    }
+}
+
+/// A webhook and a heartbeat URL that replace the settings' while Zeal runs and are never saved:
+/// `zeal-headless`'s `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`.
+#[derive(Clone, Debug, Default)]
+pub struct UrlOverride {
+    pub webhook_url: Option<String>,
+    pub heartbeat_url: Option<String>,
+}
+
+impl UrlOverride {
+    /// `alerts` with these URLs over its own.
+    pub fn over(&self, alerts: AlertSettings) -> AlertSettings {
+        AlertSettings {
+            webhook_url: self.webhook_url.clone().or(alerts.webhook_url),
+            heartbeat_url: self.heartbeat_url.clone().or(alerts.heartbeat_url),
+            ..alerts
         }
     }
 }
@@ -209,7 +231,8 @@ async fn supervise(
                 let path = config.outbox.clone();
                 let outbox = tokio::task::spawn_blocking(move || load(&path)).await;
                 let now = Instant::now();
-                let url = sources.settings.borrow().alerts.webhook_url.clone();
+                let url = config.urls.over(sources.settings.borrow().alerts.clone());
+                let url = url.webhook_url;
                 let notifier = Notifier {
                     config: &config,
                     sources: &mut sources,
@@ -288,7 +311,7 @@ impl Notifier<'_> {
     }
 
     fn settings(&self) -> AlertSettings {
-        self.sources.settings.borrow().alerts.clone()
+        (self.config.urls).over(self.sources.settings.borrow().alerts.clone())
     }
 
     /// Queues `alert`, unless there is no webhook or it is an UNREACHABLE or REACHABLE not

@@ -19,7 +19,7 @@ use crate::releases::{ReleasesConfig, ReleasesHandle};
 use crate::{
     alerts::{
         self, AlertsConfig, NotifierHealth,
-        notifier::{self, NotifierConfig},
+        notifier::{self, NotifierConfig, UrlOverride},
     },
     firstrun::SizeCache,
     herd::{HerdConfig, HerdHandle},
@@ -107,6 +107,9 @@ pub struct Headless {
     pub keep: usize,
     /// Applied to `launcher.json` before the registry reads it.
     pub reconcile: Reconcile,
+    /// The environment's webhook and heartbeat URLs, which the Notifier uses over the settings'
+    /// and which `launcher.json` never holds.
+    pub urls: UrlOverride,
 }
 
 /// Rolls back an interrupted config change of the first node, loads the settings and starts the
@@ -139,12 +142,12 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let nodes = settings.as_ref().map(SettingsHandle::nodes);
     recovered.log(nodes.as_deref().unwrap_or_default());
     let settings = settings?;
-    let (name, keep) = match headless {
+    let (name, keep, urls) = match headless {
         Some(headless) => {
             reconcile(&settings, headless.reconcile).await?;
-            (headless.name, Some(headless.keep))
+            (headless.name, Some(headless.keep), headless.urls)
         }
-        None => (String::new(), None),
+        None => (String::new(), None, UrlOverride::default()),
     };
 
     let sizes = Arc::new(SizeCache::default());
@@ -222,7 +225,10 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         latest: recorder.latest(),
         settings: settings.watch(),
     };
-    let config = NotifierConfig::new(&paths, name, restarts.clone());
+    let config = NotifierConfig {
+        urls,
+        ..NotifierConfig::new(&paths, name, restarts.clone())
+    };
     notifier::spawn(config, raised, sources, health);
     Ok(Zeal {
         registry,
@@ -270,6 +276,7 @@ mod tests {
                 nodes.push(NodeSpec::first(Network::Mainnet));
                 Ok(())
             }),
+            urls: UrlOverride::default(),
         };
         let config = ZealConfig {
             paths: Paths::under(dir.path()),
