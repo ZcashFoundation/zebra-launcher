@@ -186,7 +186,7 @@ and their highest tip as its start height.
   itself, answering meanwhile as the listener does.
   Then, or right after the handshake when no `getaddr` is due, it closes. A node that closes or
   resets the connection during that wait still completed its handshake, so the probe keeps it with
-  no dump. The connect time is kept as the node's round trip.
+  no dump.
 - **Listener.** The connection stays open and Zeal answers:
 
   | The remote sends | Zeal answers |

@@ -55,21 +55,19 @@ pub enum Mode {
     Listen { id: u64, age: Duration },
 }
 
-/// A probe's handshake: the remote's version, implementation (from its cleaned agent), start
-/// height and `addr_recv`; its first real `addr` dump if asked for and in time; the connect time.
+/// A probe's handshake: the remote's implementation (from its cleaned agent), start height and
+/// `addr_recv`; its first real `addr` dump if asked for and in time.
 pub struct Probe {
-    pub version: u32,
     pub implementation: usize,
     pub start_height: u32,
     pub addr_recv: Option<PeerAddr>,
     pub addrs: Vec<(u32, Option<PeerAddr>)>,
-    pub rtt: Duration,
 }
 
 impl fmt::Debug for Probe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (v, h, n) = (self.version, self.start_height, self.addrs.len());
-        write!(f, "Probe {{ version: {v}, start_height: {h}, addrs: {n} }}")
+        let (h, n) = (self.start_height, self.addrs.len());
+        write!(f, "Probe {{ start_height: {h}, addrs: {n} }}")
     }
 }
 
@@ -113,7 +111,6 @@ pub async fn run(
     counters.dials.fetch_add(1, Relaxed);
     let stream = timeout(limits.shake, TcpStream::connect(addr.to_connect())).await;
     let stream = stream.ok().and_then(Result::ok).ok_or(Close::Connect)?;
-    let rtt = since.elapsed();
     counters.open.fetch_add(1, Relaxed);
     let mut conn = Conn {
         stream,
@@ -125,10 +122,10 @@ pub async fn run(
     let hello = Out::Version(params.version, addr, params.start_height);
     let by = Instant::now() + limits.shake;
     let Message::Version {
-        version,
         addr_recv,
         agent,
         start_height,
+        ..
     } = conn.shake(hello, by).await?
     else {
         return Err(Close::Handshake);
@@ -137,12 +134,10 @@ pub async fn run(
         return Err(Close::Handshake);
     };
     let mut probe = Probe {
-        version,
         implementation: implementation(&printable(&String::from_utf8_lossy(&agent.0))),
         start_height,
         addr_recv,
         addrs: Vec::new(),
-        rtt,
     };
     // A real dump: more than 1 entry, or 1 that is not the peer itself.
     let dump = |message: &mut Message| match message {

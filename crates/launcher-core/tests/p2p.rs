@@ -130,18 +130,14 @@ async fn a_probe_gets_the_handshake_and_the_first_real_addr_dump() {
     };
     let (end, log, announced, counters) = connect(script, PROBE, LIMITS).await;
     let probe = end.expect("the probe succeeds");
-    let (version, height) = (probe.version, probe.start_height);
-    assert_eq!(
-        (version, probe.implementation, height),
-        (fake::VERSION, 0, fake::HEIGHT)
-    );
+    let height = probe.start_height;
+    assert_eq!((probe.implementation, height), (0, fake::HEIGHT));
     assert_eq!(probe.addr_recv, Some(peer(fake::ZEAL)));
     let want: Vec<_> = dump
         .iter()
         .map(|&(time, at)| (time, Some(peer(at))))
         .collect();
     assert_eq!(probe.addrs, want, "the fake's own address alone is no dump");
-    assert!(probe.rtt < LIMITS.shake);
     assert_eq!(commands(&log), ["version", "verack", "getaddr"]);
     assert!(announced.is_empty());
 
@@ -207,10 +203,7 @@ async fn a_probe_keeps_its_handshake_when_the_remote_closes_at_getaddr() {
     let start = Instant::now();
     let (end, log, ..) = connect(script, PROBE, LIMITS).await;
     let probe = end.expect("the remote completed the handshake");
-    assert_eq!(
-        (probe.version, probe.start_height),
-        (fake::VERSION, fake::HEIGHT)
-    );
+    assert_eq!(probe.start_height, fake::HEIGHT);
     assert_eq!(probe.addr_recv, Some(peer(fake::ZEAL)));
     assert!(probe.addrs.is_empty());
     assert!(start.elapsed() < LIMITS.addr, "the close ends the wait");
@@ -1041,12 +1034,10 @@ mod crawler {
         table.add(addrs.iter().map(|addr| (now, Some(*addr))), true, now);
         table.own(fake::HEIGHT, fixtures.iter().copied(), [(addrs[0], 1)], now);
         let probe = Probe {
-            version: fake::VERSION,
             implementation: 3,
             start_height: fake::HEIGHT,
             addr_recv: Some(addrs[1]),
             addrs: addrs.iter().map(|addr| (1, Some(*addr))).collect(),
-            rtt: ms(5),
         };
         let own = Arc::clone(&peers.own.borrow());
         assert_eq!(own.connected.len(), LISTED.len());

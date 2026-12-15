@@ -545,7 +545,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::hash::{BuildHasherDefault, DefaultHasher};
     use std::net::SocketAddr;
-    use std::time::Duration;
 
     use launcher_types::map::Country;
 
@@ -576,12 +575,10 @@ mod tests {
     /// A Zebra's handshake at `height`.
     fn reached(height: u32) -> Probe {
         Probe {
-            version: 170_200,
             implementation: 0,
             start_height: height,
             addr_recv: None,
             addrs: Vec::new(),
-            rtt: Duration::ZERO,
         }
     }
 
