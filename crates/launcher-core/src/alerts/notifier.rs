@@ -44,7 +44,8 @@ const MAX_OUTBOX: u64 = 4 << 20;
 pub struct Timing {
     /// A request's limit.
     pub timeout: Duration,
-    /// The wait after a failed POST, doubling up to `retry_max`, which caps a `Retry-After` too.
+    /// The wait after a failed POST, doubling up to `retry_max`. A longer `Retry-After` replaces
+    /// it, up to `retry_max` too; a shorter one does not shorten it.
     pub retry_first: Duration,
     pub retry_max: Duration,
     pub heartbeat: Duration,
@@ -235,7 +236,7 @@ impl Notifier<'_> {
     }
 
     /// POSTs the oldest alert: sent or refused for good, it leaves the outbox; otherwise it is
-    /// sent again after the backoff, or the answer's `Retry-After`.
+    /// sent again after the backoff, or the answer's `Retry-After` when that is longer.
     async fn post(&mut self) {
         let (settings, t) = (self.settings(), self.config.timing);
         let (Some(url), Some(item)) = (settings.webhook_url, self.outbox.items.front()) else {
@@ -284,7 +285,9 @@ impl Notifier<'_> {
                 self.save().await;
             }
             Err(after) => {
-                let wait = after.map_or(self.backoff, |after| after.min(t.retry_max));
+                // The webhook's answer may only lengthen the wait: `Retry-After: 0` would
+                // otherwise send again at once, for as long as it answers so.
+                let wait = after.unwrap_or_default().max(self.backoff).min(t.retry_max);
                 self.retry_at = Instant::now() + wait;
                 self.backoff = self.backoff.saturating_mul(2).min(t.retry_max);
                 self.publish();

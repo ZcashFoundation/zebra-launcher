@@ -1,8 +1,9 @@
 //! The Notifier against a local HTTP sink: alerts reach it in order as text and as JSON; with the
 //! sink down the outbox survives a restart and drains in order; the 201st alert drops the
-//! oldest; a 400 is dropped and a 429 waits for its Retry-After; the heartbeat GET stops while
-//! an alert is stuck or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
-//! digest goes out. No log line, whatever its level, holds a URL.
+//! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
+//! backoff; the heartbeat GET stops while an alert is stuck or the Alerts tick is stale;
+//! UNREACHABLE is not sent unless asked for; a digest goes out. No log line, whatever its level,
+//! holds a URL.
 
 use std::{
     path::Path,
@@ -494,5 +495,30 @@ async fn a_digest_goes_out_after_its_first_delay_unless_turned_off() {
     assert!(digest.starts_with("[bench] DIGEST: 0 nodes"), "{digest}");
     run.settings.send_modify(|s| s.alerts.digest = false);
     quiet(&mut got, Duration::from_secs(1)).await;
+    run.end().await;
+}
+
+/// A 503 that asks to be tried again at once.
+const NOW: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn a_retry_after_shorter_than_the_backoff_waits_the_backoff() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![NOW, NOW]).await;
+    let timing = Timing {
+        retry_first: Duration::from_millis(500),
+        ..timing()
+    };
+    let run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing,
+    );
+    run.send(alert("later", AlertKind::Stalled)).await;
+    let got = next(&mut got, 3).await;
+    // The backoff's 0.5 s, then 1 s: `Retry-After: 0` shortens neither.
+    let waits = [got[1].at - got[0].at, got[2].at - got[1].at];
+    assert!(waits[0] >= Duration::from_millis(500), "{waits:?}");
+    assert!(waits[1] >= Duration::from_millis(1_000), "{waits:?}");
     run.end().await;
 }
