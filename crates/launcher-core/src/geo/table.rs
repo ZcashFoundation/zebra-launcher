@@ -257,20 +257,28 @@ impl GeoTable {
     /// Where `ip` is: an IPv4-mapped IP as the IPv4 one, and one that `public` refuses is no place
     /// without a read. One block is read; a read error is logged by kind and is no place.
     pub fn lookup(&self, ip: IpAddr) -> Option<Place> {
+        self.place(self.pair(ip))
+    }
+
+    /// [`GeoTable::lookup`] as 2 bytes: the index of `ip`'s place in this table, `u16::MAX` for none.
+    pub fn pair(&self, ip: IpAddr) -> u16 {
         let ip = ip.to_canonical();
-        if !(self.public)(ip) {
-            return None;
-        }
-        match ip {
+        let found = match ip {
+            _ if !(self.public)(ip) => None,
             IpAddr::V4(ip) => self.find::<6>(0, ip.to_bits().into()),
             // The shift leaves 64 bits.
             IpAddr::V6(ip) => self.find::<10>(1, (ip.to_bits() >> 64) as u64),
-        }
+        };
+        found.unwrap_or(NONE)
     }
 
-    /// The place of the last record of `family` keyed at or before `key`, from one block; a pair
-    /// index past the pairs, as NONE is, is no place.
-    fn find<const N: usize>(&self, family: usize, key: u64) -> Option<Place> {
+    /// The place of a [`GeoTable::pair`]: `None` past the pairs, as `u16::MAX` is.
+    pub fn place(&self, pair: u16) -> Option<Place> {
+        self.pairs.get(usize::from(pair)).copied()
+    }
+
+    /// The pair of the last record of `family` keyed at or before `key`, from one block.
+    fn find<const N: usize>(&self, family: usize, key: u64) -> Option<u16> {
         let (at, count, index) = &self.families[family];
         let block = index.partition_point(|&k| k <= key).checked_sub(1)?;
         // The index holds a key per BLOCK records, so `first` < `count`, a u64, and the block's
@@ -282,8 +290,8 @@ impl GeoTable {
         read.inspect_err(|error| tracing::debug!(%error, "a GeoIP read failed"))
             .ok()?;
         let i = records.partition_point(|record| be(&record[..N - 2]) <= key);
-        let pair = be(&records[i.checked_sub(1)?][N - 2..]) as usize;
-        self.pairs.get(pair).copied()
+        // A record's last 2 bytes.
+        Some(be(&records[i.checked_sub(1)?][N - 2..]) as u16)
     }
 }
 
