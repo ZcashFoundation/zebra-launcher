@@ -79,9 +79,10 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
 
-The map's actors ([MAP.md](MAP.md)), Geo, PeerWatch, the crawler and Origins, start together
-from `p2p::start`, the one function a headless startup can call alike. The counters are made
-once, before them, so turning crawling off and on keeps Zeal's P2P bytes.
+The map's actors ([MAP.md](MAP.md)) start from `p2p::start`, the one function a headless
+startup can call alike, in this order: Geo; PeerWatch, which places peers with Geo's table; then
+the crawler, which reads both, and Origins, which hears the crawler's sightings. The counters are
+made once, before them, so turning crawling off and on keeps Zeal's P2P bytes.
 
 ```text
 settings.watch() ─crawl_network─▶ watch<bool> ─┬─▶ crawler supervisor ─start/stop─▶ thread "zeal-p2p"
