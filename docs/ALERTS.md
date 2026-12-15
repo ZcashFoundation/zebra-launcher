@@ -139,8 +139,8 @@ PeerWatch's samples, the releases, the webhook's health and the crawl's cost.
 - **Every third tick**, before that, it runs the rules. When what they remember changed it
   replaces `alerts.json`, so at most once in 30 s besides the forgets below; then it appends their alerts to
   `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
-  that finds it full is not sent, with a warning, and one that finds the Notifier gone, with an
-  error. In that order: a crash in between loses an alert rather than sending it twice.
+  the Notifier does not take (its channel full or the Notifier gone) is not sent, with a
+  warning. In that order: a crash in between loses an alert rather than sending it twice.
 - **Forgetting.** Deleting a node's data, or removing the node, has the registry tell the task,
   which forgets the node's sync record, or every state about the removed node
   ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
@@ -152,8 +152,8 @@ PeerWatch's samples, the releases, the webhook's health and the crawl's cost.
   last 7 days it keeps; when a record finalizes, it sums them into the network's figures
   ([PERF.md](PERF.md#figures)).
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
-  same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
-  which the herds, PeerWatch and the Notifier add their restarts to as well), so the next
+  same outputs, and adds the restart to Zeal's shared count of its tasks' restarts, which the
+  herds, PeerWatch and the Notifier add their restarts to as well, so the next
   evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
 
 ### Files

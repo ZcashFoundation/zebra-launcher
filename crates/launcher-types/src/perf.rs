@@ -98,7 +98,7 @@ pub struct Distribution {
     pub n: usize,
     pub mean: Option<f64>,
     pub median: Option<f64>,
-    /// The half-sample mode (`perf::stats::hsm`).
+    /// The half-sample mode (docs/PERF.md, "Statistics").
     pub mode: Option<f64>,
     /// The 95th and 99th percentiles, given from 100 values on.
     pub p95: Option<f64>,

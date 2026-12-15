@@ -37,8 +37,8 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   records who sets the key (`own` or `kept`). The decision is made when the node list loads,
   for every node saved without the field, a v2 node or a phase 2a node alike: `false` or a
   folder stays the user's and is left alone; no key or `true` becomes the node's own folder
-  with a copy of the shared peer file, made once and never over an existing file. The app
-  gives `SettingsStore::open_with` zebrad's default cache folder for the copy. A node whose
+  with a copy of the shared peer file, made once and never over an existing file. `zeal::start`
+  gives `SettingsStore::open_in` zebrad's default cache folder for the copy. A node whose
   configuration change a launcher exit interrupted is decided at the next launch, from the
   file the rollback restores. Reset config gives a node that kept its value its own folder,
   since the minimal file has none of the user's. The configuration form shows the key as
