@@ -429,7 +429,7 @@ async fn a_first_sync_is_raised_with_its_times_and_forgotten_with_the_node() {
 
 /// A node halts at its end of support: RETIRED; one crashes until Zeal gives up: GAVE UP. A
 /// panic of the task then raises ZEAL ERROR from a new task that read `alerts.json`, and
-/// nothing is sent or written to `events.jsonl` again.
+/// nothing is sent or written to `events.jsonl` again, nor once both nodes' data is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let halts = Fake {
@@ -457,6 +457,14 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     assert_eq!(zeal.restarts.load(Ordering::SeqCst), 1);
     let again = zeal.during(3).await;
     let resent = |a: &&Alert| matches!(a.kind, AlertKind::Retired | AlertKind::GaveUp);
+    assert_eq!(again.iter().filter(resent).count(), 0, "{again:?}");
+    // The usual step at an end of support, or after a give-up: their phases stay Failed.
+    for node in &zeal.nodes[1..] {
+        within(zeal.registry.delete_data(&node.id))
+            .await
+            .expect("deleted");
+    }
+    let again = zeal.during(3).await;
     assert_eq!(again.iter().filter(resent).count(), 0, "{again:?}");
     let doc = zeal.status.borrow().clone();
     let kinds: Vec<_> = doc.alerts.iter().map(|a| a.kind).collect();

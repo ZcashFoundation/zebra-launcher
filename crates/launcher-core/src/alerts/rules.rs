@@ -158,7 +158,7 @@ pub struct Clock {
 }
 
 /// How a node's sync went (docs/ALERTS.md, "Sync record"), kept from the first time Zeal saw it
-/// start until [`RuleState::forget`].
+/// start until [`RuleState::forget_sync`] or [`RuleState::forget`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncRecord {
@@ -217,8 +217,15 @@ pub struct RuleState {
 }
 
 impl RuleState {
-    /// Drops all the rules know of `node`, when its data is deleted or it is removed: its next
-    /// start is a first start.
+    /// Drops `node`'s sync record and its polls at the tip, when its data is deleted: its next
+    /// start is a first start. What it raised stays, so a failure or an end of support it is
+    /// still in raises nothing again.
+    pub fn forget_sync(&mut self, node: &NodeId) {
+        self.sync.remove(node);
+        self.streaks.remove(&format!("at_tip/{node}"));
+    }
+
+    /// Drops all the rules know of `node`, when it is removed.
     pub fn forget(&mut self, node: &NodeId) {
         // A key's first part is its rule, never a node; node ids have no `/` or `,`.
         let ours = |key: &String| key.split(['/', ',']).skip(1).any(|id| id == node.as_str());
@@ -1270,8 +1277,8 @@ mod tests {
             "SYNCED bravo in 1m (tip 3,000,000, partial from 1,000,000)"
         );
         assert_eq!(fake.run(10 * MIN, at_tip), []);
-        // Forgetting it (its data deleted) makes its next sync, from genesis, a first one.
-        fake.rules.state.forget(&id("bravo"));
+        // Forgetting its sync (its data deleted) makes its next sync, from genesis, a first one.
+        fake.rules.state.forget_sync(&id("bravo"));
         let saved = serde_json::to_value(&fake.rules.state).unwrap();
         assert_eq!(saved, serde_json::to_value(RuleState::default()).unwrap());
         let genesis = |wall| look(vec![running("bravo", 0, 3_000_000, wall)]);
@@ -1383,6 +1390,9 @@ mod tests {
         };
         assert_eq!(retired(fake.run(HOUR, halted(1))), [""; 0]);
         assert_eq!(retired(fake.run(HOUR, halted(2))), [""; 0]);
+        // Its data is deleted while it is halted: the same retirement.
+        fake.rules.state.forget_sync(&id("alpha"));
+        assert_eq!(retired(fake.run(HOUR, halted(2))), [""; 0]);
     }
 
     #[test]
@@ -1438,6 +1448,9 @@ mod tests {
             gave_up(fake.step(0, herd(T0))),
             std::slice::from_ref(&delta)
         );
+        assert_eq!(gave_up(fake.run(HOUR, herd(T0))), []);
+        // Its data is deleted before a start: the same failure.
+        fake.rules.state.forget_sync(&id("delta"));
         assert_eq!(gave_up(fake.run(HOUR, herd(T0))), []);
         // A start fails again: a new failure.
         assert_eq!(gave_up(fake.step(30, herd(T0 + 2 * HOUR))), [delta]);

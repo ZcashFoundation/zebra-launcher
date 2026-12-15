@@ -126,19 +126,28 @@ impl Sources {
     }
 }
 
+/// What the task forgets of a node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Forget {
+    /// Its data was deleted: its sync record ([`RuleState::forget_sync`]).
+    Data(NodeId),
+    /// It was removed: all ([`RuleState::forget`]).
+    Node(NodeId),
+}
+
 /// The task's channel of the nodes to forget, made before the registry, which holds its sender
 /// ([`crate::registry::RegistryConfig::alerts`]).
-pub fn channel() -> (mpsc::Sender<NodeId>, mpsc::Receiver<NodeId>) {
+pub fn channel() -> (mpsc::Sender<Forget>, mpsc::Receiver<Forget>) {
     mpsc::channel(2 * MAX_NODES)
 }
 
-/// Starts the task, which forgets each node `forget` names ([`RuleState::forget`]) and ends once
-/// every receiver of the status document is gone. Returns that document, following its
-/// changes, and the alerts raised, for the Notifier. Must be called inside a Tokio runtime.
+/// Starts the task, which forgets what `forget` names and ends once every receiver of the
+/// status document is gone. Returns that document, following its changes, and the alerts
+/// raised, for the Notifier. Must be called inside a Tokio runtime.
 pub fn spawn(
     config: AlertsConfig,
     sources: Sources,
-    forget: mpsc::Receiver<NodeId>,
+    forget: mpsc::Receiver<Forget>,
 ) -> (watch::Receiver<Arc<StatusDoc>>, mpsc::Receiver<Alert>) {
     let started_at = unix(SystemTime::now());
     // Until the first tick: Zeal and nothing else.
@@ -179,7 +188,7 @@ struct Out {
 async fn supervise(
     config: AlertsConfig,
     sources: Sources,
-    mut forget: mpsc::Receiver<NodeId>,
+    mut forget: mpsc::Receiver<Forget>,
     out: Out,
 ) {
     loop {
@@ -227,7 +236,7 @@ async fn caught(run: impl Future<Output = ()>) -> Option<()> {
 struct Actor<'a> {
     config: &'a AlertsConfig,
     sources: &'a Sources,
-    forget: &'a mut mpsc::Receiver<NodeId>,
+    forget: &'a mut mpsc::Receiver<Forget>,
     out: &'a Out,
     rules: Rules,
     /// The newest alerts, oldest first, at most [`MAX_ALERTS`].
@@ -246,7 +255,10 @@ impl Actor<'_> {
         loop {
             tokio::select! {
                 _ = ticks.tick() => self.tick().await,
-                Some(node) = self.forget.recv() => self.rules.state.forget(&node),
+                Some(forget) = self.forget.recv() => match forget {
+                    Forget::Data(node) => self.rules.state.forget_sync(&node),
+                    Forget::Node(node) => self.rules.state.forget(&node),
+                },
                 () = self.out.status.closed() => return,
             }
         }

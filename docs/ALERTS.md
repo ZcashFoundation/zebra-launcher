@@ -102,8 +102,9 @@ Zeal keeps one record per node from the first time it sees the node start: when 
 the height at its first answer (above 0, the sync is partial), its lifetime counters then and
 at its sync, and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
-synced before Zeal saw it: its record says so and times no sync. Deleting a node's data or removing the node
-forgets the record and every other state about the node, so its next start is a first start.
+synced before Zeal saw it: its record says so and times no sync. Deleting a node's data forgets
+the record, so its next start is a first start; what the node raised stays, so a failure or an
+end of support it is still in raises nothing again. Removing the node forgets every state about it.
 
 ## State across restarts
 
@@ -129,8 +130,9 @@ PeerWatch's samples, the releases and the webhook's health.
   `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
   that finds it full is not sent, with a warning. In that order: a crash in between loses an alert rather
   than sending it twice.
-- **Forgetting.** Removing a node, or deleting its data, has the registry tell the task, which
-  forgets every state about the node ([Sync record](#sync-record)).
+- **Forgetting.** Deleting a node's data, or removing the node, has the registry tell the task,
+  which forgets the node's sync record, or every state about the removed node
+  ([Sync record](#sync-record)).
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts, so the next
   evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.

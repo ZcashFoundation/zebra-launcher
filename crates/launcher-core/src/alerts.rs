@@ -11,5 +11,5 @@ pub mod rules;
 pub mod status;
 pub mod store;
 
-pub use actor::{AlertsConfig, NotifierHealth, Sources, channel, spawn};
+pub use actor::{AlertsConfig, Forget, NotifierHealth, Sources, channel, spawn};
 pub use rules::{Clock, NodeObs, Observation, RuleState, Rules, SyncRecord, Thresholds, ZealObs};
