@@ -5,10 +5,9 @@ sync, an end of support, a node it gave up on; about their disks and peers; and 
 This page says when each is raised and what it says. The rules are
 `crates/launcher-core/src/alerts/rules.rs`; the alert type is `launcher_types::alerts::Alert`.
 
-So far the rules and the status document's builder are built
-(`crates/launcher-core/src/alerts/status.rs`). The task that runs the rules every 30 s, keeps
-their state in `alerts.json`, publishes the status document, and sends alerts to the webhook,
-`events.jsonl` and the desktop's alert list comes later in M5 (`work/DESIGN-M3-M6.md` §4.4).
+The Alerts task ([below](#the-alerts-task)) runs the rules every 30 s, keeps their state and
+every alert on disk, and publishes the status document (`crates/launcher-core/src/alerts/status.rs`).
+Sending alerts to a webhook and showing them on the desktop come later in M5.
 
 ## An alert
 
@@ -113,6 +112,37 @@ raised for, the releases VERIFY FAILED named, when each kind of ZEAL ERROR was l
 whether each node is reachable, when each open split was raised, and the sync records. A volume
 is known by its label, a node by its id: no peer address is saved. A restart therefore sends nothing again: a split still open
 is not raised twice, and a stall still going is not cleared until the node rises.
+
+## The Alerts task
+
+One task (`crates/launcher-core/src/alerts/actor.rs`), started by `launcher_core::zeal::start`,
+runs the rules and builds the status document. It asks no node anything: it reads what Zeal's
+other actors publish, the registry's nodes with their status, statistics, best header, RPC
+failure, metrics and log counts, the herds' views, the Recorder's newest rows, the volumes,
+PeerWatch's samples, the releases and the webhook's health.
+
+- **Every 10 s** it builds the status document and publishes it (`watch<Arc<StatusDoc>>`,
+  which the app's state holds).
+- **Every third tick**, before that, it runs the rules. When what they remember changed it
+  replaces `alerts.json`, so at most once in 30 s; then it appends their alerts to
+  `events.jsonl` and sends them on a channel of 256 for the webhook; an alert that finds it
+  full is not sent, with a warning. In that order: a crash in between loses an alert rather
+  than sending it twice.
+- **Forgetting.** Removing a node, or deleting its data, has the registry tell the task, which
+  forgets every state about the node ([Sync record](#sync-record)).
+- **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
+  same outputs, and adds the restart to Zeal's count of its tasks' restarts, so the next
+  evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
+
+### Files
+
+Both are in `<data>/zeal/`. They hold the alerts' texts and details and the rules' keys, which
+name nodes by id and volumes by label: no peer list or address book enters them.
+
+| File | What it holds |
+|---|---|
+| `alerts.json` | `{"version":1,"rules":…,"recent":[…]}`: what the rules remember ([above](#state-across-restarts)) and the newest 50 alerts, which the status document shows after a restart. Written whole to a temporary file, then renamed over the old one. Read at the start up to 4 MiB: a file that cannot be read, is larger, is not JSON or has another version starts the alerts empty, with a warning, and is replaced at the next change |
+| `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept |
 
 ## Status document
 

@@ -113,6 +113,16 @@ impl Paths {
         self.data_dir.join("zeal").join("machine")
     }
 
+    /// What the alert rules remember, and the newest alerts ([`crate::alerts`]).
+    pub fn alerts_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("alerts.json")
+    }
+
+    /// Every alert raised, a JSON line each; the 5 MB before are in `events.jsonl.1`.
+    pub fn events_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("events.jsonl")
+    }
+
     /// The releases Zeal downloaded and verified, in `<kind>/<tag>/` (Linux only; see
     /// `crate::releases`).
     pub fn programs_dir(&self) -> PathBuf {

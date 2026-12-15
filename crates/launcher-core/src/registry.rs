@@ -112,6 +112,9 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
+    /// The Alerts task's sender ([`crate::alerts::channel`]), told of each node removed or whose
+    /// data is deleted, so its next start is a first start for the alerts.
+    pub alerts: Option<mpsc::Sender<NodeId>>,
     /// Whether another program holds a port, or the system refuses it, for the ports a node is
     /// given or changed to.
     pub port_in_use: PortProbe,
@@ -155,6 +158,7 @@ impl RegistryConfig {
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
             recorder: None,
+            alerts: None,
             port_in_use: Arc::new(port_refusal),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
@@ -713,6 +717,8 @@ pub struct RegistryHandle {
     sizes: Arc<SizeCache>,
     /// The history Recorder's sender ([`RegistryConfig::recorder`]).
     recorder: Option<RecorderSender>,
+    /// The Alerts task's sender ([`RegistryConfig::alerts`]).
+    alerts: Option<mpsc::Sender<NodeId>>,
     /// Bumped by every log subscription, to any node, and when the window shows no node's
     /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
     /// of it at once ([`LogTurn::replaced`]).
@@ -889,6 +895,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         spawner: actor.spawner.clone(),
         sizes: actor.config.sizes.clone(),
         recorder: actor.config.recorder.clone(),
+        alerts: actor.config.alerts.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run(added));
@@ -1185,7 +1192,8 @@ impl RegistryHandle {
     }
 
     /// Removes a node: it is stopped (killed after its grace period) and
-    /// leaves the node list, which is saved; then its runtime is shut down
+    /// leaves the node list, which is saved, and the Alerts task forgets it
+    /// ([`forget_alerts`]); then its runtime is shut down
     /// and, when `delete_data` is set, its chain state deleted with
     /// [`firstrun::delete_node_data`]'s rules (with the rest of its folder,
     /// for a node in a folder of its own). Kept data stays where it is; the
@@ -1208,12 +1216,13 @@ impl RegistryHandle {
     }
 
     /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
-    /// rules (its config, logs and RPC cookie stay), then has the history
-    /// Recorder forget the node's history ([`forget_history`]), and returns
+    /// rules (its config, logs and RPC cookie stay), then has the Alerts task
+    /// forget the node ([`forget_alerts`]) and the history Recorder its
+    /// history ([`forget_history`]), and returns
     /// the bytes freed. Only while the node is stopped. A history that cannot
     /// be deleted fails the call, after the chain state went. A deletion that
     /// fails once it moved the state aside (the rest of it waits in the
-    /// trash) forgets the history all the same, then fails
+    /// trash) forgets the node and its history all the same, then fails
     /// ([`forget_if_moved_aside`]).
     ///
     /// The state is not walked just to count it: the bytes come from a size
@@ -1252,10 +1261,13 @@ impl RegistryHandle {
         let freed = match deleted {
             Ok(freed) => freed,
             Err(err) => {
-                forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await;
+                if forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await {
+                    forget_alerts(self.alerts.as_ref(), id);
+                }
                 return Err(NodeError::Failed(err.to_string()));
             }
         };
+        forget_alerts(self.alerts.as_ref(), id);
         forget_history(self.recorder.as_ref(), &handle.paths)
             .await
             .map_err(|(path, err)| {
@@ -2241,6 +2253,7 @@ impl Actor {
         }
         let runtime = self.nodes.remove(index);
         tracing::info!(node = %spec.id, delete_data, "removed a node");
+        forget_alerts(self.config.alerts.as_ref(), &spec.id);
         if delete_data {
             self.deleting.push((serial, spec.clone()));
         }
@@ -2441,6 +2454,14 @@ async fn forget_if_moved_aside(
         );
     }
     moved
+}
+
+/// Has the Alerts task on `alerts` forget `node` ([`crate::alerts::RuleState::forget`]): its
+/// next start is a first start.
+fn forget_alerts(alerts: Option<&mpsc::Sender<NodeId>>, node: &NodeId) {
+    if let Some(Err(err)) = alerts.map(|alerts| alerts.try_send(node.clone())) {
+        tracing::warn!(%err, node = %node, "the alerts task did not take a node to forget");
+    }
 }
 
 /// Has the history Recorder on `recorder` forget a node's history: it deletes

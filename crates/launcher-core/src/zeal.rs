@@ -3,12 +3,17 @@
 
 use std::{path::Path, sync::Arc};
 
-use launcher_types::{MachineResources, peers::PEERS_EVERY};
+use launcher_types::{
+    MachineResources,
+    peers::PEERS_EVERY,
+    status::{Mode, StatusDoc},
+};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(target_os = "linux")]
 use crate::releases::{ReleasesConfig, ReleasesHandle};
 use crate::{
+    alerts::{self, AlertsConfig},
     firstrun::SizeCache,
     herd::{HerdConfig, HerdHandle},
     logging::{self, RoutedNote},
@@ -41,6 +46,8 @@ pub struct Zeal {
     pub peers: PeerWatchHandle,
     pub recorder: RecorderHandle,
     pub herd: HerdHandle,
+    /// The status document, which the Alerts task builds every 10 s.
+    pub status: watch::Receiver<Arc<StatusDoc>>,
     pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
@@ -84,6 +91,9 @@ pub async fn start(
     // Made first, so the registry's hub can tell the recorder of each run's end.
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
+    // Made first too: the registry tells the Alerts task of each node it forgets.
+    let (forget_tx, forget_rx) = alerts::channel();
+    config.alerts = Some(forget_tx);
     let registry = registry::spawn(config, settings.clone())?;
     // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
@@ -105,6 +115,15 @@ pub async fn start(
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = crate::herd::spawn(&registry, HerdConfig::default());
+    // The alerts and the status document, from what the others publish, with no node request.
+    // Nothing takes the alerts from the channel yet: they go to `events.jsonl`.
+    let sources = alerts::Sources {
+        #[cfg(target_os = "linux")]
+        releases: releases.watch(),
+        ..alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers)
+    };
+    let config = AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default());
+    let (status, _) = alerts::spawn(config, sources, forget_rx);
     Ok(Zeal {
         registry,
         settings,
@@ -112,6 +131,7 @@ pub async fn start(
         peers,
         recorder,
         herd,
+        status,
         sizes,
         #[cfg(target_os = "linux")]
         releases,

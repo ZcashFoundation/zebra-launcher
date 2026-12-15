@@ -23,7 +23,7 @@ use launcher_core::{
     settings::SettingsHandle,
     zeal::Zeal,
 };
-use launcher_types::{MachineResources, NodeId, NodeResources};
+use launcher_types::{MachineResources, NodeId, NodeResources, status::StatusDoc};
 use tokio::sync::watch;
 
 /// Managed with `app.manage` once startup succeeds.
@@ -50,6 +50,8 @@ pub struct AppState {
     /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
     /// The exit flow flushes it once the nodes stopped.
     pub recorder: RecorderHandle,
+    /// The status document, which the Alerts task builds every 10 s.
+    pub status: watch::Receiver<Arc<StatusDoc>>,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
     /// Set once the tray icon exists, so closing the window may hide it
@@ -80,6 +82,7 @@ impl AppState {
             herd: started.herd,
             peers: started.peers,
             recorder: started.recorder,
+            status: started.status,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),
             sizes: started.sizes,

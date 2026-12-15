@@ -1,6 +1,7 @@
 //! Zeal's own footprint while it runs four fake zebrads (`ZEAL_FOOTPRINT_FAKES` sets how many),
 //! wired the way `launcher_core::zeal::start` (`src/zeal.rs`) wires them: the registry with
-//! production intervals, the computer's sampler, the history recorder, the herd and PeerWatch,
+//! production intervals, the computer's sampler, the history recorder, the herd, PeerWatch and
+//! the Alerts task,
 //! plus a model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
 //! event, tick and log batch the bridge would send, and every reply to the pages' asks (the
 //! Dashboard's peer list of the shown node every 60 s, which PeerWatch answers, and its series
@@ -36,6 +37,7 @@ use std::{
 };
 
 use launcher_core::{
+    alerts::{self, AlertsConfig},
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
@@ -54,6 +56,7 @@ use launcher_types::{
     NodeProgram, NodeResources, Phase, PortRole, Status, events,
     history::{SeriesKind, Span},
     peers::{BOOK_EVERY, NodePeers, PEERS_EVERY, PeerSetKind, PeersQuery, SetSource},
+    status::Mode,
 };
 use nix::sys::{
     resource::{UsageWho, getrusage},
@@ -265,6 +268,8 @@ async fn measure(reads: TreeReads) {
     }));
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
+    let (forget_tx, forget_rx) = alerts::channel();
+    config.alerts = Some(forget_tx);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src/zeal.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
@@ -276,6 +281,12 @@ async fn measure(reads: TreeReads) {
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
+    // The task ends with the last receiver of its status.
+    let (_status, _) = alerts::spawn(
+        AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default()),
+        alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers),
+        forget_rx,
+    );
     let ipc = Arc::new(Ipc::default());
     // The window opens shown; the UI's `set_ui_visible` sets it.
     let visibility = Visibility::default();
