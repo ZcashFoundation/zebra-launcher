@@ -150,6 +150,10 @@ pub fn NodeSettings() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
     let kind = Memo::new(move |_| node().info.with(|info| info.kind));
+    // The page stays mounted (Tab::stays_mounted), so its picker reads the releases each time
+    // it comes on screen, and as a start of the node downloads its release.
+    let on_screen = Memo::new(move |_| state.tab.get() == Tab::NodeSettings && state.shown.get());
+    let downloading = Memo::new(move |_| node().status.with(|status| status.downloading.clone()));
     // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
     let beta_unavailable = !crate::tauri::is_tauri() && crate::mock::force_beta_unavailable();
     let fields = RwSignal::new(None::<Fields>);
@@ -354,7 +358,7 @@ pub fn NodeSettings() -> impl IntoView {
                 </fieldset>
                 <fieldset>
                     <legend>"Program"</legend>
-                    <ProgramPicker choice kind beta_unavailable />
+                    <ProgramPicker choice kind on_screen downloading beta_unavailable />
                     {refusal(Field::Program)}
                 </fieldset>
                 <fieldset>

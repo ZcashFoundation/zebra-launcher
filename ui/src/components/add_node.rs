@@ -508,7 +508,7 @@ pub fn AddNode(
                     }
                 />
                 <span class="form-label">"Program"</span>
-                <ProgramPicker choice kind beta_unavailable />
+                <ProgramPicker choice kind on_screen=state.shown beta_unavailable />
                 <span class="form-label">"Data folder"</span>
                 <div class="form-value">
                     <code>{move || draft.with(|info| info.data_dir.clone())}</code>

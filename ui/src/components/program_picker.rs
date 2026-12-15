@@ -247,13 +247,42 @@ impl ProgramChoice {
     }
 }
 
+/// Reads `kind`'s releases with `read` each time the picker comes `on_screen`, and while it is
+/// on screen, when the kind changes or a start of the node begins or ends the download of its
+/// release (`downloading`). Node settings stays mounted ([`crate::app::Tab::stays_mounted`]):
+/// its picker's first read, while Zeal opens, would otherwise be its last.
+fn read_on_screen(
+    kind: Signal<NodeKind>,
+    on_screen: Signal<bool>,
+    downloading: Signal<Option<String>>,
+    read: impl Fn(NodeKind) + 'static,
+) {
+    Effect::new(move |_| {
+        let kind = kind.get();
+        downloading.track();
+        if on_screen.get() {
+            read(kind);
+        }
+    });
+}
+
 /// The program picker: the sources a node of `kind` may take, and the pick of the one chosen.
-/// The release list is read when the picker shows and again every 2 s while a release
-/// downloads, until the choice starts over; off Linux there are no releases to pick.
+/// The release list is read each time the picker comes on screen, and while it is, when the
+/// kind changes or a start of the node begins or ends a download ([`read_on_screen`]); then
+/// again every 2 s while a release downloads, until the choice starts over. Off Linux there
+/// are no releases to pick.
 #[component]
 pub fn ProgramPicker(
     choice: ProgramChoice,
     #[prop(into)] kind: Signal<NodeKind>,
+    /// Whether the picker is on screen: in a shown window, and on a page that stays mounted,
+    /// while its tab is on screen.
+    #[prop(into)]
+    on_screen: Signal<bool>,
+    /// The release a start of the node downloads first ([`launcher_types::Status::downloading`]),
+    /// for a picker that shows a node's program.
+    #[prop(into, optional)]
+    downloading: Signal<Option<String>>,
     beta_unavailable: bool,
 ) -> impl IntoView {
     let offered = api::releases_offered();
@@ -266,12 +295,11 @@ pub fn ProgramPicker(
             choice.read_releases(kind);
         }
     };
-    Effect::new(move |_| {
-        let _ = kind.get();
-        if offered {
-            read();
-        }
-    });
+    if offered {
+        read_on_screen(kind, on_screen, downloading, move |kind| {
+            choice.read_releases(kind)
+        });
+    }
     let picked = move || {
         let tag = choice.tag.with(|tag| tag.trim().to_owned());
         let state = choice.releases.with(|releases| {
@@ -484,6 +512,48 @@ mod tests {
         for (state, text) in cases {
             assert_eq!(release_state_text(&state, now), text, "{state:?}");
         }
+    }
+
+    /// Sweep 2's T15: Node settings stays mounted, so its picker read the releases once, while
+    /// Zeal opened. A release that a start of the node downloaded still said "not downloaded
+    /// yet", and the releases listed since never showed.
+    #[test]
+    fn the_releases_are_read_each_time_the_picker_comes_on_screen() {
+        use crate::app::tests::{run_tasks, test_tasks};
+
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let kind = RwSignal::new(NodeKind::Zakura);
+            let (on_screen, downloading) = (RwSignal::new(true), RwSignal::new(None));
+            let reads = StoredValue::new(Vec::new());
+            let read = move |kind| reads.update_value(|reads| reads.push(kind));
+            read_on_screen(kind.into(), on_screen.into(), downloading.into(), read);
+            run_tasks();
+            assert_eq!(reads.get_value(), [NodeKind::Zakura], "the page shows");
+            // The Dashboard, then Node settings again.
+            on_screen.set(false);
+            run_tasks();
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the page shows again");
+            // "Restart now": the start downloads the node's release, then runs it.
+            downloading.set(Some("v1.9.2".to_owned()));
+            run_tasks();
+            downloading.set(None);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 4, "the download begins and ends");
+            // Hidden, a node of the other kind is picked and starts a download: nothing is
+            // read until the page shows again, then the releases of the kind it shows.
+            on_screen.set(false);
+            kind.set(NodeKind::Zebrad);
+            downloading.set(Some("v7.3.0".to_owned()));
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 4, "a hidden page reads nothing");
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value()[4..], [NodeKind::Zebrad]);
+        });
     }
 
     #[test]

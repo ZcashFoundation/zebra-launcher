@@ -464,8 +464,9 @@ A dialog in three steps, each validated as it is filled in:
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
      download failed and when it is tried again, failed verification, does not run here), or a
      typed tag. A release that failed verification or does not run here cannot be picked.
-     "Download now" fetches it ahead of the start (`fetch_release`); the list is read again
-     every 2 s while the dialog is open and a download runs. Zakura starts on its newest
+     "Download now" fetches it ahead of the start (`fetch_release`); the list is read as the
+     step shows and each time the window is shown again, then every 2 s while the dialog is
+     open and a download runs. Zakura starts on its newest
      release. A **file**: the system's file picker, then the check's answer, the version or
      why it is refused; a file is unverified, and the dialog says so.
    - **Ports.** One field per role, health and QUIC included, prefilled with the ports
@@ -562,7 +563,9 @@ Where phase 2a's code differs from the design above:
   edits its name, its start at launch, its program (the add dialog's picker, showing the one
   it runs, which it keeps without a new check: that file is not run again, and that release
   is not refused for failing verification or not running here since) and its ports, and
-  sends only what changed. A
+  sends only what changed. The page stays mounted, so the picker reads the release list
+  each time the page comes on screen, and while it is, as a start of the node begins and
+  ends the download of its release. A
   refusal that names a port shows under the ports, one of a program-only change under the
   program; a picked file's check answers under it as it is picked. It offers "Restart now"
   (`restart_node`) while the node runs another program than its own (`Status.program`: a
