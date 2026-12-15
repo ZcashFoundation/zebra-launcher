@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use crate::peers::usable;
 
 /// A peer's address. Its `Debug` prints the family only and it has no `Display`, so no log, error
-/// or panic message carries the IP; only the connect call reads it, with [`PeerAddr::to_connect`].
+/// or panic message carries the IP; only [`PeerAddr::to_connect`] reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerAddr(SocketAddr);
 
@@ -18,7 +18,7 @@ impl PeerAddr {
         usable(ip, port).map(Self)
     }
 
-    /// The raw address, for the connect call and the crawl table's keys only.
+    /// The raw address, only to connect, as `addr_recv` in Zeal's `version` and in the crawl table.
     pub fn to_connect(self) -> SocketAddr {
         self.0
     }

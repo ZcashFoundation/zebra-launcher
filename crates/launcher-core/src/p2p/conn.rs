@@ -101,7 +101,7 @@ impl Close {
     }
 }
 
-/// Connects to `addr` (the only use of its raw address), sends `version` at once, completes the
+/// Connects to `addr`, sends `version` at once (naming `addr` as its `addr_recv`), completes the
 /// handshake, then probes or listens. A listener connection sends each block announcement to
 /// `events` as (`id`, hash, when read); a full channel drops it rather than stall the connection.
 pub async fn run(
