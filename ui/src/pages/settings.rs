@@ -922,6 +922,11 @@ fn Diagnostics() -> impl IntoView {
     }
 }
 
+/// What "Delete node data" says once the deletion freed `freed` bytes.
+fn deleted_text(freed: u64) -> String {
+    format!("Deleted the node data, freeing {}.", bytes(freed))
+}
+
 /// "Delete node data": deletes the chain state after the user types [`DELETE_WORD`]. Only while
 /// zebrad is stopped or failed.
 #[component]
@@ -947,7 +952,7 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         let node = state.node_untracked().id();
         spawn_local(async move {
             outcome.report(match api::delete_node_data(&node).await {
-                Ok(freed) => Ok(format!("Deleted the node data, freeing {}.", bytes(freed))),
+                Ok(freed) => Ok(deleted_text(freed)),
                 Err(error) => Err(format!("Could not delete the node data: {error}")),
             });
             busy.set(None);
