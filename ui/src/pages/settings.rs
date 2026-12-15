@@ -1,9 +1,10 @@
 //! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
-//! Save sends the whole settings object to `set_settings`. With one node the form also holds
-//! that node's start at launch, stop grace period and network, as it did when they were the
-//! launcher's, and Save sends those the user changed to `update_node`; its data folder changes
-//! through `choose_data_dir` right away. With several nodes those fields are each node's and
-//! leave this page.
+//! Save sends `set_settings` the settings stored now with the launcher fields the user changed
+//! since the form was filled, so it does not undo a change made elsewhere meanwhile (the Grafana
+//! tab's URL). With one node the form also holds that node's start at launch, stop grace period
+//! and network, as it did when they were the launcher's, and Save sends those the user changed
+//! to `update_node`; its data folder changes through `choose_data_dir` right away. With several
+//! nodes those fields are each node's and leave this page.
 
 use launcher_types::{
     Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
@@ -104,6 +105,35 @@ fn node_update_to_send(
         ..NodeUpdate::default()
     };
     (update != NodeUpdate::default()).then_some(update)
+}
+
+/// What Save sends to `set_settings` when the form's launcher fields read `edited` and were
+/// filled from `base`: the settings stored now (`stored`) with the fields the user changed
+/// since the form was filled; nothing when that changes nothing. A change made elsewhere (the
+/// Grafana tab's "Use this", another window) does not refill the form over a pending edit, so
+/// a field the user did not touch may hold an older value, and sending it would undo that
+/// change.
+fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Option<Settings> {
+    fn pick<T: Clone + PartialEq>(edited: &T, base: &T, stored: &T) -> T {
+        if edited != base { edited } else { stored }.clone()
+    }
+    // Each field is named, so a new one must say here whether Save sends it.
+    let Settings {
+        schema_version: _,
+        update_mode,
+        close_to_tray,
+        grafana_url,
+        first_run_done: _,
+        theme,
+    } = edited;
+    let send = Settings {
+        update_mode: pick(update_mode, &base.update_mode, &stored.update_mode),
+        close_to_tray: pick(close_to_tray, &base.close_to_tray, &stored.close_to_tray),
+        grafana_url: pick(grafana_url, &base.grafana_url, &stored.grafana_url),
+        theme: pick(theme, &base.theme, &stored.theme),
+        ..stored.clone()
+    };
+    (send != *stored).then_some(send)
 }
 
 /// The node the form's node fields are for (the selected one) and whether they are shown (one
@@ -232,6 +262,8 @@ enum Mutation {
 pub fn SettingsPage() -> impl IntoView {
     let state = AppState::get();
     let draft = RwSignal::new(None::<Settings>);
+    // The settings `draft` was filled from: Save sends only the launcher fields edited since.
+    let settings_base = RwSignal::new(None::<Settings>);
     let node_draft = RwSignal::new(None::<NodeChoices>);
     // The node `node_draft` was filled from, with its choices then: Save sends only the
     // fields edited since, and only to that node.
@@ -275,6 +307,7 @@ pub fn SettingsPage() -> impl IntoView {
             (Some(loaded), Some(node)) => TextFields::from_stored(loaded, node),
             _ => TextFields::default(),
         });
+        settings_base.set(loaded.clone());
         draft.set(loaded);
         reset_node();
     };
@@ -372,7 +405,13 @@ pub fn SettingsPage() -> impl IntoView {
             stop_grace_secs,
             ..node_choices
         };
-        let stored = state.settings.get_untracked();
+        let settings_update = match (
+            settings_base.get_untracked(),
+            state.settings.get_untracked(),
+        ) {
+            (Some(base), Some(stored)) => settings_to_send(&base, &settings, &stored),
+            _ => Some(settings),
+        };
         let node = state.node_untracked();
         let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
         let node_update = stored_node.get_untracked().and_then(|stored_node| {
@@ -384,7 +423,7 @@ pub fn SettingsPage() -> impl IntoView {
         outcome.clear();
         spawn_local(async move {
             let mut saved = Ok(());
-            if stored.as_ref() != Some(&settings) {
+            if let Some(settings) = settings_update {
                 match api::set_settings(settings).await {
                     Ok(stored) => state.settings.set(Some(stored)),
                     Err(error) => saved = Err(error),
@@ -1210,6 +1249,55 @@ mod tests {
             node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
             None
         );
+    }
+
+    #[test]
+    fn save_sends_only_the_launcher_fields_the_user_changed_over_what_is_stored() {
+        let base = Settings::default();
+        assert_eq!(base.grafana_url, None);
+        // Dark chosen here and not saved, then Grafana connected on its own tab.
+        let edited = Settings {
+            theme: Theme::Dark,
+            ..base.clone()
+        };
+        let connected = Settings {
+            grafana_url: Some("http://127.0.0.1:3000/d/zebra".into()),
+            ..base.clone()
+        };
+        // Save keeps the dashboard the user never touched here, and stores Dark.
+        assert_eq!(
+            settings_to_send(&base, &edited, &connected),
+            Some(Settings {
+                theme: Theme::Dark,
+                ..connected.clone()
+            })
+        );
+        // A URL typed here wins over the one stored elsewhere since, and so does clearing it.
+        let typed = Settings {
+            grafana_url: Some("http://localhost:3001".into()),
+            ..edited.clone()
+        };
+        assert_eq!(
+            settings_to_send(&base, &typed, &connected),
+            Some(typed.clone())
+        );
+        let cleared = Settings {
+            grafana_url: None,
+            ..connected.clone()
+        };
+        assert_eq!(
+            settings_to_send(&connected, &cleared, &connected),
+            Some(cleared)
+        );
+        // The theme was set back to the one the form was filled with, and Dark was stored
+        // since in another window: Save does not undo it.
+        let dark_elsewhere = Settings {
+            theme: Theme::Dark,
+            ..base.clone()
+        };
+        assert_eq!(settings_to_send(&base, &base, &dark_elsewhere), None);
+        // An edit that matches what is stored now sends nothing either.
+        assert_eq!(settings_to_send(&base, &edited, &dark_elsewhere), None);
     }
 
     #[test]

@@ -64,7 +64,9 @@ screen; opening the tab again loads it again.
 ### The URL
 
 The URL is the "Grafana dashboard URL" field in Settings → Metrics. The setup card writes
-the same field, and the Settings page still accepts, validates and clears it. Three forms
+the same field, and the Settings page still accepts, validates and clears it. A URL the
+setup card stores while a Settings edit is pending (an appearance chosen and not saved)
+stays: Settings' Save stores only the fields changed on that page. Three forms
 work:
 
 | Form | Example | The tab embeds |
