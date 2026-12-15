@@ -1440,7 +1440,10 @@ since, must be running. Every node the marker lists as running
 (`PendingUpdate::nodes_to_check`: a marker from a single-node launcher means the first
 node, and a node removed since is left out) must also reach `Running` with an RPC address
 within 5 minutes, each checked side by side and started first unless it starts at launch
-by itself. A node that had halted at its end of support is not in the list.
+by itself. A node that had halted at its end of support is not in the list. The 5 minutes
+count only the time the computer is awake: the gate counts them in steps of at most 10 s,
+and a step of a minute or more spans a sleep, which the monotonic clock counts on Windows,
+so it counts nothing.
 
 Once a node's RPC stats answer, the gate checks the reported zebrad version with that
 node's own `ZebradChannel::version_matches`. The base version must equal the channel pin.
