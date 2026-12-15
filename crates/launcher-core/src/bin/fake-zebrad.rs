@@ -80,7 +80,9 @@
 //! network upgrades, eight peers with user agents and ping times, and an end
 //! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
-//! (`fake/chain.rs`) and zebrad's `-8` above it,
+//! (`fake/chain.rs`) and zebrad's `-8` above it, `getblock <hash> 2` with the
+//! scripted blocks of `fake/chain.rs` (a benign coinbase, a hostile one and
+//! one over 1 MiB, by the hash's first byte) and zebrad's `-5` for any other,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
@@ -134,7 +136,7 @@
 //!
 //! | key | counts |
 //! |---|---|
-//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses` | the calls of that method, answered or refused |
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses`, `getblock` | the calls of that method, answered or refused |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
 //! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
@@ -1136,7 +1138,7 @@ async fn serve_connection(
 }
 
 /// The methods the fake counts, in the order of [`CALL_COUNTS`].
-const METHODS: [&str; 7] = [
+const METHODS: [&str; 8] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
@@ -1144,10 +1146,11 @@ const METHODS: [&str; 7] = [
     "getdeprecationinfo",
     "getblockhash",
     "getnodeaddresses",
+    "getblock",
 ];
 
 /// How often each of [`METHODS`] was called.
-static CALL_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static CALL_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
 /// `GET /ready` requests on the health endpoint.
@@ -1208,6 +1211,17 @@ async fn handle_rpc(body: &[u8]) -> Value {
             }
             if method == "getblockhash" {
                 return block_hash_answer(id, request.get("params"));
+            }
+            if method == "getblock" {
+                let hash = request.get("params").and_then(|params| params.get(0));
+                return match chain::block(hash.and_then(Value::as_str).unwrap_or_default()) {
+                    Some(block) => json!({ "jsonrpc": "2.0", "id": id, "result": block }),
+                    None => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -5, "message": "block height not in best chain" },
+                    }),
+                };
             }
             let from_file = match method {
                 "getpeerinfo" => peers::peer_info(),

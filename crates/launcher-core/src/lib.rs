@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod net;
 pub mod nodes;
+pub mod origins;
 pub mod p2p;
 pub mod panics;
 pub mod paths;

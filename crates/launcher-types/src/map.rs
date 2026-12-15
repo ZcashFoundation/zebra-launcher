@@ -124,6 +124,7 @@ pub enum GeoFail {
 
 /// A best-chain block first announced to Zeal at `at` (Unix ms) from `place`, `lead_ms` before
 /// the next announcement, by `heard` of the `sampled` connections; `template` is its 🦓 or 🌸 mark.
+/// A block too large to read has height 0 and the tag "too large to read".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub height: u32,

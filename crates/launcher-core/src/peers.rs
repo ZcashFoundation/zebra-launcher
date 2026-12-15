@@ -446,7 +446,7 @@ impl Actor<'_> {
 
 /// Runs `call` under [`panics::catch_expected`] at each poll: `None` if it panicked, a message
 /// that could quote a peer and that the panic hook therefore does not log.
-async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
     let mut call = pin!(call);
     std::future::poll_fn(move |cx| {
         match panics::catch_expected(AssertUnwindSafe(|| call.as_mut().poll(cx))) {

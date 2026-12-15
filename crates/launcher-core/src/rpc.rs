@@ -390,6 +390,17 @@ pub struct EndOfService {
     pub estimated_time: i64,
 }
 
+/// `getblock <hash> 2` as Origins reads it: the height, the confirmations (−1 off the best chain)
+/// and the first transaction; the others are skipped unread. No `Debug`, which would print the
+/// coinbase's text.
+#[derive(Clone, Deserialize)]
+pub struct Block {
+    pub hash: String,
+    pub height: u32,
+    pub confirmations: i64,
+    pub tx: Bounded<Value, 1>,
+}
+
 /// A JSON-RPC client for one run of one zebrad. Clones share everything: the HTTP client, whose
 /// pool keeps connections alive between calls, the credentials read from the cookie, and the
 /// counters.
@@ -519,6 +530,16 @@ impl RpcClient {
             book.truncated = true;
         }
         Ok(book)
+    }
+
+    /// `getblock <hash> 2` within [`BODY_CAP`], `hash` in P2P order, which RPC names in reverse.
+    /// An answer for another block, or with a height past a u32, is invalid.
+    pub async fn get_block(&self, hash: [u8; 32]) -> Result<Block, RpcError> {
+        let hash: String = hash.iter().rev().map(|b| format!("{b:02x}")).collect();
+        let block: Block = self.call("getblock", json!([hash, 2])).await?;
+        let invalid = || RpcError::InvalidResponse("another block's answer".to_string());
+        let same = block.hash.eq_ignore_ascii_case(&hash);
+        same.then_some(block).ok_or_else(invalid)
     }
 
     /// Calls `method` with `params` and decodes the result, within [`REQUEST_TIMEOUT`].
@@ -1119,6 +1140,54 @@ pub(crate) mod tests {
                 .expect_err("a byte too long");
             assert!(matches!(err, RpcError::TooLarge), "{length}: {err:?}");
         }
+    }
+
+    /// `getblock <hash> 2` names the hash in reverse and keeps the height, the confirmations and
+    /// the first transaction of a v5 or a v7 block; it refuses another block's answer, a height
+    /// past a u32, and an answer over 1 MiB.
+    #[tokio::test]
+    async fn getblock_reads_the_first_transaction_of_the_block_asked_for() {
+        let mut wire = [0x55; 32];
+        (wire[0], wire[31]) = (0x01, 0x0a);
+        let hash = "0a".to_string() + &"55".repeat(30) + "01";
+        let block = |hash: &str, height: u64, tx: &str| {
+            format!(r#"{{"hash":"{hash}","confirmations":-1,"height":{height},"tx":{tx}}}"#)
+        };
+        let get = |body: String| {
+            let hash = hash.clone();
+            async move {
+                let (addr, mut requests) = answering_server(answer(&body, 0), true).await;
+                let (client, _dir) = client_of(addr);
+                let got = client.get_block(wire).await;
+                let request = requests.recv().await.expect("the request");
+                assert_eq!(request["params"], json!([hash, 2]));
+                got
+            }
+        };
+        let v5 =
+            r#"[{"vin":[{"coinbase":"03a02526","sequence":1}],"vout":[]},{"vin":[{"txid":"x"}]}]"#;
+        let Ok(read) = get(block(&hash.to_uppercase(), 2_500_000, v5)).await else {
+            panic!("the block asked for, whatever the case of its hash");
+        };
+        assert_eq!((read.height, read.confirmations), (2_500_000, -1));
+        assert_eq!(read.tx.items[0]["vin"][0]["coinbase"], "03a02526");
+        assert!(read.tx.truncated, "the second transaction is skipped");
+
+        let v7 = r#"[{"vin":[],"coinbase":{"blockHeight":1,"coinbaseData":"f09f8cb8"}}]"#;
+        let Ok(read) = get(block(&hash, 1, v7)).await else {
+            panic!("a v7 block");
+        };
+        assert_eq!(read.tx.items[0]["coinbase"]["coinbaseData"], "f09f8cb8");
+
+        let other = get(block(&"7".repeat(64), 1, v5)).await;
+        assert!(matches!(other, Err(RpcError::InvalidResponse(_))));
+        let high = get(block(&hash, 1 << 32, v5)).await;
+        assert!(matches!(high, Err(RpcError::InvalidResponse(_))));
+        let large = format!(r#"[{{"hex":"{}"}}]"#, "0".repeat(BODY_CAP));
+        assert!(matches!(
+            get(block(&hash, 1, &large)).await,
+            Err(RpcError::TooLarge)
+        ));
     }
 
     /// The address book may take 4 MiB where `getpeerinfo` may not, and its verbose ask is

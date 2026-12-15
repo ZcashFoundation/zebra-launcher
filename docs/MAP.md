@@ -114,7 +114,7 @@ the place and implementation of the node that made it, the lead over the next co
 announced it, and how many connections announced it. A connection times at most 6 distinct
 hashes a minute, ignoring later ones while it stays open, and each hash once. At most 256 hashes
 are kept, each for 10 minutes, the oldest dropped first. 10 s after the first announcement, the
-sighting goes to the block origins with no IP.
+sighting goes to the [block origins](#block-origins) with no IP.
 
 **What it costs.** The thread reads its own CPU clock every 10 s (`clock_gettime` with
 `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS, `GetThreadTimes` on Windows), and the connections
@@ -190,3 +190,67 @@ and their highest tip as its start height.
 its first byte, or past 4 MiB in and out in an hour. A probe has the same limits and closes past
 4 MiB in all. A frame the codec refuses also closes the connection
 ([SECURITY.md](SECURITY.md#untrusted-input)), and each close is kept by its kind only.
+
+## Block origins
+
+Each first sighting goes to Origins ([`origins.rs`](../crates/launcher-core/src/origins.rs)), on
+Zeal's main runtime, which confirms the block on an own node and reads its pool tag there. A
+sighting holds no IP: only the place and the implementation of the node that announced it first,
+the time, the lead and how many of the open listener connections announced it. Origins asks for
+one block at a time:
+
+- **Which node.** One of the network's Running own nodes within 2 blocks of the highest; the
+  first byte of the block's hash, modulo their count, picks it, which spreads the calls.
+- **The call.** `getblock <hash> 2`, under the 1 MiB cap of every call but the address book's.
+  Zeal keeps the height, the confirmations and the first transaction, and skips the others
+  unread. An answer for another hash, or with a height that is not a u32, is refused.
+- **Best chain.** A block with −1 confirmations is off the own node's best chain: it counts as
+  stale and is not kept.
+- **Too large.** A block whose answer passes 1 MiB keeps its place, with the tag "too large to
+  read" and height 0. No other call is made for it.
+- **Not found.** After an RPC error, such as a block the node does not have yet, the block is
+  asked for once more 20 s later, and then counts as skipped, as after any other failure.
+- **Rate.** Each network's bucket holds 6 calls and gets one back every 10 s: at most 6 calls a
+  minute. A hash that only one of several open connections announced takes one only while 4 or
+  more are left, so a node announcing made-up hashes cannot starve real blocks, which several
+  connections announce. A block with no node to ask or no call left is skipped.
+- **Kept.** One block per hash, at most 1,000 per network, newest first, with the counts of the
+  skipped and the stale blocks and of the first sightings by the announcer's implementation
+  (Zebra, Zakura, zcashd, other). `get_origins` answers from Origins' view, with the blocks added
+  since the caller's last answer, and never waits on a node.
+
+Origins' blocks live in Zeal's memory, never on disk or in a log. Turning crawling off stops new
+ones, and the blocks held go when Zeal quits.
+
+**Pool tags.** A tag is the text the miner put in the block's coinbase:
+
+- In a v4 or v5 block, the first input's `coinbase` script, without its leading push of the
+  height (OP_1 to OP_16, or a push of 1 to 5 bytes), and without the opcode of a single push that
+  holds the rest, as Zebra and Zakura build it. In a v7 block, the coinbase bundle's
+  `coinbaseData`.
+- Hex over 256 characters gets no tag: a coinbase script holds 100 bytes at most.
+- 🦓 marks a block built from a Zebra template, and 🌸 one from a Zakura template.
+- Only printable ASCII is kept. Every other byte, bidi and control characters included, becomes a
+  space; spaces collapse, the ": " after a mark goes, and the first 32 characters stay. Nothing
+  left is "untagged". A tag is shown as text, never as markup, and never logged.
+
+**Accuracy.** The map and the block list say:
+
+- "Where blocks entered the network as seen from this computer, not where they were mined. Pools
+  publish through gateways, often in data centres, and may run several."
+- For a block: "First announced by a node in {country}. Lead {ms}; heard from {k} of {n} sampled
+  nodes. One vantage point."
+- "Zakura nodes tell their nearest peers first, so blocks tend to appear first from nodes near
+  this computer."
+- "Pool names come from the miner's own coinbase text and can be faked. 'Untagged' does not mean
+  solo."
+- "Some blocks travel on paths Zeal cannot see (compact relay, Zakura P2P v2), so they may first
+  appear from a relay."
+- "Kept in memory only, and reset when Zeal restarts. Transaction announcements are never timed
+  or recorded."
+
+Behind them: DB-IP Lite places most addresses at a city and some only at a country. A Zakura
+tells a first group of 32 to 64 peers, picked mostly by the lowest latency, 500 ms before the
+rest, so first sightings lean towards nodes near this computer, and, for Zakura remotes far from
+it, towards Zebra relays. The listener samples only the reachable nodes that no own node is
+connected to, never the own nodes' peers.
