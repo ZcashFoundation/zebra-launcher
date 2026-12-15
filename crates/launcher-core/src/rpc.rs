@@ -390,6 +390,67 @@ pub struct EndOfService {
     pub estimated_time: i64,
 }
 
+/// The largest block Zcash allows, in bytes: no `getblock` size or transaction count is over it.
+pub const MAX_BLOCK_BYTES: u32 = 2_000_000;
+
+/// `getbestblockheightandhash`, which Zebra and Zakura answer from a `watch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct BestBlock {
+    pub height: u32,
+    #[serde(deserialize_with = "hash")]
+    pub hash: [u8; 32],
+}
+
+/// The parts of `getblock <hash> 1` perf keeps, each checked: a count over
+/// [`MAX_BLOCK_BYTES`] or a hash that is not 64 hex digits fails the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct BlockSummary {
+    /// The block's size in bytes.
+    #[serde(default, deserialize_with = "in_a_block")]
+    pub size: Option<u32>,
+    /// Its transactions.
+    #[serde(default, rename = "nTx", deserialize_with = "in_a_block")]
+    pub tx: Option<u32>,
+    /// Its parent; the genesis block has none.
+    #[serde(default, rename = "previousblockhash", deserialize_with = "some_hash")]
+    pub prev: Option<[u8; 32]>,
+}
+
+/// A block hash, 64 hex digits in zebrad's display order, as its 32 bytes in that order.
+pub fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    let digits = hex.as_bytes();
+    let mut hash = [0; 32];
+    if digits.len() != 64 {
+        return None;
+    }
+    for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) {
+        let digit = |c: u8| char::from(c).to_digit(16);
+        *byte = u8::try_from((digit(pair[0])? << 4) | digit(pair[1])?).ok()?;
+    }
+    Some(hash)
+}
+
+/// `hash` as [`parse_hash`] reads it.
+pub fn hash_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+    let hex = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+    parse_hash(&hex).ok_or_else(|| serde::de::Error::custom("a block hash is 64 hex digits"))
+}
+
+fn some_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+    hash(d).map(Some)
+}
+
+fn in_a_block<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match u32::deserialize(d)? {
+        count if count > MAX_BLOCK_BYTES => Err(serde::de::Error::custom("over a block's size")),
+        count => Ok(Some(count)),
+    }
+}
+
 /// A JSON-RPC client for one run of one zebrad. Clones share everything: the HTTP client, whose
 /// pool keeps connections alive between calls, the credentials read from the cookie, and the
 /// counters.
@@ -1096,6 +1157,89 @@ pub(crate) mod tests {
             }
         });
         (addr, received)
+    }
+
+    /// `getblock <hash> 1` asks by the hash in display order and keeps the size, the transaction
+    /// count and a checked parent hash; a count over a block's size, a parent that is not 64 hex
+    /// digits, or an answer over 1 MiB fails the call.
+    #[tokio::test]
+    async fn a_block_summary_keeps_bounded_checked_fields() {
+        use crate::perf::Probe;
+        let (prev, hash) = ("0a".repeat(32), [0xab; 32]);
+        let block = |size: &str, prev: &str| {
+            let txids = format!(
+                "[{}]",
+                vec![format!("\"{}\"", "cd".repeat(32)); 3].join(",")
+            );
+            let body = format!(
+                r#"{{"size":{size},"nTx":3,"tx":{txids},"solution":"{}","previousblockhash":"{prev}"}}"#,
+                "ef".repeat(1344)
+            );
+            answer(&body, 0)
+        };
+        let (addr, mut requests) = answering_server(block("1717", &prev), true).await;
+        let (client, _dir) = client_of(addr);
+        let summary = client
+            .block(hash, Duration::from_secs(5))
+            .await
+            .expect("a block");
+        assert_eq!(
+            summary,
+            BlockSummary {
+                size: Some(1717),
+                tx: Some(3),
+                prev: parse_hash(&prev),
+            }
+        );
+        assert_eq!(summary.prev, Some([0x0a; 32]));
+        let asked = requests.recv().await.expect("a request");
+        assert_eq!(asked["params"], json!([hash_hex(&hash), 1]));
+        assert_eq!(hash_hex(&hash), "ab".repeat(32));
+
+        let wrong = [
+            block("2000001", &prev),
+            block("1717", &"0g".repeat(32)),
+            block("1717", &"0a".repeat(31)),
+            block("1717", &format!("{}é", "0a".repeat(31))),
+            answer(r#"{"size":1717,"nTx":4294967296}"#, 0),
+            answer(r#"{"size":1717}"#, BODY_CAP + 1),
+        ];
+        for body in wrong {
+            let (addr, _requests) = answering_server(body.clone(), true).await;
+            let (client, _dir) = client_of(addr);
+            let err = client
+                .block(hash, Duration::from_secs(5))
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(err, RpcError::InvalidResponse(_) | RpcError::TooLarge),
+                "{err:?}: {}",
+                String::from_utf8_lossy(&body[..body.len().min(120)])
+            );
+        }
+        // Fields left out are none: the genesis block has no parent.
+        let genesis: BlockSummary = decode(&answer("{}", 0)).expect("no fields");
+        assert_eq!((genesis.size, genesis.tx, genesis.prev), (None, None, None));
+    }
+
+    /// `getbestblockheightandhash` reads the height and a checked hash.
+    #[test]
+    fn the_best_block_has_a_checked_hash() {
+        let hex = "00".repeat(31) + "7f";
+        let best: BestBlock =
+            decode(&answer(&format!(r#"{{"height":7,"hash":"{hex}"}}"#), 0)).expect("a best block");
+        assert_eq!(best.height, 7);
+        assert_eq!(hash_hex(&best.hash), hex);
+        for hash in ["7f", "zz".repeat(32).as_str(), &"00".repeat(33)] {
+            let body = answer(&format!(r#"{{"height":7,"hash":"{hash}"}}"#), 0);
+            assert!(
+                matches!(
+                    decode::<BestBlock>(&body),
+                    Err(RpcError::InvalidResponse(_))
+                ),
+                "{hash}"
+            );
+        }
     }
 
     /// An answer of 1 MiB is read, and one a byte longer is refused, whether the node says its

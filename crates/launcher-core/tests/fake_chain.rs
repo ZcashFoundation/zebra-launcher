@@ -262,6 +262,8 @@ async fn the_call_counts_keep_their_keys() {
     assert_eq!(
         keys,
         [
+            "getbestblockheightandhash",
+            "getblock",
             "getblockchaininfo",
             "getblockhash",
             "getdeprecationinfo",

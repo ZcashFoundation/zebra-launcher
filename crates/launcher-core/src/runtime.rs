@@ -234,12 +234,14 @@ pub fn spawn(
         details,
         rpc_error,
         rpc,
+        probe: _,
     } = monitor::spawn(
         supervisor.watch_status(),
         MonitorConfig {
             requests: Arc::clone(&requests),
             span: log_span.clone(),
             supervisor: Some(supervisor.clone()),
+            perf: config.perf.clone().map(|link| (link, spec.clone())),
             ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
         },
     );

@@ -83,6 +83,9 @@
 //! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`, and its chain below) and zebrad's `-8` above it,
+//! `getbestblockheightandhash` with its tip, `getblock <hash> 1` with the `hash`, `height`,
+//! `size`, `nTx`, `previousblockhash` and `time` of a block up to 1,000 below its tip (`-8`
+//! for any other hash),
 //! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
@@ -100,7 +103,9 @@
 //! wait that long before its answer (the connection is closed after 10 s),
 //! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
 //! the JSON-RPC error `-32000`; several methods are separated by commas. Such
-//! a call is counted as it arrives.
+//! a call is counted as it arrives. `FAKE_ZEBRAD_RPC_DELAY_MS=N` makes every
+//! counted call wait `N` ms before its answer, and `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N`
+//! makes `getblock` wait `N` ms more, for the perf prober's tests.
 //!
 //! `FAKE_ZEBRAD_PEERS=<file>` names a JSON object that the fake reads again at each request
 //! (`fake/peers.rs`), so a test can change its peers while it runs. Each key it has replaces
@@ -126,7 +131,7 @@
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
-//! `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H"`
+//! `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H,epoch_ms=T,lag_ms=L,jitter_ms=J,skip=K,sizes=S/S"`
 //! scripts its chain (`fake/chain.rs`), for the alert tests: a tip that moves, and forks. Any
 //! key may be left out, and lines separate entries as commas do. `FAKE_ZEBRAD_CONTROL=<file>`
 //! names a file of the same entries that the fake reads again at each call that needs the
@@ -144,8 +149,14 @@
 //! | `fork_seed` | 0 | the blocks above `fork_at`, the best block and `getblockhash`'s: 0 is the unscripted fake's chain, any other seed a fork of its own |
 //! | `ready_at` | 0 | the height from which `/ready` answers 200 |
 //! | `connections` | 8 | `getinfo`'s `connections` |
+//! | `epoch_ms` | start-up | the Unix time in ms the tip moves from, so fakes given one share a schedule |
+//! | `lag_ms` | 0 | each block shows that much later on this fake, up to 10,000 |
+//! | `jitter_ms` | 0 | and up to that much more, a delay of its own for each height (seeded by `fork_seed`), up to 10,000; a block shows once the blocks below it show |
+//! | `skip` | 0 | every `skip`-th height shows only through its child: the tip shows its parent instead |
+//! | `sizes` | 1500 | `getblock`'s sizes in bytes, up to 16 `/`-separated, taken in turn by height; `nTx` is one per 2,500 B, plus one |
 //!
-//! Heights fit zebrad's `u32`. With either variable `getblockchaininfo` answers the chain's
+//! Heights fit zebrad's `u32`. `getbestblockheightandhash` and `getblock` follow the chain
+//! with the variables or without. With either variable `getblockchaininfo` answers the chain's
 //! `blocks`, `headers`, `estimatedheight`, `verificationprogress` and `bestblockhash`, and
 //! `getinfo` its `blocks` and `connections`; without, the tip stays at 2,500,000.
 //!
@@ -159,7 +170,7 @@
 //!
 //! | key | counts |
 //! |---|---|
-//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses` | the calls of that method, answered or refused |
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses`, `getbestblockheightandhash`, `getblock` | the calls of that method, answered or refused |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
 //! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
@@ -1216,7 +1227,7 @@ async fn serve_connection(
 }
 
 /// The methods the fake counts, in the order of [`CALL_COUNTS`].
-const METHODS: [&str; 7] = [
+const METHODS: [&str; 9] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
@@ -1224,10 +1235,12 @@ const METHODS: [&str; 7] = [
     "getdeprecationinfo",
     "getblockhash",
     "getnodeaddresses",
+    "getbestblockheightandhash",
+    "getblock",
 ];
 
 /// How often each of [`METHODS`] was called.
-static CALL_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static CALL_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
 /// `GET /ready` requests on the health endpoint.
@@ -1266,6 +1279,12 @@ async fn handle_rpc(body: &[u8]) -> Value {
             if let Some(delay) = slow_method_delay(method) {
                 tokio::time::sleep(delay).await;
             }
+            let getblock = match method {
+                "getblock" => env_u64("FAKE_ZEBRAD_GETBLOCK_DELAY_MS", 0),
+                _ => 0,
+            };
+            let delay = env_u64("FAKE_ZEBRAD_RPC_DELAY_MS", 0).saturating_add(getblock);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
                 return json!({
                     "jsonrpc": "2.0",
@@ -1287,7 +1306,11 @@ async fn handle_rpc(body: &[u8]) -> Value {
                 });
             }
             let now = match method {
-                "getblockchaininfo" | "getinfo" | "getblockhash" => match chain_now() {
+                "getblockchaininfo"
+                | "getinfo"
+                | "getblockhash"
+                | "getbestblockheightandhash"
+                | "getblock" => match chain_now() {
                     Ok(now) => Some(now),
                     Err(err) => {
                         return json!({
@@ -1299,8 +1322,16 @@ async fn handle_rpc(body: &[u8]) -> Value {
                 },
                 _ => None,
             };
-            if let (Some(now), "getblockhash") = (&now, method) {
-                return block_hash_answer(id, request.get("params"), now);
+            match (&now, method) {
+                (Some(now), "getblockhash") => {
+                    return block_hash_answer(id, request.get("params"), now);
+                }
+                (Some(now), "getbestblockheightandhash") => {
+                    let best = json!({ "height": now.tip, "hash": now.chain.hash(now.tip) });
+                    return json!({ "jsonrpc": "2.0", "id": id, "result": best });
+                }
+                (Some(now), "getblock") => return block_answer(id, request.get("params"), now),
+                _ => {}
             }
             let from_file = match method {
                 "getpeerinfo" => peers::peer_info(),
@@ -1367,9 +1398,14 @@ struct Now {
 /// file cannot be read or an entry is wrong.
 fn chain_now() -> Result<Now, String> {
     let scripted = chain::scripted()?;
-    let elapsed = STARTED.get().map_or(Duration::ZERO, Instant::elapsed);
     let is_scripted = scripted.is_some();
     let chain = scripted.unwrap_or_default();
+    let elapsed = match chain.epoch_ms {
+        Some(epoch) => (SystemTime::now().duration_since(UNIX_EPOCH))
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_millis(epoch)),
+        None => STARTED.get().map_or(Duration::ZERO, Instant::elapsed),
+    };
     Ok(Now {
         tip: chain.tip(elapsed),
         chain,
@@ -1422,6 +1458,40 @@ fn block_hash_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
             "error": { "code": -8, "message": "Provided index is greater than the current tip" },
         }),
     }
+}
+
+/// `getblock <hash> 1`: the block of that hash up to 1,000 below the tip, in zebrad's fields
+/// that perf reads, and zebrad's error for any other.
+fn block_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
+    let hash = params
+        .and_then(|params| params.get(0))
+        .and_then(Value::as_str);
+    let height = (now.tip.saturating_sub(1_000)..=now.tip)
+        .rev()
+        .find(|&height| hash == Some(now.chain.hash(height).as_str()));
+    let Some(height) = height else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -8, "message": "block not found" },
+        });
+    };
+    let (size, transactions) = now.chain.size(height);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    let mut block = json!({
+        "hash": hash,
+        "height": height,
+        "confirmations": now.tip - height + 1,
+        "size": size,
+        "nTx": transactions,
+        "time": time,
+    });
+    if let Some(parent) = height.checked_sub(1) {
+        block["previousblockhash"] = json!(now.chain.hash(parent));
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "result": block })
 }
 
 /// `getinfo`'s `errors` and `errorstimestamp` (unix seconds): the warning in

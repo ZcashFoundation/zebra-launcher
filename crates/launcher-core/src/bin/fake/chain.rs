@@ -21,6 +21,16 @@ pub const MAX_CONTROL: u64 = 4_096;
 /// The fastest `rate` a chain takes, in blocks a second.
 const MAX_RATE: f64 = 1_000.0;
 
+/// The longest `lag_ms` and `jitter_ms`.
+const MAX_DELAY_MS: u64 = 10_000;
+
+/// The most entries `sizes` takes, and the largest: Zcash's largest block.
+const MAX_SIZES: usize = 16;
+const MAX_SIZE: u32 = 2_000_000;
+
+/// `getblock`'s size of each block without `sizes`.
+const SIZE: u32 = 1_500;
+
 /// The hash of the block at `height`, in zebrad's display order (`getblockhash`): 32 bytes as
 /// 64 hex digits, from a mix of the height so neighbours differ everywhere.
 pub fn block_hash(height: u64) -> String {
@@ -61,6 +71,17 @@ pub struct Chain {
     pub ready_at: u64,
     /// `connections`: `getinfo`'s peer count.
     pub connections: u64,
+    /// `epoch_ms`: the Unix time in ms the tip moves from instead of start-up, so fakes share
+    /// one schedule.
+    pub epoch_ms: Option<u64>,
+    /// `lag_ms`: how much later than its schedule each block shows on this fake.
+    pub lag_ms: u64,
+    /// `jitter_ms`: up to this much more for each block, from its height and `fork_seed`.
+    pub jitter_ms: u64,
+    /// `skip`: every `skip`-th height shows only through its child; 0 for none.
+    pub skip: u64,
+    /// `sizes`: `getblock`'s sizes in bytes, `/`-separated, taken in turn by height.
+    pub sizes: Vec<u32>,
 }
 
 impl Default for Chain {
@@ -75,6 +96,11 @@ impl Default for Chain {
             fork_seed: 0,
             ready_at: 0,
             connections: 8,
+            epoch_ms: None,
+            lag_ms: 0,
+            jitter_ms: 0,
+            skip: 0,
+            sizes: Vec::new(),
         }
     }
 }
@@ -106,18 +132,65 @@ impl Chain {
                 "fork_seed" => self.fork_seed = value.parse().map_err(|err| wrong(&err))?,
                 "ready_at" => self.ready_at = height()?,
                 "connections" => self.connections = height()?,
+                "epoch_ms" => self.epoch_ms = Some(value.parse().map_err(|err| wrong(&err))?),
+                "lag_ms" => self.lag_ms = delay(value).map_err(|err| wrong(&err))?,
+                "jitter_ms" => self.jitter_ms = delay(value).map_err(|err| wrong(&err))?,
+                "skip" => self.skip = height()?,
+                "sizes" => self.sizes = sizes(value).map_err(|err| wrong(&err))?,
                 _ => return Err(format!("unknown key {key:?}")),
             }
         }
         Ok(())
     }
 
-    /// The tip `elapsed` after start-up: `rate` blocks a second from `start`, up to `stall_at`.
+    /// The tip `elapsed` after start-up, or after `epoch_ms`: the `n`th block after `start` is
+    /// mined `n / rate` seconds in and shows `lag_ms` and its jitter later, once the blocks
+    /// below it show; up to `stall_at`; a `skip`-th height shows as its parent.
     pub fn tip(&self, elapsed: Duration) -> u64 {
+        let shown = elapsed.saturating_sub(Duration::from_millis(self.lag_ms));
         // `as` saturates, and the product is finite and not negative: `rate` was checked.
-        let mined = (self.rate * elapsed.as_secs_f64()).floor() as u64;
-        let tip = self.start.saturating_add(mined);
-        self.stall_at.map_or(tip, |stall| tip.min(stall))
+        let mined = |by: Duration| (self.rate * by.as_secs_f64()).floor() as u64;
+        let surely = mined(shown.saturating_sub(Duration::from_millis(self.jitter_ms)));
+        // At most 1,000 blocks a second over 10 s of jitter. A block count is exact as an `f64`
+        // up to 2^53, far beyond what a test runs.
+        let late = (self.jitter_ms > 0)
+            .then(|| surely.saturating_add(1)..=mined(shown))
+            .into_iter()
+            .flatten()
+            .find(|&n| {
+                let at = n as f64 / self.rate * 1_000.0 + self.jitter(self.start.saturating_add(n));
+                at > shown.as_secs_f64() * 1_000.0
+            });
+        let tip = self
+            .start
+            .saturating_add(late.map_or(mined(shown), |n| n - 1));
+        let tip = self.stall_at.map_or(tip, |stall| tip.min(stall));
+        match self.skip {
+            skip if skip > 0 && tip > self.start && tip.is_multiple_of(skip) => tip - 1,
+            _ => tip,
+        }
+    }
+
+    /// The extra delay of the block at `height`, in ms below `jitter_ms`.
+    fn jitter(&self, height: u64) -> f64 {
+        let mut mixed =
+            (height ^ self.fork_seed.rotate_left(32)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        // Below `MAX_DELAY_MS`: exact as an `f64`.
+        ((mixed ^ (mixed >> 31)) % self.jitter_ms.max(1)) as f64
+    }
+
+    /// `getblock`'s size of the block at `height`, and its transaction count: one per 2,500 B.
+    pub fn size(&self, height: u64) -> (u32, u32) {
+        let len = u64::try_from(self.sizes.len()).unwrap_or(1).max(1);
+        // Below `sizes.len()`, a `usize`.
+        let size = self
+            .sizes
+            .get((height % len) as usize)
+            .copied()
+            .unwrap_or(SIZE);
+        (size, 1 + size / 2_500)
     }
 
     /// The hash of the block at `height`: [`block_hash`]'s up to `fork_at`, the seed's above.
@@ -139,6 +212,30 @@ fn rate(value: &str) -> Result<f64, String> {
         return Err(format!("not from 0 to {MAX_RATE}"));
     }
     Ok(rate)
+}
+
+/// A `lag_ms` or `jitter_ms`: up to [`MAX_DELAY_MS`].
+fn delay(value: &str) -> Result<u64, String> {
+    match value.parse::<u64>().map_err(|err| err.to_string())? {
+        ms if ms > MAX_DELAY_MS => Err(format!("over {MAX_DELAY_MS}")),
+        ms => Ok(ms),
+    }
+}
+
+/// `sizes`: up to [`MAX_SIZES`] sizes of up to [`MAX_SIZE`] bytes, `/`-separated.
+fn sizes(value: &str) -> Result<Vec<u32>, String> {
+    let sizes = value
+        .split('/')
+        .map(|size| match size.trim().parse::<u32>() {
+            Ok(size) if size <= MAX_SIZE => Ok(size),
+            Ok(_) => Err(format!("{size} is over {MAX_SIZE}")),
+            Err(err) => Err(format!("{size}: {err}")),
+        });
+    let sizes = sizes.collect::<Result<Vec<_>, _>>()?;
+    match sizes.len() {
+        1..=MAX_SIZES => Ok(sizes),
+        _ => Err(format!("not 1 to {MAX_SIZES} sizes")),
+    }
 }
 
 /// The scripted chain, read now: `FAKE_ZEBRAD_CHAIN`, with the keys of the file
@@ -189,7 +286,7 @@ mod tests {
     fn a_spec_sets_each_key() {
         let mut chain = Chain::default();
         chain
-            .apply("start=100, rate=2.5/s,headers_ahead=7\nstall_at=150,fork_at=120,fork_seed=9,ready_at=140,connections=3")
+            .apply("start=100, rate=2.5/s,headers_ahead=7\nstall_at=150,fork_at=120,fork_seed=9,ready_at=140,connections=3,epoch_ms=1800000000000,lag_ms=1500,jitter_ms=40,skip=5,sizes=19999/20000/300001")
             .expect("a valid spec");
         assert_eq!(
             chain,
@@ -202,6 +299,11 @@ mod tests {
                 fork_seed: 9,
                 ready_at: 140,
                 connections: 3,
+                epoch_ms: Some(1_800_000_000_000),
+                lag_ms: 1_500,
+                jitter_ms: 40,
+                skip: 5,
+                sizes: vec![19_999, 20_000, 300_001],
             }
         );
         chain.apply("rate=4,stall_at=none,,").expect("a valid spec");
@@ -221,6 +323,11 @@ mod tests {
             "rate=NaN",
             "rate=inf",
             "fork_seed=x",
+            "lag_ms=10001",
+            "jitter_ms=-1",
+            "sizes=",
+            "sizes=2000001",
+            "sizes=1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17",
         ] {
             assert!(Chain::default().apply(spec).is_err(), "{spec}");
         }
@@ -244,6 +351,54 @@ mod tests {
         assert_eq!(chain.tip(Duration::from_secs(1)), 102);
         chain.apply("rate=1000").expect("a valid spec");
         assert_eq!(chain.tip(Duration::MAX), 110, "a long run saturates");
+    }
+
+    /// A block shows `lag_ms` after its schedule, and up to `jitter_ms` more, once the blocks
+    /// below it show; a `skip`-th height shows as its parent; `sizes` go in turn by height.
+    #[test]
+    fn blocks_show_late_by_their_lag_and_jitter_and_skips_show_through_their_child() {
+        let mut chain = Chain::default();
+        chain
+            .apply("start=100,rate=1,lag_ms=1500")
+            .expect("a valid spec");
+        let ms = Duration::from_millis;
+        assert_eq!(chain.tip(ms(2_499)), 100);
+        assert_eq!(chain.tip(ms(2_500)), 101);
+        assert_eq!(chain.tip(ms(3_500)), 102);
+
+        chain.apply("lag_ms=0,jitter_ms=900").expect("a valid spec");
+        let mut shown = Vec::new();
+        for at in (0..=20_000).step_by(10) {
+            let tip = chain.tip(ms(at));
+            assert!(
+                tip >= 100 + at / 1_000 - 1 && tip <= 100 + at / 1_000,
+                "{at}: {tip}"
+            );
+            assert!(shown.last().is_none_or(|&last| last <= tip), "never back");
+            shown.push(tip);
+        }
+        let delays: Vec<_> = (101..121).map(|height| chain.jitter(height)).collect();
+        assert!(delays.iter().all(|&delay| (0.0..900.0).contains(&delay)));
+        assert!(
+            delays.windows(2).any(|pair| pair[0] != pair[1]),
+            "{delays:?}"
+        );
+
+        chain.apply("jitter_ms=0,skip=5").expect("a valid spec");
+        let tips: Vec<_> = (0..8)
+            .map(|secs| chain.tip(Duration::from_secs(secs)))
+            .collect();
+        assert_eq!(tips, [100, 101, 102, 103, 104, 104, 106, 107]);
+
+        assert_eq!(chain.size(7), (1_500, 1));
+        chain
+            .apply("sizes=1000/50000/400000")
+            .expect("a valid spec");
+        let sizes: Vec<_> = (0..4).map(|height| chain.size(height)).collect();
+        assert_eq!(
+            sizes,
+            [(1_000, 1), (50_000, 21), (400_000, 161), (1_000, 1)]
+        );
     }
 
     /// Chains on different seeds share the blocks up to `fork_at` and differ above it; seed 0

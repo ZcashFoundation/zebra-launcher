@@ -1,0 +1,510 @@
+//! The perf prober (docs/PERF.md) on tokio's paused clock against a scripted node: one grid for
+//! every prober, one probe in flight, `getblock` beside the probes, and the "timed" rule. Then
+//! the monitor's wiring against fake-zebrad: nothing changes while the plan measures nothing,
+//! and a probed node's tip is asked once per block.
+
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    ffi::OsStr,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use launcher_core::{
+    monitor::{self, Cadence, MonitorConfig},
+    nodes::NodeSpec,
+    perf::{
+        self, PerfLink, PerfPlan, PerfPlans, ProbeTip, Prober, ProberConfig, RpcFail, SIGHTINGS,
+        Sighting,
+    },
+    rpc::{BestBlock, BlockSummary, RpcError},
+};
+use launcher_types::{Network, NodeId, Phase, Status};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+#[path = "support/helpers.rs"]
+mod support;
+
+use support::{RunningFake, spawn_fake, within};
+
+const TICK: Duration = Duration::from_secs(1);
+
+/// What the scripted node answers to the probe sent at a tick.
+#[derive(Clone, Copy)]
+struct Step {
+    height: u32,
+    rtt: Duration,
+    /// Fails with this JSON-RPC error code instead.
+    error: Option<i64>,
+}
+
+/// A step that answers `height` in 2 ms.
+fn quick(height: u64) -> Step {
+    Step {
+        height: u32::try_from(height).expect("a test height"),
+        rtt: Duration::from_millis(2),
+        error: None,
+    }
+}
+
+/// A node on a script: each probe answers its tick's [`Step`], and each `getblock` takes
+/// `getblock`. It notes when each probe is sent, and the most probes in flight at once.
+#[derive(Clone)]
+struct Script(Arc<Inner>);
+
+struct Inner {
+    epoch: Instant,
+    step: fn(u64) -> Step,
+    getblock: Duration,
+    sent: mpsc::UnboundedSender<Duration>,
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
+}
+
+/// The hash of the scripted block at `height`.
+fn hash(height: u32) -> [u8; 32] {
+    let mut hash = [0x5a; 32];
+    hash[..4].copy_from_slice(&height.to_be_bytes());
+    hash
+}
+
+impl Script {
+    /// A script on the grid from `epoch`, and the receiver of the probes' send times, from
+    /// `epoch`.
+    fn new(
+        epoch: Instant,
+        step: fn(u64) -> Step,
+        getblock: Duration,
+    ) -> (Self, mpsc::UnboundedReceiver<Duration>) {
+        let (sent, sends) = mpsc::unbounded_channel();
+        let inner = Inner {
+            epoch,
+            step,
+            getblock,
+            sent,
+            in_flight: AtomicUsize::new(0),
+            most_in_flight: AtomicUsize::new(0),
+        };
+        (Script(Arc::new(inner)), sends)
+    }
+}
+
+impl perf::Probe for Script {
+    fn tip(&self, _: Duration) -> impl Future<Output = Result<BestBlock, RpcError>> + Send {
+        let script = Arc::clone(&self.0);
+        async move {
+            let since = Instant::now() - script.epoch;
+            let _ = script.sent.send(since);
+            let k = u64::try_from(since.as_millis() / TICK.as_millis()).expect("a test tick");
+            let step = (script.step)(k);
+            let now = script.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            script.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(step.rtt).await;
+            script.in_flight.fetch_sub(1, Ordering::SeqCst);
+            match step.error {
+                Some(code) => Err(RpcError::Rpc {
+                    code,
+                    message: "scripted".into(),
+                }),
+                None => Ok(BestBlock {
+                    height: step.height,
+                    hash: hash(step.height),
+                }),
+            }
+        }
+    }
+
+    fn block(
+        &self,
+        of: [u8; 32],
+        _: Duration,
+    ) -> impl Future<Output = Result<BlockSummary, RpcError>> + Send {
+        let wait = self.0.getblock;
+        async move {
+            tokio::time::sleep(wait).await;
+            let height = u32::from_be_bytes(of[..4].try_into().expect("4 bytes"));
+            Ok(BlockSummary {
+                size: Some(1_717),
+                tx: Some(3),
+                prev: height.checked_sub(1).map(hash),
+            })
+        }
+    }
+}
+
+thread_local! {
+    /// How far a test moved its wall clock. A paused test runs on one thread, its probers too.
+    static WALL_JUMP_MS: Cell<u64> = const { Cell::new(0) };
+    static WALL_START: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The wall clock of a paused test: tokio's clock from the first reading, plus its jumps.
+fn test_wall() -> u64 {
+    let start = WALL_START.with(|start| {
+        let first = start.get().unwrap_or_else(Instant::now);
+        start.set(Some(first));
+        first
+    });
+    let elapsed = u64::try_from(start.elapsed().as_millis()).expect("a test's time");
+    1_800_000_000_000 + elapsed + WALL_JUMP_MS.with(Cell::get)
+}
+
+/// Plans that measure nothing: a prober does not read them.
+fn no_plans() -> PerfPlans {
+    PerfPlans {
+        mainnet: watch::channel(PerfPlan::off()).1,
+        testnet: watch::channel(PerfPlan::off()).1,
+    }
+}
+
+/// A prober of `script` for `node` on the grid from `epoch`, sending to `sightings`, and its
+/// node's [`ProbeTip`].
+fn prober(
+    script: &Script,
+    node: &str,
+    sightings: &mpsc::Sender<Sighting>,
+) -> (Prober, watch::Receiver<ProbeTip>) {
+    let (tip, probe) = watch::channel(ProbeTip::default());
+    let prober = perf::spawn(ProberConfig {
+        rpc: script.clone(),
+        node: NodeId::new(node).expect("a valid id"),
+        run: 1,
+        tick: TICK,
+        epoch: script.0.epoch,
+        link: PerfLink {
+            plans: no_plans(),
+            sightings: sightings.clone(),
+            dropped: Arc::default(),
+            wall: test_wall,
+        },
+        tip: Arc::new(tip),
+        peers: watch::channel(Some(8)).1,
+    });
+    (prober, probe)
+}
+
+/// The sightings that come within `secs` of paused time.
+async fn sightings_within(sightings: &mut mpsc::Receiver<Sighting>, secs: u64) -> Vec<Sighting> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut seen = Vec::new();
+    while let Ok(Some(sighting)) = tokio::time::timeout_at(deadline, sightings.recv()).await {
+        seen.push(sighting);
+    }
+    seen
+}
+
+/// Each sighting's tick, whether it was timed, in tick order.
+fn timing(seen: &[Sighting]) -> Vec<(u64, bool)> {
+    let mut timing: Vec<_> = seen.iter().map(|s| (s.tick, s.timed)).collect();
+    timing.sort_unstable();
+    timing
+}
+
+fn sends(sends: &mut mpsc::UnboundedReceiver<Duration>) -> Vec<Duration> {
+    std::iter::from_fn(|| sends.try_recv().ok()).collect()
+}
+
+/// Probers started at different moments probe at the same instants: the grid's, every tick.
+/// A block every tick is timed from each prober's second probe.
+#[tokio::test(start_paused = true)]
+async fn three_probers_stay_on_one_grid() {
+    let epoch = Instant::now();
+    let (script, mut sent) = Script::new(epoch, quick, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let mut probers = Vec::new();
+    for (node, offset) in [("a", 100), ("b", 450), ("c", 999)] {
+        tokio::time::sleep_until(epoch + Duration::from_millis(offset)).await;
+        probers.push(prober(&script, node, &tx));
+    }
+    let seen = sightings_within(&mut rx, 10).await;
+    let sent = sends(&mut sent);
+    assert!(sent.len() >= 30, "{sent:?}");
+    assert!(sent.iter().all(|at| at.subsec_nanos() == 0), "{sent:?}");
+    for k in 1..=10 {
+        let at = Duration::from_secs(k);
+        assert_eq!(sent.iter().filter(|&&s| s == at).count(), 3, "tick {k}");
+    }
+    for node in ["a", "b", "c"] {
+        let ours: Vec<_> = seen.iter().filter(|s| s.node.as_str() == node).collect();
+        assert!(ours.len() >= 10, "{node}: {ours:?}");
+        assert!(ours.iter().all(|s| s.tick == u64::from(s.height)));
+        assert!(!ours[0].timed, "a first probe has no predecessor");
+        assert!(ours[1..].iter().all(|s| s.timed), "{ours:?}");
+        assert!(ours.iter().all(|s| s.peers == Some(8)));
+    }
+}
+
+/// A probe that stalls 2.5 s makes the next tick fire late, at once, and untimed; the one after
+/// is back on the grid but untimed too, as the late one before it was no clean predecessor;
+/// then ticks are timed again. A failed probe likewise leaves the next tick untimed.
+#[tokio::test(start_paused = true)]
+async fn a_stall_gives_a_late_untimed_tick_then_the_grid_again() {
+    fn step(k: u64) -> Step {
+        match k {
+            3 => Step {
+                rtt: Duration::from_millis(2_500),
+                ..quick(k)
+            },
+            9 => Step {
+                error: Some(-32000),
+                ..quick(k)
+            },
+            k => quick(k),
+        }
+    }
+    let epoch = Instant::now();
+    let (script, mut sent) = Script::new(epoch, step, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, probe) = prober(&script, "a", &tx);
+    let seen = sightings_within(&mut rx, 12).await;
+    let ms = |ms| Duration::from_millis(ms);
+    assert_eq!(
+        sends(&mut sent)[..8],
+        [0, 1_000, 2_000, 3_000, 5_500, 6_000, 7_000, 8_000].map(ms)
+    );
+    assert_eq!(
+        timing(&seen)[..10],
+        [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, false),
+            (5, false),
+            (6, false),
+            (7, true),
+            (8, true),
+            (10, false),
+            (11, true),
+        ]
+    );
+    let counts = probe.borrow().counts;
+    assert_eq!((counts.errors, counts.timeouts), (1, 0));
+    assert_eq!(probe.borrow().failing, None, "answering again");
+}
+
+/// However long a probe takes, the next waits for it: one probe is in flight at a time.
+#[tokio::test(start_paused = true)]
+async fn one_probe_is_in_flight_at_a_time() {
+    fn slow(k: u64) -> Step {
+        Step {
+            rtt: Duration::from_millis(1_500),
+            ..quick(k)
+        }
+    }
+    let (script, mut sent) = Script::new(Instant::now(), slow, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, _probe) = prober(&script, "a", &tx);
+    let seen = sightings_within(&mut rx, 20).await;
+    assert!(sends(&mut sent).len() >= 10);
+    assert_eq!(script.0.most_in_flight.load(Ordering::SeqCst), 1);
+    assert!(seen.iter().all(|s| !s.timed), "every probe is slow");
+}
+
+/// A `getblock` of 4 s never holds up the probes, which stay on the grid; with two in flight,
+/// a third new block is skipped at once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_getblock_never_delays_a_tick_and_a_third_is_skipped() {
+    let epoch = Instant::now();
+    let (script, mut sent) = Script::new(epoch, quick, Duration::from_secs(4));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, probe) = prober(&script, "a", &tx);
+    let seen = sightings_within(&mut rx, 6).await;
+    let sent = sends(&mut sent);
+    assert_eq!(sent[..5], [0, 1, 2, 3, 4].map(Duration::from_secs));
+    let block = |k: u64| {
+        seen.iter()
+            .find(|s| s.tick == k)
+            .unwrap_or_else(|| panic!("no sighting at {k}: {seen:?}"))
+            .block
+    };
+    for k in [0, 1] {
+        let facts = block(k).expect("fetched");
+        assert_eq!(facts.getblock_us, 4_000_000);
+        assert_eq!((facts.size, facts.tx), (Some(1_717), Some(3)));
+        let k = u32::try_from(k).expect("a tick");
+        assert_eq!(facts.prev, k.checked_sub(1).map(hash));
+    }
+    assert_eq!(block(2), Err(RpcFail::Skipped));
+    assert_eq!(block(3), Err(RpcFail::Skipped));
+    assert_eq!(seen[0].tick, 2, "the skipped one is sent at once");
+    assert!(probe.borrow().counts.getblock_skipped >= 2);
+}
+
+/// A round trip over 100 ms, a send over 50 ms after its tick, or a wall-clock jump makes a
+/// probe untimed; the probe after the first two is untimed too, as it has no clean predecessor.
+#[tokio::test(start_paused = true)]
+async fn a_slow_or_late_probe_or_a_clock_jump_is_untimed() {
+    fn step(k: u64) -> Step {
+        match k {
+            3 => Step {
+                rtt: Duration::from_millis(150),
+                ..quick(k)
+            },
+            k => quick(k),
+        }
+    }
+    let epoch = Instant::now();
+    let (script, _sent) = Script::new(epoch, step, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, _probe) = prober(&script, "a", &tx);
+    let mut seen = Vec::new();
+    while seen.len() < 7 {
+        seen.push(rx.recv().await.expect("a sighting"));
+    }
+    // The prober waits for tick 7: it fires 60 ms late.
+    tokio::time::advance(epoch + Duration::from_millis(7_060) - Instant::now()).await;
+    while seen.len() < 10 {
+        seen.push(rx.recv().await.expect("a sighting"));
+    }
+    WALL_JUMP_MS.with(|jump| jump.set(2_000));
+    while seen.len() < 12 {
+        seen.push(rx.recv().await.expect("a sighting"));
+    }
+    assert_eq!(
+        timing(&seen),
+        [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, false),
+            (4, false),
+            (5, true),
+            (6, true),
+            (7, false),
+            (8, false),
+            (9, true),
+            (10, false),
+            (11, true),
+        ]
+    );
+}
+
+/// A node without `getbestblockheightandhash` says so once, and is probed no more.
+#[tokio::test(start_paused = true)]
+async fn a_node_without_the_method_is_probed_no_more() {
+    fn step(k: u64) -> Step {
+        Step {
+            error: (k >= 2).then_some(-32601),
+            ..quick(k)
+        }
+    }
+    let (script, mut sent) = Script::new(Instant::now(), step, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, probe) = prober(&script, "a", &tx);
+    let seen = sightings_within(&mut rx, 10).await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!(sends(&mut sent).len(), 3);
+    assert!(probe.borrow().unsupported);
+}
+
+/// What `fake` counted so far.
+async fn call_counts(fake: &RunningFake) -> Value {
+    within(fake.client.call("fakegetcallcounts", json!([])))
+        .await
+        .expect("call counts")
+}
+
+fn count(counts: &Value, method: &str) -> u64 {
+    counts[method].as_u64().expect("a count")
+}
+
+/// A monitor of `fake` on M3's tiers every 100 ms, linked to Mainnet's plan, which `plan` sets,
+/// and the sightings its probers send.
+fn probed_monitor(
+    fake: &RunningFake,
+    plan: watch::Receiver<PerfPlan>,
+) -> (
+    watch::Sender<Status>,
+    monitor::MonitorOutput,
+    mpsc::Receiver<Sighting>,
+) {
+    let (sightings, received) = mpsc::channel(SIGHTINGS);
+    let link = PerfLink {
+        plans: PerfPlans {
+            mainnet: plan,
+            testnet: watch::channel(PerfPlan::off()).1,
+        },
+        sightings,
+        dropped: Arc::default(),
+        wall: perf::wall_ms,
+    };
+    let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
+    let cookie = fake.dir.path().join("rpc").join(".cookie");
+    let (status, status_rx) = watch::channel(Status {
+        phase: Phase::Running,
+        rpc_addr: Some(fake.client.addr()),
+        ..Status::default()
+    });
+    let output = monitor::spawn(
+        status_rx,
+        MonitorConfig {
+            perf: Some((link, spec)),
+            ..MonitorConfig::new(cookie, Cadence::uniform(Duration::from_millis(100)))
+        },
+    );
+    (status, output, received)
+}
+
+/// While the plan measures nothing, the monitor asks what M3's tiers ask and no probe; once it
+/// probes the node, the tip is asked once per block, after its `getblock`, and never alongside;
+/// off again, M3's tiers come back.
+#[tokio::test]
+async fn the_monitor_probes_only_while_the_plan_says_so() {
+    let fake = spawn_fake(
+        &[("FAKE_ZEBRAD_CHAIN", OsStr::new("start=100,rate=4/s"))],
+        false,
+    )
+    .await;
+    let node = NodeSpec::first(Network::Mainnet).id;
+    let off = PerfPlan {
+        probe: Arc::new(BTreeSet::from([node])),
+        tick: Duration::from_millis(100),
+        ..PerfPlan::off()
+    };
+    let (plan, plan_rx) = watch::channel(off.clone());
+    let (_status, output, mut received) = probed_monitor(&fake, plan_rx);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = call_counts(&fake).await;
+    assert_eq!(count(&before, "getbestblockheightandhash"), 0);
+    assert_eq!(count(&before, "getblock"), 0);
+    assert!(count(&before, "getblockchaininfo") >= 5, "{before}");
+
+    plan.send_replace(PerfPlan {
+        measure: true,
+        ..off.clone()
+    });
+    let mut seen = Vec::new();
+    while seen.len() < 8 {
+        seen.push(within(received.recv()).await.expect("a sighting"));
+    }
+    let probed = call_counts(&fake).await;
+    let delta = |method| count(&probed, method) - count(&before, method);
+    assert!(delta("getbestblockheightandhash") >= 16, "{probed}");
+    assert!(delta("getblock") >= 8, "{probed}");
+    assert!(
+        delta("getblockchaininfo") <= delta("getblock") + 2,
+        "once per block: {probed}"
+    );
+    assert!(seen.iter().all(|s| s.block.is_ok() && s.peers == Some(8)));
+    assert!(output.stats.borrow().is_some());
+    assert_eq!(*output.rpc_error.borrow(), None);
+
+    plan.send_replace(off);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = call_counts(&fake).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = call_counts(&fake).await;
+    let since = |method| count(&after, method) - count(&stopped, method);
+    assert_eq!(since("getbestblockheightandhash"), 0, "{after}");
+    assert!(since("getblockchaininfo") >= 5, "{after}");
+}

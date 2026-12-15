@@ -67,7 +67,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the Alerts task, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
 | Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
-| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the Alerts task, the bridge's tick |
+| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers; the perf prober while the node is probed | `stats`, `details`, `rpc_error`, `rpc` (the client) and `probe` (`ProbeTip`); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the Alerts task, the bridge's tick |
 | Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the Alerts task, the bridge's tick |
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the Alerts task, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the Alerts task, the bridge's tick |
@@ -888,6 +888,11 @@ call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the n
 text and kind, since when, and how many calls failed), which the next answer of the tip
 clears. The status strip, the verdict's RPC rules, the summary and the diagnostics read the
 problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
+While its network's perf plan probes a `Running` node, the monitor runs a prober
+(`perf.rs`, [PERF.md](PERF.md)) that asks `getbestblockheightandhash` on a grid every node
+shares and `getblock` once per new block, and publishes `watch<ProbeTip>`; the monitor then
+asks the tip once per block (after its `getblock`) and at least every minute, refreshes
+`updated_at` from the probes, and takes the RPC problem from them.
 The peer list is no tier: PeerWatch (`peers.rs`, [PEERS.md](PEERS.md)) asks every `Running`
 node for it (`getpeerinfo`) once a minute through the run's client, so the call counts on
 `NodeHandle.requests`. It keeps each node's latest list, its addresses canonical and its user

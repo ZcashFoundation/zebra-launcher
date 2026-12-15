@@ -28,6 +28,7 @@ pub mod nodes;
 pub mod panics;
 pub mod paths;
 pub mod peers;
+pub mod perf;
 pub mod pidfile;
 pub mod policy;
 pub mod process;

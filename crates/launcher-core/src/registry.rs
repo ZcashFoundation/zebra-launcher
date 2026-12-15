@@ -55,6 +55,7 @@ use crate::{
     monitor::Cadence,
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
+    perf::PerfLink,
     pidfile,
     policy::RevivePolicy,
     process::Spawner,
@@ -121,6 +122,9 @@ pub struct RegistryConfig {
     /// The Alerts task's sender ([`crate::alerts::channel`]), told of each node removed or whose
     /// data is deleted, so its next start is a first start for the alerts.
     pub alerts: Option<mpsc::Sender<Forget>>,
+    /// The perf plans and Alerts' queue of sightings, for each node's monitor
+    /// ([`crate::perf`]); `None` probes no node.
+    pub perf: Option<PerfLink>,
     /// Whether another program holds a port, or the system refuses it, for the ports a node is
     /// given or changed to.
     pub port_in_use: PortProbe,
@@ -167,6 +171,7 @@ impl RegistryConfig {
             reader: resources::platform_reader(),
             recorder: None,
             alerts: None,
+            perf: None,
             port_in_use: Arc::new(port_refusal),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),

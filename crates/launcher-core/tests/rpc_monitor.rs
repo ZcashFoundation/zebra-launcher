@@ -1000,6 +1000,7 @@ async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
             details,
             mut rpc_error,
             rpc,
+            probe: _,
         },
     ) = monitor_with(&fake, cookie_file.clone(), cadence);
     let first = wait_for(&mut rpc_error, "the first failure", Option::is_some)
