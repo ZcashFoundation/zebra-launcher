@@ -255,8 +255,6 @@ pub struct Sighting {
     pub timed: bool,
     pub height: u32,
     pub hash: [u8; 32],
-    /// The node's peer count, from its last `getinfo`.
-    pub peers: Option<u16>,
     pub block: Result<BlockFacts, RpcFail>,
 }
 
@@ -314,8 +312,6 @@ pub struct ProberConfig<P> {
     pub epoch: Instant,
     pub link: PerfLink,
     pub tip: Arc<watch::Sender<ProbeTip>>,
-    /// The node's peer count, which its Monitor keeps.
-    pub peers: watch::Receiver<Option<u16>>,
 }
 
 /// A running prober, stopped when dropped, its `getblock` calls with it.
@@ -423,7 +419,6 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
             timed,
             height: best.height,
             hash: best.hash,
-            peers: *config.peers.borrow(),
             block: Err(RpcFail::Skipped),
         };
         match Arc::clone(&getblocks).try_acquire_owned() {

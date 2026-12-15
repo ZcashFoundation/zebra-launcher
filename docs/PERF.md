@@ -91,7 +91,7 @@ block, in bytes) or a parent that is not 64 hex digits fails the call, and the b
 | Type | Holds |
 |---|---|
 | `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's hash; whether its `getblock` is done; the failing probe's error and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) since Zeal started |
-| `Sighting` | the node, its run, the tick, the wall time, whether it is timed, the height and hash, the node's peer count (from its last `getinfo`), and the block's `BlockFacts` (size, transactions, parent, `getblock` round trip) or why there are none (`RpcFail`: error, timeout, skipped) |
+| `Sighting` | the node, its run, the tick, the wall time, whether it is timed, the height and hash, and the block's `BlockFacts` (size, transactions, parent, `getblock` round trip) or why there are none (`RpcFail`: error, timeout, skipped) |
 
 The counts in `ProbeTip` change silently: its receivers are woken only by a new hash, a
 finished `getblock`, a probe failing or answering again, a node without the method, or every
@@ -112,7 +112,8 @@ node's `ProbeTip` and:
 
 On each tick the Alerts task gives the tracker the sightings that came, the members of each
 network measured (the node, its run, the tick it entered, its build, whether it mines, its
-peers' median ping time from [PeerWatch](PEERS.md#alerts)), the nodes `Running` outside their
+peers' median ping time from [PeerWatch](PEERS.md#alerts), its peer count from its last
+`getinfo`), the nodes `Running` outside their
 probe set with their run, the networks whose herd reports a chain split, and the computer's
 busy cores over the last minute (the Recorder's rows of it). The tracker is pure, so each rule
 below is a test with fake ticks.
@@ -126,7 +127,7 @@ below is a test with fake ticks.
 | `t0` and lag | `t0` is the first timed sighting among the eligible nodes, and the record's `at` is its wall time. A node's lag is (its tick − `t0`'s) × the tick, set only when both are timed: an untimed sighting never sets `t0`. A Testnet node whose `zebrad.toml` sets `mining.miner_address` shows its own blocks at once: it never sets `t0` and gets no lag |
 | Finalize | Once every eligible node is credited, no sooner than 15 s after `t0` (or after the record's first sighting without one); otherwise 10 min after it, when a record that the highest eligible tip has another block for at its height is **stale**, and the nodes that did not show it are left out. Otherwise a node not credited showed it **untimed** when its chain reaches it or breaks off before it (a sighting lost to a full queue), and **missed** it when its chain has another block there or its tip is below |
 | Split | A record open while the herd reports a split on its network is flagged `split` |
-| Context | A node's peer count at the sighting, its peers' median ping and its build; the record's size and transactions from the first `getblock` answer, and the busy cores when it opened |
+| Context | A node's peer count (from its last `getinfo`) at the Alerts tick that handles its sighting, its peers' median ping and its build; the record's size and transactions from the first `getblock` answer, and the busy cores when it opened |
 
 Records still open when Zeal quits are dropped, as are those with no eligible node. At most
 200 records per network are open.

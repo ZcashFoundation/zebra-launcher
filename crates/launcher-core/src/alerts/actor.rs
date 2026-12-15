@@ -451,6 +451,8 @@ impl Actor<'_> {
                     rtt_p50: rules::sample(node, wall)
                         .and_then(|s| s.rtt_ms)
                         .map(|[p50, _]| p50),
+                    peers: (node.stats.as_ref())
+                        .map(|s| u16::try_from(s.peers).unwrap_or(u16::MAX)),
                 });
             }
         }

@@ -416,8 +416,8 @@ struct Run {
     health: Option<SocketAddr>,
     /// Whether `/ready` last answered 200.
     ready: Option<bool>,
-    /// The prober while the plan probes the run, and the peer count it reports.
-    prober: Option<(Prober, watch::Sender<Option<u16>>)>,
+    /// The prober while the plan probes the run.
+    prober: Option<Prober>,
     /// The node answered that it has no `getbestblockheightandhash`: the run is not probed.
     unsupported: bool,
     /// The block whose `getblock` the tip tier last followed.
@@ -455,8 +455,7 @@ impl Run {
         match plan.filter(|_| !self.unsupported) {
             Some(_) if self.prober.is_some() => {}
             Some((plan, node, link)) => {
-                let (peers_tx, peers) = watch::channel(self.info.as_ref().map(peer_count));
-                let prober = perf::spawn(ProberConfig {
+                self.prober = Some(perf::spawn(ProberConfig {
                     rpc: self.client.clone(),
                     node,
                     run: self.id,
@@ -464,9 +463,7 @@ impl Run {
                     epoch: plan.epoch,
                     link: link.clone(),
                     tip: Arc::clone(tip),
-                    peers,
-                });
-                self.prober = Some((prober, peers_tx));
+                }));
             }
             None => self.prober = None,
         }
@@ -596,12 +593,7 @@ impl Run {
                     out.rpc_error.send_replace(None);
                 }
             }
-            Answer::Info(Ok(info)) => {
-                if let Some((_, peers)) = &self.prober {
-                    peers.send_replace(Some(peer_count(&info)));
-                }
-                self.info = Some(info);
-            }
+            Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
             Answer::Ready(Ok(ready)) => self.ready = Some(ready),
             Answer::Ready(Err(err)) => tracing::debug!(%err, "asking zebrad's /ready failed"),
@@ -714,11 +706,6 @@ impl Run {
             updated_at: *at,
         })
     }
-}
-
-/// `getinfo`'s peer count, for a sighting.
-fn peer_count(info: &Info) -> u16 {
-    u16::try_from(info.connections).unwrap_or(u16::MAX)
 }
 
 /// Resolves once the plan of the node's network changes; never without perf probing.

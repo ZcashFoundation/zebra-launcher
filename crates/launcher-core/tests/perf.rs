@@ -186,7 +186,6 @@ fn prober(
             wall: test_wall,
         },
         tip: Arc::new(tip),
-        peers: watch::channel(Some(8)).1,
     });
     (prober, probe)
 }
@@ -238,7 +237,6 @@ async fn three_probers_stay_on_one_grid() {
         assert!(ours.iter().all(|s| s.tick == u64::from(s.height)));
         assert!(!ours[0].timed, "a first probe has no predecessor");
         assert!(ours[1..].iter().all(|s| s.timed), "{ours:?}");
-        assert!(ours.iter().all(|s| s.peers == Some(8)));
     }
 }
 
@@ -513,7 +511,7 @@ async fn the_monitor_probes_only_while_the_plan_says_so() {
         delta("getblockchaininfo") <= delta("getblock") + 2,
         "once per block: {probed}"
     );
-    assert!(seen.iter().all(|s| s.block.is_ok() && s.peers == Some(8)));
+    assert!(seen.iter().all(|s| s.block.is_ok()));
     assert!(output.stats.borrow().is_some());
     assert_eq!(*output.rpc_error.borrow(), None);
 
@@ -547,7 +545,6 @@ async fn a_sighting_that_finds_the_queue_full_is_counted() {
             wall: test_wall,
         },
         tip: Arc::new(tip),
-        peers: watch::channel(Some(8)).1,
     });
     // A new block at each of the ticks 0 to 5: the first sighting fills the queue.
     tokio::time::sleep(Duration::from_millis(5_500)).await;

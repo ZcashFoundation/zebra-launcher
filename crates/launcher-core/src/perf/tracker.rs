@@ -67,6 +67,8 @@ pub struct Member {
     pub miner: bool,
     /// The median ping time of its peers, in ms.
     pub rtt_p50: Option<u16>,
+    /// Its peer count, from its last `getinfo`.
+    pub peers: Option<u16>,
 }
 
 /// What an Alerts tick tells the tracker.
@@ -244,7 +246,8 @@ impl Net {
                     Some(slot) if slot.credit.is_some() => break,
                     Some(slot) if slot.run == s.run => {
                         let timed = new && s.timed;
-                        (slot.credit, slot.peers) = (Some((s.tick, timed)), s.peers);
+                        let peers = ctx.0.get(&s.node).and_then(|m| m.peers);
+                        (slot.credit, slot.peers) = (Some((s.tick, timed)), peers);
                         if timed && !slot.miner && rec.t0.is_none() {
                             (rec.t0, rec.at_ms) = (Some(s.tick), s.wall_ms);
                         }
@@ -491,6 +494,7 @@ mod tests {
             build: Some(BuildTag(1)),
             miner: false,
             rtt_p50: Some(40),
+            peers: Some(8),
         }
     }
 
@@ -505,7 +509,6 @@ mod tests {
             timed,
             height,
             hash: block,
-            peers: Some(8),
             block: Ok(BlockFacts {
                 size: Some(1_500),
                 tx: Some(2),
