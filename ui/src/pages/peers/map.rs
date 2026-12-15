@@ -261,7 +261,7 @@ pub(super) fn MapCard(
         Some((*set, report.map.clone()?, chosen(report, &page.off.read())))
     });
     let (hidden, reachable) = (RwSignal::new([false; 3]), RwSignal::new(true));
-    let origins = RwSignal::new(false);
+    let origins = RwSignal::new(true);
     let crawl = move || layer.with(|held| Some(held.as_ref()?.1.crawl.as_ref()?.clone()));
     let crawling = move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.crawl.is_some()));
     let (settings, now) = (AppState::get().settings, AppState::get().now);

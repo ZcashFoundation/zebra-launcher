@@ -100,10 +100,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
 
 - **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
   and older ones, or with no time, fainter outlined dots. While Network crawling is on, the
-  reachable nodes are rings while their toggle is on (as it is at first), and the blocks of the
-  page's range are hatched bubbles at the place of the node that announced each first, sized by
-  the blocks there, while Block origins is on. The chips narrow each count's nodes as they narrow Overlap's
-  rows.
+  reachable nodes are rings, and the blocks of the page's range are hatched bubbles at the place
+  of the node that announced each first, sized by the blocks there, each while its toggle is on.
+  The chips narrow each count's nodes as they narrow Overlap's rows.
 - **The newest block.** The newest placed block gets a circle that grows and fades once in
   1.2 s, then a ring that stays until the next one. When the system asks for reduced motion,
   only the ring is drawn.
@@ -112,9 +111,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   Clicking an age bucket hides it until clicked again. The reachable nodes count every one the
   crawl found, and the block origins every block of the range, each with those not placed in
   brackets: "reachable nodes 114 (114 not placed)" before a table.
-- **Toggles.** Reachable nodes and Block origins. While Network crawling is off both are
-  disabled, and the card says "Turn on Network crawling in Settings"; on Testnet, which is
-  never crawled, it says "Network crawling covers Mainnet only".
+- **Toggles.** Reachable nodes and Block origins, both on whenever the tab opens. While Network
+  crawling is off both are disabled, and the card says "Turn on Network crawling in Settings";
+  on Testnet, which is never crawled, it says "Network crawling covers Mainnet only".
 - **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names its countries
   and its entries in each layer shown, a bubble's blocks among them.
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
