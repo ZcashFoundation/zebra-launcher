@@ -107,8 +107,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   1.2 s, then a ring that stays until the next one. When the system asks for reduced motion,
   or the block was first announced more than a minute before the map draws it (the tab opened,
   or the layer turned on, later), only the ring is drawn.
-- **Legend.** Each layer's entries, and those not placed, of every compared node whatever the
-  chips: before a table, at an address that is not public, or with no row in the table.
+- **Legend.** Each layer's entries of the nodes the chips choose; "not placed" and "more not
+  drawn" count every compared node's, whatever the chips. An entry is not placed before a
+  table, at an address that is not public, or with no row in the table.
   Clicking an age bucket hides it until clicked again. The reachable nodes count every one the
   crawl found, and the block origins every block of the range, each with those not placed in
   brackets: "reachable nodes 114 (114 not placed)" before a table.
