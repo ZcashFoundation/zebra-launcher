@@ -195,7 +195,8 @@ loads without it, with a warning that does not name it either.
   answer's body is never read.
 - **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
   `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
-  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`.
+  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`; a 4xx that
+  drops an alert neither starts nor ends that hour.
 - **Heartbeat.** Every 5 minutes Zeal logs a `zeal::heartbeat` line with the outbox's counts,
   and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s and no alert has
   waited over 30 min for the webhook: a monitor on the other end then hears of a Zeal that

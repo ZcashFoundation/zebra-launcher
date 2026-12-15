@@ -379,7 +379,11 @@ impl Notifier<'_> {
                 Err(None)
             }
         };
-        self.failing = answer != Ok(true);
+        // An alert refused for good says nothing of the webhook's health: with the outbox empty
+        // after it, `failing` would hold until the next alert and raise ZEAL ERROR an hour on.
+        if answer != Ok(false) {
+            self.failing = answer.is_err();
+        }
         match answer {
             Ok(sent) => {
                 if sent {

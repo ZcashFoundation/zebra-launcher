@@ -443,6 +443,25 @@ async fn a_400_is_dropped_and_counted_and_a_429_waits_for_its_retry_after() {
     assert!(lines.iter().any(|l| l.contains("400")), "{lines:?}");
 }
 
+/// An alert refused for good is no failing webhook: with nothing more to send, an hour of quiet
+/// after it must not raise ZEAL ERROR `webhook`.
+#[tokio::test]
+async fn a_refused_alert_alone_leaves_the_webhook_healthy() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![BAD]).await;
+    let mut run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("too big", AlertKind::Stalled)).await;
+    next(&mut got, 1).await;
+    let dropped = |h: &NotifierHealth| h.webhook.as_ref().is_some_and(|w| w.1.dropped == 1);
+    let health = run.health(dropped).await;
+    assert!(!health.failing);
+    run.end().await;
+}
+
 #[tokio::test]
 async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
     let dir = tempfile::tempdir().expect("a folder");
