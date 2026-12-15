@@ -226,8 +226,9 @@ one block at a time:
   (Zebra, Zakura, zcashd, other). `get_origins` answers from Origins' view, with the blocks added
   since the caller's last answer, and never waits on a node.
 
-Origins' blocks live in Zeal's memory, never on disk or in a log. Turning crawling off stops new
-ones, and the blocks held go when Zeal quits.
+Origins' blocks live in Zeal's memory, never on disk or in a log. Turning crawling off, or
+quitting Zeal, drops them, with the counts and the blocks due to be asked again; turned on
+again, Origins starts empty.
 
 **Pool tags.** A tag is the text the miner put in the block's coinbase:
 
@@ -253,8 +254,8 @@ ones, and the blocks held go when Zeal quits.
   solo."
 - "Some blocks travel on paths Zeal cannot see (compact relay, Zakura P2P v2), so they may first
   appear from a relay."
-- "Kept in memory only, and reset when Zeal restarts. Transaction announcements are never timed
-  or recorded."
+- "Kept in memory only, and reset when crawling turns off or Zeal restarts. Transaction
+  announcements are never timed or recorded."
 
 Behind them: DB-IP Lite places most addresses at a city and some only at a country. A Zakura
 tells a first group of 32 to 64 peers, picked mostly by the lowest latency, 500 ms before the

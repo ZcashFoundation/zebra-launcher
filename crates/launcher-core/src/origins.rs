@@ -1,12 +1,13 @@
 //! Origins ([MAP.md](../../../docs/MAP.md#block-origins)): the crawler's first sightings
 //! ([`Heard`]), confirmed on an own node's best chain by `getblock <hash> 2`, which gives each
-//! block's pool tag and template mark too. In memory only, with no IP; an answer is read under
-//! [`panics::catch_expected`], and a failure is logged by kind, never with a tag.
+//! block's pool tag and template mark too. In memory only, with no IP, and only while crawling
+//! is on; an answer is read under [`panics::catch_expected`], and a failure is logged by kind,
+//! never with a tag.
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration, time::SystemTime};
 
 use launcher_types::{Network, NodeKind, at_tip, map::Origin, map::Origins};
-use tokio::{sync::mpsc, sync::watch, time::Instant};
+use tokio::{sync::mpsc, sync::watch, task::JoinSet, time::Instant};
 
 use crate::{herd::MemberInput, herd::members_of, rpc::Block, rpc::RpcClient, rpc::RpcError};
 use crate::{p2p::crawl::Heard, panics, peers::expected, registry::RegistryHandle};
@@ -91,6 +92,15 @@ impl OriginsView {
         None
     }
 
+    /// Drops every block, count and bucket at `unix`, as crawling turns off; `at` still grows.
+    fn clear(&mut self, unix: u64) {
+        let at = unix.max(self.at.saturating_add(1));
+        *self = OriginsView {
+            at,
+            ..OriginsView::default()
+        };
+    }
+
     /// Ends the asking for `sighting`'s block at `unix`, as `kept`.
     fn end(&mut self, sighting: &Heard, unix: u64, kept: Kept) {
         self.at = unix.max(self.at.saturating_add(1));
@@ -126,37 +136,53 @@ pub struct OriginsHandle {
     pub view: watch::Receiver<Arc<OriginsView>>,
 }
 
-/// Starts Origins for the crawler's sightings, one per hash. Must be called inside a runtime.
-pub fn spawn(registry: &RegistryHandle, heard: mpsc::Receiver<Heard>) -> OriginsHandle {
+/// Starts Origins for the crawler's sightings, one per hash, while `on`, the Network crawling
+/// setting, holds. Must be called inside a runtime.
+pub fn spawn(
+    registry: &RegistryHandle,
+    on: watch::Receiver<bool>,
+    heard: mpsc::Receiver<Heard>,
+) -> OriginsHandle {
     let (out, view) = watch::channel(Arc::default());
-    tokio::spawn(run(members_of(registry), heard, out));
+    tokio::spawn(run(members_of(registry), (on, heard), out));
     OriginsHandle { view }
 }
 
-/// Asks for one block at a time, again 20 s after an RPC error, until nobody reads the view.
+/// Asks for one block at a time while crawling is on, again 20 s after an RPC error, until
+/// nobody reads the view. Crawling off drops the blocks, the counts and the retries due.
 async fn run(
     members: watch::Receiver<Vec<MemberInput>>,
-    mut heard: mpsc::Receiver<Heard>,
+    (mut on, mut heard): (watch::Receiver<bool>, mpsc::Receiver<Heard>),
     out: watch::Sender<Arc<OriginsView>>,
 ) {
-    let (mut view, start) = (OriginsView::default(), Instant::now());
-    let (retry, mut again) = mpsc::channel(32);
+    let (mut view, start, mut retries) = (OriginsView::default(), Instant::now(), JoinSet::new());
     loop {
+        let (was, unix) = (view.at, || crate::tick::unix_ms(SystemTime::now()));
         let (sighting, retried) = tokio::select! {
             Some(sighting) = heard.recv() => (sighting, false),
-            Some(sighting) = again.recv() => (sighting, true),
+            Some(Ok(sighting)) = retries.join_next() => (sighting, true),
+            Ok(()) = on.changed() => {
+                if !*on.borrow_and_update() {
+                    retries = JoinSet::new();
+                    view.clear(unix());
+                    out.send_replace(Arc::new(view.clone()));
+                }
+                continue;
+            }
             () = out.closed() => return,
         };
-        let (was, unix) = (view.at, || crate::tick::unix_ms(SystemTime::now()));
+        // A sighting the crawler sent before it stopped.
+        if !*on.borrow() {
+            continue;
+        }
         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let node = pick(ours(&members.borrow(), sighting.network), sighting.hash[0]);
         if let Some(client) = view.ask(&sighting, (now, unix()), node) {
             let answer = expected(client.get_block(sighting.hash)).await;
             if let Some(sighting) = view.read(sighting, answer, retried, unix()) {
-                let retry = retry.clone();
-                tokio::spawn(async move {
+                retries.spawn(async move {
                     tokio::time::sleep(RETRY).await;
-                    let _ = retry.send(sighting).await;
+                    sighting
                 });
             }
         }
@@ -460,6 +486,33 @@ mod tests {
             [0, 1_003, 0, 0],
             "first sightings since the start"
         );
+    }
+
+    #[test]
+    fn crawling_off_clears_the_blocks_the_counts_and_the_buckets() {
+        let mut view = OriginsView::default();
+        for n in 0..6 {
+            assert!(ask(&mut view, &sighting(n, 2, 2), 0), "token {n}");
+        }
+        assert!(
+            view.read(sighting(0, 2, 2), Some(Ok(v5(&TIP_PUSH))), false, 500)
+                .is_none()
+        );
+        assert!(!ask(&mut view, &sighting(6, 2, 2), 0), "no token left");
+        assert_eq!((view.at, mainnet(&view).blocks.len()), (501, 1));
+        view.clear(100);
+        let empty = Origins {
+            at: 502,
+            ..Origins::default()
+        };
+        assert_eq!(mainnet(&view), empty, "`at` still grows");
+        assert!(
+            ask(&mut view, &sighting(0, 2, 2), 0),
+            "the block may come again"
+        );
+        for n in 1..6 {
+            assert!(ask(&mut view, &sighting(n, 2, 2), 0), "a full bucket: {n}");
+        }
     }
 
     #[test]

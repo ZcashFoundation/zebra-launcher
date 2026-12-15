@@ -3,7 +3,8 @@
 //! go to Origins, which asks a synced Running fake-zebrad's `getblock <hash> 2` for each (a benign
 //! coinbase, a hostile one, and an answer over 1 MiB) and keeps each block with its place, tag
 //! and template mark. A fourth hash, which the node does not have, is asked again 20 s after its
-//! "not found", then skipped. The answer, serialized, holds no IP literal.
+//! "not found", then skipped. The answer, serialized, holds no IP literal, and turning crawling
+//! off drops it.
 
 #![cfg(target_os = "linux")]
 
@@ -191,11 +192,11 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
             .map(|at| (PeerAddr::new(at.ip(), at.port()).expect("an address"), 1))
             .collect(),
     };
-    let (_on, on) = watch::channel(true);
+    let (crawling, on) = watch::channel(true);
     let (_own, own) = watch::channel(Arc::new(OwnNets(vec![(Network::Mainnet, own)])));
     let (_geo, geo) = watch::channel(table());
     let inputs = P2pInputs {
-        on,
+        on: on.clone(),
         own,
         geo,
         counters: Arc::default(),
@@ -214,7 +215,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         ahead: Arc::clone(&ahead),
     };
     let crawler = p2p::spawn(inputs, config);
-    let origins = origins::spawn(&registry, crawler.heard);
+    let origins = origins::spawn(&registry, on, crawler.heard);
 
     let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
     let wait = async {
@@ -291,4 +292,17 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         ip_literals(sample),
         ["198.51.100.7", "127.0.0.1", "2001:db8::1"]
     );
+
+    // Crawling off drops the blocks and the counts; `at` still grows.
+    let mut view = origins.view.clone();
+    crawling.send_replace(false);
+    let cleared = |view: &Arc<origins::OriginsView>| view.origins(Network::Mainnet, 0).skipped == 0;
+    within(view.wait_for(cleared)).await.expect("Origins runs");
+    let off = origins.view.borrow().origins(Network::Mainnet, 0);
+    assert!(off.at > now.at, "{} after {}", off.at, now.at);
+    let empty = Origins {
+        at: off.at,
+        ..Origins::default()
+    };
+    assert_eq!(off, empty);
 }
