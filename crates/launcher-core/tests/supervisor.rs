@@ -128,7 +128,9 @@ async fn starts_streams_logs_and_stops_cleanly() {
         assert_eq!(pair[1].seq, pair[0].seq + 1, "gap in {:?}", messages(&seen));
     }
 
+    let t0 = std::time::Instant::now();
     within(handle.stop()).await.expect("stop");
+    let took = t0.elapsed();
     let status = handle.status();
     assert_eq!(status.phase, Phase::Stopped);
     assert_eq!(status.pid, None);
@@ -153,7 +155,14 @@ async fn starts_streams_logs_and_stops_cleanly() {
     let report = status.last_stop.expect("the stop is reported");
     // Graceful on Unix (SIGTERM); a job termination, so forced, on Windows without stdin-close.
     assert_eq!(report.forced, !status.stop_is_graceful, "{report:?}");
-    assert!(report.exited_at >= report.requested_at, "{report:?}");
+    // The stop was requested and zebrad exited while `stop` ran, by the monotonic clock, which
+    // no step of the wall clock moves; zebrad took some time to exit.
+    let stopping = report
+        .exited_at
+        .duration_since(report.requested_at)
+        .expect("not after the exit");
+    assert!(stopping <= took, "{report:?} in a stop of {took:?}");
+    assert!(stopping > Duration::ZERO, "{report:?}");
     assert_eq!(report.exited_at, exit.at);
 
     let history = within(handle.history_since(0)).await.expect("history");
