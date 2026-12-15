@@ -35,10 +35,10 @@ toml_edit = "0.25"
 # reqwest 0.13 with rustls and no crypto provider, and on the same version those features would
 # reach these clients too, which then panic when built (.github/dependabot.yml).
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-# Release downloads over HTTPS, Linux only (launcher-core's releases module): the 0.13 the
+# HTTPS for release downloads (Linux only) and the alerts' webhook (launcher-core): the 0.13 the
 # updater already brings, under its own key so the loopback clients above stay on 0.12 without
-# TLS. No provider feature: the releases task installs rustls's ring provider once, as the
-# updater does.
+# TLS. No provider feature: the releases task and the Notifier install rustls's ring provider
+# once, as the updater does.
 reqwest-tls = { package = "reqwest", version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }

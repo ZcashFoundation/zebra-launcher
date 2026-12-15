@@ -664,6 +664,8 @@ pub struct Settings {
     /// The light or dark look, or following the operating system. Files
     /// without it follow the system.
     pub theme: Theme,
+    /// The webhook, the heartbeat and the digest (docs/ALERTS.md, "Webhook").
+    pub alerts: alerts::AlertSettings,
 }
 
 impl Settings {
@@ -692,6 +694,7 @@ impl Default for Settings {
             grafana_url: None,
             first_run_done: false,
             theme: Theme::System,
+            alerts: alerts::AlertSettings::default(),
         }
     }
 }

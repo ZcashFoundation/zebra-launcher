@@ -933,7 +933,7 @@ fn short(hash: &str) -> &str {
 }
 
 /// The snake_case name a typed value has on the wire: `port_in_use`, `refused`, `status 401`.
-fn wire(value: &impl Serialize) -> String {
+pub(super) fn wire(value: &impl Serialize) -> String {
     let json = serde_json::to_string(value).unwrap_or_default();
     json.replace(['"', '{', '}'], "").replace(':', " ")
 }
@@ -956,7 +956,7 @@ fn synced_text(id: &NodeId, r: &SyncRecord) -> String {
 }
 
 /// `secs` in short words: "45s", "12m", "4h05m", "2d3h".
-fn dur(secs: u64) -> String {
+pub(super) fn dur(secs: u64) -> String {
     let (days, hours, mins) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     match (days, hours, mins) {
         (0, 0, 0) => format!("{secs}s"),
@@ -975,7 +975,7 @@ fn bytes(bytes: u64) -> String {
 }
 
 /// `3551204` as `3,551,204`.
-fn thousands(value: impl Into<u64>) -> String {
+pub(super) fn thousands(value: impl Into<u64>) -> String {
     let value = value.into();
     u32::try_from(value).map_or_else(|_| value.to_string(), verdict::thousands)
 }

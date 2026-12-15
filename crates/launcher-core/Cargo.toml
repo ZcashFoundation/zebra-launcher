@@ -30,6 +30,9 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
+# HTTPS: release downloads (Linux only) and the alerts' webhook and heartbeat (src/alerts/notifier.rs).
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
 # The notes layer (src/logging.rs), and span lookups in tests that a node's actors log in its span.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
@@ -45,8 +48,6 @@ sigstore-verify = { workspace = true }
 minisign-verify = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }
-reqwest-tls = { workspace = true }
-rustls = { workspace = true }
 # A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
 tempfile = { workspace = true }
 

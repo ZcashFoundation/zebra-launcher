@@ -13,7 +13,10 @@ use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use crate::releases::{ReleasesConfig, ReleasesHandle};
 use crate::{
-    alerts::{self, AlertsConfig},
+    alerts::{
+        self, AlertsConfig, NotifierHealth,
+        notifier::{self, NotifierConfig},
+    },
     firstrun::SizeCache,
     herd::{HerdConfig, HerdHandle},
     logging::{self, RoutedNote},
@@ -116,14 +119,23 @@ pub async fn start(
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = crate::herd::spawn(&registry, HerdConfig::default());
     // The alerts and the status document, from what the others publish, with no node request.
-    // Nothing takes the alerts from the channel yet: they go to `events.jsonl`.
+    let (health, notifier) = watch::channel(NotifierHealth::default());
     let sources = alerts::Sources {
         #[cfg(target_os = "linux")]
         releases: releases.watch(),
+        notifier,
         ..alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers)
     };
     let config = AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default());
-    let (status, _) = alerts::spawn(config, sources, forget_rx);
+    let name = config.name.clone();
+    let (status, raised) = alerts::spawn(config, sources, forget_rx);
+    // The webhook, its heartbeat and the daily digest, as the settings ask.
+    let sources = notifier::Sources {
+        status: status.clone(),
+        latest: recorder.latest(),
+        settings: settings.watch(),
+    };
+    notifier::spawn(NotifierConfig::new(&paths, name), raised, sources, health);
     Ok(Zeal {
         registry,
         settings,

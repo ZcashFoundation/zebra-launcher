@@ -14,7 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings, is_loopback_http_url};
+use launcher_types::{
+    DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings, alerts::is_webhook_url,
+    is_loopback_http_url,
+};
 pub use launcher_types::{MAX_STOP_GRACE_SECS, MIN_STOP_GRACE_SECS, STOP_GRACE_SECS};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -31,6 +34,9 @@ pub enum SettingsError {
     /// The Grafana URL is not `http://127.0.0.1` or `http://localhost`.
     #[error("the Grafana URL {0:?} must start with http://127.0.0.1 or http://localhost")]
     InvalidGrafanaUrl(String),
+    /// A webhook or heartbeat URL is not one Zeal sends to; the URL, a secret, is not named.
+    #[error("the webhook and heartbeat URLs must be http:// or https:// URLs of at most 2 KiB")]
+    InvalidWebhookUrl,
     /// The settings file could not be read or written.
     #[error("settings file I/O failed: {0}")]
     Io(#[from] io::Error),
@@ -54,8 +60,8 @@ pub enum SettingsError {
     Closed,
 }
 
-/// Checks settings before they are saved: a loopback Grafana URL. (A node's
-/// stop grace period is checked with the node list, see
+/// Checks settings before they are saved: a loopback Grafana URL, and webhook and heartbeat
+/// URLs Zeal can send to. (A node's stop grace period is checked with the node list, see
 /// [`nodes::check_list`].)
 pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
     if let Some(url) = &settings.grafana_url
@@ -63,7 +69,19 @@ pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
     {
         return Err(SettingsError::InvalidGrafanaUrl(url.clone()));
     }
+    let alerts = &settings.alerts;
+    let mut urls = [&alerts.webhook_url, &alerts.heartbeat_url]
+        .into_iter()
+        .flatten();
+    if !urls.all(|url| sendable(url)) {
+        return Err(SettingsError::InvalidWebhookUrl);
+    }
     Ok(())
+}
+
+/// Whether Zeal can send to `url`, a webhook or heartbeat URL.
+fn sendable(url: &str) -> bool {
+    is_webhook_url(url) && reqwest::Url::parse(url).is_ok_and(|url| url.has_host())
 }
 
 /// Replaces `current` with settings sent by the UI (`set_settings`), keeping
@@ -520,6 +538,15 @@ fn sanitize(settings: &mut Settings) {
              without a user name or password; ignoring it"
         );
         settings.grafana_url = None;
+    }
+    let alerts = &mut settings.alerts;
+    for url in [&mut alerts.webhook_url, &mut alerts.heartbeat_url] {
+        if url.as_deref().is_some_and(|url| !sendable(url)) {
+            tracing::warn!(
+                "launcher.json has a webhook or heartbeat URL Zeal cannot send to; ignoring it"
+            );
+            *url = None;
+        }
     }
 }
 
@@ -1238,6 +1265,49 @@ mod tests {
         assert!(
             !lines.iter().any(|line| line.contains("s3cret")),
             "the password is not: {lines:?}"
+        );
+    }
+
+    /// A webhook or heartbeat URL that is not http or https, or is over 2 KiB, is refused
+    /// without being named; one in a hand-edited file is dropped without being logged.
+    #[tokio::test]
+    async fn a_webhook_url_zeal_cannot_send_to_is_refused_without_naming_it() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let long = format!("https://hooks.example/{}", "s3cret".repeat(400));
+        for url in ["ftp://hooks.example/s3cret", "https://s3cret here", &long] {
+            let (webhook, heartbeat) = (Some(url.to_owned()), Some(url.to_owned()));
+            for edit in [(webhook, None), (None, heartbeat)] {
+                let err = timeout(
+                    T,
+                    store.update(move |s| {
+                        (s.alerts.webhook_url, s.alerts.heartbeat_url) = edit;
+                    }),
+                )
+                .await
+                .expect("in time")
+                .expect_err("not sendable");
+                assert!(matches!(err, SettingsError::InvalidWebhookUrl), "{err:?}");
+                assert!(!err.to_string().contains("s3cret"), "{err}");
+            }
+        }
+        let url = "https://hooks.example/T0/s3cret";
+        let saved = timeout(T, store.update(|s| s.alerts.webhook_url = Some(url.into())));
+        let saved = saved.await.expect("in time").expect("an https URL");
+        assert_eq!(saved.alerts.webhook_url.as_deref(), Some(url));
+
+        let edited = br#"{ "schema_version": 5, "alerts": { "webhook_url": "gopher://s3cret" } }"#;
+        let mut parsed = None;
+        let lines = logged(|| parsed = Some(parse(edited, &paths, None).expect("parse")));
+        let (settings, _, _) = parsed.expect("parsed");
+        assert_eq!(settings.alerts.webhook_url, None);
+        assert!(
+            lines.iter().any(|line| line.contains("webhook")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("s3cret")),
+            "{lines:?}"
         );
     }
 

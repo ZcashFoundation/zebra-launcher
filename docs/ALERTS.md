@@ -7,7 +7,8 @@ This page says when each is raised and what it says. The rules are
 
 The Alerts task ([below](#the-alerts-task)) runs the rules every 30 s, keeps their state and
 every alert on disk, and publishes the status document (`crates/launcher-core/src/alerts/status.rs`).
-Sending alerts to a webhook and showing them on the desktop come later in M5.
+The Notifier sends them to a webhook, with a heartbeat and a daily digest ([below](#webhook));
+showing them on the desktop comes later in M5.
 
 ## An alert
 
@@ -84,8 +85,8 @@ from its first inbound peer, not reachable once it has had none in 6 h of Runnin
 known before either. A node whose sibling has inbound peers can be not reachable with no
 UNREACHABLE.
 
-Alert kinds for follow mode and the daily digest exist in the type and get their rules later in
-M5.
+Alert kinds for follow mode exist in the type and get their rules later in M5. The daily
+digest is the Notifier's ([Digest](#digest)).
 
 ## Time
 
@@ -125,8 +126,8 @@ PeerWatch's samples, the releases and the webhook's health.
   which the app's state holds).
 - **Every third tick**, before that, it runs the rules. When what they remember changed it
   replaces `alerts.json`, so at most once in 30 s; then it appends their alerts to
-  `events.jsonl` and sends them on a channel of 256 for the webhook; an alert that finds it
-  full is not sent, with a warning. In that order: a crash in between loses an alert rather
+  `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
+  that finds it full is not sent, with a warning. In that order: a crash in between loses an alert rather
   than sending it twice.
 - **Forgetting.** Removing a node, or deleting its data, has the registry tell the task, which
   forgets every state about the node ([Sync record](#sync-record)).
@@ -143,6 +144,58 @@ name nodes by id and volumes by label: no peer list or address book enters them.
 |---|---|
 | `alerts.json` | `{"version":1,"rules":…,"recent":[…]}`: what the rules remember ([above](#state-across-restarts)) and the newest 50 alerts, which the status document shows after a restart. Written whole to a temporary file, then renamed over the old one. Read at the start up to 4 MiB: a file that cannot be read, is larger, is not JSON or has another version starts the alerts empty, with a warning, and is replaced at the next change |
 | `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept |
+| `outbox.json` | The Notifier's: `{"items":[{"queued_at":…,"alert":…}],"dropped":…,"last_ok_at":…}`, the alerts the webhook has not taken, oldest first, with their `detail`, and the counts the status document shows. Replaced whole at each change, through a temporary file. Read at the start up to 4 MiB, keeping the newest 200; a file that cannot be read or parsed starts the outbox empty, with a warning. It never holds a URL |
+
+## Webhook
+
+The Notifier (`crates/launcher-core/src/alerts/notifier.rs`), started beside the Alerts task,
+sends the alerts to a webhook. Its settings are `launcher.json`'s `alerts` section
+(`launcher_types::alerts::AlertSettings`); a file without it takes the defaults.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `webhook_url` | none | Where alerts are POSTed. Without one, nothing is queued |
+| `webhook_format` | `text` | `text` sends `{"text":"[<name>] <text>"}`, which Slack and Google Chat take (Google Chat refuses other keys); `json` sends `{"zeal":"<name>","alert":<alert>}`. `<name>` is Zeal's name, `zeal` when it has none. The `detail` follows the text on a new line, or is the alert's own field |
+| `heartbeat_url` | none | GET every 5 minutes, for a dead man's switch |
+| `digest` | on | The [digest](#digest) |
+| `unreachable` | off on the desktop, on in `zeal-headless` | UNREACHABLE and REACHABLE are sent too. Off, they are still in `events.jsonl` and the status document, but not POSTed: a desktop behind NAT is unreachable by design |
+
+Both URLs must be `http://` or `https://`, at most 2 KiB, with no whitespace: a setting that
+breaks this is refused without naming the URL, and a hand-edited `launcher.json` that holds one
+loads without it, with a warning that does not name it either.
+
+- **Outbox.** At most 200 alerts wait in `outbox.json`, which outlives a restart; a new one past
+  that drops the oldest, and the drop is counted.
+- **Delivery.** POSTs go out one at a time, oldest first, each with a 10 s limit and no
+  redirect followed. A 2xx takes the alert out. A 4xx other than 408 and 429 is permanent: the
+  alert is dropped, counted and logged with the status only. Anything else, and a failure to
+  connect, sends it again after a wait that starts at 30 s and doubles to 10 min, or after the
+  answer's `Retry-After` in seconds, capped at 10 min. Changing the settings tries again at
+  once. The answer's body is never read.
+- **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
+  `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
+  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`.
+- **Heartbeat.** Every 5 minutes Zeal logs a `zeal::heartbeat` line with the outbox's counts,
+  and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s and no alert has
+  waited over 30 min: a monitor on the other end then hears of a Zeal that hangs or cannot
+  deliver as well as of one that stopped.
+
+### Digest
+
+Ten minutes after the start, then every 24 h, the Notifier queues a DIGEST built from the
+status document and the Recorder's rows a day apart. Its text is `DIGEST: 3 nodes, 0 active
+splits`; its detail has a line per network (its top, the herd's state, a chain stall), per
+active split (its sides, the first height where they differ, for how long), per node and for
+Zeal:
+
+```text
+zebrad-a: running · tip 3,651,198 · 12 in / 25 out · book 4,839 · no inbound for 6 h · synced in 4h31m · CPU 0.41 cores over 24 h · RSS 3.1 GB, peak 3.4 GB · data 268.0 GB · 12.0 GB written in 24 h · 2 restarts in 24 h
+Zeal: 58 requests/min · CPU 0.004 cores · RSS 41 MB · webhook 1 pending, 2 dropped, last sent 5m ago
+```
+
+A node's line leaves out what is not known. The CPU average and the bytes written come from
+its newest row less the one a day before; the restarts are its automatic restarts since the
+digest before. The digest goes only to the webhook.
 
 ## Status document
 

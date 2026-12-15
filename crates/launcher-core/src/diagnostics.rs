@@ -18,10 +18,11 @@ use std::{
 
 use launcher_types::{
     MachineResources, NodeInfo, NodeResources, NodeStats, RpcProblem, Settings, Status,
-    ZebradChannel,
+    ZebradChannel, alerts::AlertSettings,
 };
 
 use crate::{
+    alerts::status::url_hash,
     clock,
     logfile::{self, RotatingLogConfig},
     paths::{NodePaths, Paths},
@@ -313,8 +314,19 @@ pub fn bundle(
     let _ = writeln!(out, "Nodes: {}", nodes.len());
 
     section(&mut out, "Settings");
+    // The webhook's and the heartbeat's URLs are secrets: only their hashes.
+    let hashed = |url: &Option<String>| {
+        url.as_deref()
+            .map(|url| format!("sha256:{}", url_hash(url)))
+    };
+    let alerts = &settings.alerts;
     let redacted = Settings {
         grafana_url: settings.grafana_url.as_deref().map(redact_url),
+        alerts: AlertSettings {
+            webhook_url: hashed(&alerts.webhook_url),
+            heartbeat_url: hashed(&alerts.heartbeat_url),
+            ..alerts.clone()
+        },
         ..settings.clone()
     };
     out.push_str(&to_json(&redacted));
@@ -864,6 +876,11 @@ mod tests {
 
         let settings = Settings {
             grafana_url: Some("http://user:pw@127.0.0.1:3000/d/zebra".into()),
+            alerts: AlertSettings {
+                webhook_url: Some("https://hooks.example/T0/hooksecret".into()),
+                heartbeat_url: Some("https://beat.example/hooksecret".into()),
+                ..AlertSettings::default()
+            },
             ..Settings::default()
         };
         let status = Status {
@@ -947,6 +964,13 @@ mod tests {
         assert!(!text.contains("plain launcher line"), "{text}");
         assert!(!text.contains("supersecretcookie"));
         assert!(!text.contains("user:pw"));
+        // The webhook's and the heartbeat's URLs, secrets, show only as their hashes.
+        assert!(!text.contains("hooksecret"), "{text}");
+        let hashed = url_hash("https://hooks.example/T0/hooksecret");
+        assert!(
+            text.contains(&format!("\"webhook_url\": \"sha256:{hashed}\"")),
+            "{text}"
+        );
         assert!(!text.contains(".cookie"), "{text}");
     }
 

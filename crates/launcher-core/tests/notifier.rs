@@ -1,0 +1,498 @@
+//! The Notifier against a local HTTP sink: alerts reach it in order as text and as JSON; with the
+//! sink down the outbox survives a restart and drains in order; the 201st alert drops the
+//! oldest; a 400 is dropped and a 429 waits for its Retry-After; the heartbeat GET stops while
+//! an alert is stuck or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
+//! digest goes out. No log line, whatever its level, holds a URL.
+
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use launcher_core::{
+    alerts::{
+        NotifierHealth, RuleState,
+        notifier::{self, NotifierConfig, Timing},
+        status::{self, Inputs},
+    },
+    recorder::Latest,
+};
+use launcher_types::{
+    Settings,
+    alerts::{Alert, AlertKind, AlertSettings, WebhookFormat},
+    status::{Mode, StatusDoc, WebhookStatus},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::Instant,
+};
+use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+#[path = "support/helpers.rs"]
+mod support;
+use support::{free_ports, within};
+
+/// In every URL the tests give: no log line may hold it.
+const SECRET: &str = "s3cret-path";
+
+const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const BAD: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const LATER: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// A request the sink took.
+#[derive(Debug)]
+struct Got {
+    method: String,
+    path: String,
+    body: Value,
+    at: Instant,
+}
+
+/// A local HTTP sink answering each request with the next of `script`, then 200: its base URL
+/// and what it takes.
+async fn sink(script: Vec<&'static str>) -> (String, mpsc::UnboundedReceiver<Got>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("bound"));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut script = script.into_iter();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 4096];
+            let (head, len) = loop {
+                let Ok(n @ 1..) = socket.read(&mut buf).await else {
+                    break (String::new(), 0);
+                };
+                bytes.extend_from_slice(&buf[..n]);
+                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                let len = (head.lines())
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |n| n.trim().parse().expect("a length"));
+                bytes.drain(..end + 4);
+                break (head, len);
+            };
+            while bytes.len() < len {
+                let Ok(n @ 1..) = socket.read(&mut buf).await else {
+                    break;
+                };
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            let mut words = head.split_whitespace();
+            let (method, path) = (words.next().unwrap_or_default(), words.next());
+            let _ = tx.send(Got {
+                method: method.to_uppercase(),
+                path: path.unwrap_or_default().to_owned(),
+                body: serde_json::from_slice(&bytes).unwrap_or_default(),
+                at: Instant::now(),
+            });
+            let answer = script.next().unwrap_or(OK);
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (url, rx)
+}
+
+/// A URL nothing listens on.
+fn dead() -> String {
+    format!("http://127.0.0.1:{}/hook/{SECRET}", free_ports(1)[0])
+}
+
+/// Short timings: no digest unless a test asks.
+fn timing() -> Timing {
+    Timing {
+        timeout: Duration::from_secs(2),
+        retry_first: Duration::from_millis(50),
+        retry_max: Duration::from_secs(5),
+        heartbeat: Duration::from_millis(100),
+        digest_first: Duration::from_secs(3_600),
+        digest_every: Duration::from_secs(86_400),
+        stuck: Duration::from_secs(1),
+        stale: Duration::from_millis(500),
+    }
+}
+
+fn alert(text: &str, kind: AlertKind) -> Alert {
+    Alert {
+        at: 1_765_000_000,
+        kind,
+        network: None,
+        node: None,
+        text: text.to_owned(),
+        detail: None,
+    }
+}
+
+/// Every event's level, target and fields, from this thread's tasks.
+struct Capture(std::sync::mpsc::Sender<String>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Capture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = event.metadata();
+        let mut fields = Fields(format!("{} {}", meta.level(), meta.target()));
+        event.record(&mut fields);
+        let _ = self.0.send(fields.0);
+    }
+}
+
+/// A Notifier and what it reads and publishes; [`Run::end`] checks its log.
+struct Run {
+    alerts: mpsc::Sender<Alert>,
+    settings: watch::Sender<Settings>,
+    status: watch::Sender<Arc<StatusDoc>>,
+    health: watch::Receiver<NotifierHealth>,
+    task: JoinHandle<()>,
+    lines: std::sync::mpsc::Receiver<String>,
+    _log: tracing::subscriber::DefaultGuard,
+}
+
+/// Starts a Notifier on `outbox` with the `alerts` settings, logging to a capture on this
+/// thread: `#[tokio::test]`'s runtime runs its tasks here.
+fn start(outbox: &Path, alerts: AlertSettings, timing: Timing) -> Run {
+    let (tx, lines) = std::sync::mpsc::channel();
+    let log = tracing_subscriber::registry().with(Capture(tx));
+    let _log = tracing::subscriber::set_default(log);
+    let (alerts_tx, alerts_rx) = mpsc::channel(256);
+    let (settings, settings_rx) = watch::channel(Settings {
+        alerts,
+        ..Settings::default()
+    });
+    let (status, status_rx) = watch::channel(Arc::new(doc(None)));
+    let (health_tx, health) = watch::channel(NotifierHealth::default());
+    let config = NotifierConfig {
+        outbox: outbox.to_owned(),
+        name: "bench".into(),
+        timing,
+    };
+    let sources = notifier::Sources {
+        status: status_rx,
+        latest: watch::channel(Arc::new(Latest::default())).1,
+        settings: settings_rx,
+    };
+    let task = notifier::spawn(config, alerts_rx, sources, health_tx);
+    Run {
+        alerts: alerts_tx,
+        settings,
+        status,
+        health,
+        task,
+        lines,
+        _log,
+    }
+}
+
+/// A status document with no node, as the Alerts task publishes before its first tick.
+fn doc(webhook: Option<(&str, WebhookStatus)>) -> StatusDoc {
+    status::build(&Inputs {
+        now: 1_765_000_000,
+        version: "0.1.0",
+        mode: Mode::Headless,
+        name: "bench",
+        started_at: 1_765_000_000,
+        webhook,
+        nodes: Vec::new(),
+        herds: &[],
+        volumes: &[],
+        rules: &RuleState::default(),
+        latest: &Latest::default(),
+        alerts: &[],
+    })
+}
+
+fn webhook(url: String) -> AlertSettings {
+    AlertSettings {
+        webhook_url: Some(url),
+        ..AlertSettings::default()
+    }
+}
+
+impl Run {
+    async fn send(&self, alert: Alert) {
+        self.alerts.send(alert).await.expect("the Notifier runs");
+    }
+
+    /// The health once `done` holds.
+    async fn health(&mut self, done: impl FnMut(&NotifierHealth) -> bool) -> NotifierHealth {
+        within(self.health.wait_for(done))
+            .await
+            .expect("runs")
+            .clone()
+    }
+
+    /// Ends the Notifier, then checks that no log line held a URL: returns the lines.
+    async fn end(self) -> Vec<String> {
+        drop(self.alerts);
+        within(self.task).await.expect("the Notifier ends cleanly");
+        let lines: Vec<String> = self.lines.try_iter().collect();
+        for line in &lines {
+            assert!(!line.contains(SECRET), "{line}");
+            // Zeal's own lines name no host either.
+            let zeal = line.contains(" launcher_core") || line.contains(" zeal");
+            assert!(!zeal || !line.contains("127.0.0.1"), "{line}");
+        }
+        lines
+    }
+}
+
+/// The next `n` requests the sink takes.
+async fn next(got: &mut mpsc::UnboundedReceiver<Got>, n: usize) -> Vec<Got> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        out.push(within(got.recv()).await.expect("the sink runs"));
+    }
+    out
+}
+
+/// The outbox file's items' texts, and its dropped count.
+fn outbox(path: &Path) -> (Vec<String>, u64) {
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).expect("saved")).expect("json");
+    let items = saved["items"].as_array().expect("items").iter();
+    let texts = items.map(|i| i["alert"]["text"].as_str().expect("a text").to_owned());
+    (texts.collect(), saved["dropped"].as_u64().expect("a count"))
+}
+
+#[tokio::test]
+async fn alerts_reach_the_sink_in_order_as_text_and_then_as_json() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    let mut run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("STALLED a", AlertKind::Stalled)).await;
+    let detailed = Alert {
+        detail: Some("exit 101".into()),
+        ..alert("GAVE UP b", AlertKind::GaveUp)
+    };
+    run.send(detailed.clone()).await;
+    run.send(alert("SYNCED c", AlertKind::Synced)).await;
+    let texts: Vec<_> = next(&mut got, 3)
+        .await
+        .into_iter()
+        .map(|g| g.body)
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            json!({"text": "[bench] STALLED a"}),
+            json!({"text": "[bench] GAVE UP b\nexit 101"}),
+            json!({"text": "[bench] SYNCED c"}),
+        ]
+    );
+    run.settings
+        .send_modify(|s| s.alerts.webhook_format = WebhookFormat::Json);
+    run.send(detailed.clone()).await;
+    let posted = next(&mut got, 1).await.remove(0);
+    assert_eq!(
+        (posted.method.as_str(), posted.path),
+        ("POST", format!("/hook/{SECRET}"))
+    );
+    let expected = json!({"zeal": "bench", "alert": detailed});
+    assert_eq!(posted.body, expected);
+    let health = run
+        .health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0))
+        .await;
+    let (hooked, queue) = health.webhook.expect("a webhook");
+    assert!(queue.last_ok_at.is_some() && !health.failing && queue.dropped == 0);
+    // The status document carries the URL only as its hash.
+    let doc = serde_json::to_string(&doc(Some((&hooked, queue)))).expect("serializes");
+    assert!(!doc.contains(SECRET), "{doc}");
+    assert!(doc.contains(&status::url_hash(&hooked)), "{doc}");
+    run.end().await;
+}
+
+#[tokio::test]
+async fn with_the_sink_down_the_outbox_survives_a_restart_and_drains_in_order() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("zeal").join("outbox.json");
+    let mut run = start(&path, webhook(dead()), timing());
+    for text in ["one", "two", "three"] {
+        run.send(alert(text, AlertKind::Stalled)).await;
+    }
+    let health = run.health(|h| h.failing && h.webhook.as_ref().is_some_and(|w| w.1.pending == 3));
+    let queue = health.await.webhook.expect("a webhook").1;
+    assert!(queue.oldest_pending_at.is_some() && queue.last_ok_at.is_none());
+    let lines = run.end().await;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("WARN") && l.contains("webhook")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        outbox(&path),
+        (vec!["one".into(), "two".into(), "three".into()], 0)
+    );
+
+    let (url, mut got) = sink(vec![]).await;
+    let mut run = start(&path, webhook(format!("{url}/hook/{SECRET}")), timing());
+    let texts: Vec<_> = next(&mut got, 3)
+        .await
+        .into_iter()
+        .map(|g| g.body)
+        .collect();
+    let expected = ["one", "two", "three"].map(|t| json!({"text": format!("[bench] {t}")}));
+    assert_eq!(texts, expected);
+    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0))
+        .await;
+    assert_eq!(outbox(&path), (vec![], 0));
+    run.end().await;
+}
+
+#[tokio::test]
+async fn the_201st_alert_drops_the_oldest_and_counts_it() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("outbox.json");
+    let mut run = start(&path, webhook(dead()), timing());
+    for i in 1..=201 {
+        run.send(alert(&format!("STALLED {i}"), AlertKind::Stalled))
+            .await;
+    }
+    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.dropped == 1));
+    assert_eq!(health.await.webhook.expect("a webhook").1.pending, 200);
+    let (texts, dropped) = outbox(&path);
+    assert_eq!((texts.len(), dropped), (200, 1));
+    assert_eq!(
+        (texts[0].as_str(), texts[199].as_str()),
+        ("STALLED 2", "STALLED 201")
+    );
+    run.end().await;
+}
+
+#[tokio::test]
+async fn a_400_is_dropped_and_counted_and_a_429_waits_for_its_retry_after() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![BAD, LATER]).await;
+    let mut run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("refused", AlertKind::Stalled)).await;
+    run.send(alert("later", AlertKind::Stalled)).await;
+    let got = next(&mut got, 3).await;
+    let texts: Vec<_> = got.iter().map(|g| g.body["text"].clone()).collect();
+    assert_eq!(texts, ["[bench] refused", "[bench] later", "[bench] later"]);
+    // Retry-After's second, not the 50 ms backoff.
+    let waited = got[2].at - got[1].at;
+    assert!(waited >= Duration::from_millis(950), "{waited:?}");
+    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0));
+    let health = health.await;
+    assert!(!health.failing);
+    assert_eq!(health.webhook.expect("a webhook").1.dropped, 1);
+    let lines = run.end().await;
+    assert!(lines.iter().any(|l| l.contains("400")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    let settings = AlertSettings {
+        heartbeat_url: Some(format!("{url}/beat/{SECRET}")),
+        ..webhook(dead())
+    };
+    let run = start(&dir.path().join("outbox.json"), settings, timing());
+    let ticking = Arc::new(AtomicU64::new(1));
+    let (ticks, status) = (ticking.clone(), run.status.clone());
+    tokio::spawn(async move {
+        while !status.is_closed() {
+            if ticks.load(Ordering::SeqCst) == 1 {
+                status.send_modify(|_| {});
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let beat = next(&mut got, 2).await.remove(1);
+    assert_eq!(
+        (beat.method.as_str(), beat.path),
+        ("GET", format!("/beat/{SECRET}"))
+    );
+    // No tick for 0.5 s: the GETs stop (1.5 s leaves room for a GET under way).
+    ticking.store(0, Ordering::SeqCst);
+    quiet(&mut got, Duration::from_millis(1_500)).await;
+    // Ticks again, then an alert stays pending past 1 s: they stop again.
+    ticking.store(1, Ordering::SeqCst);
+    next(&mut got, 1).await;
+    run.send(alert("stuck", AlertKind::Stalled)).await;
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    quiet(&mut got, Duration::ZERO).await;
+    let lines = run.end().await;
+    assert!(
+        lines.iter().any(|l| l.contains("zeal::heartbeat")),
+        "{lines:?}"
+    );
+}
+
+/// After `settle`, no request for a second.
+async fn quiet(got: &mut mpsc::UnboundedReceiver<Got>, settle: Duration) {
+    tokio::time::sleep(settle).await;
+    while got.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(got.try_recv().is_err(), "a request came");
+}
+
+#[tokio::test]
+async fn unreachable_is_sent_only_when_asked_for() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    let run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("UNREACHABLE mainnet", AlertKind::Unreachable))
+        .await;
+    run.send(alert("REACHABLE mainnet", AlertKind::Reachable))
+        .await;
+    run.send(alert("STALLED a", AlertKind::Stalled)).await;
+    assert_eq!(next(&mut got, 1).await[0].body["text"], "[bench] STALLED a");
+    run.settings.send_modify(|s| s.alerts.unreachable = true);
+    run.send(alert("UNREACHABLE mainnet", AlertKind::Unreachable))
+        .await;
+    let posted = next(&mut got, 1).await.remove(0);
+    assert_eq!(posted.body["text"], "[bench] UNREACHABLE mainnet");
+    run.end().await;
+}
+
+#[tokio::test]
+async fn a_digest_goes_out_after_its_first_delay_unless_turned_off() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    let timing = Timing {
+        digest_first: Duration::from_millis(300),
+        digest_every: Duration::from_millis(300),
+        ..timing()
+    };
+    let run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing,
+    );
+    let digest = next(&mut got, 1).await.remove(0).body["text"].clone();
+    let digest = digest.as_str().expect("a text").to_owned();
+    assert!(digest.starts_with("[bench] DIGEST: 0 nodes"), "{digest}");
+    run.settings.send_modify(|s| s.alerts.digest = false);
+    quiet(&mut got, Duration::from_secs(1)).await;
+    run.end().await;
+}

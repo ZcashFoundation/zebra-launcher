@@ -40,6 +40,12 @@ What the launcher protects:
   book (`getnodeaddresses` with `verbose`), which lists past inbound peers and the addresses
   the node dialled, is read only while the desktop shows a book view, and is dropped 10
   minutes after the view last asked for it ([PEERS.md](PEERS.md#address-books)).
+- **Webhook and heartbeat URLs.** They often carry a token, so Zeal treats them as secrets:
+  they are never logged (a request's error is logged without its URL), the status document
+  and the diagnostics report show only the first 8 hex digits of their sha256, and only the
+  desktop's own settings return them. They must be `http://` or `https://` and at most 2 KiB;
+  no redirect is followed, and an answer's body is never read. Alerts' texts are built from
+  typed values only, and no peer address enters them ([ALERTS.md](ALERTS.md#webhook)).
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

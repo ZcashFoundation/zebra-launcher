@@ -123,6 +123,11 @@ impl Paths {
         self.data_dir.join("zeal").join("events.jsonl")
     }
 
+    /// The alerts the webhook has not taken yet ([`crate::alerts::notifier`]).
+    pub fn outbox_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("outbox.json")
+    }
+
     /// The releases Zeal downloaded and verified, in `<kind>/<tag>/` (Linux only; see
     /// `crate::releases`).
     pub fn programs_dir(&self) -> PathBuf {
