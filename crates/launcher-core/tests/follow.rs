@@ -21,6 +21,7 @@ use launcher_core::{
     follow::{self, Disk, FollowConfig, FollowState, Plan, UNAVAILABLE_AFTER},
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
+    recorder::{Latest, Recent},
     registry::{self, RegistryConfig, RegistryHandle},
     releases::{self, GhRelease},
     settings::{SettingsHandle, SettingsStore},
@@ -28,6 +29,7 @@ use launcher_core::{
 use launcher_types::{
     Network, NodeId, NodeKind, NodeProgram, NodeUpdate, Phase, ReleaseInfo, ReleaseState,
     alerts::{Alert, AlertKind},
+    history::Row,
     status::Mode,
 };
 use support::{fake_zebrad, within};
@@ -328,6 +330,41 @@ fn the_disk_lists_every_folder_in_nodes() {
     assert!(disk.free > 0 && disk.sizes.is_empty(), "{disk:?}");
     let folders: Vec<&str> = disk.folders.iter().map(String::as_str).collect();
     assert_eq!(folders, ["mine", "zebrad-v7-4-0-mainnet"]);
+}
+
+/// [`follow::followed_sizes`] gives the sizes the Recorder last took of the followed nodes only:
+/// a node the config file names is left out, and so is a followed node not yet sized.
+#[test]
+fn the_sizes_are_the_followed_nodes_last_sizes() {
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let nodes = [
+        node("zebrad-v7-4-0-mainnet", zebrad, mainnet, "v7.4.0", true),
+        node("zebrad-v7-3-0-mainnet", zebrad, mainnet, "v7.3.0", true),
+        node("zebrad-v7-2-0-mainnet", zebrad, mainnet, "v7.2.0", true),
+        node("mine", zebrad, mainnet, "v7.4.0", false),
+    ];
+    let recent = |data| Recent {
+        now: Row {
+            data,
+            ..Row::default()
+        },
+        min1: None,
+        min10: None,
+        day: None,
+    };
+    let latest = Latest {
+        series: BTreeMap::from([
+            ("zebrad-v7-4-0-mainnet".into(), recent(Some(300 * GB))),
+            ("zebrad-v7-3-0-mainnet".into(), recent(None)),
+            ("mine".into(), recent(Some(200 * GB))),
+        ]),
+        ..Latest::default()
+    };
+    let sizes = follow::followed_sizes(&nodes, &latest);
+    assert_eq!(
+        sizes,
+        BTreeMap::from([(id("zebrad-v7-4-0-mainnet"), 300 * GB)])
+    );
 }
 
 /// A release of the window whose download or verification has failed for 2 days is unavailable:
