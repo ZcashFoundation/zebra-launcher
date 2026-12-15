@@ -1,6 +1,5 @@
 //! The perf tracker (docs/PERF.md, "Records"): the probers' sightings become one record per
-//! block. It is pure: on each of its ticks the Alerts task gives it what arrived, the probe sets
-//! and the tick of the plans' grid, and stores the records it finalizes.
+//! block. Pure.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -27,13 +26,9 @@ const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 pub struct Timing {
     pub tick_ms: u32,
     /// How old a sighting is before it is handled, since a `getblock` of up to 5 s can reorder
-    /// them: 15 s.
+    /// them, and the soonest a record every node showed finalizes after `t0`: 15 s.
     pub settle: u64,
-    /// How long a node is in its probe set before it counts: 10 min by default.
     pub warmup: u64,
-    /// The soonest a record that every node showed finalizes after `t0`: 15 s.
-    pub early: u64,
-    /// When a record finalizes otherwise: 10 min after `t0` by default.
     pub close: u64,
 }
 
@@ -46,7 +41,6 @@ impl Timing {
             tick_ms,
             settle: ticks(15),
             warmup: ticks(warmup),
-            early: ticks(15),
             close: ticks(close),
         }
     }
@@ -226,11 +220,7 @@ impl Net {
         }
     }
 
-    /// The credit walk: from the sighting's tip back along the parents, credits its node with
-    /// each open record it was not credited for, opening one for a block above its last tip.
-    /// It stops at a record it was credited for, at a block at or below its last tip with no
-    /// record, or where a parent is missing. A block above its last tip takes the sighting's
-    /// tick and timing; one at or below it came through a reorg, and is untimed.
+    /// The credit walk (docs/PERF.md, "Records", "Credit walk").
     fn handle(&mut self, network: Network, s: &Sighting, ctx: Ctx) {
         let tip = (self.tips.get(&s.node))
             .filter(|(run, ..)| *run == s.run)
@@ -279,10 +269,8 @@ impl Net {
         self.tips.insert(s.node.clone(), (s.run, s.height, s.hash));
     }
 
-    /// Opens the record of `hash` at `height`, first seen by `s`. Its eligible nodes are the
-    /// network's members that have been in their set for the warm-up and whose tip, with the
-    /// sightings of this tick, is at `height − 1` or above: a node further behind is catching
-    /// up, and its lag would count its backlog.
+    /// Opens the record of `hash` at `height`, first seen by `s`, with its eligible nodes
+    /// (docs/PERF.md, "Records", "Eligible").
     fn open_record(
         &mut self,
         network: Network,
@@ -336,9 +324,7 @@ impl Net {
         }
     }
 
-    /// Finalizes each record that is due: once every eligible node is credited, no sooner than
-    /// [`Timing::early`] after `t0`, or else [`Timing::close`] after it. A record open while
-    /// the herd reports a split is flagged.
+    /// Finalizes each record that is due (docs/PERF.md, "Records", "Finalize" and "Split").
     fn finalize(&mut self, now: u64, split: bool, timing: &Timing) -> Vec<PerfBlock> {
         let mut done = Vec::new();
         let mut i = 0;
@@ -347,7 +333,7 @@ impl Net {
                 rec.flag = Some(Flag::Split);
             }
             let all = rec.slots.values().all(|slot| slot.credit.is_some());
-            let wait = if all { timing.early } else { timing.close };
+            let wait = if all { timing.settle } else { timing.close };
             if now < rec.t0.unwrap_or(rec.opened).saturating_add(wait) {
                 i += 1;
                 continue;
@@ -362,11 +348,8 @@ impl Net {
         done
     }
 
-    /// `rec` as stored; `None` when no node was eligible. A record not every node showed is
-    /// checked first: when the highest eligible tip has another block at its height, it is
-    /// stale and the nodes that did not show it are left out. Otherwise such a node showed it
-    /// untimed when its chain reaches it or breaks off before, and missed it when its chain has
-    /// another block there or its tip is below.
+    /// `rec` as stored, stale or with its untimed and missed nodes (docs/PERF.md, "Records",
+    /// "Finalize"); `None` when no node was eligible.
     fn record(&self, mut rec: Rec, tick_ms: u32) -> Option<PerfBlock> {
         let tip = |id: &NodeId, slot: &Slot| {
             (self.tips.get(id))
@@ -469,7 +452,6 @@ mod tests {
         tick_ms: 1_000,
         settle: 15,
         warmup: 50,
-        early: 15,
         close: 600,
     };
     const H: u32 = 3_000_000;

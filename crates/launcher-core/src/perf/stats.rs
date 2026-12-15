@@ -1,8 +1,6 @@
-//! perf.zfnd.org's statistics (docs/PERF.md, "Statistics"), ported from zebra-perf-stats'
-//! `dashboard.py` and `report.py` at 37662c3e38, with two of Zeal's own for the arrival lag
-//! ([`mean_diff`] and [`lag_shares`]). They are pure. `tests/fixtures/perf-golden.json`,
-//! written once by `scripts/perf-golden.py` with zebra-perf-stats' own functions, pins them
-//! to 1e-9.
+//! perf.zfnd.org's statistics (docs/PERF.md, "Statistics"), ported from zebra-perf-stats' at
+//! 37662c3e38. Pure. `tests/fixtures/perf-golden.json`, written once by `scripts/perf-golden.py`
+//! with zebra-perf-stats' own functions, pins them to 1e-9.
 
 use std::collections::VecDeque;
 
@@ -42,13 +40,6 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
     let low = *sorted.get(index.floor() as usize)?;
     let high = *sorted.get(index.ceil() as usize)?;
     Some(low + (high - low) * (index - index.floor()))
-}
-
-/// The half-sample mode, a robust typical value: the sorted values' densest half (the first
-/// on ties) is kept until 3 values or fewer remain. Of 3, it is the mean of the closer pair,
-/// or the middle one on a tie; of fewer, their mean.
-pub fn hsm(values: &[f64]) -> Option<f64> {
-    hsm_of_sorted(&sorted(values))
 }
 
 /// The count, mean, median, half-sample mode and, from 100 values on, the 95th and 99th
@@ -203,6 +194,9 @@ fn median_of_sorted(sorted: &[f64]) -> Option<f64> {
     Some((sorted.get(mid.checked_sub(1)?)? + sorted.get(mid)?) / 2.0)
 }
 
+/// The half-sample mode, a robust typical value: the sorted values' densest half (the first
+/// on ties) is kept until 3 values or fewer remain. Of 3, it is the mean of the closer pair,
+/// or the middle one on a tie; of fewer, their mean.
 fn hsm_of_sorted(sorted: &[f64]) -> Option<f64> {
     let mut xs = sorted;
     while xs.len() > 3 {
@@ -428,10 +422,8 @@ mod tests {
 
     #[test]
     fn perf_zfnd_org_vectors() {
-        assert_eq!(
-            hsm(&[10.0, 12.0, 13.0, 50.0, 90.0, 95.0, 300.0]),
-            Some(12.5)
-        );
+        let mode = distribution(&[10.0, 12.0, 13.0, 50.0, 90.0, 95.0, 300.0]).mode;
+        assert_eq!(mode, Some(12.5));
         let d = distribution(&[1.0, 2.0, 2.0, 2.0, 10.0]);
         assert_eq!(
             (d.n, d.median, d.mode, d.p95, d.p99),

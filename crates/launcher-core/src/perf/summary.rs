@@ -1,6 +1,4 @@
-//! Perf's figures (docs/PERF.md, "Figures"): the Alerts task keeps each network's records of
-//! the last 7 days in a [`Store`], compact, and sums the 24 h up to the newest into the status
-//! document's `perf` block ([`Store::summary`]) when a record finalizes. Pure.
+//! Perf's figures (docs/PERF.md, "Storage" and "Figures"). Pure.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

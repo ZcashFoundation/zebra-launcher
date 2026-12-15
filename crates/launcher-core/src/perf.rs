@@ -1,11 +1,6 @@
-//! Perf probing (docs/PERF.md). While a network is measured and a synced node is in its probe
-//! set ([`PerfPlan`]), the node's Monitor runs a prober: it asks the node's tip
-//! (`getbestblockheightandhash`) on a grid of ticks that every prober of this Zeal shares, one
-//! probe at a time, and `getblock <hash> 1` once per new block, beside the probes. It publishes
-//! what it sees in the node's [`ProbeTip`], which wakes the Monitor, and sends one [`Sighting`]
-//! per new block to the Alerts task, whose [`ProbeSet`]s decide what is probed and whose
-//! [`tracker`] turns the sightings into one record per block. [`stats`] holds perf.zfnd.org's
-//! statistics, which [`summary`] sums the records with.
+//! Perf probing (docs/PERF.md, "The plan" to "The monitor while a node is probed"): the
+//! [`ProbeSet`]s, the prober each probed node's Monitor runs, and what it sees ([`ProbeTip`],
+//! [`Sighting`]). [`tracker`] turns the sightings into records, which [`summary`] sums.
 
 pub mod stats;
 pub mod summary;
@@ -88,9 +83,8 @@ impl PerfPlan {
     }
 }
 
-/// What every node's Monitor needs to probe it: each network's plan, Mainnet's then Testnet's
-/// ([`tracker::index`]), the Alerts task's queue and its counter of sightings dropped for a full
-/// queue, and the wall clock in Unix ms.
+/// What every node's Monitor needs to probe it: each network's plan ([`tracker::index`]), the
+/// Alerts task's queue, its drop counter and the wall clock in Unix ms.
 #[derive(Clone, Debug)]
 pub struct PerfLink {
     pub plans: [watch::Receiver<PerfPlan>; 2],
@@ -99,8 +93,7 @@ pub struct PerfLink {
     pub wall: fn() -> u64,
 }
 
-/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, and
-/// takes the sightings.
+/// The Alerts task's end of [`PerfLink`].
 #[derive(Debug)]
 pub struct PerfEnds {
     pub plans: [watch::Sender<PerfPlan>; 2],
@@ -108,8 +101,7 @@ pub struct PerfEnds {
     pub dropped: Arc<AtomicU64>,
 }
 
-/// The plans, both measuring nothing on one 1 s grid from now, and the sightings' queue
-/// ([`SIGHTINGS`]): the monitors' end and the Alerts task's.
+/// Both ends, the plans measuring nothing on one 1 s grid from now.
 pub fn link() -> (PerfLink, PerfEnds) {
     let plan = PerfPlan::off();
     let (mainnet, mainnet_rx) = watch::channel(plan.clone());
@@ -130,11 +122,7 @@ pub fn link() -> (PerfLink, PerfEnds) {
     (link, ends)
 }
 
-/// A network's probe set (docs/PERF.md, "The probe set"), which the Alerts task steps on each
-/// of its ticks. A node enters after 2 good ticks in a row: `Running`, ready (`/ready` 200, or
-/// at the tip without a health port) and within 2 blocks of the network's top. It leaves at
-/// once when it leaves `Running` or restarts, and after 3 bad ticks in a row: not ready,
-/// statistics stale, or more than 6 blocks below the top.
+/// A network's probe set (docs/PERF.md, "The probe set"), which the Alerts task steps each tick.
 #[derive(Clone, Debug, Default)]
 pub struct ProbeSet(BTreeMap<NodeId, Streak>);
 
@@ -206,11 +194,8 @@ pub fn wall_ms() -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// What a node's prober last saw. One per node, kept across its probers; the prober is its
-/// only writer, and each new one clears `failing` and `unsupported`, which held for an earlier
-/// run. Its counters change silently: receivers wake only on a new hash, a finished
-/// `getblock`, a probe failing or answering again, a node without the method, or every
-/// [`WAKE_EVERY`].
+/// What a node's prober last saw (docs/PERF.md, "The prober"): one per node, kept across its
+/// probers, each its only writer. Its counters change silently.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbeTip {
     /// The last answer's.
