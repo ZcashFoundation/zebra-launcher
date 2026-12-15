@@ -23,7 +23,7 @@ use crate::{
     charts::{eta_text, percent_1},
     format::{
         bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
-        relative, rough_duration, thousands,
+        relative, rough_duration, start_download, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
@@ -289,7 +289,11 @@ fn first_rule(input: &HealthInput<'_>) -> Verdict {
             actions,
         );
     }
-    // 2 to 6: every phase but running has its own row.
+    // 2 to 6: every phase but running has its own row. A start that downloads its release
+    // first is starting (6), in the stopped or failed phase it waits in.
+    if let Some(tag) = start_download(input.status) {
+        return Facts::downloading(tag);
+    }
     match &input.status.phase {
         Phase::Failed { class } => return facts.failed(*class),
         Phase::Backoff { until, crashes } => return facts.backoff(*until, *crashes),
@@ -716,6 +720,18 @@ impl<'a> Facts<'a> {
             None => "Not started yet".to_owned(),
         };
         Verdict::new(Level::Neutral, 5, "Stopped", reason, vec![Action::Start])
+    }
+
+    // Rule 6, before the spawn: the start downloads its release first. Stop, in the strip,
+    // ends it.
+    fn downloading(tag: &str) -> Verdict {
+        Verdict::new(
+            Level::Neutral,
+            6,
+            "Starting",
+            format!("Downloading and verifying {tag} before zebrad starts"),
+            Vec::new(),
+        )
     }
 
     // Rule 6.
@@ -2176,6 +2192,37 @@ mod tests {
             "pid 999, /opt/zebrad, from an earlier launcher run"
         );
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
+    }
+
+    /// Sweep 2 T14: while a start downloaded its release, its phase still stopped, the verdict
+    /// read "Stopped · Not started yet" with Start under a strip that offered Stop alone, and
+    /// a node that had failed before stayed red. The start is under way: rule 6, nothing to
+    /// press.
+    #[test]
+    fn rule_6_a_start_that_downloads_its_release() {
+        let mut scene = Scene::syncing(600);
+        scene.status = Status {
+            downloading: Some("v1.9.1".into()),
+            kind: launcher_types::NodeKind::Zakura,
+            ..Status::default()
+        };
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (6, Level::Neutral));
+        assert_eq!(verdict.title(), "Starting");
+        assert_eq!(
+            verdict.reason,
+            "Downloading and verifying v1.9.1 before zakurad starts"
+        );
+        assert!(verdict.actions.is_empty());
+        scene.status.phase = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        assert_eq!(scene.verdict(), verdict);
+        // A restart downloads before it stops the node: the running node keeps its verdict.
+        let mut running = Scene::syncing(600);
+        let before = running.verdict();
+        running.status.downloading = Some("v1.9.1".into());
+        assert_eq!(running.verdict(), before);
     }
 
     #[test]

@@ -159,7 +159,8 @@ hidden.
   (212.4 GB in the launcher's data folder, with the low-space warning on Mainnet), and its
   Change… picks `/mnt/storage/zebra` (1,834.5 GB free). The herd's Zakura nodes run v1.9.1, kept
   as the page loads; a start of a node on a release not downloaded yet downloads it first,
-  the strip reading "downloading <tag>…" with Stop alone offered, as the backend does. A node's
+  the strip reading "downloading <tag>…" with Stop alone offered, as the backend does, and the
+  verdict, the sidebar and the overview's card reading it as starting. A node's
   Node settings tab (with one node too, at Ctrl+7) renames it,
   turns its start at launch on or off, edits its program (the same picker, showing the one it
   runs) and its ports (checked as the backend does, short of probing: another node's port is

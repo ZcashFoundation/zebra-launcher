@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use launcher_types::{NodeStats, Phase, Status};
 
 use crate::{
-    format::{exit_class_text, is_synced, named, relative, sync_percent},
+    format::{exit_class_text, is_synced, named, relative, start_download, sync_percent},
     health::{RPC_SILENT_PROBLEM, STALE_AFTER},
 };
 
@@ -62,6 +62,11 @@ pub fn summarize(
         short: short.to_owned(),
         progress: None,
     };
+    // A start that downloads its release is under way, in the stopped or failed phase it
+    // waits in, as the verdict's rule 6.
+    if let Some(tag) = start_download(status) {
+        return summary(Tone::Busy, format!("Downloading {tag}"), "downloading");
+    }
     match &status.phase {
         Phase::Running => running(stats, now, woke_at),
         Phase::Starting => summary(Tone::Busy, "Starting".into(), "starting"),
@@ -281,5 +286,26 @@ mod tests {
             .short,
             "restarting"
         );
+    }
+
+    /// Sweep 2 T14: a start that downloads its release, its phase still stopped or failed,
+    /// read "Stopped" or the old failure on the sidebar and the overview's card, beside the
+    /// card's Stop button.
+    #[test]
+    fn a_start_that_downloads_its_release_is_busy() {
+        let failed = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        for phase in [Phase::Stopped, failed] {
+            let downloading = Status {
+                downloading: Some("v1.9.1".into()),
+                ..status(phase)
+            };
+            let summary = summarize(&downloading, None, NOW, None);
+            assert_eq!(
+                (summary.tone, summary.text.as_str(), summary.short.as_str()),
+                (Tone::Busy, "Downloading v1.9.1", "downloading")
+            );
+        }
     }
 }

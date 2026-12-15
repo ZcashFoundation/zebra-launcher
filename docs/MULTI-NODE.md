@@ -206,6 +206,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   first, unless Zeal keeps it unchanged (a kept release whose program changed or went is
   downloaded again); meanwhile its status names the release (`Status::downloading`), the
   strip reads "Stopped · downloading v1.9.1…" and offers Stop alone, which ends the start.
+  The Dashboard's verdict reads "Starting", "Downloading and verifying v1.9.1 before
+  zakurad starts", with nothing to press; the overview's card reads "Downloading v1.9.1",
+  the sidebar "downloading", and the status dots of the sidebar, the card and the node's
+  header turn busy; the tray counts the node as starting, so its Stop ends the start.
   Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
@@ -396,7 +400,8 @@ A sidebar replaces the top tab bar once there is more than one node:
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
 - The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
-  "at tip", "stopped", or "no answer" once a running node's RPC has been quiet for
+  "at tip", "stopped", "downloading" while a start downloads its release, or "no answer"
+  once a running node's RPC has been quiet for
   30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
   of dots.
 - A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
@@ -534,7 +539,8 @@ Where phase 2a's code differs from the design above:
   Only changes to the list (add, update, data folder, remove) go through the registry actor.
 - **The node summary is the node's info and phase.** `NodeSummary` carries no height, tip,
   peers or disk: the UI has those from each node's own events, and the tray needs only the
-  phase.
+  phase, and whether a start downloads the node's release (`downloading`), which it shows
+  as starting.
 - **Events are `{node, value}`, or a tick.** A node-scoped event carries a `NodeEvent { node,
   value }` (`status`, `stale_process`), and `nodes` carries the list as `NodeInfo`s. Each
   node's statistics, details, metrics and resources, and the last sample of its newest run

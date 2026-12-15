@@ -85,6 +85,16 @@ pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {
     }
 }
 
+/// The release a start downloads ([`Status::downloading`]) while the node is still stopped or
+/// failed: the node is starting, whatever its phase says. A restart's download, the node still
+/// running, is not.
+pub fn start_download(status: &Status) -> Option<&str> {
+    status
+        .downloading
+        .as_deref()
+        .filter(|_| status.phase.is_settled())
+}
+
 /// Which of Start, Stop and Restart make sense in a status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {

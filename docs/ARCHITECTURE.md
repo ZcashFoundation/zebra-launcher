@@ -107,9 +107,10 @@ files are brought up to date and its actors started in
   a data folder the user chose for a new node, the shutdown at quit) runs in a task that
   reports back, so it never holds up the others; a node being added keeps its name, id,
   ports and folder from other changes until its check ends.
-- **Summaries.** A small task per node forwards its phase changes, and the actor
-  publishes each node's `NodeInfo` with its phase, which the tray and the `nodes` event
-  follow.
+- **Summaries.** A small task per node forwards its phase changes, and a start's download
+  beginning or ending, and the actor publishes each node's `NodeInfo` with its phase and
+  whether a start downloads its release (`NodeSummary::downloading`), which the tray and
+  the `nodes` event follow.
 - **Files.** The first node, migrated from a single-node launcher or created at the first
   run, keeps the launcher's own locations (`NodeLayout::Launcher`: `zebrad.toml` in the
   config directory, pid file, cookie and state in the data directory, `zebrad.log` in the
@@ -841,7 +842,9 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
 
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's
   summaries: Start (all) starts every node that is stopped or failed, Stop (all) stops
-  every node that runs; with one node the items and the tooltip read as they always did.
+  every node that runs; a node whose start downloads its release counts as starting
+  (`tray::shown_phase`), so Stop ends that start and Start leaves it. With one node the
+  items and the tooltip read as they always did.
   Submenus per node come later. On Linux it is
   libayatana-appindicator: menu only, no click events, no tooltip. If the library is
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
@@ -1093,7 +1096,8 @@ The 21 rules are tried in order and the first match wins, cause before symptom: 
 launcher update (1: on every node when the update did not complete, and only on a node
 that did not come back until it runs with RPC and its channel's zebrad); every phase but
 running (2 to 6: failed, backoff or crash loop, stopping, stopped or an earlier zebrad
-still running, starting or a slow start); what can be wrong while running: the disk with
+still running, starting or a slow start, a start that downloads its release counting as
+starting while its phase is still stopped or failed); what can be wrong while running: the disk with
 the node's data almost full (19) and the computer's memory nearly exhausted (20, on the
 node that carries the memory verdict), before 7 to 16 (a silent RPC, no peers, a stalled
 sync, no new block at the tip, an urgent end of support or an install countdown, few

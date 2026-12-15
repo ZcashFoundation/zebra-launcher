@@ -230,6 +230,8 @@ pub(crate) fn listeners(spec: &NodeSpec) -> Vec<Listener> {
 pub struct NodeSummary {
     pub info: NodeInfo,
     pub phase: Phase,
+    /// A start downloads the node's release first ([`launcher_types::Status::downloading`]).
+    pub downloading: bool,
 }
 
 /// The phases of the nodes that run a bundled zebrad as one, for the updater,
@@ -665,7 +667,7 @@ enum Cmd {
 type RemovalPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 enum Event {
-    /// A node's phase changed.
+    /// A node's phase changed, or a start's download began or ended.
     Phase,
     /// A removal stopped its node, or could not.
     Stopped {
@@ -1551,26 +1553,31 @@ impl Actor {
             spec_rx.clone(),
             config_writer.clone(),
         )?;
-        // Phase changes reach the summaries through the actor. A run of a release that halts
-        // at its end of support retires the release.
+        // Phase changes, and a start's download beginning or ending, reach the summaries
+        // through the actor. A run of a release that halts at its end of support retires the
+        // release.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
         #[cfg(target_os = "linux")]
         let (releases, kind) = (self.config.releases.clone(), spec.kind);
         tokio::spawn(async move {
-            let mut last = status.borrow_and_update().phase.clone();
+            let shown = |status: &launcher_types::Status| {
+                (status.phase.clone(), status.downloading.is_some())
+            };
+            let mut last = shown(&status.borrow_and_update());
             while status.changed().await.is_ok() {
-                let phase = status.borrow_and_update().phase.clone();
-                if phase != last {
+                let (phase, downloading) = shown(&status.borrow_and_update());
+                if phase != last.0 || downloading != last.1 {
                     #[cfg(target_os = "linux")]
                     if let (Some(releases), Phase::Failed { class: EosHalt }) = (&releases, &phase)
+                        && phase != last.0
                     {
                         let program = status.borrow().program.clone();
                         if let Some(NodeProgram::Release { tag }) = program {
                             releases.retire(kind, &tag).await;
                         }
                     }
-                    last = phase;
+                    last = (phase, downloading);
                     if events.send(Event::Phase).await.is_err() {
                         return;
                     }
@@ -1650,9 +1657,13 @@ impl Actor {
         let summaries: Vec<NodeSummary> = self
             .nodes
             .iter()
-            .map(|runtime| NodeSummary {
-                info: runtime.handle.info(),
-                phase: runtime.handle.supervisor.status().phase,
+            .map(|runtime| {
+                let status = runtime.handle.supervisor.status();
+                NodeSummary {
+                    info: runtime.handle.info(),
+                    phase: status.phase,
+                    downloading: status.downloading.is_some(),
+                }
             })
             .collect();
         self.summaries_tx.send_if_modified(|current| {

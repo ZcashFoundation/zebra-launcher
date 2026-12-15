@@ -84,7 +84,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         START => {
             if let Some(state) = crate::try_state(app) {
                 for node in state.registry.nodes().iter() {
-                    if node.supervisor.status().phase.is_settled() {
+                    let status = node.supervisor.status();
+                    if shown_phase(&status.phase, status.downloading.is_some()).is_settled() {
                         tauri::async_runtime::spawn(crate::start_in_background(
                             app.clone(),
                             state.clone(),
@@ -122,7 +123,7 @@ async fn follow_nodes(
         let phases: Vec<Phase> = summaries
             .borrow_and_update()
             .iter()
-            .map(|summary| summary.phase.clone())
+            .map(|summary| shown_phase(&summary.phase, summary.downloading))
             .collect();
         let may_start = start_allowed(&settings.borrow_and_update()).is_ok();
         if let Err(err) = tray.set_tooltip(Some(tooltip(&phases))) {
@@ -141,6 +142,17 @@ async fn follow_nodes(
         if changed.is_err() {
             return;
         }
+    }
+}
+
+/// The phase a node shows in the tray: a settled one is starting while a
+/// start downloads its release ([`NodeSummary::downloading`]), so Stop ends
+/// that start and Start does not send another.
+pub fn shown_phase(phase: &Phase, downloading: bool) -> Phase {
+    if downloading && phase.is_settled() {
+        Phase::Starting
+    } else {
+        phase.clone()
     }
 }
 
@@ -227,5 +239,26 @@ mod tests {
             (false, true)
         );
         assert_eq!(menu_text(3), ("Start all", "Stop all"));
+    }
+
+    /// Sweep 2 T14: a start that downloads its release left its node stopped
+    /// (or failed) in the tray, which offered Start, not the Stop that ends
+    /// the start.
+    #[test]
+    fn a_start_that_downloads_its_release_is_starting() {
+        let failed = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        for phase in [Phase::Stopped, failed] {
+            let shown = shown_phase(&phase, true);
+            assert_eq!(
+                menu_state(std::slice::from_ref(&shown), true),
+                (false, true)
+            );
+            assert_eq!(tooltip(&[shown]), "Zeal: zebrad starting");
+            assert_eq!(shown_phase(&phase, false), phase);
+        }
+        // A restart downloads before it stops its node, which still runs.
+        assert_eq!(shown_phase(&Phase::Running, true), Phase::Running);
     }
 }
