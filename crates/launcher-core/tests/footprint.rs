@@ -433,8 +433,10 @@ async fn measure(reads: TreeReads) {
 /// block, however many listener connections announce it and whatever else they announce, spread
 /// over the synced nodes by the hash's first byte, while their other requests keep to the node
 /// budget. At Mainnet's 2.4 blocks a minute that is about 2.4 more requests a minute for the
-/// network's nodes in all, under 5. Made-up hashes get no more than Origins' bucket gives: 6 at
-/// once, then one every 10 s, so at most 11 in any minute.
+/// network's nodes in all, under 5. Made-up hashes, their second calls 20 s later included, get
+/// no more than Origins' bucket gives: 6 at once, then one every 10 s, so at most 11 in any
+/// minute. Until each has ended, more blocks keep the bucket empty, so a second call that went
+/// around it would show.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
     let dir = tempfile::tempdir().expect("a folder");
@@ -532,6 +534,9 @@ async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
     let [benign, hostile] = [chain::BLOCKS[0].0, chain::BLOCKS[1].0];
     let blocks = [(0, benign), (1, benign), (2, hostile), (3, hostile)].map(|(n, b)| hash(n, b));
     announce(&[(1, [9; 32])]).await;
+    // No block was announced before, so the bucket's calls count from here: 6, and one each 10 s.
+    let asking = Instant::now();
+    let bucket = || 6 + asking.elapsed().as_secs() / 10;
     announce(&[(2, blocks[0]), (2, blocks[1])]).await;
     announce(&[(2, blocks[2]), (2, blocks[3])]).await;
     announce(&[(2, blocks[0])]).await;
@@ -544,24 +549,46 @@ async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
     );
 
     // Ten made-up hashes, which fake-zebrad does not have, each announced by A and B, two at a
-    // time, a minute of the crawl's clock apart so each connection times them all.
+    // time, a minute of the crawl's clock apart so each connection times them all. The bucket
+    // has 2 calls left: the hashes it lets through get "not found" and are asked again 20 s
+    // later, through the bucket, and the rest are skipped at once.
     let made_up = |n: u8| hash(n, 0xc0);
     for n in (10..20).step_by(2) {
         ahead.fetch_add(60_000, Ordering::Relaxed);
         announce(&[(2, made_up(n)), (2, made_up(n + 1))]).await;
     }
-    // Each is asked or skipped once its sighting settles.
-    let mut flood = kept;
-    while u64::from(flood.skipped) + getblocks(&requests().await).iter().sum::<u64>() < 4 + 10 {
+    // Until each has ended as skipped, at once or after its retry, a new block of fake-zebrad's
+    // every 20 looks (about 2.6 s) takes each call the bucket gets back, so the retries find it
+    // empty: a retry that went around the bucket would pass its bound, which every look checks.
+    let kept_of = |o: &Origins| u32::try_from(o.blocks.len()).expect("Origins keeps 1,000 at most");
+    let ended = |o: &Origins| kept_of(o) + o.skipped + o.stale;
+    let (mut flood, mut fillers) = (kept, 0);
+    for look in 0.. {
+        if ended(&flood) == 4 + 10 + fillers {
+            break;
+        }
         assert!(on_at.elapsed() < START_LIMIT, "{flood:?}");
-        flood = settled(&origins, &ahead, |_| true).await;
+        if look % 20 == 0 {
+            let n = 40 + u8::try_from(fillers).expect("START_LIMIT leaves time for 50 at most");
+            announce(&[(2, hash(n, benign))]).await;
+            ahead.fetch_add(20_000, Ordering::Relaxed);
+            fillers += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        flood = origins.view.borrow().origins(Network::Mainnet, 0);
+        let asked: u64 = getblocks(&requests().await).iter().sum();
+        assert!(asked <= bucket(), "{asked} calls in {:?}", asking.elapsed());
     }
     let after = requests().await;
     let secs = on_at.elapsed().as_secs_f64();
+    // Each kept block took one call, the made-up hashes the rest: at least one, so a retry came,
+    // and fewer than the two each would take with no bucket.
     let asked: u64 = getblocks(&after).iter().sum();
-    let bucket = 6.0 + (secs / 10.0).floor();
-    assert!(float(asked) <= bucket, "{asked} calls in {secs:.1} s");
-    assert!(flood.skipped >= 4, "{} skipped", flood.skipped);
+    let calls = asked.saturating_sub(u64::from(kept_of(&flood)));
+    assert!(
+        (1..2 * 10).contains(&calls),
+        "{calls} calls for 10 made-up hashes"
+    );
     for (b, a) in before.iter().zip(&after) {
         let others = |r: &Requests| r.total().saturating_sub(r.received("getblock"));
         let count = others(a).saturating_sub(others(b));

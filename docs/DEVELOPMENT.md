@@ -457,8 +457,9 @@ What Network crawling asks of the nodes is checked by a short test in the same f
 synced fakes on Mainnet, fake peers at 127.x.0.1 and Origins. Off, nothing is dialed and no
 fake gets a `getblock`. On, each block costs one `getblock`, however many connections
 announce it, spread over the synced fakes, and their other requests keep to the budget above;
-made-up hashes get no more than Origins' bucket gives: 6 at once, then one every 10 s
-([MAP.md](MAP.md#block-origins)).
+made-up hashes, their second calls 20 s later included, get no more than Origins' bucket
+gives: 6 at once, then one every 10 s ([MAP.md](MAP.md#block-origins)). Until each has
+ended, more blocks keep the bucket empty, so a second call that went around it would show.
 
 ## Observability stack
 
