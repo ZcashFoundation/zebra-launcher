@@ -2,7 +2,7 @@
 //! whole before anything starts, so a mistake exits 2 and changes nothing.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -11,6 +11,7 @@ use std::{
 
 use launcher_core::{
     alerts::{notifier::UrlOverride, status::url_hash},
+    follow::FollowConfig,
     impls,
     nodes::{self, NodeLayout, NodeSpec, PeerCache},
     releases, supervisor,
@@ -30,6 +31,11 @@ const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_NAME: usize = 64;
 /// The most releases of a kind `[releases] keep` offers.
 const MAX_KEEP: usize = 10;
+/// The free space a new followed node needs by default, in GB: a zebrad archive takes about
+/// 300, a pruned Zakura less than 40.
+const MIN_FREE_GB: [(NodeKind, u64); 2] = [(NodeKind::Zebrad, 350), (NodeKind::Zakura, 40)];
+/// The largest `follow_min_free_gb`: a petabyte.
+const MAX_FREE_GB: u64 = 1_000_000;
 /// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
 /// and a margin.
 const STOP_MARGIN: Duration = Duration::from_secs(30);
@@ -65,10 +71,14 @@ struct Alerts {
     unreachable: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 struct Releases {
-    keep: usize,
+    keep: Option<usize>,
+    follow: Vec<NodeKind>,
+    follow_network: Network,
+    follow_prune: Option<bool>,
+    follow_min_free_gb: HashMap<NodeKind, u64>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +119,7 @@ pub struct Config {
     /// and never saved.
     pub urls: UrlOverride,
     pub keep: usize,
+    pub follow: FollowConfig,
     /// The file's nodes, each [`NodeSpec::from_file`].
     nodes: Vec<NodeSpec>,
 }
@@ -212,12 +223,30 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
     {
         return Err(BAD_URL.into());
     }
-    let keep = file.releases.map_or(releases::KEEP, |r| r.keep);
+    let given = file.releases.unwrap_or_default();
+    let keep = given.keep.unwrap_or(releases::KEEP);
     if !(1..=MAX_KEEP).contains(&keep) {
         return Err(format!("[releases] keep must be 1 to {MAX_KEEP}"));
     }
-    if file.node.len() > MAX_NODES {
-        return Err(format!("at most {MAX_NODES} nodes"));
+    let mut follow = FollowConfig {
+        kinds: given.follow,
+        network: given.follow_network,
+        prune: given.follow_prune.unwrap_or(true),
+        min_free_gb: BTreeMap::from(MIN_FREE_GB),
+    };
+    follow.kinds.sort_unstable();
+    follow.kinds.dedup();
+    follow.min_free_gb.extend(given.follow_min_free_gb);
+    if follow.min_free_gb.values().any(|&gb| gb > MAX_FREE_GB) {
+        return Err(format!(
+            "[releases] follow_min_free_gb must be at most {MAX_FREE_GB}"
+        ));
+    }
+    let followed = keep.saturating_mul(follow.kinds.len());
+    if file.node.len().saturating_add(followed) > MAX_NODES {
+        return Err(format!(
+            "at most {MAX_NODES} nodes, [releases] keep times the kinds followed included"
+        ));
     }
     let nodes: Vec<_> = file.node.into_iter().map(node).collect::<Result<_, _>>()?;
     if !nodes.is_empty() {
@@ -232,6 +261,7 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         alerts,
         urls,
         keep,
+        follow,
         nodes,
     })
 }
@@ -270,6 +300,7 @@ fn node(node: Node) -> Result<NodeSpec, String> {
         peer_cache: PeerCache::Own,
         prune: node.prune,
         from_file: true,
+        followed: false,
     })
 }
 
@@ -316,7 +347,8 @@ impl Config {
                 old.ports.retain(|kept| kept.role != port.role);
                 old.ports.push(*port);
             }
-            old.from_file = true;
+            // The file's from now on: follow mode no longer touches it.
+            (old.from_file, old.followed) = (true, false);
         }
         Ok(())
     }
@@ -348,6 +380,7 @@ impl Config {
             format!("webhook_url   {webhook}"),
             format!("heartbeat_url {heartbeat}"),
             format!("keep          {} releases of each kind", self.keep),
+            format!("follow        {}", self.follow_plan()),
         ];
         lines.extend(self.nodes.iter().map(|node| {
             let ports = node
@@ -369,5 +402,19 @@ impl Config {
         let stop = cap.saturating_add(STOP_MARGIN).as_secs();
         lines.push(format!("TimeoutStopSec={stop} or more"));
         lines.join("\n")
+    }
+
+    /// `zebrad (needs 350 GB free), zakura (needs 40 GB free) on mainnet, Zakura pruned`, or
+    /// `off`.
+    fn follow_plan(&self) -> String {
+        let follow = &self.follow;
+        let gb = |kind| follow.min_free_gb.get(kind).copied().unwrap_or(0);
+        let each = (follow.kinds.iter()).map(|k| format!("{} (needs {} GB free)", k.slug(), gb(k)));
+        let (kinds, network) = (each.collect::<Vec<_>>(), follow.network.as_str());
+        let pruned = if follow.prune { ", Zakura pruned" } else { "" };
+        match kinds.join(", ") {
+            kinds if kinds.is_empty() => "off".into(),
+            kinds => format!("{kinds} on {}{pruned}", network.to_ascii_lowercase()),
+        }
     }
 }

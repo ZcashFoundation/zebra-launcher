@@ -86,7 +86,10 @@ from its first inbound peer, not reachable once it has had none in 6 h of Runnin
 known before either. A node whose sibling has inbound peers can be not reachable with no
 UNREACHABLE.
 
-Alert kinds for follow mode exist in the type and get their rules later in M5. The daily
+VERSIONS is follow mode's ([HEADLESS.md](HEADLESS.md#follow-mode)), raised as it makes each
+change, outside the rules: a node made for a release new in the window, one removed with its
+data, a release unavailable after 2 days of failed downloads or verifications, and a new node
+not started for low disk (once, until there is room). The daily
 digest is the Notifier's ([Digest](#digest)). TEST is `zeal-headless notify-test`'s
 ([HEADLESS.md](HEADLESS.md#commands)), sent once to the webhook and recorded nowhere.
 
@@ -136,6 +139,8 @@ PeerWatch's samples, the releases and the webhook's health.
   which forgets the node's sync record, or every state about the removed node
   ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
   the next step does not bring it back, for a node that may get the same id.
+- **Raised elsewhere.** Follow mode sends its VERSIONS on the same channel; the task keeps,
+  saves, appends and sends each at once, as a step's alerts.
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
   which the herds, PeerWatch and the Notifier add their restarts to as well), so the next

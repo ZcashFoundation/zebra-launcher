@@ -126,17 +126,19 @@ impl Sources {
     }
 }
 
-/// What the task forgets of a node.
+/// What the task forgets of a node, or an alert raised outside its rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forget {
     /// Its data was deleted: its sync record ([`RuleState::forget_sync`]).
     Data(NodeId),
     /// It was removed: all ([`RuleState::forget`]).
     Node(NodeId),
+    /// Follow mode's VERSIONS ([`crate::follow`]), kept and sent as the rules' alerts are.
+    Raise(Alert),
 }
 
 /// The task's channel of the nodes to forget, made before the registry, which holds its sender
-/// ([`crate::registry::RegistryConfig::alerts`]).
+/// ([`crate::registry::RegistryConfig::alerts`]), as follow mode does.
 pub fn channel() -> (mpsc::Sender<Forget>, mpsc::Receiver<Forget>) {
     mpsc::channel(2 * MAX_NODES)
 }
@@ -268,6 +270,7 @@ impl Actor<'_> {
         match forget {
             Forget::Data(node) => self.rules.state.forget_sync(&node),
             Forget::Node(node) => self.rules.state.forget(&node),
+            Forget::Raise(alert) => return self.raise(vec![alert]).await,
         }
         self.save().await;
     }
@@ -330,14 +333,19 @@ impl Actor<'_> {
         self.out.status.send_replace(Arc::new(doc));
     }
 
-    /// Runs the rules on `obs`, then saves `alerts.json` if what they remember changed, appends
-    /// their alerts to `events.jsonl` and sends them to the Notifier, in that order: a crash
-    /// in between loses an alert rather than sending it twice.
+    /// Runs the rules on `obs` and raises their alerts ([`Self::raise`]).
     async fn step(&mut self, obs: &Observation, wall: u64) {
         let elapsed = self.stepped.elapsed().as_secs();
         // Whole seconds are counted, and the rest carries over to the next step.
         self.stepped += Duration::from_secs(elapsed);
         let raised = self.rules.step(obs, Clock { elapsed, wall });
+        self.raise(raised).await;
+    }
+
+    /// Keeps `raised` among the newest alerts, then saves `alerts.json` if it or what the rules
+    /// remember changed, appends them to `events.jsonl` and sends them to the Notifier, in that
+    /// order: a crash in between loses an alert rather than sending it twice.
+    async fn raise(&mut self, raised: Vec<Alert>) {
         self.recent.extend(raised.iter().cloned());
         self.recent
             .drain(..self.recent.len().saturating_sub(MAX_ALERTS));
@@ -474,5 +482,46 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), gone)
             .await
             .expect("saved before the next step");
+    }
+
+    /// Follow mode's VERSIONS goes where the rules' alerts go: the newest alerts, `events.jsonl`
+    /// and the Notifier, without waiting for a step.
+    #[tokio::test]
+    async fn a_raised_alert_is_kept_and_sent_at_once() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let paths = Paths::under(dir.path());
+        let config = AlertsConfig {
+            every: Duration::from_secs(3_600),
+            ..AlertsConfig::new(paths.clone(), Mode::Headless, Arc::default())
+        };
+        let sources = Sources {
+            nodes: Arc::new(Arc::<Vec<NodeHandle>>::default),
+            herd: HerdHandle::default(),
+            latest: watch::channel(Arc::default()).1,
+            machine: watch::channel(None).1,
+            peers: watch::channel(Samples::default()).1,
+            releases: watch::channel(Arc::default()).1,
+            notifier: watch::channel(NotifierHealth::default()).1,
+        };
+        let (raise, raises) = channel();
+        let (mut doc, mut raised) = spawn(config, sources, raises);
+        doc.changed().await.expect("the task runs");
+        let alert = Alert {
+            at: 1,
+            kind: launcher_types::alerts::AlertKind::Versions,
+            network: None,
+            node: None,
+            text: "VERSIONS zebrad v7.4.0 on mainnet not started: low disk".into(),
+            detail: None,
+        };
+        raise
+            .send(Forget::Raise(alert.clone()))
+            .await
+            .expect("it listens");
+        let sent = tokio::time::timeout(Duration::from_secs(10), raised.recv()).await;
+        assert_eq!(sent.expect("at once"), Some(alert.clone()));
+        let events = std::fs::read_to_string(paths.events_file()).expect("events.jsonl");
+        assert!(events.contains("not started: low disk"), "{events}");
+        assert_eq!(store::load(&paths.alerts_file()).recent, [alert]);
     }
 }

@@ -63,6 +63,10 @@ unreachable = true
 
 [releases]
 keep = 2                             # newest stable releases offered per kind, 1 to 10
+follow = []                          # ["zebrad", "zakura"] runs them as nodes (Follow mode)
+follow_network = "mainnet"
+follow_prune = true                  # Zakura only
+follow_min_free_gb = { zebrad = 350, zakura = 40 }
 
 [[node]]
 id = "zebrad-v7-3-0"
@@ -87,6 +91,7 @@ prune = true                         # Zakura only
 | `revive` | A node that gave up is started again an hour later, doubling to a day ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)) |
 | `[alerts]` | As in [ALERTS.md](ALERTS.md#webhook); a key left out takes headless's default, in which `unreachable` is on |
 | `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
+| `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
@@ -103,7 +108,8 @@ between runs, ports given at the first start included:
   `prune` are fixed: a change is refused (exit 2), so give the node another id.
 - A node the file named before and no longer names leaves the list. Its folder, with its chain,
   stays in `<data>/nodes/<id>`, and naming it again takes it back.
-- A node the file never named stays as it is.
+- A node the file never named stays as it is. A node follow mode made that the file names
+  becomes the file's: follow mode no longer touches it.
 - `status_addr` and `[alerts]` apply when the file sets them; left out, `launcher.json` keeps
   its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
@@ -121,7 +127,7 @@ nodes in the same way:
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's.
-- A new `name`, `status_addr`, `revive` or `[releases] keep` waits for a restart, which the log
+- A new `name`, `status_addr`, `revive` or `[releases]` key waits for a restart, which the log
   says.
 
 A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
@@ -142,6 +148,32 @@ On SIGTERM or SIGINT it stops every node, side by side, each within its stop gra
 is killed), writes the history's last rows, and waits up to 10 s for the webhook's outbox to
 empty; then it exits 0. An alert left in the outbox is sent after the next start. A second
 SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
+
+## Follow mode
+
+Off by default. With `follow = ["zebrad", "zakura"]`, Zeal runs the newest stable releases of
+each kind as nodes on `follow_network`, as consmon does: the window of `[releases] keep`
+releases ([MULTI-NODE.md](MULTI-NODE.md#releases)). Once a minute, from a minute after the
+start:
+
+- A release new in the window gets a node `<kind>-<tag>-<network>` (`zebrad-v7-3-0-mainnet`) in
+  `<data>/nodes`, running that release, set to start at launch, pruned if it is a Zakura and
+  `follow_prune` is on, and started at once. Only when the volume of `<data>/nodes` has
+  `follow_min_free_gb` free for it, counting the newer releases' new nodes in the same minute;
+  otherwise VERSIONS says "not started: low disk" once, and the node is made once there is room.
+- A node follow mode made whose release left the window (superseded, published over 120 days
+  ago, or halted at its end of support) is stopped and removed **with its data**: two archives
+  take about 600 GB. One still starting is removed at a later minute.
+- A release of the window whose download or verification has failed for 2 days is unavailable:
+  VERSIONS says so, its node is removed as above, and none is made for it until a download of it
+  verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`).
+- Each change raises a VERSIONS alert ([ALERTS.md](ALERTS.md)).
+
+Follow mode touches only the nodes it made. A node the config file names, one with the id it
+would give, and one it made on another network or of a kind it no longer follows are never
+changed or removed. A kind whose window is empty, as before its release list was first fetched,
+is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
+nodes it made running.
 
 ## systemd
 

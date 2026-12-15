@@ -11,6 +11,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod exit;
 pub mod firstrun;
+pub mod follow;
 mod fsutil;
 pub mod gates;
 pub mod herd;

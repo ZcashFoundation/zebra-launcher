@@ -208,10 +208,20 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
     for line in [
         "fake-0: zebrad on",
         "fake-1: zebrad on",
+        "follow        off",
         "TimeoutStopSec=100",
     ] {
         assert!(stdout.contains(line), "{line}:\n{stdout}");
     }
+    // Follow mode: each kind once, the default free space where the file gives none.
+    let follow = "[releases]\nfollow = [\"zakura\", \"zebrad\", \"zakura\"]\n\
+                  follow_network = \"testnet\"\nfollow_min_free_gb = { zebrad = 300 }";
+    let plan = Setup::new(2, follow).check();
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "follow        zebrad (needs 300 GB free), zakura (needs 40 GB free) on testnet, \
+                Zakura pruned";
+    assert!(stdout.contains(line), "{stdout}");
     // The environment's webhook wins over the file's, and neither URL is shown.
     assert!(stdout.contains(&format!("webhook_url   sha256 {}", url_hash(ENV_URL))));
     assert!(!stdout.contains(&url_hash(FILE_URL)) && !stdout.contains("127.0.0.1:9/"));
@@ -219,6 +229,14 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
     for (extra, said) in [
         ("colour = \"blue\"", "unknown field `colour`"),
         ("[releases]\nkeep = 0", "keep must be 1 to 10"),
+        (
+            "[releases]\nkeep = 5\nfollow = [\"zebrad\", \"zakura\"]",
+            "at most 8 nodes, [releases] keep times the kinds followed included",
+        ),
+        (
+            "[releases]\nfollow_min_free_gb = { zakura = 1000001 }",
+            "follow_min_free_gb must be at most 1000000",
+        ),
         (
             "[[node]]\nid = \"old\"\nkind = \"zebrad\"\nnetwork = \"mainnet\"\nprogram = { bundled = \"stable\" }",
             BUNDLED_REFUSED,

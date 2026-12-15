@@ -249,6 +249,7 @@ mod headless {
             name: config.name.clone(),
             keep: config.keep,
             urls: config.urls.clone(),
+            follow: config.follow.clone(),
             reconcile: Box::new({
                 let config = config.clone();
                 move |settings, nodes| config.reconcile(settings, nodes)

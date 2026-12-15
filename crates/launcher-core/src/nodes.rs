@@ -88,6 +88,10 @@ pub struct NodeSpec {
     /// removes only such nodes (docs/HEADLESS.md).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_file: bool,
+    /// Made by `zeal-headless`'s follow mode ([`crate::follow`]), which removes it with its data
+    /// once its release leaves the window. Follow mode never touches a node without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub followed: bool,
 }
 
 fn autostart_default() -> bool {
@@ -118,6 +122,7 @@ impl NodeSpec {
             peer_cache: PeerCache::Own,
             prune: false,
             from_file: false,
+            followed: false,
         }
     }
 
@@ -656,6 +661,7 @@ pub fn plan_new_node(
         peer_cache: PeerCache::Own,
         prune: draft.prune,
         from_file: false,
+        followed: false,
     };
     check_data_dir(&node, nodes, paths)?;
     Ok(node)

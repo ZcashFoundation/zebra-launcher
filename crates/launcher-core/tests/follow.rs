@@ -1,0 +1,433 @@
+//! Follow mode (docs/HEADLESS.md, "Follow mode"): the plan over random release lists through
+//! `window`, the nodes it never touches, low disk, a release unavailable after two days of
+//! failures, follow mode off, and a pass applied to a registry of fake-zebrad nodes, where a
+//! superseded followed node goes with its data. Linux only, as releases are.
+
+#![cfg(target_os = "linux")]
+
+#[path = "support/helpers.rs"]
+mod support;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use launcher_core::{
+    clock,
+    follow::{self, FollowConfig, FollowState, Plan, UNAVAILABLE_AFTER},
+    nodes::{NodeLayout, NodeSpec},
+    paths::Paths,
+    registry::{self, RegistryConfig},
+    releases::{self, GhRelease},
+    settings::SettingsStore,
+};
+use launcher_types::{
+    Network, NodeId, NodeKind, NodeProgram, Phase, ReleaseInfo, ReleaseState,
+    alerts::{Alert, AlertKind},
+    status::Mode,
+};
+use support::{fake_zebrad, within};
+
+const DAY: u64 = 86_400;
+const NOW: u64 = 1_800_000_000;
+const GB: u64 = 1_000_000_000;
+
+fn config(kinds: &[NodeKind]) -> FollowConfig {
+    FollowConfig {
+        kinds: kinds.to_vec(),
+        network: Network::Mainnet,
+        prune: true,
+        min_free_gb: BTreeMap::from([(NodeKind::Zebrad, 350), (NodeKind::Zakura, 40)]),
+    }
+}
+
+/// A release of `kind` in the window, or not, in `state`.
+fn release(kind: NodeKind, tag: &str, in_window: bool, state: ReleaseState) -> ReleaseInfo {
+    ReleaseInfo {
+        kind,
+        tag: tag.into(),
+        published_at: NOW - DAY,
+        in_window,
+        state,
+    }
+}
+
+fn listed(tag: &str) -> ReleaseInfo {
+    release(NodeKind::Zebrad, tag, true, ReleaseState::Listed)
+}
+
+fn id(id: &str) -> NodeId {
+    NodeId::new(id).expect("a valid id")
+}
+
+/// A node of `kind` on `network` running `tag`, made by follow mode or not.
+fn node(name: &str, kind: NodeKind, network: Network, tag: &str, followed: bool) -> NodeSpec {
+    NodeSpec {
+        id: id(name),
+        name: name.into(),
+        kind,
+        network,
+        program: NodeProgram::Release { tag: tag.into() },
+        layout: NodeLayout::Folder,
+        followed,
+        ..NodeSpec::first(network)
+    }
+}
+
+fn texts(alerts: &[Alert]) -> Vec<&str> {
+    alerts.iter().map(|alert| alert.text.as_str()).collect()
+}
+
+fn ids(nodes: &[NodeSpec]) -> Vec<&str> {
+    nodes.iter().map(|node| node.id.as_str()).collect()
+}
+
+/// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+/// The numbers of a `vX.Y.Z` tag, written independently of the product's.
+fn semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let parts: Vec<u64> = (tag.strip_prefix('v')?.split('.'))
+        .map(|part| {
+            part.parse()
+                .ok()
+                .filter(|_| part.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect::<Option<_>>()?;
+    match parts[..] {
+        [a, b, c] => Some((a, b, c)),
+        _ => None,
+    }
+}
+
+/// Over random release lists, each kind's window from `window` as the releases task publishes
+/// it: the nodes follow mode makes are never of a draft, a prerelease or a retired tag, at most
+/// `keep` of a kind, newest first by semver, and each is a followed release node that starts
+/// at launch, pruned only for Zakura.
+#[test]
+fn followed_nodes_are_the_newest_stable_releases_of_the_window() {
+    let mut rng = SplitMix64(0x5EED_F011);
+    for _ in 0..1_000 {
+        let keep = usize::try_from(rng.below(4)).expect("below 4");
+        let mut infos = Vec::new();
+        let mut eligible: BTreeMap<NodeKind, BTreeSet<(u64, u64, u64)>> = BTreeMap::new();
+        for kind in NodeKind::ALL {
+            let rels: Vec<(GhRelease, u64)> = (0..rng.below(10))
+                .map(|_| {
+                    let (a, b, c) = (rng.below(3), rng.below(4), rng.below(3));
+                    let tag_name = match rng.below(5) {
+                        0 => format!("v{a}.{b}.{c}-rc.{}", rng.below(3)),
+                        1 => format!("{a}.{b}.{c}"),
+                        _ => format!("v{a}.{b}.{c}"),
+                    };
+                    let days = rng.below(200);
+                    let at = UNIX_EPOCH + Duration::from_secs(NOW - days * DAY);
+                    let release = GhRelease {
+                        tag_name,
+                        draft: rng.below(5) == 0,
+                        prerelease: rng.below(5) == 0,
+                        published_at: Some(clock::rfc3339(at)),
+                        assets: Vec::new(),
+                    };
+                    (release, days)
+                })
+                .collect();
+            let retired: BTreeSet<String> = (rels.iter())
+                .filter(|_| rng.below(6) == 0)
+                .map(|(release, _)| release.tag_name.clone())
+                .collect();
+            let list: Vec<GhRelease> = rels.iter().map(|(release, _)| release.clone()).collect();
+            let window = releases::window(&list, NOW, keep, releases::MAX_AGE_DAYS, &retired);
+            let mut tags = BTreeSet::new();
+            for (r, days) in &rels {
+                let tag = &r.tag_name;
+                if !r.draft && !r.prerelease && !retired.contains(tag) && *days <= 120 {
+                    eligible.entry(kind).or_default().extend(semver(tag));
+                }
+                // The releases task publishes each tag once.
+                if tags.insert(tag) {
+                    let in_window = window.contains(tag);
+                    infos.push(release(kind, tag, in_window, ReleaseState::Listed));
+                }
+            }
+        }
+        let mut state = FollowState::default();
+        let plan = follow::plan(
+            &config(&NodeKind::ALL),
+            &mut state,
+            &infos,
+            &[],
+            u64::MAX,
+            NOW,
+        );
+        assert!(plan.remove.is_empty() && plan.alerts.is_empty(), "{plan:?}");
+        for kind in NodeKind::ALL {
+            let made: Vec<&NodeSpec> = plan.add.iter().filter(|n| n.kind == kind).collect();
+            let versions: Vec<_> = (made.iter())
+                .map(|node| match &node.program {
+                    NodeProgram::Release { tag } => {
+                        let want = format!("{}-{}-mainnet", kind.slug(), tag.replace('.', "-"));
+                        assert_eq!(node.id.as_str(), want);
+                        semver(tag).expect("a vX.Y.Z tag")
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let newest = eligible.get(&kind).into_iter().flatten().rev().take(keep);
+            assert_eq!(versions, newest.copied().collect::<Vec<_>>(), "{infos:?}");
+            for node in made {
+                assert!(
+                    node.followed && node.autostart && !node.from_file,
+                    "{node:?}"
+                );
+                assert_eq!(node.prune, kind == NodeKind::Zakura, "{node:?}");
+                assert_eq!(node.network, Network::Mainnet);
+            }
+        }
+    }
+}
+
+/// A node follow mode did not make is never removed nor taken over, even of the kind, network and
+/// release it follows, or with the id it would give; a node it made on another network is left
+/// as it is.
+#[test]
+fn a_node_follow_mode_did_not_make_is_never_touched() {
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let nodes = [
+        node("mine", zebrad, mainnet, "v7.2.0", false),
+        node("zebrad-v7-4-0-mainnet", zebrad, mainnet, "v7.4.0", false),
+        node(
+            "zebrad-v7-1-0-testnet",
+            zebrad,
+            Network::Testnet,
+            "v7.1.0",
+            true,
+        ),
+    ];
+    let releases = [
+        listed("v7.4.0"),
+        listed("v7.3.0"),
+        release(zebrad, "v7.2.0", false, ReleaseState::Listed),
+    ];
+    let mut state = FollowState::default();
+    let plan = follow::plan(
+        &config(&[zebrad]),
+        &mut state,
+        &releases,
+        &nodes,
+        u64::MAX,
+        NOW,
+    );
+    assert!(plan.remove.is_empty(), "{plan:?}");
+    assert_eq!(ids(&plan.add), ["zebrad-v7-3-0-mainnet"]);
+}
+
+/// Low disk: a new node needs its kind's free space, the ones made in the same pass counted,
+/// else none is made and VERSIONS says so once; it is made once there is room.
+#[test]
+fn low_disk_starts_nothing_and_raises_versions_once() {
+    let config = config(&[NodeKind::Zebrad]);
+    let releases = [listed("v7.4.0"), listed("v7.3.0")];
+    let mut state = FollowState::default();
+    let low = follow::plan(&config, &mut state, &releases, &[], 349 * GB, NOW);
+    assert!(low.add.is_empty() && low.remove.is_empty(), "{low:?}");
+    assert_eq!(
+        texts(&low.alerts),
+        [
+            "VERSIONS zebrad v7.4.0 on mainnet not started: low disk, 349 GB free, 350 GB needed",
+            "VERSIONS zebrad v7.3.0 on mainnet not started: low disk, 349 GB free, 350 GB needed",
+        ]
+    );
+    assert!(
+        low.alerts
+            .iter()
+            .all(|a| a.kind == AlertKind::Versions && a.node.is_none())
+    );
+    let again = follow::plan(&config, &mut state, &releases, &[], 349 * GB, NOW + 60);
+    assert_eq!(again, Plan::default(), "told once");
+    // Room for one: the newest is made, and the other still waits, untold again.
+    let one = follow::plan(&config, &mut state, &releases, &[], 500 * GB, NOW + 120);
+    assert_eq!(ids(&one.add), ["zebrad-v7-4-0-mainnet"]);
+    assert!(one.alerts.is_empty(), "{one:?}");
+}
+
+/// A release of the window whose download or verification has failed for 2 days is unavailable:
+/// VERSIONS says so once, its followed node goes and none is made for it, what follow mode
+/// remembers survives a restart, and a verified program makes it available again.
+#[test]
+fn a_release_failing_for_two_days_is_unavailable() {
+    let config = config(&[NodeKind::Zebrad]);
+    let failed = ReleaseState::Failed {
+        why: "connection refused".into(),
+        retry_at: None,
+    };
+    let rejected = ReleaseState::Rejected {
+        why: "bad signature".into(),
+    };
+    let releases = [
+        release(NodeKind::Zebrad, "v7.4.0", true, failed),
+        listed("v7.3.0"),
+    ];
+    let mut state = FollowState::default();
+    let first = follow::plan(&config, &mut state, &releases, &[], u64::MAX, NOW);
+    assert_eq!(
+        ids(&first.add),
+        ["zebrad-v7-4-0-mainnet", "zebrad-v7-3-0-mainnet"],
+        "a node is made while its download is tried again"
+    );
+    let nodes = first.add;
+    // Another failure, a rejection, does not restart the count.
+    let releases = [
+        release(NodeKind::Zebrad, "v7.4.0", true, rejected),
+        listed("v7.3.0"),
+    ];
+    let before = NOW + UNAVAILABLE_AFTER - 1;
+    let waits = follow::plan(&config, &mut state, &releases, &nodes, u64::MAX, before);
+    assert_eq!(waits, Plan::default());
+
+    let json = serde_json::to_vec(&state).expect("it serializes");
+    let mut state: FollowState = serde_json::from_slice(&json).expect("it reads back");
+    let after = NOW + UNAVAILABLE_AFTER;
+    let gone = follow::plan(&config, &mut state, &releases, &nodes, u64::MAX, after);
+    assert_eq!(ids(&gone.remove), ["zebrad-v7-4-0-mainnet"]);
+    assert!(gone.add.is_empty(), "{gone:?}");
+    assert_eq!(
+        texts(&gone.alerts),
+        [
+            "VERSIONS zebrad v7.4.0 on mainnet unavailable: its download or verification failed for 2 days"
+        ]
+    );
+    let left = &nodes[1..];
+    let quiet = follow::plan(&config, &mut state, &releases, left, u64::MAX, after + 60);
+    assert_eq!(quiet, Plan::default(), "told once, and never made again");
+
+    let verified = ReleaseState::Verified {
+        sha256: "00".into(),
+        commit: None,
+    };
+    let releases = [
+        release(NodeKind::Zebrad, "v7.4.0", true, verified),
+        listed("v7.3.0"),
+    ];
+    let back = follow::plan(&config, &mut state, &releases, left, u64::MAX, after + 120);
+    assert_eq!(ids(&back.add), ["zebrad-v7-4-0-mainnet"]);
+}
+
+/// follow = [] (the default) changes nothing and remembers nothing, whatever the window, the
+/// followed nodes and the disk; nor does a kind whose window is empty, as before its list was
+/// ever fetched.
+#[test]
+fn follow_off_changes_nothing() {
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let nodes = [node(
+        "zebrad-v7-1-0-mainnet",
+        zebrad,
+        mainnet,
+        "v7.1.0",
+        true,
+    )];
+    let failed = ReleaseState::Failed {
+        why: "timeout".into(),
+        retry_at: None,
+    };
+    let releases = [listed("v7.4.0"), release(zebrad, "v7.3.0", true, failed)];
+    let mut state = FollowState::default();
+    for now in [NOW, NOW + 3 * UNAVAILABLE_AFTER] {
+        let plan = follow::plan(&config(&[]), &mut state, &releases, &nodes, 0, now);
+        assert_eq!(plan, Plan::default());
+    }
+    assert_eq!(state, FollowState::default());
+    let unknown = [release(zebrad, "v7.4.0", false, ReleaseState::Listed)];
+    let plan = follow::plan(&config(&[zebrad]), &mut state, &unknown, &nodes, 0, NOW);
+    assert_eq!(plan, Plan::default());
+}
+
+/// A pass applied to a registry of fake-zebrad nodes: the followed node of a release that left
+/// the window is stopped and removed with its data, a node someone added of the same kind,
+/// network and release stays, and the new release's node is added and started, each change a
+/// VERSIONS alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_superseded_followed_node_is_removed_with_its_data() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    // Headless's: no first node, and the first run done.
+    let settings = SettingsStore::open_in(&paths, None, Mode::Headless).expect("settings");
+    let mut nodes = RegistryConfig::new(paths.clone(), fake_zebrad());
+    nodes.keep_one = false;
+    nodes.customize = Some(Arc::new(|_, supervisor| {
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    let registry = registry::spawn(nodes, settings.clone()).expect("the registry starts");
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let old = node("zebrad-v7-2-0-mainnet", zebrad, mainnet, "v7.2.0", true);
+    let mine = node("mine", zebrad, mainnet, "v7.2.0", false);
+    for spec in [old.clone(), mine.clone()] {
+        let spec = NodeSpec {
+            ports: Vec::new(),
+            ..spec
+        };
+        within(registry.add_spec(spec)).await.expect("added");
+    }
+    let chain = paths.node_folder(&old.id).data_dir().join("state/chain");
+    fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+    fs::write(&chain, "blocks").expect("a chain");
+    let kept = paths.node_folder(&mine.id).data_dir().to_path_buf();
+
+    let releases = [
+        listed("v7.3.0"),
+        release(zebrad, "v7.2.0", false, ReleaseState::Listed),
+    ];
+    let specs: Vec<NodeSpec> = registry.nodes().iter().map(|n| n.spec()).collect();
+    let mut state = FollowState::default();
+    let follow = config_free(&[zebrad]);
+    let plan = follow::plan(&follow, &mut state, &releases, &specs, u64::MAX, NOW);
+    assert_eq!(ids(&plan.remove), ["zebrad-v7-2-0-mainnet"]);
+    let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
+    assert_eq!(
+        texts(&alerts),
+        [
+            "VERSIONS zebrad-v7-2-0-mainnet removed with its data: zebrad v7.2.0 is no longer followed",
+            "VERSIONS zebrad-v7-3-0-mainnet added and started: zebrad v7.3.0 is new in the window",
+        ]
+    );
+    assert!(
+        !paths.node_folder(&old.id).data_dir().exists(),
+        "its data went"
+    );
+    assert!(kept.exists(), "the node someone added keeps its folder");
+    let left: Vec<NodeSpec> = registry.nodes().iter().map(|n| n.spec()).collect();
+    assert_eq!(ids(&left), ["mine", "zebrad-v7-3-0-mainnet"]);
+    assert!(left[1].followed && left[1].autostart && left[1].ports.len() == 4);
+    // Started: without the releases task its release is no verified program, so the spawn
+    // fails, after the start was asked for.
+    let new = registry.node(&left[1].id).expect("the new node");
+    within(async {
+        while new.supervisor.status().phase == Phase::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+}
+
+/// [`config`] with no free space needed.
+fn config_free(kinds: &[NodeKind]) -> FollowConfig {
+    FollowConfig {
+        min_free_gb: BTreeMap::new(),
+        ..config(kinds)
+    }
+}

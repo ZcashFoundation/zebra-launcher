@@ -22,6 +22,7 @@ use crate::{
         notifier::{self, NotifierConfig, UrlOverride},
     },
     firstrun::SizeCache,
+    follow::FollowConfig,
     herd::{HerdConfig, HerdHandle},
     http,
     logging::{self, RoutedNote},
@@ -110,6 +111,8 @@ pub struct Headless {
     /// The environment's webhook and heartbeat URLs, which the Notifier uses over the settings'
     /// and which `launcher.json` never holds.
     pub urls: UrlOverride,
+    /// Follow mode, off without a kind (Linux only).
+    pub follow: FollowConfig,
 }
 
 /// Rolls back an interrupted config change of the first node, loads the settings and starts the
@@ -142,12 +145,13 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let nodes = settings.as_ref().map(SettingsHandle::nodes);
     recovered.log(nodes.as_deref().unwrap_or_default());
     let settings = settings?;
-    let (name, keep, urls) = match headless {
+    let (name, keep, urls, follow) = match headless {
         Some(headless) => {
             reconcile(&settings, headless.reconcile).await?;
-            (headless.name, Some(headless.keep), headless.urls)
+            let follow = headless.follow;
+            (headless.name, Some(headless.keep), headless.urls, follow)
         }
-        None => (String::new(), None, UrlOverride::default()),
+        None => Default::default(),
     };
 
     let sizes = Arc::new(SizeCache::default());
@@ -166,14 +170,20 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         releases
     };
     #[cfg(not(target_os = "linux"))]
-    let _ = keep;
+    let _ = (keep, &follow);
     // Made first, so the registry's hub can tell the recorder of each run's end.
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
     // Made first too: the registry tells the Alerts task of each node it forgets.
     let (forget_tx, forget_rx) = alerts::channel();
-    config.alerts = Some(forget_tx);
+    config.alerts = Some(forget_tx.clone());
     let registry = registry::spawn(config, settings.clone())?;
+    // The newest releases as nodes, when headless's config follows a kind.
+    #[cfg(target_os = "linux")]
+    if !follow.kinds.is_empty() {
+        let watch = releases.watch();
+        crate::follow::spawn(follow, &paths, &registry, &settings, watch, forget_tx);
+    }
     // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
         logging::forward_notes(notes, registry.clone());
@@ -302,6 +312,7 @@ mod tests {
                 Ok(())
             }),
             urls: UrlOverride::default(),
+            follow: FollowConfig::default(),
         };
         let config = ZealConfig {
             paths: Paths::under(dir.path()),
