@@ -279,7 +279,11 @@ fn lifetime(r: &Row, peak_rss: Option<u64>) -> LifetimeStatus {
 
 fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
     let span = r.at_start.zip(r.at_synced);
-    let [sibling_cores, elsewhere_cores] = load(r, id);
+    // The node's own CPU-seconds, not known, would count as elsewhere.
+    let [sibling_cores, elsewhere_cores] = match span {
+        Some((a, b)) if cpu_known(&a, &b) => load(r, id),
+        _ => [None; 2],
+    };
     SyncStatus {
         first_started_at: r.first_started_at,
         start_height: r.start_height,
@@ -1253,6 +1257,14 @@ mod tests {
         if let Some(synced) = &mut record.at_synced {
             (synced.cpu_unknown, synced.io_unknown) = (true, true);
         }
+        // Loads at both ends that, with its CPU known, give 0.09 and 0.81 cores.
+        let at = |secs, machine_cpu: f64| LoadAt {
+            machine_cpu,
+            machine_secs: secs,
+            cpu: vec![("zeal".to_owned(), machine_cpu / 10.0)],
+        };
+        record.load_at_start = Some(at(5_000, 10_000.0));
+        record.load_at_synced = Some(at(105_000, 100_000.0));
         let node = build(&world.inputs()).nodes.swap_remove(0);
         let now = node.now.expect("a row");
         assert_eq!(
@@ -1270,6 +1282,8 @@ mod tests {
         let sync = node.sync.expect("a record");
         assert_eq!((sync.cpu_secs, sync.written), (None, None));
         assert_eq!(sync.run_secs, Some(52_200));
+        // Its own CPU-seconds stood still, so the computer's would read them as elsewhere.
+        assert_eq!((sync.sibling_cores, sync.elsewhere_cores), (None, None));
 
         // Stopped: its newest row measured nothing.
         let recent = world.latest.series.get_mut(id.as_str()).expect("a series");
