@@ -8,12 +8,13 @@
 use std::{
     ffi::OsStr,
     future::Future,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
+    ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -22,6 +23,7 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
     process::ZebradCommand,
+    registry::port_refusal,
     rpc::RpcClient,
     supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
 };
@@ -54,33 +56,82 @@ pub async fn within<F: Future>(future: F) -> F::Output {
     within_limit(LIMIT, "the operation", future).await
 }
 
-/// The ports [`free_ports`] has handed out in this test binary, a bit each: a
-/// port one test freed again is never another test's, as the system may hand
-/// it out again.
-static HANDED_OUT: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+/// The ports [`free_ports`] hands out: below every system's ephemeral range (Linux
+/// 32768-60999, macOS and Windows 49152-65535). The system gives a port of that range to each
+/// socket bound to port 0 and to each outgoing connection, of this binary or of any other
+/// program, so it could give one a test had been handed and had freed again before its node
+/// probed it, and the node's add or start found the port in use. It holds none of the ports a
+/// node gets by default (the kinds' defaults moved by 10,000: 28232, 28233, 29999...) and none
+/// that zebra-network refuses to dial (26125).
+const TEST_PORTS: Range<u16> = 20_000..26_000;
 
-/// Claims `port` for a test; false when it was handed out before.
-fn claim(port: u16) -> bool {
-    let bit = 1u64 << (port % 64);
-    HANDED_OUT[usize::from(port / 64)].fetch_or(bit, Ordering::SeqCst) & bit == 0
+/// A test binary hands out the ports of a block of this many that it reserved
+/// ([`reserve_block`]), and reserves another once they are all handed out.
+const BLOCK: u16 = 100;
+
+/// The first port of the block this binary hands ports out of and how many of its ports it
+/// handed out, as `first << 16 | handed_out`; [`NO_BLOCK`] before its first block, and
+/// [`RESERVING`] while a thread reserves the next one.
+static HANDING_OUT: AtomicU32 = AtomicU32::new(NO_BLOCK);
+const NO_BLOCK: u32 = u32::MAX;
+const RESERVING: u32 = u32::MAX - 1;
+
+/// Reserves a block of [`TEST_PORTS`] for this binary while it runs: it binds the block's first
+/// port, which no test is handed, and keeps that listener open, so another test binary that
+/// runs meanwhile finds the port held and takes another block. The first block tried depends on
+/// the process id, so binaries that run at once seldom try the same ones. `None` when every
+/// block is held.
+fn reserve_block() -> Option<u16> {
+    let blocks = (TEST_PORTS.end - TEST_PORTS.start) / BLOCK;
+    let start = u16::try_from(std::process::id() % u32::from(blocks)).expect("below `blocks`");
+    (0..blocks)
+        .map(|i| TEST_PORTS.start + (start + i) % blocks * BLOCK)
+        .find(|&first| {
+            let lock = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, first));
+            lock.map(std::mem::forget).is_ok()
+        })
 }
 
-/// `n` ports that were free a moment ago and that no other test of this
-/// binary got.
-pub fn free_ports(n: usize) -> Vec<u16> {
-    // Every port bound here stays bound until the end, so the system hands
-    // out a new one each time.
-    let mut held = Vec::new();
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
-        let port = listener.local_addr().expect("address").port();
-        if claim(port) {
-            ports.push(port);
+/// The next port of this binary's block, which no other test got, of this binary or of
+/// another that runs meanwhile.
+fn next_port() -> u16 {
+    loop {
+        let state = HANDING_OUT.load(Ordering::SeqCst);
+        if state == RESERVING {
+            std::thread::yield_now();
+            continue;
         }
-        held.push(listener);
+        let first = u16::try_from(state >> 16).expect("16 bits");
+        let handed_out = u16::try_from(state & 0xFFFF).expect("16 bits");
+        if state != NO_BLOCK && handed_out < BLOCK - 1 {
+            let taken =
+                HANDING_OUT.compare_exchange(state, state + 1, Ordering::SeqCst, Ordering::SeqCst);
+            if taken.is_ok() {
+                return first + 1 + handed_out;
+            }
+        } else if HANDING_OUT
+            .compare_exchange(state, RESERVING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let block = reserve_block();
+            let next = block.map_or(NO_BLOCK, |first| u32::from(first) << 16);
+            HANDING_OUT.store(next, Ordering::SeqCst);
+            block.expect("a block of test ports no other test binary holds");
+        }
     }
-    ports
+}
+
+/// `n` ports that were free a moment ago and that no other test got, of this binary or of
+/// another that runs meanwhile. A port is free when it binds over TCP on every address, as the
+/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so the copy
+/// that a process spawned meanwhile on another thread keeps until it runs its program holds the
+/// port from no probe and no listener after it. A listener's copy would, and so would a UDP
+/// socket's, so the port is not probed over UDP.
+pub fn free_ports(n: usize) -> Vec<u16> {
+    std::iter::repeat_with(next_port)
+        .filter(|&port| port_refusal(PortRole::P2p, port).is_none())
+        .take(n)
+        .collect()
 }
 
 /// The `[rpc]` table of a test zebrad's `zebrad.toml`, with its endpoint on a loopback port
