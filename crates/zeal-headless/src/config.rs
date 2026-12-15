@@ -14,13 +14,13 @@ use launcher_core::{
     follow::FollowConfig,
     impls,
     nodes::{self, NodeLayout, NodeSpec, PeerCache},
-    releases, supervisor,
+    releases, settings, supervisor,
     zeal::BUNDLED_REFUSED,
 };
 use launcher_types::{
     Baselines, DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeId, NodeKind, NodePort,
     NodeProgram, PerfSettings, PortRole, Settings,
-    alerts::{AlertSettings, WebhookFormat, is_webhook_url},
+    alerts::{AlertSettings, WebhookFormat},
     status::Mode,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -43,8 +43,8 @@ const STOP_MARGIN: Duration = Duration::from_secs(30);
 const NETWORKS: [(Network, &str); 2] =
     [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet")];
 /// The URLs are secrets: the error does not name them.
-const BAD_URL: &str = "webhook and heartbeat URLs must be http:// or https:// URLs of at most \
-                       2 KiB, without spaces";
+const BAD_URL: &str = "webhook and heartbeat URLs must be http:// or https:// URLs with a host, \
+                       of at most 2 KiB, without spaces";
 
 /// The file as written. Every table refuses a key it does not know.
 #[derive(Deserialize)]
@@ -242,7 +242,7 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         .flat_map(|a| [&a.webhook_url, &a.heartbeat_url]);
     if !in_file
         .chain([&urls.webhook_url, &urls.heartbeat_url])
-        .all(|url| url.as_deref().is_none_or(is_webhook_url))
+        .all(|url| url.as_deref().is_none_or(settings::sendable))
     {
         return Err(BAD_URL.into());
     }

@@ -83,7 +83,7 @@ pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
 }
 
 /// Whether Zeal can send to `url`, a webhook or heartbeat URL.
-fn sendable(url: &str) -> bool {
+pub fn sendable(url: &str) -> bool {
     is_webhook_url(url) && reqwest::Url::parse(url).is_ok_and(|url| url.has_host())
 }
 

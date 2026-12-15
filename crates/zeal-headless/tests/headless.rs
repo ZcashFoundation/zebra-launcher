@@ -315,6 +315,19 @@ fn a_config_error_names_the_line_but_never_a_url() {
         assert!(stderr.contains(said), "{alerts}: {stderr}");
         assert!(!stderr.contains("secret"), "{alerts}: {stderr}");
     }
+    // The environment's URLs are refused as the file's are, though they are never saved.
+    setup.write("");
+    for (key, url) in [
+        ("ZEAL_WEBHOOK_URL", "https://hooks.example.com:99999/secret"),
+        ("ZEAL_HEARTBEAT_URL", "http://:8080/secret"),
+    ] {
+        let refused = setup.command("check").env(key, url).output();
+        let refused = refused.expect("check runs");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{url}: {stderr}");
+        assert!(stderr.contains("webhook and heartbeat URLs"), "{stderr}");
+        assert!(!stderr.contains("secret"), "{url}: {stderr}");
+    }
 }
 
 #[test]

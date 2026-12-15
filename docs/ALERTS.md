@@ -180,7 +180,7 @@ sends the alerts to a webhook. Its settings are `launcher.json`'s `alerts` secti
 | `digest` | on | The [digest](#digest) |
 | `unreachable` | off on the desktop, on in `zeal-headless` | UNREACHABLE and REACHABLE are sent too. Off, they are still in `events.jsonl` and the status document, but not POSTed: a desktop behind NAT is unreachable by design |
 
-Both URLs must be `http://` or `https://`, at most 2 KiB, with no whitespace: a setting that
+Both URLs must be `http://` or `https://` URLs with a host, at most 2 KiB, with no whitespace: a setting that
 breaks this is refused without naming the URL, and a hand-edited `launcher.json` that holds one
 loads without it, with a warning that does not name it either.
 
