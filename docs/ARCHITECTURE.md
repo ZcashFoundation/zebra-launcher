@@ -718,8 +718,9 @@ Applying an edit:
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
    no rollback. Otherwise zebrad restarts gracefully, and the save waits as long as the
    start does: until its RPC answers, or 30 s with zebrad still starting (both `applied`). On
-   `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
-   stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
+   `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows the exit's
+   detail, the node's refusal (from its stderr, or the reason on Zakura's `shutting down`
+   line for its storage-mode and verification-limit checks), plus "rolled back". A start refused before anything ran (a port taken, a stale
    zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
    `not_started` and the refusal, and the editor keeps the draft. Any other failed start
    keeps the new file, which zebrad got past loading and checking (outcome `not_started`). A launcher
