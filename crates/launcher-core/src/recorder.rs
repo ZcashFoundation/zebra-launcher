@@ -388,8 +388,9 @@ impl RecorderHandle {
         self.flushed.load(Ordering::Acquire)
     }
 
-    /// Writes and syncs buffered rows and closed runs without stopping the Recorder thread
-    /// (for self-update installers that may exit the process immediately on Windows).
+    /// Closes the runs that stopped, then writes and syncs buffered rows and closed runs,
+    /// without stopping the Recorder thread (for self-update installers that may exit the
+    /// process immediately on Windows), as [`Recorder::checkpoint`] does.
     pub async fn checkpoint(&self) -> bool {
         let (done, answered) = oneshot::channel();
         if self.tx.send(RecMsg::Checkpoint(done)).is_ok()
@@ -668,10 +669,15 @@ impl Recorder {
         self.latest.send_replace(Arc::new(latest));
     }
 
-    /// Writes and syncs all buffered history without closing the Recorder.
+    /// Writes and syncs all buffered history without closing the Recorder: a last tick, then
+    /// the runs whose probe moved on are closed, as at a clean exit, since the installer may
+    /// end Zeal before the hub's close of them comes. Zeal's own run stays open.
     pub fn checkpoint(&mut self, now: SystemTime) {
         self.tick_at(now);
         let t = unix(now);
+        for node in &mut self.nodes {
+            node.finish_at_exit(t);
+        }
         self.for_each_series(|series| series.flush_and_sync(t));
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());

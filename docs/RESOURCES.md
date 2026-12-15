@@ -939,6 +939,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   beside the exit flow's, finds the flush done even though the thread ended and dropped
   its message. It is false only when the Recorder did not answer in time, or ended without
   a flush (its thread panicked): the exit flow then warns that history may be lost.
+- **Before an update's install.** The Windows installer ends Zeal without the exit flow, so
+  once the nodes stopped the update calls `RecorderHandle::checkpoint`, which sends
+  `RecMsg::Checkpoint` and waits at most 10 s. The thread takes a last row of every series,
+  closes the runs whose probe moved on, as at an exit (the hub's close of a run that ended
+  without a final reading may come only after the installer ended Zeal), appends the
+  buffered rows, syncs the files written and answers. Zeal's run stays open and the
+  thread goes on ticking, in case the install fails.
 - **Chart series.** `RecorderHandle::series(nodes, kind, span, since)`, for the app's
   `get_series` command (`src-tauri/src/commands.rs`), sends `RecMsg::Series` and waits at
   most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message
@@ -1036,7 +1043,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   once and before the next run's readings, also when the probe names the next run with no
   final reading of the last, and when the final reading of a run comes before the hub
   followed its probe; a close the hub sends between a tick's start and its borrow reaches
-  that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
+  that tick, so the run closes exactly; the checkpoint before an install closes a stopped
+  run whose close has not come with its exit, so Zeal ended there loses no class or code
+  of it; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
   then it counts from 0, while one forgotten between ticks gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a

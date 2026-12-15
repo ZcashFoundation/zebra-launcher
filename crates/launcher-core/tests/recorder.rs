@@ -1412,6 +1412,42 @@ fn a_refused_start_is_no_runs_exit() {
     assert_eq!(node_row(&recorder).now.cpu_secs, 2.0);
 }
 
+/// T12 (sweep 2): on Windows the update's installer ends Zeal with `process::exit`, so the
+/// history keeps only what the checkpoint before the install wrote. A run that ends without
+/// a final reading is closed by the hub when its task next follows the node, which may be
+/// after that checkpoint. The checkpoint left such a run open in `node.json`, and the next
+/// launch closed it with no class or code, ended when it started.
+#[test]
+fn the_checkpoint_before_an_install_closes_the_runs_that_stopped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut first, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    first.tick_at(at(T0 + 10));
+
+    // The update stops the node clean; the hub's close of run 1 has not come.
+    node.status
+        .send_replace(exited(1, T0 + 12, ExitClass::Clean, 0));
+    node.stop();
+    first.checkpoint(at(T0 + 20));
+    // The installer exits Zeal: no flush, and nothing dropped.
+    std::mem::forget(first);
+
+    // Zeal starts again after the update.
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0 + 100));
+    assert_eq!(
+        runs(&node.files)
+            .iter()
+            .map(|line| (line.started, line.ended, line.class, line.code, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, T0 + 10, Some(ExitClass::Clean), Some(0), 1.0)]
+    );
+}
+
 #[test]
 fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     let dir = tempfile::tempdir().expect("tempdir");
