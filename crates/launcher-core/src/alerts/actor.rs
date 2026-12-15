@@ -481,10 +481,8 @@ impl Actor<'_> {
             recorder.perf(network, block);
         }
         let every = HEALTH_EVERY.as_millis() / self.config.every.as_millis().max(1);
-        if self
-            .ticks
-            .is_multiple_of(u64::try_from(every).unwrap_or(u64::MAX).max(1))
-        {
+        let every = u64::try_from(every).unwrap_or(u64::MAX).max(1);
+        if self.ticks.is_multiple_of(every) {
             let counts = nodes
                 .iter()
                 .map(|n| (n.id.clone(), n.probe.borrow().counts));
@@ -496,20 +494,14 @@ impl Actor<'_> {
         // The Testnet members whose run's config was not read yet.
         self.miners
             .retain(|id, _| obs.nodes.iter().any(|n| n.id == *id));
-        let unread: Vec<_> = (now.members.iter())
-            .filter(|m| m.network == Network::Testnet)
-            .filter(|m| {
-                self.miners
-                    .get(&m.node)
-                    .is_none_or(|(run, _)| *run != m.run)
-            })
-            .filter_map(|m| {
-                nodes
-                    .iter()
-                    .find(|n| n.id == m.node)
-                    .map(|n| (m, n.paths.clone()))
-            })
-            .map(|(m, paths)| (m.node.clone(), m.run, paths))
+        let miners = &self.miners;
+        let unread = |m: &&Member| {
+            let read = miners.get(&m.node).is_some_and(|(run, _)| *run == m.run);
+            m.network == Network::Testnet && !read
+        };
+        let paths = |m: &Member| Some(nodes.iter().find(|n| n.id == m.node)?.paths.clone());
+        let unread: Vec<_> = (now.members.iter().filter(unread))
+            .filter_map(|m| Some((m.node.clone(), m.run, paths(m)?)))
             .collect();
         if unread.is_empty() {
             return;

@@ -101,15 +101,12 @@ impl Store {
                 build: o.build,
             })
         });
-        let obs = obs.collect();
-        let (at_ms, tick_ms, busy, flag) =
-            (block.at_ms, block.tick_ms, block.busy_cores, block.flag);
         let rec = Rec {
-            at_ms,
-            tick_ms,
-            busy,
-            flag,
-            obs,
+            at_ms: block.at_ms,
+            tick_ms: block.tick_ms,
+            busy: block.busy_cores,
+            flag: block.flag,
+            obs: obs.collect(),
         };
         self.recs.push_back(rec);
         self.seq = self.seq.saturating_add(1);

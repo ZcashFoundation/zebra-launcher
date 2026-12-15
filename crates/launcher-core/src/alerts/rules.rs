@@ -492,12 +492,8 @@ impl Rules {
                 return None;
             }
             open.remove(&key);
-            return Some(alert(
-                now.wall,
-                AlertKind::Recovered,
-                node,
-                format!("{id} ({block})"),
-            ));
+            let text = format!("{id} ({block})");
+            return Some(alert(now.wall, AlertKind::Recovered, node, text));
         }
         let limit = if starting { t.stall_starting } else { t.stall };
         if timer.secs < limit {
@@ -987,11 +983,8 @@ fn split_text(network: Network, split: &Split) -> String {
         format!("{}={}", ids.first().map_or("?", NodeId::as_str), hex(hash))
     };
     let (a, b) = (side(&split.a, &split.tip_a), side(&split.b, &split.tip_b));
-    let (at, first_a, first_b) = (
-        thousands(*at),
-        first(&split.a, hash_a),
-        first(&split.b, hash_b),
-    );
+    let at = thousands(*at);
+    let (first_a, first_b) = (first(&split.a, hash_a), first(&split.b, hash_b));
     let past = [", past the 1,000-block rollback window", ""][usize::from(!split.past_rollback)];
     format!(
         "{network}: {a} vs {b}: {common}, first divergent block {at}: {first_a} \
