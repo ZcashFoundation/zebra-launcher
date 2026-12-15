@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use launcher_core::{
@@ -123,6 +123,7 @@ fn timing() -> Timing {
         digest_every: Duration::from_secs(86_400),
         stuck: Duration::from_secs(1),
         stale: Duration::from_millis(500),
+        wall_look: Duration::from_secs(60),
     }
 }
 
@@ -184,15 +185,16 @@ struct Run {
 /// Starts a Notifier on `outbox` with the `alerts` settings, logging to a capture on this
 /// thread: `#[tokio::test]`'s runtime runs its tasks here.
 fn start(outbox: &Path, alerts: AlertSettings, timing: Timing) -> Run {
-    start_with(outbox, alerts, timing, None)
+    start_with(outbox, alerts, timing, None, SystemTime::now)
 }
 
-/// [`start`], with a panic at the first event of `panic_at`'s target.
+/// [`start`], with a panic at the first event of `panic_at`'s target, on `wall_clock`.
 fn start_with(
     outbox: &Path,
     alerts: AlertSettings,
     timing: Timing,
     panic_at: Option<&'static str>,
+    wall_clock: fn() -> SystemTime,
 ) -> Run {
     let (tx, lines) = std::sync::mpsc::channel();
     let panics = panic_at.map(|target| PanicOnce(target, AtomicBool::new(false)));
@@ -214,6 +216,7 @@ fn start_with(
         timing,
         restarts: restarts.clone(),
         urls: notifier::UrlOverride::default(),
+        wall_clock,
     };
     let sources = notifier::Sources {
         status: status_rx,
@@ -569,6 +572,49 @@ async fn a_digest_goes_out_after_its_first_delay_unless_turned_off() {
 /// A 503 that asks to be tried again at once.
 const NOW: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// How far the sleep test's computer has slept: its wall clock is that far ahead of this one's.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The wall clock of the sleep test's computer.
+fn slept_wall() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(SLEPT.load(Ordering::SeqCst))
+}
+
+/// The digest's delay and a retry's wait were timed on the monotonic clock, which stops while a
+/// Linux or macOS computer sleeps: a laptop awake a few hours a day sent its daily digest every
+/// few days, and an alert whose POST failed just before a night's sleep waited up to the rest
+/// of its 10 min after the wake. Both now come due by the wall clock too, read at least each
+/// `wall_look`: here an hour's retry and an hour's digest go once a 2 h sleep has passed.
+#[tokio::test]
+async fn a_digest_and_a_retry_due_while_the_computer_slept_go_once_it_wakes() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![NOW]).await;
+    let hour = Duration::from_secs(3_600);
+    let timing = Timing {
+        retry_first: hour,
+        retry_max: hour,
+        digest_first: hour,
+        wall_look: Duration::from_millis(100),
+        ..timing()
+    };
+    let path = dir.path().join("outbox.json");
+    let hook = webhook(format!("{url}/hook/{SECRET}"));
+    let run = start_with(&path, hook, timing, None, slept_wall);
+    run.send(alert("before the sleep", AlertKind::Stalled))
+        .await;
+    let refused = next(&mut got, 1).await.remove(0);
+    assert_eq!(refused.body["text"], "[bench] before the sleep");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(got.try_recv().is_err(), "the retry waits its hour");
+
+    SLEPT.fetch_add(2 * 3_600, Ordering::SeqCst);
+    let woke = next(&mut got, 2).await;
+    assert_eq!(woke[0].body["text"], "[bench] before the sleep");
+    let digest = woke[1].body["text"].as_str().expect("a text");
+    assert!(digest.starts_with("[bench] DIGEST: 0 nodes"), "{digest}");
+    run.end().await;
+}
+
 #[tokio::test]
 async fn a_retry_after_shorter_than_the_backoff_waits_the_backoff() {
     let dir = tempfile::tempdir().expect("a folder");
@@ -665,7 +711,8 @@ async fn after_a_panic_the_notifier_starts_again_from_its_outbox_and_counts_it()
     let dir = tempfile::tempdir().expect("a folder");
     let path = dir.path().join("outbox.json");
     // The first heartbeat, at 100 ms, panics.
-    let mut run = start_with(&path, webhook(dead()), timing(), Some("zeal::heartbeat"));
+    let heartbeat = Some("zeal::heartbeat");
+    let mut run = start_with(&path, webhook(dead()), timing(), heartbeat, SystemTime::now);
     run.send(alert("kept", AlertKind::Stalled)).await;
     run.health(|h| h.webhook.as_ref().is_some_and(|w| w.pending == 1))
         .await;

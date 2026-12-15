@@ -191,8 +191,9 @@ loads without it, with a warning that does not name it either.
   redirect followed. A 2xx takes the alert out. A 4xx other than 408 and 429 is permanent: the
   alert is dropped, counted and logged with the status only. Anything else, and a failure to
   connect, sends it again after a wait that starts at 30 s and doubles to 10 min, or after the
-  answer's `Retry-After` in seconds when that is longer, capped at 10 min. A new
-  `webhook_url` is tried at once; any other change of the settings keeps the wait. The
+  answer's `Retry-After` in seconds when that is longer, capped at 10 min. The wait counts
+  the time the computer sleeps, so a POST due during a sleep goes within a minute of the wake.
+  A new `webhook_url` is tried at once; any other change of the settings keeps the wait. The
   answer's body is never read.
 - **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
   `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
@@ -209,7 +210,8 @@ loads without it, with a warning that does not name it either.
 
 ### Digest
 
-Ten minutes after the start, then every 24 h, the Notifier queues a DIGEST built from the
+Ten minutes after the start, then every 24 h, the time the computer sleeps included (one due
+during a sleep goes within a minute of the wake), the Notifier queues a DIGEST built from the
 status document and the Recorder's rows a day apart. Its text is `DIGEST: 3 nodes, 0 active
 splits`; its detail has a line per network (its top, the herd's state, a chain stall), per
 active split (its sides, the first height where they differ, for how long), per node and for

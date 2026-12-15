@@ -36,7 +36,7 @@ use super::{
     status::url_hash,
     store,
 };
-use crate::{paths::Paths, recorder::Latest};
+use crate::{clock::Due, paths::Paths, recorder::Latest};
 
 /// The most alerts the outbox holds: a new one past it drops the oldest, which is counted.
 pub const MAX_QUEUE: usize = 200;
@@ -55,6 +55,9 @@ pub struct Timing {
     pub digest_every: Duration,
     pub stuck: Duration,
     pub stale: Duration,
+    /// How often the Notifier reads the wall clock at least, so a digest or a retry that came
+    /// due while the computer slept goes soon after it wakes.
+    pub wall_look: Duration,
 }
 
 impl Default for Timing {
@@ -69,6 +72,7 @@ impl Default for Timing {
             digest_every: min(24 * 60),
             stuck: min(30),
             stale: Duration::from_secs(90),
+            wall_look: min(1),
         }
     }
 }
@@ -85,6 +89,8 @@ pub struct NotifierConfig {
     pub restarts: Arc<AtomicU64>,
     /// URLs over the settings' ones.
     pub urls: UrlOverride,
+    /// The wall clock, which counts the time the computer sleeps; tests move it.
+    pub wall_clock: fn() -> SystemTime,
 }
 
 impl NotifierConfig {
@@ -96,6 +102,7 @@ impl NotifierConfig {
             timing,
             restarts,
             urls: UrlOverride::default(),
+            wall_clock: SystemTime::now,
         }
     }
 }
@@ -217,7 +224,6 @@ async fn supervise(
                 let mut outbox: Outbox = outbox.ok().flatten().unwrap_or_default();
                 let over = outbox.items.len().saturating_sub(MAX_QUEUE);
                 outbox.items.drain(..over);
-                let now = Instant::now();
                 let url = config.urls.over(sources.settings.borrow().alerts.clone());
                 let url = url.webhook_url;
                 let notifier = Notifier {
@@ -230,8 +236,8 @@ async fn supervise(
                     failing: false,
                     url,
                     backoff: config.timing.retry_first,
-                    retry_at: now,
-                    ticked: now,
+                    retry_at: Due::after(Duration::ZERO, (config.wall_clock)()),
+                    ticked: Instant::now(),
                     restarts: BTreeMap::new(),
                 };
                 if caught(notifier.run(&mut alerts)).await.is_some() {
@@ -263,8 +269,8 @@ struct Notifier<'a> {
     url: Option<String>,
     /// The wait after the next failed POST.
     backoff: Duration,
-    /// When the next POST may go.
-    retry_at: Instant,
+    /// When the next POST may go, by either clock.
+    retry_at: Due,
     /// When the status document last changed: the Alerts task's last tick.
     ticked: Instant,
     /// Each node's restarts at the last digest.
@@ -276,9 +282,14 @@ impl Notifier<'_> {
         let t = self.config.timing;
         let mut heartbeat = tokio::time::interval_at(Instant::now() + t.heartbeat, t.heartbeat);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut digest_at = Instant::now() + t.digest_first;
+        let mut digest_due = self.due_after(t.digest_first);
         self.publish();
         loop {
+            let (now, wall) = (Instant::now(), (self.config.wall_clock)());
+            let (retry_at, digest_at) = (
+                self.retry_at.instant(now, wall),
+                digest_due.instant(now, wall),
+            );
             let due = self.settings().webhook_url.is_some() && !self.outbox.items.is_empty();
             tokio::select! {
                 alert = alerts.recv() => match alert {
@@ -290,14 +301,21 @@ impl Notifier<'_> {
                     Ok(()) => self.reconfigured(),
                     Err(_) => return,
                 },
-                () = sleep_until(self.retry_at), if due => self.post().await,
+                () = sleep_until(retry_at), if due => self.post().await,
                 _ = heartbeat.tick() => self.heartbeat().await,
                 () = sleep_until(digest_at) => {
-                    digest_at += t.digest_every;
+                    digest_due = self.due_after(t.digest_every);
                     self.digest().await;
                 }
+                // Nothing tells the Notifier the computer woke: it reads the wall clock again.
+                () = tokio::time::sleep(t.wall_look) => {}
             }
         }
+    }
+
+    /// `wait` from now, by both clocks.
+    fn due_after(&self, wait: Duration) -> Due {
+        Due::after(wait, (self.config.wall_clock)())
     }
 
     fn settings(&self) -> AlertSettings {
@@ -327,7 +345,10 @@ impl Notifier<'_> {
     fn reconfigured(&mut self) {
         let url = self.settings().webhook_url;
         if url != self.url {
-            (self.retry_at, self.backoff) = (Instant::now(), self.config.timing.retry_first);
+            (self.retry_at, self.backoff) = (
+                self.due_after(Duration::ZERO),
+                self.config.timing.retry_first,
+            );
             self.url = url;
         }
         self.publish();
@@ -375,14 +396,14 @@ impl Notifier<'_> {
                     self.outbox.dropped = self.outbox.dropped.saturating_add(1);
                 }
                 self.outbox.items.pop_front();
-                self.retry_at = Instant::now();
+                self.retry_at = self.due_after(Duration::ZERO);
                 self.save().await;
             }
             Err(after) => {
                 // The webhook's answer may only lengthen the wait: `Retry-After: 0` would
                 // otherwise send again at once, for as long as it answers so.
                 let wait = after.unwrap_or_default().max(self.backoff).min(t.retry_max);
-                self.retry_at = Instant::now() + wait;
+                self.retry_at = self.due_after(wait);
                 self.backoff = self.backoff.saturating_mul(2).min(t.retry_max);
                 self.publish();
             }
