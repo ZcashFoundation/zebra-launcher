@@ -73,7 +73,10 @@ pub fn build(i: &Inputs) -> StatusDoc {
             written_bps: zeal
                 .and_then(|r| per_sec(r, r.min1, |r| Some(float(r.written))))
                 .map(whole),
-            requests_per_min: nodes.iter().filter_map(|n| n.zeal_requests_per_min).sum(),
+            requests_per_min: nodes
+                .iter()
+                .filter_map(|n| n.zeal_requests_per_min)
+                .reduce(u64::saturating_add),
             webhook: i.webhook.as_ref().map(|(url, queue)| WebhookStatus {
                 url_hash: url_hash(url),
                 ..queue.clone()
@@ -1037,6 +1040,20 @@ mod tests {
             sample.stale = true;
         }
         assert_eq!(build(&world.inputs()).nodes[0].peer_set, None);
+    }
+
+    #[test]
+    fn zeals_requests_are_null_until_a_nodes_rate_is_known() {
+        let mut world = World::new();
+        let json = |world: &World| serde_json::to_value(build(&world.inputs())).expect("JSON");
+        assert_eq!(json(&world)["zeal"]["requests_per_min"], 12);
+        // In Zeal's first 10 minutes no node has a row 10 minutes old.
+        for recent in world.latest.series.values_mut() {
+            recent.min10 = None;
+        }
+        let doc = json(&world);
+        assert_eq!(doc["nodes"][0]["zeal_requests_per_min"], Value::Null);
+        assert_eq!(doc["zeal"]["requests_per_min"], Value::Null);
     }
 
     #[test]

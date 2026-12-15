@@ -478,7 +478,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
             cpu_cores: None,
             rss: None,
             written_bps: None,
-            requests_per_min: 0,
+            requests_per_min: None,
             webhook: None,
         },
         updated_at: now,

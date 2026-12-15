@@ -49,7 +49,8 @@ pub struct ZealStatus {
     pub cpu_cores: Option<f64>,
     pub rss: Option<u64>,
     pub written_bps: Option<u64>,
-    pub requests_per_min: u64,
+    /// The sum of the nodes' `zeal_requests_per_min` that are known; `None` while none is.
+    pub requests_per_min: Option<u64>,
     pub webhook: Option<WebhookStatus>,
 }
 

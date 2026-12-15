@@ -51,7 +51,10 @@ pub fn build(doc: &StatusDoc, latest: &Latest, restarts_before: &BTreeMap<NodeId
         lines.push(node(n, latest.get(n.id.as_str()), restarts));
     }
     let z = &doc.zeal;
-    let mut zeal = vec![format!("{} requests/min", thousands(z.requests_per_min))];
+    let requests = z
+        .requests_per_min
+        .map(|n| format!("{} requests/min", thousands(n)));
+    let mut zeal: Vec<_> = requests.into_iter().collect();
     zeal.extend(z.cpu_cores.map(|c| format!("CPU {c:.3} cores")));
     zeal.extend(z.rss.map(|rss| format!("RSS {}", size(rss))));
     zeal.push(z.webhook.as_ref().map_or("no webhook".into(), |w| {
@@ -283,6 +286,18 @@ mod tests {
              Zeal: 58 requests/min · CPU 0.004 cores · RSS 41 MB · webhook 1 pending, 2 dropped, \
              last sent 5m ago"
         );
+    }
+
+    /// Zeal's requests are left out of its line while no node's rate is known.
+    #[test]
+    fn zeals_line_leaves_out_requests_not_yet_known() {
+        let mut doc = serde_json::to_value(doc()).expect("JSON");
+        doc["zeal"]["requests_per_min"] = serde_json::Value::Null;
+        let doc: StatusDoc = serde_json::from_value(doc).expect("a status document");
+        let digest = build(&doc, &Latest::default(), &BTreeMap::new());
+        let lines = digest.detail.expect("the lines");
+        let zeal = lines.lines().last().expect("Zeal's line");
+        assert!(zeal.starts_with("Zeal: CPU 0.004 cores · "), "{zeal}");
     }
 
     /// The arrival headline waits for its blocks, says when the interval spans 0, and reads

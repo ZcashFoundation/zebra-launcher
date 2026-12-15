@@ -227,7 +227,7 @@ A network measured for perf has a line comparing each node with its baseline
 Mainnet perf: zebrad-a vs zakura-b: 240 ms sooner on average (95 % interval 211–270 ms, 1,104 blocks), getblock 1.31× faster
 ```
 
-A node's line leaves out what is not known. The CPU average and the bytes written come from
+A node's line, and Zeal's, leaves out what is not known. The CPU average and the bytes written come from
 its newest row less the one a day before; the restarts are its automatic restarts since the
 digest before. The digest goes only to the webhook.
 
@@ -258,7 +258,7 @@ Times are Unix seconds; a value not known is `null`.
 
 | Field | What it holds |
 |---|---|
-| `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes; `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook) |
+| `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes whose rate is known (`null` until one is, in its first 10 minutes); `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook) |
 | `updated_at` | When it was built |
 | `volumes` | Each volume with a node's data folder: `mount`, `free` and `total` bytes |
 | `networks` | Each network with a node: its `top` block (the herd's, or without a herd the highest fresh tip), `herd` (the herd's state: `agreed`, `split`, `off`, …), `chain_stalled` (CHAIN STALLED is open), `splits` (the herd's, each with its sides `a` and `b`, `last_common`, `first_divergent` with its `height` and both hashes, `past_rollback`, and `since`, when CHAIN SPLIT was raised for it, `null` before), `unreachable` (UNREACHABLE is open for its nodes), and `perf`, its perf figures over the 24 h up to its newest record (`null` before its first; [PERF.md](PERF.md#figures)) |
