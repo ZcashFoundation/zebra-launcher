@@ -11,9 +11,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use launcher_types::Network;
 use launcher_types::map::{CrawlLayer, P2pCost, Place};
 
-use super::codec::Agent;
+use super::conn::Probe;
 use crate::net::{PeerAddr, dialable};
-use crate::peers::report::{group, implementation};
+use crate::peers::report::group;
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
@@ -132,16 +132,6 @@ pub enum Fault {
     Misbehaved,
 }
 
-/// A probe's handshake: the remote's agent and start height, this computer's address as the
-/// remote named it (`addr_recv`), and its `addr` answer if Zeal asked.
-#[derive(Debug)]
-pub struct Reached {
-    pub agent: Agent,
-    pub height: u32,
-    pub me: Option<PeerAddr>,
-    pub addrs: Vec<(u32, Option<PeerAddr>)>,
-}
-
 /// A connection to open: a probe, which sends `getaddr` if `getaddr`, or a listener connection,
 /// which closes by `until` (Unix ms).
 #[derive(Debug, PartialEq, Eq)]
@@ -217,24 +207,24 @@ impl<S: BuildHasher> Crawl<S> {
     }
 
     /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, and
-    /// their outbound peers with their agents, reachable without a probe on any port but the other
-    /// coins'.
-    pub fn own<'a>(
+    /// their outbound peers with each one's implementation, reachable without a probe on any port
+    /// but the other coins'.
+    pub fn own(
         &mut self,
         tip: u32,
         connected: impl IntoIterator<Item = IpAddr>,
-        outbound: impl IntoIterator<Item = (PeerAddr, Option<&'a str>)>,
+        outbound: impl IntoIterator<Item = (PeerAddr, usize)>,
         now: u64,
     ) {
         self.tip = tip;
         self.own = connected.into_iter().filter_map(ipv4).collect();
-        for (addr, agent) in outbound {
+        for (addr, kind) in outbound {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
             self.own.extend(ipv4(at));
             let ip = ipv4(at).filter(|_| dialable(at) && !OTHER_COINS.contains(&port));
             if let Some(entry) = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now))) {
                 entry.reached(entry.reachable(now).unwrap_or(true), now);
-                entry.implementation = implementation(agent.unwrap_or(""));
+                entry.implementation = kind;
             }
         }
     }
@@ -389,26 +379,25 @@ impl<S: BuildHasher> Crawl<S> {
         Some(Dial::Probe { addr, getaddr })
     }
 
-    /// A probe's end: the remote [`Reached`], with its `addr` answer if asked, or the [`Fault`].
-    pub fn done(&mut self, at: PeerAddr, end: Result<Reached, Fault>, now: u64) {
+    /// A probe's end: the remote's handshake, with its `addr` answer if asked, or the [`Fault`].
+    pub fn done(&mut self, at: PeerAddr, end: Result<Probe, Fault>, now: u64) {
         self.flight = self.flight.saturating_sub(1);
         let tip = self.tip;
         if let Some(entry) = ipv4(at.to_connect().ip()).and_then(|ip| self.table.get_mut(&ip)) {
             entry.contacted = now;
             match &end {
                 Err(fault) => entry.failed(*fault, now),
-                Ok(reached) => {
-                    entry.reached(reached.height.saturating_add(1_000) >= tip, now);
-                    let agent = String::from_utf8_lossy(&reached.agent.0);
-                    (entry.probed, entry.implementation) = (true, implementation(&agent));
+                Ok(probe) => {
+                    entry.reached(probe.start_height.saturating_add(1_000) >= tip, now);
+                    (entry.probed, entry.implementation) = (true, probe.implementation);
                 }
             }
         }
-        let Ok(reached) = end else { return };
+        let Ok(probe) = end else { return };
         self.me
-            .extend(reached.me.and_then(|me| ipv4(me.to_connect().ip())));
+            .extend(probe.addr_recv.and_then(|me| ipv4(me.to_connect().ip())));
         self.me.drain(..self.me.len().saturating_sub(2));
-        let found = reached.addrs.into_iter();
+        let found = probe.addrs.into_iter();
         let found = found.map(|(claimed, at)| (u64::from(claimed).saturating_mul(1_000), at));
         self.add(found, false, now);
     }
@@ -544,6 +533,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::hash::{BuildHasherDefault, DefaultHasher};
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     use launcher_types::map::Country;
 
@@ -571,22 +561,25 @@ mod tests {
         PeerAddr::new(Ipv4Addr::new(11, b, c, 1).into(), 8233).expect("a usable test address")
     }
 
-    fn reached(agent: &str, height: u32) -> Reached {
-        Reached {
-            agent: Agent(agent.into()),
-            height,
-            me: None,
+    /// A Zebra's handshake at `height`.
+    fn reached(height: u32) -> Probe {
+        Probe {
+            version: 170_200,
+            implementation: 0,
+            start_height: height,
+            addr_recv: None,
             addrs: Vec::new(),
+            rtt: Duration::ZERO,
         }
     }
 
     /// An answer to Zeal's `getaddr` from `addrs`, each claimed at `claimed` (Unix ms).
-    fn answer(addrs: &[&str], claimed: u64) -> Reached {
+    fn answer(addrs: &[&str], claimed: u64) -> Probe {
         let claimed = u32::try_from(claimed / SECOND).expect("a 2027 time");
         let addrs = addrs.iter().map(|at| (claimed, Some(addr(at)))).collect();
-        Reached {
+        Probe {
             addrs,
-            ..reached("/Zebra:3.0.0/", 0)
+            ..reached(0)
         }
     }
 
@@ -611,7 +604,7 @@ mod tests {
             else {
                 panic!("a seed is due");
             };
-            crawl.done(addr, Ok(reached("/Zebra:3.0.0/", height)), at);
+            crawl.done(addr, Ok(reached(height)), at);
             at += SECOND;
         }
         at - SECOND
@@ -674,10 +667,7 @@ mod tests {
             BTreeSet::from(["11.0.0.1", "11.1.0.1", "11.2.0.1"].map(ip))
         );
 
-        let outbound = [
-            (addr("11.7.0.1:9999"), Some("/Zakura:1.9.1/")),
-            (addr("11.3.0.1:8033"), None),
-        ];
+        let outbound = [(addr("11.7.0.1:9999"), 1), (addr("11.3.0.1:8033"), 3)];
         crawl.own(0, [], outbound, T0);
         assert!(keys(&crawl).contains(&ip("11.7.0.1")) && !keys(&crawl).contains(&ip("11.3.0.1")));
         let own = &crawl.table[&ip("11.7.0.1")];
@@ -694,7 +684,7 @@ mod tests {
         let mut crawl = Test::default();
         crawl.own(100_000, [ip("11.1.0.1").into()], [], T0);
         let mut first = answer(&["11.1.0.1:8233", "11.9.0.1:8233", "11.2.0.1:8233"], T0);
-        first.me = Some(addr("11.9.0.1:8233"));
+        first.addr_recv = Some(addr("11.9.0.1:8233"));
         seed(&mut crawl, [addr("11.0.0.1:8233")], T0);
         crawl.done(addr("11.0.0.1:8233"), Ok(first), T0);
         assert_eq!(
@@ -712,9 +702,9 @@ mod tests {
 
         // Two more remotes name two other addresses: the first one is no longer excluded.
         for me in ["11.8.0.1:8233", "11.7.0.1:8233"] {
-            let named = Reached {
-                me: Some(addr(me)),
-                ..reached("/Zebra:3.0.0/", 0)
+            let named = Probe {
+                addr_recv: Some(addr(me)),
+                ..reached(0)
             };
             crawl.done(addr("11.0.0.1:8233"), Ok(named), T0);
         }
@@ -741,7 +731,7 @@ mod tests {
             BTreeSet::from([ip("11.0.0.1"), ip("11.2.0.1")])
         );
         assert_eq!(crawl.table[&ip("11.0.0.1")].port, 8233, "the first port");
-        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), None)], T0);
+        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), 3)], T0);
         assert_eq!(keys(&crawl).len(), 2, "IPv6 dials are cut");
     }
 
@@ -962,7 +952,7 @@ mod tests {
         for now in (start..start + 50 * HOUR).step_by(60_000) {
             while let Some(Dial::Probe { addr, getaddr }) = crawl.next(now) {
                 asked.extend(getaddr.then_some((now, addr)));
-                crawl.done(addr, Ok(reached("/Zebra:3.0.0/", 0)), now);
+                crawl.done(addr, Ok(reached(0)), now);
                 crawl.last = 0;
             }
         }
@@ -1281,7 +1271,7 @@ mod tests {
         crawl.own(
             0,
             [ip("11.200.0.1").into()],
-            [(addr("11.201.0.1:8233"), None)],
+            [(addr("11.201.0.1:8233"), 3)],
             T0,
         );
         let shown = format!("{crawl:?} {crawl:#?}");
