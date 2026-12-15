@@ -66,8 +66,9 @@ still show on the map from the nodes' own lists.
 **Where nodes come from.** The DNS seeders, the `addr` answers to Zeal's `getaddr`, and the own
 nodes' outbound peers, which count as reachable without a probe since an own node completed a
 handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
-full, a new entry replaces a dropped one, else the oldest untried or failed one, and never a
-reachable one. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):
+full, a new entry replaces the untried entry with the oldest claimed time that never failed, or is
+not added; a reachable, failed or resting entry is never replaced, so a full table keeps every
+failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):
 
 - dialable addresses ([`net.rs`](../crates/launcher-core/src/net.rs)) on port 8233 or 18233;
 - entries whose claimed last contact is at most 3 h old, as Zebra gossips;

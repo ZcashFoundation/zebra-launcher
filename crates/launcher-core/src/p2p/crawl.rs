@@ -261,13 +261,14 @@ impl<S: BuildHasher> Crawl<S> {
         }
     }
 
-    /// The entry at `ip`, inserted if new. When the table is full, a new entry replaces a resting
-    /// one, else the oldest untried or failed one, else it is not added.
+    /// The entry at `ip`, inserted if new. When the table is full, a new entry replaces the untried
+    /// one with the oldest claimed time that never failed, else it is not added: a reachable,
+    /// failed or resting entry stays, so a full table keeps every failure count and rest.
     fn insert(&mut self, ip: Ipv4Addr, entry: Entry) -> Option<&mut Entry> {
         if self.table.len() >= MAX_ENTRIES && !self.table.contains_key(&ip) {
             let victim = (self.table.iter())
-                .filter(|(_, old)| matches!(old.state, State::Resting | State::Untried))
-                .min_by_key(|(ip, old)| (old.state != State::Resting, old.claimed, **ip))
+                .filter(|(_, old)| old.state == State::Untried && old.failures == 0)
+                .min_by_key(|(ip, old)| (old.claimed, **ip))
                 .map(|(ip, _)| *ip)?;
             self.table.remove(&victim);
         }
@@ -1011,34 +1012,64 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_replaces_a_resting_entry_then_the_oldest_untried_never_a_reachable_one() {
+    fn a_full_table_replaces_the_oldest_untried_entry_never_a_failed_resting_or_reachable_one() {
         let mut crawl = Test::default();
-        seed(&mut crawl, [nth(1)], T0);
-        crawl.next(T0);
+        seed(&mut crawl, [nth(1), nth(3)], T0);
         crawl.done(nth(1), Err(Fault::Misbehaved), T0);
+        crawl.done(nth(3), Err(Fault::Failed), T0);
         reach(&mut crawl, &[nth(2)], 0, T0 + SECOND);
-        for i in 0..u32::try_from(MAX_ENTRIES).expect("10,000") - 2 {
+        // The resting, failed and reachable entries hold the oldest claims.
+        crawl.table.values_mut().for_each(|entry| entry.claimed = 0);
+        for i in 0..u32::try_from(MAX_ENTRIES).expect("10,000") - 3 {
             let old = Entry::new(8233, false, T0 - u64::from(i));
             crawl
                 .table
                 .insert(Ipv4Addr::from_bits(0x0C00_0000 + i), old);
         }
-        let oldest = ip("12.0.39.13"); // 12.0.0.0 + 9,997
-        let new = |crawl: &mut Test, at: &str| crawl.done(nth(2), Ok(answer(&[at], T0)), T0);
-        new(&mut crawl, "13.0.0.1:8233");
-        assert!(!keys(&crawl).contains(&ip("11.1.0.1")), "the resting entry");
-        assert!(keys(&crawl).contains(&oldest));
-        new(&mut crawl, "13.0.0.2:8233");
-        assert!(!keys(&crawl).contains(&oldest), "the oldest untried entry");
+        let new = |crawl: &mut Test, at: &[&str]| crawl.done(nth(2), Ok(answer(at, T0)), T0);
+        let kept = |crawl: &Test, at| {
+            crawl
+                .table
+                .get(&ip(at))
+                .map(|e| (e.state, e.failures, e.due))
+        };
+        new(&mut crawl, &["13.0.0.1:8233"]);
+        assert!(
+            !keys(&crawl).contains(&ip("12.0.39.12")),
+            "12.0.0.0 + 9,996, the oldest untried"
+        );
+        // An answer that names the resting and the failed IPs adds neither again.
+        new(
+            &mut crawl,
+            &["11.1.0.1:8233", "11.3.0.1:8233", "13.0.0.2:8233"],
+        );
+        assert!(
+            !keys(&crawl).contains(&ip("12.0.39.11")),
+            "the next oldest untried"
+        );
+        let resting = (State::Resting, 1, T0 + DAY);
+        assert_eq!(kept(&crawl, "11.1.0.1"), Some(resting), "still resting");
+        let failed = (State::Untried, 1, T0 + HOUR);
+        assert_eq!(kept(&crawl, "11.3.0.1"), Some(failed), "1 failure kept");
         assert_eq!(keys(&crawl).len(), MAX_ENTRIES);
 
         crawl
             .table
             .values_mut()
-            .for_each(|entry| entry.reached(true, T0));
-        new(&mut crawl, "13.0.0.3:8233");
+            .filter(|entry| entry.state == State::Untried)
+            .for_each(|entry| entry.failures = 1);
+        new(&mut crawl, &["13.0.0.3:8233"]);
         assert!(
             !keys(&crawl).contains(&ip("13.0.0.3")),
+            "no failed entry is evicted"
+        );
+        crawl
+            .table
+            .values_mut()
+            .for_each(|entry| entry.reached(true, T0));
+        new(&mut crawl, &["13.0.0.4:8233"]);
+        assert!(
+            !keys(&crawl).contains(&ip("13.0.0.4")),
             "no reachable entry is evicted"
         );
         assert_eq!(keys(&crawl).len(), MAX_ENTRIES);
