@@ -1,0 +1,338 @@
+//! `headless.toml` (docs/HEADLESS.md): read up to [`MAX_BYTES`], every key known, and checked
+//! whole before anything starts, so a mistake exits 2 and changes nothing.
+
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use launcher_core::{
+    alerts::status::url_hash,
+    impls,
+    nodes::{self, NodeLayout, NodeSpec, PeerCache},
+    releases, supervisor,
+    zeal::BUNDLED_REFUSED,
+};
+use launcher_types::{
+    DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeId, NodeKind, NodePort, NodeProgram, PortRole,
+    Settings,
+    alerts::{AlertSettings, WebhookFormat, is_webhook_url},
+    status::Mode,
+};
+use serde::{Deserialize, de::IgnoredAny};
+
+/// The largest config file read.
+const MAX_BYTES: u64 = 1024 * 1024;
+/// The longest `name`, in characters.
+const MAX_NAME: usize = 64;
+/// The most releases of a kind `[releases] keep` offers.
+const MAX_KEEP: usize = 10;
+/// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
+/// and a margin.
+const STOP_MARGIN: Duration = Duration::from_secs(30);
+/// The URLs are secrets: the error does not name them.
+const BAD_URL: &str = "webhook and heartbeat URLs must be http:// or https:// URLs of at most \
+                       2 KiB, without spaces";
+
+/// The file as written. Every table refuses a key it does not know.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    data_dir: Option<PathBuf>,
+    name: Option<String>,
+    status_addr: Option<String>,
+    revive: Option<bool>,
+    alerts: Option<Alerts>,
+    releases: Option<Releases>,
+    #[serde(default)]
+    node: Vec<Node>,
+}
+
+/// `[alerts]`: a key left out takes headless's default ([`AlertSettings::for_mode`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alerts {
+    #[serde(default)]
+    webhook_url: String,
+    #[serde(default)]
+    webhook_format: WebhookFormat,
+    #[serde(default)]
+    heartbeat_url: String,
+    digest: Option<bool>,
+    unreachable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Releases {
+    keep: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    id: NodeId,
+    kind: NodeKind,
+    program: Program,
+    network: Network,
+    /// `{ p2p = 28233, rpc = 28232, metrics = 19999, health = 18080 }`, each optional.
+    #[serde(default)]
+    ports: HashMap<PortRole, u16>,
+    #[serde(default)]
+    prune: bool,
+}
+
+/// `{ release = "v7.3.0" }` or `{ file = "/opt/zebrad" }`; `bundled` is read only to refuse it.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Program {
+    Release(String),
+    File(String),
+    Bundled(IgnoredAny),
+}
+
+/// The config, checked, with the environment's overrides.
+pub struct Config {
+    pub path: PathBuf,
+    pub data_dir: PathBuf,
+    /// The name the status document and the webhook's texts give this Zeal.
+    pub name: String,
+    /// `None`: `launcher.json`'s; `Some(None)`: no status server.
+    status_addr: Option<Option<SocketAddr>>,
+    pub revive: bool,
+    /// `None`: `launcher.json`'s.
+    alerts: Option<AlertSettings>,
+    /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s.
+    env_urls: [Option<String>; 2],
+    pub keep: usize,
+    /// The file's nodes, each [`NodeSpec::from_file`].
+    nodes: Vec<NodeSpec>,
+}
+
+/// Reads and checks the config at `path`; the error names the file.
+pub fn load(path: &Path) -> Result<Config, String> {
+    let at = |err: String| format!("{}: {err}", path.display());
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_string(&mut text))
+        .map_err(|err| at(err.to_string()))?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+        return Err(at(format!("larger than {MAX_BYTES} bytes")));
+    }
+    let file: File = toml::from_str(&text).map_err(|err| at(err.to_string()))?;
+    check(path, file).map_err(at)
+}
+
+/// A variable of the environment that is set and not empty.
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.is_empty())
+}
+
+fn check(path: &Path, file: File) -> Result<Config, String> {
+    let data_dir = match (file.data_dir, env("STATE_DIRECTORY")) {
+        (Some(dir), _) => dir,
+        // systemd lists one folder per StateDirectory entry, separated by colons.
+        (None, Some(dirs)) => PathBuf::from(dirs.split(':').next().unwrap_or_default()),
+        (None, None) => dirs::data_dir()
+            .ok_or("no data_dir, $STATE_DIRECTORY or $XDG_DATA_HOME")?
+            .join("zeal-headless"),
+    };
+    if !data_dir.is_absolute() {
+        return Err("data_dir must be an absolute path".into());
+    }
+    let name = file.name.unwrap_or_else(hostname);
+    let count = name.chars().count();
+    if count == 0 || count > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!(
+            "name must be 1 to {MAX_NAME} characters, none a control"
+        ));
+    }
+    let status_addr = file.status_addr.map(|addr| match addr.as_str() {
+        "" => Ok(None),
+        addr => addr.parse().map(Some).map_err(|_| {
+            format!("status_addr {addr:?} is not an address and port, such as 127.0.0.1:9900")
+        }),
+    });
+    let headless = AlertSettings::for_mode(Mode::Headless);
+    let alerts = file.alerts.map(|alerts| AlertSettings {
+        webhook_url: Some(alerts.webhook_url).filter(|url| !url.is_empty()),
+        webhook_format: alerts.webhook_format,
+        heartbeat_url: Some(alerts.heartbeat_url).filter(|url| !url.is_empty()),
+        digest: alerts.digest.unwrap_or(headless.digest),
+        unreachable: alerts.unreachable.unwrap_or(headless.unreachable),
+    });
+    let env_urls = [env("ZEAL_WEBHOOK_URL"), env("ZEAL_HEARTBEAT_URL")];
+    let in_file = alerts
+        .iter()
+        .flat_map(|a| [&a.webhook_url, &a.heartbeat_url]);
+    if !in_file
+        .chain(&env_urls)
+        .all(|url| url.as_deref().is_none_or(is_webhook_url))
+    {
+        return Err(BAD_URL.into());
+    }
+    let keep = file.releases.map_or(releases::KEEP, |r| r.keep);
+    if !(1..=MAX_KEEP).contains(&keep) {
+        return Err(format!("[releases] keep must be 1 to {MAX_KEEP}"));
+    }
+    if file.node.len() > MAX_NODES {
+        return Err(format!("at most {MAX_NODES} nodes"));
+    }
+    let nodes: Vec<_> = file.node.into_iter().map(node).collect::<Result<_, _>>()?;
+    if !nodes.is_empty() {
+        nodes::check_list(&nodes).map_err(|err| err.to_string())?;
+    }
+    Ok(Config {
+        path: path.to_path_buf(),
+        data_dir,
+        name,
+        status_addr: status_addr.transpose()?,
+        revive: file.revive.unwrap_or(true),
+        alerts,
+        env_urls,
+        keep,
+        nodes,
+    })
+}
+
+/// The node `node` names, in a folder of its own, started at launch.
+fn node(node: Node) -> Result<NodeSpec, String> {
+    let id = node.id;
+    let program = match node.program {
+        Program::Release(tag) if releases::is_tag(&tag) => NodeProgram::Release { tag },
+        Program::Release(tag) => return Err(format!("node {id}: {tag:?} is not a release tag")),
+        Program::File(path) if Path::new(&path).is_absolute() => NodeProgram::File { path },
+        Program::File(_) => {
+            return Err(format!("node {id}: a program file needs an absolute path"));
+        }
+        Program::Bundled(_) => return Err(format!("node {id}: {BUNDLED_REFUSED}")),
+    };
+    if node.prune && !impls::of(node.kind).prunable {
+        return Err(format!(
+            "node {id}: {} nodes cannot be pruned",
+            node.kind.slug()
+        ));
+    }
+    let ports = node.ports.into_iter();
+    let ports = ports.map(|(role, port)| NodePort { role, port }).collect();
+    Ok(NodeSpec {
+        name: id.to_string(),
+        id,
+        kind: node.kind,
+        network: node.network,
+        program,
+        data_dir: None,
+        ports,
+        autostart: true,
+        stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
+        layout: NodeLayout::Folder,
+        peer_cache: PeerCache::Own,
+        prune: node.prune,
+        from_file: true,
+    })
+}
+
+/// This computer's name, or `zeal`.
+fn hostname() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    match name.trim() {
+        "" => "zeal".into(),
+        name => name.into(),
+    }
+}
+
+impl Config {
+    /// Puts the file's settings and nodes in `launcher.json`'s. A node the file names takes its
+    /// program and the ports it gives; one it named before and no longer names leaves the list,
+    /// its data kept; one it never named stays as it is.
+    pub fn reconcile(
+        &self,
+        settings: &mut Settings,
+        saved: &mut Vec<NodeSpec>,
+    ) -> Result<(), String> {
+        if let Some(addr) = self.status_addr {
+            settings.status_addr = addr;
+        }
+        if let Some(alerts) = &self.alerts {
+            settings.alerts = alerts.clone();
+        }
+        let [webhook, heartbeat] = self.env_urls.clone();
+        settings.alerts.webhook_url = webhook.or(settings.alerts.webhook_url.take());
+        settings.alerts.heartbeat_url = heartbeat.or(settings.alerts.heartbeat_url.take());
+        saved.retain(|old| !old.from_file || self.nodes.iter().any(|node| node.id == old.id));
+        for node in &self.nodes {
+            let Some(old) = saved.iter_mut().find(|old| old.id == node.id) else {
+                saved.push(node.clone());
+                continue;
+            };
+            if (old.kind, old.network, old.prune) != (node.kind, node.network, node.prune) {
+                return Err(format!(
+                    "node {}: launcher.json has it with another kind, network or prune, which \
+                     a node keeps: give it another id",
+                    node.id
+                ));
+            }
+            old.program = node.program.clone();
+            for port in &node.ports {
+                old.ports.retain(|kept| kept.role != port.role);
+                old.ports.push(*port);
+            }
+            old.from_file = true;
+        }
+        Ok(())
+    }
+
+    /// The plan `check` prints. URLs show as the first 8 hex digits of their sha256.
+    pub fn plan(&self) -> String {
+        let saved = "as launcher.json has it".to_string();
+        let addr = self.status_addr.map_or(saved.clone(), |addr| {
+            addr.map_or("off".into(), |addr| addr.to_string())
+        });
+        // The environment's, else the file's.
+        let url = |env: &Option<String>, file: Option<&Option<String>>| match env
+            .as_ref()
+            .or(file.and_then(Option::as_ref))
+        {
+            Some(url) => format!("sha256 {}", url_hash(url)),
+            None if file.is_some() => "none".into(),
+            None => saved.clone(),
+        };
+        let alerts = self.alerts.as_ref();
+        let [webhook, heartbeat] = &self.env_urls;
+        let webhook = url(webhook, alerts.map(|a| &a.webhook_url));
+        let heartbeat = url(heartbeat, alerts.map(|a| &a.heartbeat_url));
+        let mut lines = vec![
+            format!("config        {}", self.path.display()),
+            format!("data_dir      {}", self.data_dir.display()),
+            format!("name          {}", self.name),
+            format!("status_addr   {addr}"),
+            format!("revive        {}", if self.revive { "on" } else { "off" }),
+            format!("webhook_url   {webhook}"),
+            format!("heartbeat_url {heartbeat}"),
+            format!("keep          {} releases of each kind", self.keep),
+        ];
+        lines.extend(self.nodes.iter().map(|node| {
+            let ports = node
+                .ports
+                .iter()
+                .map(|p| format!(", {} {}", p.role.label(), p.port));
+            let ports: String = if node.ports.is_empty() {
+                ", free ports".into()
+            } else {
+                ports.collect()
+            };
+            let (id, kind, network) = (&node.id, node.kind.slug(), node.network.as_str());
+            let pruned = if node.prune { ", pruned" } else { "" };
+            let program = node.program.label(node.kind);
+            format!("node          {id}: {kind} on {network}{pruned}, {program}{ports}")
+        }));
+        // The nodes stop side by side, each within its cap; then the history and the outbox.
+        let cap = supervisor::shutdown_cap(Duration::from_secs(DEFAULT_STOP_GRACE_SECS));
+        let stop = cap.saturating_add(STOP_MARGIN).as_secs();
+        lines.push(format!("TimeoutStopSec={stop} or more"));
+        lines.join("\n")
+    }
+}

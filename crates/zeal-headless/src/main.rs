@@ -1,0 +1,259 @@
+//! `zeal-headless`: Zeal without a window, for a Linux server under systemd (docs/HEADLESS.md).
+//! It runs the nodes its config names, serves the status document and sends the alerts, on the
+//! same core as the desktop app.
+//!
+//! Exit codes: 0 after a clean stop, 1 when Zeal fails or a second signal cuts the stop short,
+//! 2 for an invalid config (and on any system but Linux), 3 when another instance holds the
+//! data folder.
+
+#[cfg(target_os = "linux")]
+mod config;
+#[cfg(target_os = "linux")]
+mod sd_notify;
+
+use std::process::ExitCode;
+
+/// Zebra and Zakura publish Linux binaries only, and systemd is Linux's.
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    eprintln!("zeal-headless runs on Linux only");
+    ExitCode::from(2)
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (cmd, path) = match args.split_first() {
+        Some((first, rest)) if first == "run" => ("run", rest),
+        Some((first, rest)) if first == "check" => ("check", rest),
+        Some((first, [])) if first == "--version" => ("--version", &[][..]),
+        _ => ("run", &args[..]),
+    };
+    let path = match path {
+        [] => None,
+        [flag, path] if flag == "--config" => Some(std::path::PathBuf::from(path)),
+        _ => {
+            eprintln!(
+                "usage: zeal-headless [run] [--config PATH] | check [--config PATH] | --version"
+            );
+            return ExitCode::from(headless::INVALID);
+        }
+    };
+    if cmd == "--version" {
+        println!("zeal-headless {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let config = match config::load(&headless::config_path(path)) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("zeal-headless: {err}");
+            return ExitCode::from(headless::INVALID);
+        }
+    };
+    if cmd == "check" {
+        println!("{}", config.plan());
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(headless::run(config))
+}
+
+#[cfg(target_os = "linux")]
+mod headless {
+    use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    use launcher_core::{
+        instance::{self, ClaimError},
+        logging::{NOTE_QUEUE, NoteLayer, RoutedNote, forwarded},
+        panics,
+        paths::Paths,
+        policy::RevivePolicy,
+        registry,
+        settings::SettingsError,
+        supervisor::StartOptions,
+        zeal::{self, Headless, StartupError, Zeal, ZealConfig},
+    };
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use tokio::{
+        signal::unix::{SignalKind, signal},
+        sync::mpsc,
+    };
+    use tracing_subscriber::{EnvFilter, Layer, filter, fmt, prelude::*};
+
+    use crate::{config::Config, sd_notify::notify};
+
+    pub const FAILED: u8 = 1;
+    pub const INVALID: u8 = 2;
+    pub const TAKEN: u8 = 3;
+    /// How long the stop waits for the webhook's outbox to empty.
+    const DRAIN: Duration = Duration::from_secs(10);
+
+    /// `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
+    /// `~/.config/zeal/headless.toml`.
+    pub fn config_path(given: Option<PathBuf>) -> PathBuf {
+        let system = PathBuf::from("/etc/zeal/headless.toml");
+        let user = || dirs::config_dir().map(|dir| dir.join("zeal").join("headless.toml"));
+        given
+            .or_else(|| {
+                std::env::var_os("ZEAL_CONFIG")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| (!system.exists()).then(user).flatten())
+            .unwrap_or(system)
+    }
+
+    /// Logs to stderr, filtered by `$ZEAL_LOG` (`info` by default), and each event about a node
+    /// to that node's log too ([`launcher_core::logging`]).
+    fn logging() -> mpsc::Receiver<RoutedNote> {
+        let level = EnvFilter::try_from_env("ZEAL_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+        let stderr = fmt::layer().with_ansi(false).with_writer(std::io::stderr);
+        let (tx, notes) = mpsc::channel(NOTE_QUEUE);
+        tracing_subscriber::registry()
+            .with(stderr.with_filter(level))
+            .with(NoteLayer { tx }.with_filter(filter::filter_fn(forwarded)))
+            .init();
+        panics::install_hook();
+        notes
+    }
+
+    /// Runs Zeal until a signal, and returns the exit code.
+    pub fn run(config: Config) -> u8 {
+        let notes = logging();
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                tracing::error!(%err, "could not start the async runtime");
+                return FAILED;
+            }
+        };
+        let code = runtime.block_on(serve(config, notes));
+        // The nodes have stopped and the history is on disk: what is left is not waited for.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        code
+    }
+
+    async fn serve(config: Config, notes: mpsc::Receiver<RoutedNote>) -> u8 {
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            tracing::error!("could not handle SIGTERM and SIGINT");
+            return FAILED;
+        };
+        let data = config.data_dir.clone();
+        if let Err(err) = std::fs::create_dir_all(&data) {
+            tracing::error!(dir = %data.display(), %err, "could not create the data folder");
+            return FAILED;
+        }
+        // `launcher.json` and `zeal.lock` go straight in the data folder.
+        let paths = Paths::new(&data, &data, data.join("logs"));
+        let _lock = match instance::claim(&paths, Duration::ZERO).await {
+            Ok(lock) => lock,
+            Err(err @ ClaimError::AlreadyRunning { .. }) => {
+                tracing::error!(%err);
+                return TAKEN;
+            }
+            Err(err) => {
+                tracing::error!(%err, "could not lock the data folder");
+                return FAILED;
+            }
+        };
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            config = %config.path.display(),
+            data_dir = %data.display(),
+            "zeal-headless starting"
+        );
+        let revive = config.revive.then(RevivePolicy::default);
+        let headless = Headless {
+            name: config.name.clone(),
+            keep: config.keep,
+            reconcile: Box::new({
+                let config = Arc::new(config);
+                move |settings, nodes| config.reconcile(settings, nodes)
+            }),
+        };
+        let started = zeal::start(ZealConfig {
+            paths,
+            // A bundled program never gets here: `start` refuses it in headless.
+            resolver: Arc::new(|spec| registry::resolve_program(spec, |_| PathBuf::new())),
+            customize: None,
+            zebra_cache_dir: None,
+            notes: Some(notes),
+            revive,
+            headless: Some(headless),
+        })
+        .await;
+        let zeal = match started {
+            Ok(zeal) => zeal,
+            Err(err) => {
+                tracing::error!(%err, "Zeal could not start");
+                let invalid = matches!(
+                    err,
+                    StartupError::Config(_)
+                        | StartupError::Settings(
+                            SettingsError::Nodes(_) | SettingsError::InvalidWebhookUrl
+                        )
+                );
+                return if invalid { INVALID } else { FAILED };
+            }
+        };
+        let (settings, nodes) = (zeal.settings.current(), zeal.registry.nodes());
+        for node in nodes.iter().filter(|node| node.spec().autostart) {
+            let (node, settings) = (node.clone(), settings.clone());
+            tokio::spawn(async move {
+                if let Err(err) = node.start(&settings, StartOptions::default()).await {
+                    tracing::warn!(node = %node.id, %err, "the node did not start");
+                }
+            });
+        }
+        tracing::info!(nodes = nodes.len(), "zeal-headless is ready");
+        notify("READY=1");
+        // The Alerts task publishes the status document at each tick: the watchdog's beat.
+        let mut ticks = zeal.status.clone();
+        let name = loop {
+            tokio::select! {
+                Ok(()) = ticks.changed() => notify("WATCHDOG=1"),
+                _ = term.recv() => break "SIGTERM",
+                _ = int.recv() => break "SIGINT",
+            }
+        };
+        tracing::info!("{name}: stopping the nodes");
+        notify("STOPPING=1");
+        tokio::select! {
+            () = stop(&zeal) => 0,
+            _ = term.recv() => kill_nodes(&zeal),
+            _ = int.recv() => kill_nodes(&zeal),
+        }
+    }
+
+    /// Stops every node within its grace, side by side, writes the history, and gives the
+    /// webhook's outbox up to [`DRAIN`].
+    async fn stop(zeal: &Zeal) {
+        zeal.registry.shutdown().await;
+        tracing::info!("the nodes have stopped");
+        if !zeal.recorder.flush().await {
+            tracing::warn!("the history's last rows may not be on disk");
+        }
+        let mut health = zeal.notifier.clone();
+        let empty = health.wait_for(|h| h.webhook.as_ref().is_none_or(|(_, q)| q.pending == 0));
+        if tokio::time::timeout(DRAIN, empty).await.is_err() {
+            tracing::warn!("the webhook's outbox still holds alerts: they go after the next start");
+        }
+    }
+
+    /// A second signal: kills every node at once, and returns the exit code.
+    fn kill_nodes(zeal: &Zeal) -> u8 {
+        tracing::warn!("a second signal: killing the nodes");
+        for node in zeal.registry.nodes().iter() {
+            let pid = node.supervisor.status().pid;
+            if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
+                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+        }
+        FAILED
+    }
+}

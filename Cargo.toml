@@ -4,6 +4,7 @@ members = [
     "crates/launcher-types",
     "crates/launcher-herd",
     "crates/launcher-core",
+    "crates/zeal-headless",
     "ui",
     "src-tauri",
 ]

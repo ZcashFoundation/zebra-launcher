@@ -1,4 +1,6 @@
 dist
+# Except the root one: files that ship beside the binaries (dist/zeal-headless.service).
+!/dist/
 .DS_Store
 # Cargo output at the root and under any crate (rust-analyzer writes src-tauri/target).
 target/

@@ -1,0 +1,148 @@
+# zeal-headless
+
+`zeal-headless` is Zeal without a window, for a Linux server: it runs the nodes its config file
+names, serves the status document over HTTP and sends the alerts to a webhook
+([ALERTS.md](ALERTS.md)), on the same core as the desktop app (`launcher_core::zeal::start` in
+headless mode). It runs under systemd, or by hand.
+
+It is Linux only, as Zebra and Zakura publish Linux binaries only: built for another system it
+only says so and exits 2.
+
+## Install
+
+Each release has `zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz` and
+`zeal-headless-<version>-aarch64-unknown-linux-gnu.tar.gz` (glibc 2.35 or newer), listed in its
+signed `SHA256SUMS` and with a build provenance attestation
+([RELEASING.md](RELEASING.md)). Each holds the binary, `zeal-headless.service` and this
+file.
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --repo ZcashFoundation/zebra-launcher
+tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
+```
+
+From a checkout: `cargo build --release -p zeal-headless`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT |
+| `zeal-headless check [--config PATH]` | Checks the config and prints the plan, then exits 0, or 2 with the mistake |
+| `zeal-headless --version` | Prints the version |
+
+The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
+`~/.config/zeal/headless.toml` (`$XDG_CONFIG_HOME`).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Stopped cleanly |
+| 1 | Zeal could not start, or a second signal cut the stop short |
+| 2 | The config is invalid (or this is not Linux) |
+| 3 | Another `zeal-headless` holds the data folder (`<data>/zeal.lock`) |
+
+## Config
+
+The file is TOML, at most 1 MiB. A key it does not know is an error, so a typo exits 2 instead
+of being ignored. The whole file is checked before anything starts.
+
+```toml
+data_dir = "/var/lib/zeal"           # default: $STATE_DIRECTORY, else $XDG_DATA_HOME/zeal-headless
+name = "bench-1"                     # default: the hostname; starts each webhook text
+status_addr = "127.0.0.1:9900"       # "" serves nothing
+revive = true                        # default true
+
+[alerts]
+webhook_url = ""                     # better: ZEAL_WEBHOOK_URL in an EnvironmentFile
+webhook_format = "text"              # "text" or "json"
+heartbeat_url = ""
+digest = true
+unreachable = true
+
+[releases]
+keep = 2                             # newest stable releases offered per kind, 1 to 10
+
+[[node]]
+id = "zebrad-v7-3-0"
+kind = "zebrad"                      # "zebrad" or "zakura"
+program = { release = "v7.3.0" }     # or { file = "/opt/zebrad-main/zebrad" }
+network = "mainnet"                  # "mainnet" or "testnet"
+# ports = { p2p = 28233, rpc = 28232, metrics = 19999, health = 18080 }   # each optional
+
+[[node]]
+id = "zakura-v1-9-1"
+kind = "zakura"
+program = { release = "v1.9.1" }
+network = "mainnet"
+prune = true                         # Zakura only
+```
+
+| Key | Rule |
+|---|---|
+| `data_dir` | An absolute path. Zeal's files and each node's folder (`nodes/<id>`) go there |
+| `name` | 1 to 64 characters, none a control |
+| `status_addr` | An address and port. A loopback one by default; another is served with a warning ([ALERTS.md](ALERTS.md#status-server)) |
+| `revive` | A node that gave up is started again an hour later, doubling to a day ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)) |
+| `[alerts]` | As in [ALERTS.md](ALERTS.md#webhook); a key left out takes headless's default, in which `unreachable` is on |
+| `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
+| `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
+
+`ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs.
+The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
+digits of their sha256). Every `ZEAL_*` variable is removed from the nodes' environment.
+
+### The file and launcher.json
+
+At each start the file is applied to `<data>/launcher.json`, which keeps everything Zeal needs
+between runs, ports given at the first start included:
+
+- A node the file names takes its program and the ports the file gives. Its kind, network and
+  `prune` are fixed: a change is refused (exit 2), so give the node another id.
+- A node the file named before and no longer names leaves the list. Its folder, with its chain,
+  stays in `<data>/nodes/<id>`, and naming it again takes it back.
+- A node the file never named stays as it is.
+- `status_addr` and `[alerts]` apply when the file sets them; left out, `launcher.json` keeps
+  its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
+  unless the file turns it off.
+
+The config is read once, at the start: restart to apply a change.
+
+## Running
+
+At the start `zeal-headless` takes the data folder's lock, applies the config, starts the nodes
+set to start at launch (every node the file names), and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
+(`info` by default, the `RUST_LOG` syntax); an event about a node goes to that node's log in its
+folder too. The nodes' own output stays in their folders (`nodes/<id>/zebrad.log`).
+
+On SIGTERM or SIGINT it stops every node, side by side, each within its stop grace (60 s, then it
+is killed), writes the history's last rows, and waits up to 10 s for the webhook's outbox to
+empty; then it exits 0. An alert left in the outbox is sent after the next start. A second
+SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
+
+## systemd
+
+[`dist/zeal-headless.service`](../dist/zeal-headless.service) runs it as the user `zeal`, with its
+data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the webhook
+URLs) and the URLs in `/etc/zeal/secrets.env`:
+
+```sh
+sudo install -m 755 zeal-headless /usr/local/bin/
+sudo install -m 644 zeal-headless.service /etc/systemd/system/
+sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
+sudo install -d -m 755 /etc/zeal
+sudo install -m 644 headless.toml /etc/zeal/
+printf 'ZEAL_WEBHOOK_URL=https://hooks.example.com/...\n' | sudo install -m 600 /dev/stdin /etc/zeal/secrets.env
+sudo -u zeal zeal-headless check --config /etc/zeal/headless.toml
+sudo systemctl enable --now zeal-headless
+```
+
+- **Notify.** `Type=notify`: `READY=1` once the nodes were started, `WATCHDOG=1` at each tick
+  of the alerts (every 10 s) against `WatchdogSec=180`, and `STOPPING=1` when the stop begins,
+  each a datagram to `$NOTIFY_SOCKET` (a path, or an abstract name after `@`).
+- **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
+  `TimeoutStopSec` must cover their stop: `check` prints the least value (100 s with the
+  default grace); the unit has 130.
+- **Restarts.** `Restart=on-failure`, except after exit 2 and 3, which a restart cannot mend.
+  Each restart of Zeal restarts its nodes, which are its children.
+- `ProtectHome` is not set, as a picked binary often lives under `/home`.

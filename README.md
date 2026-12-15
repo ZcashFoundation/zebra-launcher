@@ -17,6 +17,7 @@ called Zebra Launcher until November 2026.
 | Linux x86_64 and arm64, glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later) | `.AppImage` (updates itself) or `.deb` (notifies about updates) |
 | macOS 12 or later, Apple Silicon and Intel | `.dmg` |
 | Windows 10 or 11, x64 | `-setup.exe` (installs for the current user) |
+| A Linux server, x86_64 and arm64, glibc 2.35 or newer | `zeal-headless-*.tar.gz`, Zeal without a window, run under systemd ([HEADLESS.md](docs/HEADLESS.md)) |
 
 On Linux the `.deb` package and the command are `zeal-app`, because Debian and Ubuntu already
 have a `zeal` package (the Zeal documentation browser); the menu entry says Zeal.
@@ -56,6 +57,9 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   explanation of each one; a form edit rewrites only its line in the file, the file can
   also be edited as text, and saving validates, restarts zebrad and rolls back
   automatically when zebrad rejects the change.
+- **Headless:** `zeal-headless` runs the nodes a config file names on a Linux server, under
+  systemd, with the status document over HTTP and alerts to a webhook
+  ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)).
 - **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, light or
   dark appearance, the chain data folder with its free space, diagnostics for bug
   reports, and deleting the node data.
@@ -65,6 +69,7 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
 - [Architecture](docs/ARCHITECTURE.md)
 - [Development](docs/DEVELOPMENT.md)
 - [Grafana dashboards](docs/GRAFANA.md) and the [observability stack](docs/observability/)
+- [Headless](docs/HEADLESS.md) and [alerts](docs/ALERTS.md)
 - [Releasing](docs/RELEASING.md)
 - [Security](docs/SECURITY.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

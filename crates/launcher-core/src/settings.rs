@@ -15,8 +15,10 @@ use std::{
 };
 
 use launcher_types::{
-    DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings, alerts::is_webhook_url,
+    DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings,
+    alerts::{AlertSettings, is_webhook_url},
     is_loopback_http_url,
+    status::Mode,
 };
 pub use launcher_types::{MAX_STOP_GRACE_SECS, MIN_STOP_GRACE_SECS, STOP_GRACE_SECS};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     config, fsutil, herd,
+    http::DEFAULT_ADDR,
     nodes::{self, NodeListError, NodeSpec, PeerCache},
     paths::Paths,
 };
@@ -173,9 +176,29 @@ impl LegacyNode {
 }
 
 /// What a fresh install starts with: the default settings and the first node
-/// on Mainnet, which the first run may move to Testnet.
-fn fresh() -> (Settings, Vec<NodeSpec>) {
-    (Settings::default(), vec![NodeSpec::first(Network::Mainnet)])
+/// on Mainnet, which the first run may move to Testnet. Headless has no first
+/// node and no first run, and serves its status document at [`DEFAULT_ADDR`].
+fn fresh(mode: Mode) -> (Settings, Vec<NodeSpec>) {
+    match mode {
+        Mode::Desktop => (Settings::default(), vec![NodeSpec::first(Network::Mainnet)]),
+        Mode::Headless => {
+            let settings = Settings {
+                first_run_done: true,
+                alerts: AlertSettings::for_mode(mode),
+                status_addr: Some(DEFAULT_ADDR),
+                ..Settings::default()
+            };
+            (settings, Vec::new())
+        }
+    }
+}
+
+/// [`nodes::check_list`], which takes an empty list in headless.
+fn check(nodes: &[NodeSpec], mode: Mode) -> Result<(), NodeListError> {
+    if nodes.is_empty() && mode == Mode::Headless {
+        return Ok(());
+    }
+    nodes::check_list(nodes)
 }
 
 /// Starts the settings actor.
@@ -185,7 +208,8 @@ impl SettingsStore {
     /// Loads `launcher.json` and starts the actor task. Must be called inside a
     /// Tokio runtime.
     ///
-    /// A missing file gives the defaults and the first node, on Mainnet. A file
+    /// A missing file gives the defaults and the first node, on Mainnet (none in
+    /// headless, see [`Self::open_in`]). A file
     /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
     /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
     /// (one that does not parse, or whose node list breaks the rules of
@@ -220,8 +244,18 @@ impl SettingsStore {
         paths: &Paths,
         zebra_cache_dir: Option<&Path>,
     ) -> Result<SettingsHandle, SettingsError> {
+        Self::open_in(paths, zebra_cache_dir, Mode::Desktop)
+    }
+
+    /// Like [`Self::open_with`], in `mode`. In headless a missing file gives no node, a list
+    /// may be empty, and the first run counts as done ([`fresh`]).
+    pub fn open_in(
+        paths: &Paths,
+        zebra_cache_dir: Option<&Path>,
+        mode: Mode,
+    ) -> Result<SettingsHandle, SettingsError> {
         let path = paths.settings_file();
-        let (settings, nodes, migrated) = load(paths, zebra_cache_dir)?;
+        let (settings, nodes, migrated) = load(paths, zebra_cache_dir, mode)?;
         if migrated {
             match encode(&settings, &nodes) {
                 Ok(json) => match fsutil::write_atomic(&path, &json) {
@@ -239,7 +273,7 @@ impl SettingsStore {
         let (watch_tx, watch_rx) = watch::channel(settings);
         let (nodes_tx, nodes_rx) = watch::channel(nodes);
         let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(run(path, rx, watch_tx, nodes_tx));
+        tokio::spawn(run(path, rx, watch_tx, nodes_tx, mode));
         Ok(SettingsHandle {
             tx,
             watch: watch_rx,
@@ -310,6 +344,7 @@ async fn run(
     mut rx: mpsc::Receiver<Msg>,
     watch: watch::Sender<Settings>,
     nodes_watch: watch::Sender<Vec<NodeSpec>>,
+    mode: Mode,
 ) {
     while let Some(msg) = rx.recv().await {
         // The caller may have given up waiting; a change is saved regardless.
@@ -326,7 +361,7 @@ async fn run(
             }
             Msg::SaveNodes { nodes, reply } => {
                 let settings = watch.borrow().clone();
-                let result = match nodes::check_list(&nodes) {
+                let result = match check(&nodes, mode) {
                     Ok(()) => save(&path, &settings, &nodes).await.map(|()| {
                         nodes_watch.send_replace(nodes);
                     }),
@@ -381,6 +416,7 @@ fn parse(
     bytes: &[u8],
     paths: &Paths,
     zebra_cache_dir: Option<&Path>,
+    mode: Mode,
 ) -> Result<(Settings, Vec<NodeSpec>, bool), Box<dyn std::error::Error>> {
     let stored_version = stored_schema_version(bytes);
     let FileIn {
@@ -395,6 +431,8 @@ fn parse(
         settings.first_run_done = true;
         migrated = true;
     }
+    // Headless has no first run.
+    settings.first_run_done |= mode == Mode::Headless;
     if stored_version < 3 {
         // Up to version 2 the launcher ran one node, whose settings were the
         // launcher's.
@@ -405,14 +443,14 @@ fn parse(
         for node in &mut nodes {
             sanitize_node(node);
         }
-        if nodes.is_empty() {
+        if nodes.is_empty() && mode == Mode::Desktop {
             tracing::warn!("launcher.json lists no nodes; adding the first one");
-            nodes = fresh().1;
+            nodes = fresh(mode).1;
             migrated = true;
         }
     }
     drop_bad_ports(&mut nodes);
-    nodes::check_list(&nodes)?;
+    check(&nodes, mode)?;
     for node in &mut nodes {
         let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
         if decided != node.peer_cache {
@@ -430,12 +468,13 @@ fn parse(
 fn load(
     paths: &Paths,
     zebra_cache_dir: Option<&Path>,
+    mode: Mode,
 ) -> Result<(Settings, Vec<NodeSpec>, bool), SettingsError> {
     let path = paths.settings_file();
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let (settings, nodes) = fresh();
+            let (settings, nodes) = fresh(mode);
             return Ok((settings, nodes, false));
         }
         Err(err) => return Err(err.into()),
@@ -444,7 +483,7 @@ fn load(
     if found > u64::from(Settings::SCHEMA_VERSION) {
         return Err(SettingsError::Newer { path, found });
     }
-    match parse(&bytes, paths, zebra_cache_dir) {
+    match parse(&bytes, paths, zebra_cache_dir, mode) {
         Ok(loaded) => {
             if found < u64::from(Settings::SCHEMA_VERSION) {
                 keep_older(&path, found, &bytes);
@@ -471,7 +510,7 @@ fn load(
                     "could not move the corrupt launcher.json aside"
                 );
             }
-            let (settings, nodes) = fresh();
+            let (settings, nodes) = fresh(mode);
             Ok((settings, nodes, false))
         }
     }
@@ -629,6 +668,30 @@ mod tests {
         let store = SettingsStore::open(&paths).expect("open");
         assert_eq!(store.current(), Settings::default());
         assert!(!paths.settings_file().exists());
+    }
+
+    #[tokio::test]
+    async fn headless_has_no_first_node_and_no_first_run() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open_in(&paths, None, Mode::Headless).expect("open");
+        assert!(store.nodes().is_empty(), "no first node");
+        let current = store.current();
+        assert!(current.first_run_done);
+        assert_eq!(current.status_addr, Some(crate::http::DEFAULT_ADDR));
+        assert!(current.alerts.unreachable);
+        timeout(T, store.save_nodes(Vec::new()))
+            .await
+            .expect("in time")
+            .expect("an empty list is saved in headless");
+        timeout(T, store.update(|s| s.first_run_done = false))
+            .await
+            .expect("in time")
+            .expect("save a setting");
+        drop(store);
+        // A file without nodes keeps none, and the first run counts as done whatever it says.
+        let reopened = SettingsStore::open_in(&paths, None, Mode::Headless).expect("reopen");
+        assert!(reopened.nodes().is_empty());
+        assert!(reopened.current().first_run_done);
     }
 
     #[tokio::test]
@@ -1255,7 +1318,8 @@ mod tests {
         let (_dir, paths) = paths();
         let edited = br#"{ "schema_version": 2, "grafana_url": "http://admin:s3cret@127.0.0.1:3000/d/zebra" }"#;
         let mut parsed = None;
-        let lines = logged(|| parsed = Some(parse(edited, &paths, None).expect("parse")));
+        let lines =
+            logged(|| parsed = Some(parse(edited, &paths, None, Mode::Desktop).expect("parse")));
         let (settings, _, _) = parsed.expect("parsed");
         assert_eq!(settings.grafana_url, None);
         assert!(
@@ -1298,7 +1362,8 @@ mod tests {
 
         let edited = br#"{ "schema_version": 5, "alerts": { "webhook_url": "gopher://s3cret" } }"#;
         let mut parsed = None;
-        let lines = logged(|| parsed = Some(parse(edited, &paths, None).expect("parse")));
+        let lines =
+            logged(|| parsed = Some(parse(edited, &paths, None, Mode::Desktop).expect("parse")));
         let (settings, _, _) = parsed.expect("parsed");
         assert_eq!(settings.alerts.webhook_url, None);
         assert!(

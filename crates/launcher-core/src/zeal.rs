@@ -1,5 +1,6 @@
 //! The startup sequence without Tauri, from the settings to every actor Zeal runs for its
-//! nodes: the app resolves its directories, opens its log and takes the instance lock first.
+//! nodes: the app and `zeal-headless` resolve their directories, open their log and take the
+//! instance lock first.
 
 use std::{
     path::PathBuf,
@@ -7,7 +8,7 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources,
+    MachineResources, Settings,
     peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
 };
@@ -24,6 +25,7 @@ use crate::{
     herd::{HerdConfig, HerdHandle},
     http,
     logging::{self, RoutedNote},
+    nodes::NodeSpec,
     paths::Paths,
     peers::{self, PeerWatchHandle},
     policy::RevivePolicy,
@@ -43,7 +45,13 @@ pub enum StartupError {
     Supervisor(#[from] std::io::Error),
     #[error("could not start the history recorder: {0}")]
     Recorder(std::io::Error),
+    /// `zeal-headless`'s config does not fit `launcher.json`, or a node runs a bundled program.
+    #[error("{0}")]
+    Config(String),
 }
+
+/// Why headless refuses a node's program.
+pub const BUNDLED_REFUSED: &str = "bundled zebrad is desktop-only; use a release or a file";
 
 /// The handles of the actors [`start`] started, which the app's state holds.
 #[derive(Clone, Debug)]
@@ -59,6 +67,8 @@ pub struct Zeal {
     /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's, the Alerts task's
     /// and the Notifier's), which raise ZEAL ERROR.
     pub restarts: Arc<AtomicU64>,
+    /// The webhook's health, with what its outbox holds.
+    pub notifier: watch::Receiver<NotifierHealth>,
     pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
@@ -79,6 +89,24 @@ pub struct ZealConfig {
     pub notes: Option<mpsc::Receiver<RoutedNote>>,
     /// When a node that gave up is started again: `None` on the desktop, set in headless.
     pub revive: Option<RevivePolicy>,
+    /// `zeal-headless`'s part; `None` on the desktop.
+    pub headless: Option<Headless>,
+}
+
+/// Edits `launcher.json`'s settings and nodes as `zeal-headless`'s config file says, or says
+/// why it cannot.
+pub type Reconcile =
+    Box<dyn FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String> + Send>;
+
+/// How `zeal-headless` starts Zeal ([`Mode::Headless`]): the node list may be empty and there is
+/// no first node, the first run counts as done, and a bundled program is refused.
+pub struct Headless {
+    /// The name the status document and the webhook's texts give this Zeal.
+    pub name: String,
+    /// How many of each kind's newest stable releases are offered (Linux only).
+    pub keep: usize,
+    /// Applied to `launcher.json` before the registry reads it.
+    pub reconcile: Reconcile,
 }
 
 /// Rolls back an interrupted config change of the first node, loads the settings and starts the
@@ -92,7 +120,12 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         zebra_cache_dir,
         notes,
         revive,
+        headless,
     } = config;
+    let mode = match headless {
+        Some(_) => Mode::Headless,
+        None => Mode::Desktop,
+    };
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
@@ -100,12 +133,19 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
 
     // A node saved before Zeal gave each node its own peer cache starts from
     // a copy of zebrad's shared one.
-    let settings = SettingsStore::open_with(&paths, zebra_cache_dir.as_deref());
+    let settings = SettingsStore::open_in(&paths, zebra_cache_dir.as_deref(), mode);
     // Logged about the node in those files, which the list names, so the
     // line reaches that node's log; logged even when the list is unreadable.
     let nodes = settings.as_ref().map(SettingsHandle::nodes);
     recovered.log(nodes.as_deref().unwrap_or_default());
     let settings = settings?;
+    let (name, keep) = match headless {
+        Some(headless) => {
+            reconcile(&settings, headless.reconcile).await?;
+            (headless.name, Some(headless.keep))
+        }
+        None => (String::new(), None),
+    };
 
     let sizes = Arc::new(SizeCache::default());
     let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| resolver(spec));
@@ -115,10 +155,14 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
     #[cfg(target_os = "linux")]
     let releases = {
-        let releases = crate::releases::spawn(ReleasesConfig::new(&paths));
+        let mut releases = ReleasesConfig::new(&paths);
+        releases.keep = keep.unwrap_or(releases.keep);
+        let releases = crate::releases::spawn(releases);
         config.releases = Some(releases.clone());
         releases
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = keep;
     // Made first, so the registry's hub can tell the recorder of each run's end.
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
@@ -158,13 +202,14 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let sources = alerts::Sources {
         #[cfg(target_os = "linux")]
         releases: releases.watch(),
-        notifier,
+        notifier: notifier.clone(),
         ..alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers)
     };
-    let config = AlertsConfig::new(paths.clone(), Mode::Desktop, restarts.clone());
-    let name = config.name.clone();
+    let mut config = AlertsConfig::new(paths.clone(), mode, restarts.clone());
+    config.name = name.clone();
     let (status, raised) = alerts::spawn(config, sources, forget_rx);
-    // The status server, on the desktop only when the settings give it an address.
+    // The status server, at the settings' address: by default 127.0.0.1:9900 in headless, and
+    // none on the desktop.
     if let Some(addr) = settings.current().status_addr
         && let Err(err) = http::spawn_status(addr, status.clone()).await
     {
@@ -187,8 +232,58 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         herd,
         status,
         restarts,
+        notifier,
         sizes,
         #[cfg(target_os = "linux")]
         releases,
     })
+}
+
+/// Applies `zeal-headless`'s config to `launcher.json` before the registry reads it, refusing a
+/// bundled program, which only the desktop has.
+async fn reconcile(settings: &SettingsHandle, edit: Reconcile) -> Result<(), StartupError> {
+    let (mut current, mut nodes) = (settings.current(), settings.nodes());
+    edit(&mut current, &mut nodes).map_err(StartupError::Config)?;
+    if let Some(node) = nodes.iter().find(|node| node.program.channel().is_some()) {
+        let why = format!("{}: {BUNDLED_REFUSED}", node.id);
+        return Err(StartupError::Config(why));
+    }
+    settings.save_nodes(nodes).await?;
+    settings.update(move |settings| *settings = current).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use launcher_types::Network;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn headless_refuses_a_bundled_program() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let headless = Headless {
+            name: "bench".into(),
+            keep: 2,
+            reconcile: Box::new(|_, nodes| {
+                nodes.push(NodeSpec::first(Network::Mainnet));
+                Ok(())
+            }),
+        };
+        let config = ZealConfig {
+            paths: Paths::under(dir.path()),
+            resolver: Arc::new(|_| Err(std::io::Error::other("no program in this test"))),
+            customize: None,
+            zebra_cache_dir: None,
+            notes: None,
+            revive: None,
+            headless: Some(headless),
+        };
+        let err = start(config).await.expect_err("a bundled program");
+        let why = format!("zebrad-mainnet: {BUNDLED_REFUSED}");
+        assert!(
+            matches!(&err, StartupError::Config(said) if *said == why),
+            "{err}"
+        );
+    }
 }

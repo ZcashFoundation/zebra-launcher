@@ -199,7 +199,7 @@ fn version(tag: &str) -> Option<[u64; 3]> {
 
 /// Whether `tag` can name a folder: up to 64 ASCII letters, digits, `.`, `_`, `+` and `-`,
 /// starting with a letter or a digit.
-pub(crate) fn is_tag(tag: &str) -> bool {
+pub fn is_tag(tag: &str) -> bool {
     tag.len() <= 64
         && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
         && (tag.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
@@ -342,6 +342,8 @@ pub struct ReleasesConfig {
     /// The largest archive, and how long a release's files may take.
     pub max_download: u64,
     pub download_timeout: Duration,
+    /// How many of each kind's newest stable releases are offered: [`KEEP`].
+    pub keep: usize,
 }
 
 impl ReleasesConfig {
@@ -357,6 +359,7 @@ impl ReleasesConfig {
                 .collect(),
             max_download: MAX_DOWNLOAD,
             download_timeout: DOWNLOAD_TIMEOUT,
+            keep: KEEP,
         }
     }
 }
@@ -1021,7 +1024,13 @@ impl Task {
             .filter(|key| key.0 == kind)
             .map(|(_, tag)| tag.clone())
             .collect();
-        window(&list.releases, unix_now(), KEEP, MAX_AGE_DAYS, &retired)
+        window(
+            &list.releases,
+            unix_now(),
+            self.config.keep,
+            MAX_AGE_DAYS,
+            &retired,
+        )
     }
 
     /// The releases of `repo`, with their ETag, or `None` when they did not change since

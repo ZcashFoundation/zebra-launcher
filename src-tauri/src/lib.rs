@@ -314,6 +314,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         notes,
         // The desktop waits for the user after a node gave up.
         revive: None,
+        headless: None,
     })
     .await?;
     Ok(AppState::new(paths, started, instance))

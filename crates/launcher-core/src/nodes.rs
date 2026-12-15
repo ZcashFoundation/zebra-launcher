@@ -84,6 +84,10 @@ pub struct NodeSpec {
     /// when the node is added, for good.
     #[serde(default)]
     pub prune: bool,
+    /// Named by `zeal-headless`'s config file, which owns it: the file's reconcile changes or
+    /// removes only such nodes (docs/HEADLESS.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_file: bool,
 }
 
 fn autostart_default() -> bool {
@@ -113,6 +117,7 @@ impl NodeSpec {
             layout: NodeLayout::Launcher,
             peer_cache: PeerCache::Own,
             prune: false,
+            from_file: false,
         }
     }
 
@@ -650,6 +655,7 @@ pub fn plan_new_node(
         layout: NodeLayout::Folder,
         peer_cache: PeerCache::Own,
         prune: draft.prune,
+        from_file: false,
     };
     check_data_dir(&node, nodes, paths)?;
     Ok(node)

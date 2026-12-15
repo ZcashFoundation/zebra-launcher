@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Type-checks the app crate and launcher-core, with all their targets, for
-# Windows from a Linux or macOS host:
+# Type-checks the app crate, launcher-core and zeal-headless, with all their
+# targets, for Windows from a Linux or macOS host:
 #
-#   cargo clippy -p zeal -p launcher-core --target x86_64-pc-windows-msvc --all-targets
+#   cargo clippy -p zeal -p launcher-core -p zeal-headless --target x86_64-pc-windows-msvc --all-targets
 #
 # so `cfg(windows)` code is checked without a Windows machine, and without the
 # WebKitGTK packages the Linux build of the app needs. launcher-core is named
 # too because the app pulls in only its library: without it, launcher-core's
 # `cfg(windows)` tests, its integration tests and its fake-zebrad binary would
-# be compiled for Windows only by Windows CI. Three things the bare
+# be compiled for Windows only by Windows CI. zeal-headless is Linux only; its
+# build elsewhere, which only says so, is checked too. Three things the bare
 # command lacks on a non-Windows host are provided here:
 #
 #   1. The target: `rustup target add x86_64-pc-windows-msvc` when it is not
@@ -111,5 +112,5 @@ export AR_x86_64_pc_windows_msvc="${stubs}/ar"
 export RUSTFLAGS="${RUSTFLAGS-"-D warnings"}"
 
 cd "${repo_root}"
-echo "RUSTFLAGS=${RUSTFLAGS} cargo clippy -p zeal -p launcher-core --target ${TARGET} --all-targets $*"
-cargo clippy -p zeal -p launcher-core --target "${TARGET}" --all-targets "$@"
+echo "RUSTFLAGS=${RUSTFLAGS} cargo clippy -p zeal -p launcher-core -p zeal-headless --target ${TARGET} --all-targets $*"
+cargo clippy -p zeal -p launcher-core -p zeal-headless --target "${TARGET}" --all-targets "$@"

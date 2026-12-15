@@ -908,7 +908,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
 }
 
 impl RegistryHandle {
-    /// The nodes, in the list's order. Never empty while the registry runs.
+    /// The nodes, in the list's order. Never empty while the registry runs, except in headless.
     pub fn nodes(&self) -> Arc<Vec<NodeHandle>> {
         self.nodes.borrow().clone()
     }
