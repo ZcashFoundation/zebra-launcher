@@ -208,6 +208,9 @@ pub struct HealthInput<'a> {
     pub now: SystemTime,
     /// When the current phase began, for "for N min" and "stop requested N s ago".
     pub phase_since: SystemTime,
+    /// When the computer last woke from a sleep, as the page noticed it (`AppState::woke_at`).
+    /// A silent RPC and a stalled sync count from it at the earliest, as the herd's timers do.
+    pub woke_at: Option<SystemTime>,
 }
 
 /// What a node's end of support asks of the user: its program's name, the advice and the
@@ -358,6 +361,14 @@ impl<'a> Facts<'a> {
         self.now().duration_since(since).unwrap_or(Duration::ZERO)
     }
 
+    /// `quiet`, a silence up to now, counted from the computer's last wake at the earliest:
+    /// across a sleep nobody polled the node, so the timers start again, as the herd's do.
+    fn awake(&self, quiet: Duration) -> Duration {
+        self.input
+            .woke_at
+            .map_or(quiet, |woke| quiet.min(self.ago(woke)))
+    }
+
     /// How long the current phase has been going.
     fn phase_for(&self) -> Duration {
         self.ago(self.input.phase_since)
@@ -393,6 +404,25 @@ impl<'a> Facts<'a> {
         self.sync_snapshot().map(|sync| sync.stage)
     }
 
+    /// [`Facts::stage`] for the stall rules: a line whose silence began before the computer
+    /// last woke says nothing, since zebrad times it on the wall clock too, so its first stall
+    /// lines after a sleep count the sleep.
+    fn stage_since_wake(&self) -> Option<SyncStage> {
+        let sync = self.sync_snapshot()?;
+        if let Some(woke) = self.input.woke_at {
+            let said = sync
+                .since_last_block
+                .as_deref()
+                .and_then(humantime_secs)
+                .unwrap_or(0);
+            let began = sync.at.checked_sub(Duration::from_secs(said));
+            if began.is_none_or(|began| began < woke) {
+                return None;
+            }
+        }
+        Some(sync.stage)
+    }
+
     /// When the height last went up in this run.
     fn last_block_at(&self) -> Option<SystemTime> {
         self.input
@@ -421,7 +451,7 @@ impl<'a> Facts<'a> {
     }
 
     /// How long no new block has arrived: from the samples, or longer when zebrad's own
-    /// progress line, newer than the last rise we saw, says so.
+    /// progress line, newer than the last rise we saw, says so; from the last wake at most.
     fn quiet_for(&self) -> Option<Duration> {
         let own = self
             .unchanged_since(Field::Height)
@@ -434,10 +464,11 @@ impl<'a> Facts<'a> {
                 let said = humantime_secs(sync.since_last_block.as_deref()?)?;
                 Some(Duration::from_secs(said) + self.ago(sync.at))
             });
-        match (own, zebrad) {
+        let quiet = match (own, zebrad) {
             (Some(own), Some(zebrad)) => Some(own.max(zebrad)),
             (own, zebrad) => own.or(zebrad),
-        }
+        };
+        quiet.map(|quiet| self.awake(quiet))
     }
 
     /// A metric from the newest snapshot, with when that snapshot was read: the published one,
@@ -715,7 +746,7 @@ impl<'a> Facts<'a> {
     fn rpc_silent(&self) -> Option<Verdict> {
         let age = match self.latest {
             Some(sample) => {
-                let age = self.ago(sample.at);
+                let age = self.awake(self.ago(sample.at));
                 if age <= STALE_AFTER {
                     return None;
                 }
@@ -723,7 +754,7 @@ impl<'a> Facts<'a> {
             }
             // Running is the RPC's first answer: a slow start is not silence.
             None => {
-                let age = self.phase_for();
+                let age = self.awake(self.phase_for());
                 if age < RPC_FIRST_ANSWER {
                     return None;
                 }
@@ -788,7 +819,7 @@ impl<'a> Facts<'a> {
             return None;
         }
         let stage_stalled = matches!(
-            self.stage(),
+            self.stage_since_wake(),
             Some(SyncStage::Stalled | SyncStage::GenesisStalled)
         );
         let quiet = self.quiet_for();
@@ -833,7 +864,7 @@ impl<'a> Facts<'a> {
             return None;
         }
         let quiet = self.quiet_for()?;
-        let stage_stalled = self.stage() == Some(SyncStage::Stalled);
+        let stage_stalled = self.stage_since_wake() == Some(SyncStage::Stalled);
         if quiet < STALL_AT_TIP && !stage_stalled {
             return None;
         }
@@ -1596,6 +1627,7 @@ mod tests {
         machine_history: MachineHistory,
         now: SystemTime,
         phase_since: SystemTime,
+        woke_at: Option<SystemTime>,
     }
 
     impl Scene {
@@ -1621,6 +1653,7 @@ mod tests {
                 machine_history: resources::machine_history(),
                 now: t(now),
                 phase_since: t(0),
+                woke_at: None,
             }
         }
 
@@ -1667,6 +1700,7 @@ mod tests {
                 },
                 now: self.now,
                 phase_since: self.phase_since,
+                woke_at: self.woke_at,
             }
         }
 
@@ -2522,6 +2556,123 @@ mod tests {
         let verdict = quiet.verdict();
         assert_eq!((verdict.rule, verdict.level), (10, Level::Attention));
         assert_eq!(verdict.headline, "No new block for 10 min");
+    }
+
+    /// Sweep 2 T1: a laptop with the Dashboard open sleeps 8 h while its zebrad is at the tip.
+    /// The rules timed the silence on the wall clock across the sleep: until the monitor's
+    /// first poll after the wake, the statistics from before it read "RPC not answering · no
+    /// answer for 8 h" (rule 7, a problem, with Restart); then, zebrad's time-based estimate
+    /// having moved 384 blocks on while the height had not, "Sync stalled · No new block for
+    /// 8 h" (rule 9, the same), until zebrad verified its first block. Both count from the
+    /// wake, as the herd's timers do, and so does zebrad's own stall line.
+    #[test]
+    fn a_sleep_is_neither_a_silent_rpc_nor_a_stall() {
+        const WOKE: u64 = 1200 + 8 * 60 * 60;
+        let mut scene = Scene::at_tip(1200);
+        let height = scene.stats.as_ref().unwrap().height;
+        scene.woke_at = Some(t(WOKE));
+        // The page's first step after the wake: the statistics are still from before the sleep.
+        scene.now = t(WOKE);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (18, Level::Healthy),
+            "{verdict:?}"
+        );
+        // The monitor's first poll after the wake: the same height, the estimate 384 blocks on.
+        let woken = |secs: u64| NodeStats {
+            estimated_height: height + 384 + (secs - WOKE) / 75,
+            verification_progress: height as f64 / (height + 384 + (secs - WOKE) / 75) as f64,
+            ..stats(secs, height, 12)
+        };
+        scene.history.push(&woken(WOKE + 10));
+        scene.stats = Some(woken(WOKE + 10));
+        scene.now = t(WOKE + 15);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (17, Level::Neutral),
+            "{verdict:?}"
+        );
+        // zebrad's own stall line after the wake counts the sleep too: it says nothing.
+        for secs in (WOKE + 20..=WOKE + 60).step_by(10) {
+            scene.history.push(&woken(secs));
+        }
+        scene.stats = Some(woken(WOKE + 60));
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                WOKE + 60,
+                "chain updates have stalled, state height has not increased for 481 minutes. Hint: check your network connection sync_percent=99.988% current_height=Height(3120016) time_since_last_state_block=8h 1m",
+            ),
+        ]);
+        scene.now = t(WOKE + 65);
+        assert_eq!(scene.verdict().rule, 17, "{:?}", scene.verdict());
+
+        // Still no block ten minutes after the wake: the stall is found, timed from the wake.
+        for secs in (WOKE + 70..=WOKE + 600).step_by(10) {
+            scene.history.push(&woken(secs));
+        }
+        scene.stats = Some(woken(WOKE + 600));
+        scene.now = t(WOKE + 600);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (9, Level::Problem),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .reason
+                .starts_with("No new block for 10 min at height"),
+            "{}",
+            verdict.reason
+        );
+        // Blocks after the wake, then none from 170 s on: our own timer says attention, and
+        // zebrad's stall line, whose silence began after the wake, makes it a problem.
+        let mut scene = Scene::syncing(600);
+        scene.woke_at = Some(t(100));
+        scene.frozen_from(170);
+        assert_eq!(scene.verdict().level, Level::Attention);
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                590,
+                "chain updates have stalled, state height has not increased for 7 minutes. Hint: check your network connection sync_percent=94.567% current_height=Height(2950000) time_since_last_state_block=7m 2s",
+            ),
+        ]);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (9, Level::Problem),
+            "{verdict:?}"
+        );
+
+        // An RPC that stays silent after the wake is found, timed from the wake too.
+        let mut scene = Scene::at_tip(1200);
+        scene.woke_at = Some(t(WOKE));
+        scene.now = t(WOKE + 60);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (7, Level::Attention),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict.reason.starts_with("No answer for 1 min"),
+            "{}",
+            verdict.reason
+        );
+        scene.now = t(WOKE) + RPC_SILENT_PROBLEM;
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (7, Level::Problem),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.actions, vec![Action::Restart]);
     }
 
     #[test]

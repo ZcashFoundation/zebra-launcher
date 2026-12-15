@@ -459,7 +459,13 @@ by the webview, or the window hidden by Zeal, which a webview may not tell the p
 again, by either, it waits for the tick the show asks for and moves with it, or after 2 s
 without one (the mock, a failed call): moved first, it would read the values from before
 the hide as old as the hide was long, and a node that is fine would read "RPC not answering"
-until the tick landed. `set_ui_visible` carries `AppState.shown` too, from the page's
+until the tick landed. Each second, shown or not, `PageClock::wake_check` also reads the
+page's monotonic clock (`performance.now()`) and notices a sleep as the herd's `wake_check`
+does: a step 30 s longer by the wall clock than by the monotonic one, which stops in a sleep
+on Linux and macOS, or, the page shown throughout, a step of a minute or more by the
+monotonic clock, which counts a sleep on Windows (a sleep while hidden goes unnoticed there).
+It sets `AppState::woke_at`, from which the health verdict and the node summaries count a
+node's silence. `set_ui_visible` carries `AppState.shown` too, from the page's
 `visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
 window is in the tray does not start the ticks, and the last call has the state of now.
 
@@ -1098,6 +1104,12 @@ are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips m
 for every node whether selected or not, for the "stop requested N s ago" and "for N min" in
 the reason. A running node's wait for its first statistics (rules 7 and 17) counts from it
 too, not from the spawn: Running is the RPC's first answer, and a slow start is rule 6's.
+After a sleep (`HealthInput.woke_at`), rule 7's silence and the stall times of rules 9 and 10
+count from the wake at the earliest, as the herd's timers do: nobody polled the node across
+it, the statistics stay from before it until the monitor's next poll, and zebrad's tip
+estimate runs on while the height waits for its first block. A stall line of zebrad's whose
+silence began before the wake says nothing either: zebrad times it on the wall clock too.
+The sidebar's and the overview's "RPC not answering" count from the wake the same way.
 `summary_text` builds the plain-text report
 that "Copy summary" puts on the clipboard (verdict, versions, phase, sync, peers, mempool,
 disk, the node's resources and the computer's, ports, end of support, the newest problems and

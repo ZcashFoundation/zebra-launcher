@@ -48,8 +48,14 @@ pub struct Summary {
     pub progress: Option<f64>,
 }
 
-/// The summary of a node with `status` and its newest `stats`, at `now`.
-pub fn summarize(status: &Status, stats: Option<&NodeStats>, now: SystemTime) -> Summary {
+/// The summary of a node with `status` and its newest `stats`, at `now`, the computer having
+/// last woken from a sleep at `woke_at` (`AppState::woke_at`).
+pub fn summarize(
+    status: &Status,
+    stats: Option<&NodeStats>,
+    now: SystemTime,
+    woke_at: Option<SystemTime>,
+) -> Summary {
     let summary = |tone, text: String, short: &str| Summary {
         tone,
         text,
@@ -57,7 +63,7 @@ pub fn summarize(status: &Status, stats: Option<&NodeStats>, now: SystemTime) ->
         progress: None,
     };
     match &status.phase {
-        Phase::Running => running(stats, now),
+        Phase::Running => running(stats, now, woke_at),
         Phase::Starting => summary(Tone::Busy, "Starting".into(), "starting"),
         Phase::Stopping => summary(Tone::Busy, "Stopping".into(), "stopping"),
         Phase::Backoff { .. } => summary(
@@ -82,7 +88,7 @@ pub fn summarize(status: &Status, stats: Option<&NodeStats>, now: SystemTime) ->
     }
 }
 
-fn running(stats: Option<&NodeStats>, now: SystemTime) -> Summary {
+fn running(stats: Option<&NodeStats>, now: SystemTime, woke_at: Option<SystemTime>) -> Summary {
     let Some(stats) = stats else {
         return Summary {
             tone: Tone::Busy,
@@ -93,8 +99,11 @@ fn running(stats: Option<&NodeStats>, now: SystemTime) -> Summary {
     };
     // The monitor keeps the last answer when a poll fails: an old one is the dashboard's
     // rule 7, a warning after 30 s and a problem after 5 min, not the progress it froze at.
-    // A sample stamped ahead of the clock is fresh.
-    let age = now.duration_since(stats.updated_at).unwrap_or_default();
+    // A sample stamped ahead of the clock is fresh. The age counts from the computer's last
+    // wake at the earliest, as the verdict's does: the monitor polls again within 10 s of it.
+    let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+    let age = since(stats.updated_at);
+    let age = woke_at.map_or(age, |woke| age.min(since(woke)));
     if age > STALE_AFTER {
         let tone = if age >= RPC_SILENT_PROBLEM {
             Tone::Problem
@@ -165,21 +174,21 @@ mod tests {
 
     #[test]
     fn a_running_full_node_says_how_far_it_is() {
-        let syncing = summarize(&status(Phase::Running), Some(&stats(0.9456)), NOW);
+        let syncing = summarize(&status(Phase::Running), Some(&stats(0.9456)), NOW, None);
         assert_eq!(
             (syncing.tone, syncing.text.as_str()),
             (Tone::Busy, "Syncing 94.5 %")
         );
-        let almost = summarize(&status(Phase::Running), Some(&stats(0.999_7)), NOW);
+        let almost = summarize(&status(Phase::Running), Some(&stats(0.999_7)), NOW, None);
         assert_eq!(
             almost.text, "Syncing 99.9 %",
             "never 100.0 % before the tip"
         );
         assert_eq!(syncing.short, "94 %");
         assert!(syncing.progress.is_some_and(|p| (p - 94.56).abs() < 1e-9));
-        let tip = summarize(&status(Phase::Running), Some(&stats(1.0)), NOW);
+        let tip = summarize(&status(Phase::Running), Some(&stats(1.0)), NOW, None);
         assert_eq!((tip.tone, tip.short.as_str()), (Tone::Ok, "at tip"));
-        let silent = summarize(&status(Phase::Running), None, NOW);
+        let silent = summarize(&status(Phase::Running), None, NOW, None);
         assert_eq!(silent.tone, Tone::Busy);
         assert_eq!(silent.progress, None);
     }
@@ -187,7 +196,8 @@ mod tests {
     #[test]
     fn a_running_full_node_whose_rpc_went_quiet_says_so() {
         let running = status(Phase::Running);
-        let at = |progress, age: Duration| summarize(&running, Some(&stats(progress)), NOW + age);
+        let at =
+            |progress, age: Duration| summarize(&running, Some(&stats(progress)), NOW + age, None);
         let fresh = at(1.0, Duration::from_secs(20));
         assert_eq!((fresh.tone, fresh.text.as_str()), (Tone::Ok, "At the tip"));
         // Older than rule 7's 30 s: a warning, like the dashboard's verdict.
@@ -206,8 +216,29 @@ mod tests {
         // A sample stamped ahead of the clock is fresh, not silent.
         let mut ahead = stats(1.0);
         ahead.updated_at = NOW + Duration::from_secs(600);
-        let skewed = summarize(&running, Some(&ahead), NOW);
+        let skewed = summarize(&running, Some(&ahead), NOW, None);
         assert_eq!(skewed.tone, Tone::Ok);
+    }
+
+    /// Sweep 2 T1: after an 8 h sleep, the statistics from before it are 8 h old until the
+    /// monitor's first poll after the wake, and the sidebar's dot turned red. Their age counts
+    /// from the wake, so a silence after it still shows.
+    #[test]
+    fn a_sleep_is_not_a_silent_rpc() {
+        let running = status(Phase::Running);
+        let woke = NOW + Duration::from_secs(8 * 60 * 60);
+        let at = |since_wake: Duration| {
+            let summary = summarize(&running, Some(&stats(1.0)), woke + since_wake, Some(woke));
+            (summary.tone, summary.text)
+        };
+        assert_eq!(
+            at(Duration::from_secs(5)),
+            (Tone::Ok, "At the tip".to_owned())
+        );
+        assert_eq!(
+            at(RPC_SILENT_PROBLEM),
+            (Tone::Problem, "RPC not answering".to_owned())
+        );
     }
 
     #[test]
@@ -222,7 +253,7 @@ mod tests {
             spawned: true,
         });
         let later = NOW + Duration::from_secs(2 * 86_400 + 60);
-        let summary = summarize(&stopped, None, later);
+        let summary = summarize(&stopped, None, later, None);
         assert_eq!(
             (summary.tone, summary.text.as_str()),
             (Tone::Idle, "Stopped 2 days ago")
@@ -233,6 +264,7 @@ mod tests {
             }),
             None,
             NOW,
+            None,
         );
         assert_eq!(failed.tone, Tone::Problem);
         assert_eq!(failed.text, "A port zebrad needs is already in use");
@@ -243,7 +275,8 @@ mod tests {
                     crashes: 2
                 }),
                 None,
-                NOW
+                NOW,
+                None
             )
             .short,
             "restarting"

@@ -458,6 +458,7 @@ pub(crate) fn with_health_input<R>(
                                             resources,
                                             now,
                                             phase_since,
+                                            woke_at: state.woke_at.get(),
                                         })
                                     })
                                 })
