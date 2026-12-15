@@ -207,7 +207,7 @@ Each network's `perf` block in the status document ([ALERTS.md](ALERTS.md#status
 | `blocks`, `common_n`, `window` | the records in the window, the common block set, and the window in Unix seconds |
 | `busy_cores_median`, `stale`, `split`, `dropped` | the computer's median busy cores; the stale and split records; the sightings lost to a full queue since Zeal started |
 | `min_n` | the blocks a lag difference needs to be shown (100) |
-| `nodes.<id>` | `seen`, `untimed`, `missing`; `peers_median`; `lag` (`n`, `mean_ms`, `shares` at 0, 1, 2 and 3 or more ticks); `getblock_ms` (`n`, `mean`, `median`, `mode`, `p95`, `p99`); `getblock_fail` (`errors`, `timeouts`, `skipped`); `probes` (`ok`, `errors`, `timeouts`, `mean_rtt_ms`) |
+| `nodes.<id>` | `seen`, `untimed`, `missing`; `peers_median`; `lag` (`n`, `mean_ms`, `shares` at 0, 1, 2 and 3 or more ticks); `getblock_ms` (`n`, `mean`, `median`, `mode`, `p95`, `p99`); `getblock_fail` (`errors`, `timeouts`, `skipped`); `probes` (`ok`, `errors`, `timeouts`, `mean_rtt_ms`, over the last 24 h, or since its counts started again: a node removed and added again under its id starts at 0) |
 | `comparisons.<id>` | `lag_diff_ms`: the comparator's lag less the baseline's (`n`, `mean`, `lo`, `hi`, the 95 % interval); `getblock`: `ratio`, `n`, `saving_ms`, `saving_n` (`paired`) |
 
 The subject is always the baseline. The digest's line for a network reads, for each

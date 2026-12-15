@@ -269,12 +269,16 @@ impl Store {
 pub struct Health(BTreeMap<NodeId, VecDeque<ProbeCounts>>);
 
 impl Health {
-    /// Takes the counts of the nodes listed `now`, forgetting the others.
+    /// Takes the counts of the nodes listed `now`, forgetting the others. Counts that fell, of a
+    /// node removed and added again under its id, start its ring again.
     pub fn take(&mut self, now: Vec<(NodeId, ProbeCounts)>) {
         self.0
             .retain(|id, _| now.iter().any(|(node, _)| node == id));
         for (id, counts) in now {
             let ring = self.0.entry(id).or_default();
+            if ring.back().is_some_and(|last| fell(&counts, last)) {
+                ring.clear();
+            }
             ring.push_back(counts);
             if ring.len() > HEALTH_SLOTS {
                 ring.pop_front();
@@ -284,7 +288,11 @@ impl Health {
 
     /// `now` less `id`'s counts of 24 h before, or all of them while Zeal has run for less.
     pub fn day(&self, id: &NodeId, now: ProbeCounts) -> ProbeCounts {
-        let full = self.0.get(id).filter(|ring| ring.len() == HEALTH_SLOTS);
+        let ring = self
+            .0
+            .get(id)
+            .filter(|ring| !ring.back().is_some_and(|l| fell(&now, l)));
+        let full = ring.filter(|ring| ring.len() == HEALTH_SLOTS);
         let before = full.and_then(VecDeque::front).copied().unwrap_or_default();
         ProbeCounts {
             ok: now.ok.saturating_sub(before.ok),
@@ -294,6 +302,11 @@ impl Health {
             ..ProbeCounts::default()
         }
     }
+}
+
+/// Whether `now` is below `last`: the probe's counts started again.
+fn fell(now: &ProbeCounts, last: &ProbeCounts) -> bool {
+    now.ok < last.ok || now.errors < last.errors || now.timeouts < last.timeouts
 }
 
 #[cfg(test)]
@@ -610,5 +623,11 @@ mod tests {
         let day = health.day(&a, counts(600 * 145));
         assert_eq!((day.ok, day.rtt_us), (600 * 144, 600 * 144 * 300));
         assert!(!health.0.contains_key(&b));
+        // node-a is removed and added again between two takes: its counts start again at 0,
+        // and so does its day.
+        assert_eq!(health.day(&a, counts(5)).ok, 5);
+        health.take(vec![(a.clone(), counts(5))]);
+        health.take(vec![(a.clone(), counts(600))]);
+        assert_eq!(health.day(&a, counts(700)).ok, 700);
     }
 }
