@@ -1,4 +1,5 @@
-//! The supervisor actor task. See the module docs of [`super`].
+//! The supervisor actor task. See the module docs of [`super`]. Its deadlines are on tokio's
+//! clock ([`Instant`]), so a test that pauses time moves them on.
 
 use std::{
     collections::VecDeque,
@@ -6,7 +7,7 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::{
@@ -20,6 +21,7 @@ use tokio::{
     runtime::Handle,
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
+    time::Instant,
 };
 
 use super::{
@@ -845,7 +847,7 @@ impl Actor {
         // One reading of each clock, so the status, the run and the probe agree on the spawn.
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
-        let probe = handle.probe(id, spawned_at, spawned);
+        let probe = handle.probe(id, spawned_at, spawned.into_std());
         let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
         let (rpc_addr, metrics_addr, health_addr) = (
             addr(PortRole::Rpc),
@@ -1308,7 +1310,7 @@ impl Actor {
         if run.started_at.elapsed() >= self.config.restart.window {
             self.restarts.reset();
         }
-        match self.restarts.on_exit(class, now) {
+        match self.restarts.on_exit(class, now.into_std()) {
             Decision::GiveUp => {
                 self.status
                     .send_modify(|s| s.phase = Phase::Failed { class });
@@ -1316,7 +1318,7 @@ impl Actor {
                 self.note(format!("not restarting {program} ({class:?})"));
             }
             Decision::RestartAfter(delay) => {
-                let crashes = self.restarts.recent_crashes(now);
+                let crashes = self.restarts.recent_crashes(now.into_std());
                 self.backoff_until = Some(now + delay);
                 self.status.send_modify(|s| {
                     s.phase = Phase::Backoff {
@@ -1472,7 +1474,7 @@ fn first_taken(listeners: &[Listener]) -> Option<(Listener, Refusal)> {
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }
