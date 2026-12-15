@@ -299,8 +299,10 @@ pub enum LogEvent {
     EosHalt { message: String },
     /// The configuration file or environment could not be loaded.
     ConfigError,
-    /// The node loaded its configuration and refused it before it ran, with its reason:
-    /// Zakura's checks of the loaded file. A start with the same file is refused again.
+    /// The node refused its configuration before it ran, with its reason: Zakura's fatal error
+    /// line (which also follows its could-not-load line, after a [`LogEvent::ConfigError`], and
+    /// a log file it could not open), or its storage-mode or verification-limit refusal. A
+    /// start with the same file is refused again.
     ConfigRefused { message: String },
     /// `zebrad fatal error: ...`, with the detail that follows it.
     FatalError { message: String },
