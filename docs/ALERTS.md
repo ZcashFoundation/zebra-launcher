@@ -43,7 +43,7 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 | SYNCED | The node's first `/ready` 200; without a health port, its second poll in a row at the tip (`at_tip`). The text gives the wall time since its first start, then, from its lifetime counters, the time it ran, its CPU-seconds and the bytes it wrote, its tip, and "partial from S" when it started above height 0 | Once per node, and never for a node whose first answer was already at the tip (`/ready` 200, or `at_tip` above height 0): it synced before Zeal saw it |
 | SYNC TIMEOUT | A node that started at height 0 is not synced 96 h, in wall time, after its first start | Once per node |
 | END OF SUPPORT | The release's estimated end of support is 14 days away or less | Once per node and end-of-support height |
-| RETIRED | The node halted at its end of support, or the network's top passed that height | Once per node and end-of-support height, or per halt, by its time, when the height is not known. Not per run: run ids start again at 1 with Zeal, and the saved state outlives them |
+| RETIRED | The node halted at its end of support, or the network's top passed that height | Once per node and end-of-support height, or per halt, by its time, when the height is not known. A halted node has no statistics, so its halt is known by the height its statistics last gave, the end of support its top passed before its hourly check halted it. Not per run: run ids start again at 1 with Zeal, and the saved state outlives them |
 | GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's. In headless, where Zeal revives a node that gave up ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)), the text ends with the revive's time in UTC: `GAVE UP zebrad-b: crash after 4 automatic restarts; revive at 14:05 UTC` | Once per failure: the next failed start raises it again, a revive's included |
 
 ### Disk, releases and Zeal
@@ -117,7 +117,7 @@ end of support it is still in raises nothing again. Removing the node forgets ev
 What the rules remember besides their timers is saved: the alerts raised and not cleared, the
 evaluations in a row a split has been seen or missed, the values the once-only alerts were
 raised for, the releases VERIFY FAILED named, when each kind of ZEAL ERROR was last raised,
-whether each node is reachable, when each open split was raised, and the sync records. A volume
+whether each node is reachable, when each open split was raised, each node's end-of-support height, and the sync records. A volume
 is known by its label, a node by its id: no peer address is saved. A restart therefore sends nothing again: a split still open
 is not raised twice, and a stall still going is not cleared until the node rises.
 
