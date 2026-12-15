@@ -804,6 +804,29 @@ mod tests {
         assert_eq!(record.nodes.keys().collect::<Vec<_>>(), ["b"]);
     }
 
+    /// `c` moves to Y, a sibling of X, and on to Y + 1, while `a` and `b` reach X + 2: X is not
+    /// stale, and `c`, whose chain has Y at X's height, missed it.
+    #[test]
+    fn another_block_at_the_height_gives_missing() {
+        let mut sim = Sim::new(&[member("a"), member("b"), member("c")]);
+        at_tips(&mut sim, &["a", "b", "c"], H - 1);
+        let y = hash(H, 1);
+        let mut arrived = vec![
+            shows("c", 1_100, y, hash(H - 1, 0), true),
+            shows("c", 1_170, hash(H + 1, 1), y, true),
+        ];
+        for name in ["a", "b"] {
+            let ticks = [1_100, 1_170, 1_240].into_iter().zip(H..);
+            arrived.extend(ticks.map(|(tick, height)| main(name, tick, height, true)));
+        }
+        sim.at(1_240, arrived);
+        sim.run_to(1_800);
+        let record = sim.record(hash(H, 0));
+        assert_eq!(record.flag, None);
+        assert_eq!(obs(record, "a"), Some((Outcome::Seen, Some(0))));
+        assert_eq!(obs(record, "c"), Some((Outcome::Missing, None)));
+    }
+
     /// `b` restarts on another build while X is open: it leaves X, which finalizes without it,
     /// and once warm again its records carry its new build; `a`'s keep its own.
     #[test]
