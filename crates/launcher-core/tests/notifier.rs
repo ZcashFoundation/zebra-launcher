@@ -284,6 +284,11 @@ impl Run {
     }
 }
 
+/// Long enough for an alert pending at a dead webhook to be stuck ([`timing`]'s 1 s, counted in
+/// whole wall-clock seconds, as `queued_at` is), even after the wall clock steps back 2 s, as
+/// WSL2's does about once a minute.
+const STUCK: Duration = Duration::from_millis(4_500);
+
 /// The next `n` requests the sink takes.
 async fn next(got: &mut mpsc::UnboundedReceiver<Got>, n: usize) -> Vec<Got> {
     let mut out = Vec::new();
@@ -457,7 +462,7 @@ async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
     ticking.store(true, Ordering::SeqCst);
     next(&mut got, 1).await;
     run.send(alert("stuck", AlertKind::Stalled)).await;
-    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    tokio::time::sleep(STUCK).await;
     quiet(&mut got, Duration::ZERO).await;
     let lines = run.end().await;
     assert!(
@@ -572,7 +577,7 @@ async fn an_alert_kept_without_a_webhook_does_not_stop_the_heartbeat() {
     let _ticking = ticks(&run.status);
     run.send(alert("stuck", AlertKind::Stalled)).await;
     // Pending past 1 s at a webhook that is down: the GETs stop.
-    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    tokio::time::sleep(STUCK).await;
     quiet(&mut got, Duration::ZERO).await;
     // Without a webhook the alert is kept but waits for nothing: they go on.
     run.settings.send_modify(|s| s.alerts.webhook_url = None);
