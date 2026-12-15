@@ -697,6 +697,18 @@ async fn gave_up_after(handle: &SupervisorHandle, last: &Status) -> Status {
     .await
 }
 
+/// Starts each revive of `handle` as it comes due, with the program the supervisor has, as a
+/// node's runtime does after resolving it again (`NodeHandle::revive`).
+fn revive_when_due(handle: &SupervisorHandle) {
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        let mut due = handle.revives_due();
+        while due.changed().await.is_ok() {
+            let _ = handle.revive(Ok(StartOptions::default())).await;
+        }
+    });
+}
+
 /// How long after its give-up the node is revived.
 fn revive_delay(status: &Status) -> Duration {
     let exit = status.last_exit.as_ref().expect("the give-up is recorded");
@@ -713,6 +725,7 @@ async fn a_node_that_gave_up_is_revived_with_backoff() {
     let mut fx = fixture("crash");
     fx.config.revive = Some(RevivePolicy::default());
     let handle = fx.spawn();
+    revive_when_due(&handle);
     start_a_crashing_fake(&handle).await;
     let mut status = gave_up_after(&handle, &Status::default()).await;
     let crash = Phase::Failed {
@@ -794,6 +807,48 @@ async fn a_stop_cancels_a_pending_revive() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// S10 review: a revive that came due is the node's to start, and the status shows it until it
+/// spawns, so nothing reads the node as settled meanwhile. One the node could not prepare waits
+/// for the next, and one a stop ended starts nothing.
+#[tokio::test]
+async fn a_due_revive_shows_until_its_node_starts_it() {
+    let mut fx = fixture("ok");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.unresolved = Some("not there yet".into());
+    let handle = fx.spawn();
+    let mut due = handle.revives_due();
+    within(handle.start()).await.expect_err("nothing to start");
+    let failed = gave_up_after(&handle, &Status::default()).await;
+    jump(HOUR).await;
+    within(due.changed()).await.expect("the revive came due");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handle.status(), failed, "the revive shows until it spawns");
+
+    let refused = within(handle.revive(Err("a data change runs".into()))).await;
+    assert!(
+        matches!(refused, Err(SupervisorError::Spawn(_))),
+        "{refused:?}"
+    );
+    let later = handle.status();
+    assert_eq!((&later.phase, later.restarts), (&failed.phase, 0));
+    let next = later.revive_at.expect("the next revive");
+    let wait = next.duration_since(SystemTime::now()).expect("ahead");
+    assert!(wait > HOUR * 2 - MINUTE && wait <= HOUR * 2, "{wait:?}");
+
+    jump(HOUR * 2).await;
+    within(due.changed()).await.expect("due again");
+    within(handle.stop()).await.expect("stop");
+    let cancelled = within(handle.revive(Ok(StartOptions::default()))).await;
+    assert!(
+        matches!(cancelled, Err(SupervisorError::Cancelled)),
+        "{cancelled:?}"
+    );
+    let stopped = handle.status();
+    assert_eq!((stopped.phase, stopped.revive_at), (Phase::Stopped, None));
+    assert_eq!((stopped.run, stopped.restarts), (0, 0));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// A run that is Running for an hour starts the revives over: the next give-up is revived an
 /// hour later, not four.
 #[cfg(unix)]
@@ -804,6 +859,7 @@ async fn an_hour_of_running_starts_the_revives_over() {
     fx.config.unresolved = Some("not there yet".into());
     let binary = fx.config.command.binary.clone();
     let handle = fx.spawn();
+    revive_when_due(&handle);
     within(handle.start())
         .await
         .expect_err("nothing to start yet");

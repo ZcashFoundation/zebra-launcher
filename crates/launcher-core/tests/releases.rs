@@ -22,7 +22,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -33,6 +33,7 @@ use launcher_core::{
     monitor::Cadence,
     nodes::NodeSpec,
     paths::Paths,
+    policy::RevivePolicy,
     registry::{self, NodeHandle, RegistryConfig, RegistryHandle},
     releases::{
         self, GhRelease, InUse, ReleaseError, ReleaseSource, ReleasesConfig, ReleasesHandle,
@@ -90,6 +91,8 @@ struct Site {
     list: String,
     sums: Vec<u8>,
     archive: Archive,
+    /// While set, a release's files answer 503, as GitHub's in an outage.
+    offline: Arc<AtomicBool>,
 }
 
 /// The requests for a release's files, and the list requests answered with 304.
@@ -125,7 +128,10 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
     if path.contains("/releases/download/") {
         counts.downloads.fetch_add(1, Ordering::SeqCst);
     }
-    let (status, extra, body) = if path.starts_with("/repos/zakura-core/zakura/releases") {
+    let offline = site.offline.load(Ordering::SeqCst) && path.contains("/releases/download/");
+    let (status, extra, body) = if offline {
+        ("503 Service Unavailable", String::new(), Vec::new())
+    } else if path.starts_with("/repos/zakura-core/zakura/releases") {
         if head.contains(&format!("if-none-match: {ETAG}")) {
             counts.not_modified.fetch_add(1, Ordering::SeqCst);
             ("304 Not Modified", String::new(), Vec::new())
@@ -214,6 +220,7 @@ fn site_of(dir: &'static str) -> Site {
         list: list(&[(TAG, 2), ("v1.9.0", 30)]),
         sums: fixture(dir, "SHA256SUMS.txt"),
         archive: Archive::Good,
+        offline: Arc::default(),
     }
 }
 
@@ -597,6 +604,16 @@ async fn registry_with_release(
     releases: &ReleasesHandle,
     mode: &'static str,
 ) -> (RegistryHandle, NodeHandle) {
+    registry_reviving_with_release(root, releases, mode, None).await
+}
+
+/// [`registry_with_release`], whose nodes are revived after a give-up as `revive` says.
+async fn registry_reviving_with_release(
+    root: &Path,
+    releases: &ReleasesHandle,
+    mode: &'static str,
+    revive: Option<RevivePolicy>,
+) -> (RegistryHandle, NodeHandle) {
     let paths = Paths::under(root);
     paths.ensure_dirs().expect("dirs");
     let settings = SettingsStore::open(&paths).expect("settings");
@@ -614,7 +631,8 @@ async fn registry_with_release(
     within(settings.save_nodes(vec![first]))
         .await
         .expect("saved");
-    let config = registry_config(paths, releases, mode);
+    let mut config = registry_config(paths, releases, mode);
+    config.revive = revive;
     let registry = registry::spawn(config, settings).expect("registry");
     let draft = NodeDraft {
         kind: NodeKind::Zakura,
@@ -826,6 +844,41 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("restarted on v1.9.1");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
+    within(registry.shutdown()).await;
+}
+
+/// S10 review: in headless, a node whose release could not be downloaded at its start (GitHub
+/// down, the network not up yet) gave up, and each revive spawned the reason the supervisor
+/// kept, with no download tried, so it never ran. A revive now downloads the release first, as a
+/// start does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_that_could_not_be_downloaded_runs_from_the_revive() {
+    let site = site(Archive::Good);
+    let offline = site.offline.clone();
+    offline.store(true, Ordering::SeqCst);
+    let (addr, _) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let second = Duration::from_secs(1);
+    let revive = Some(RevivePolicy {
+        first: second,
+        max: second,
+    });
+    let (registry, node) =
+        registry_reviving_with_release(root.path(), &releases, "ok", revive).await;
+    let started = within(node.start(&first_run_done(), StartOptions::default())).await;
+    let why = started.expect_err("GitHub is down").to_string();
+    assert!(why.contains("release not downloaded"), "{why}");
+    let failed = node.supervisor.status();
+    let class = ExitClass::SpawnFailed;
+    assert_eq!(failed.phase, Phase::Failed { class });
+    assert!(failed.revive_at.is_some(), "{failed:?}");
+
+    offline.store(false, Ordering::SeqCst);
+    let running = |s: &Status| s.phase == Phase::Running;
+    let revived = wait_status(&node.supervisor, LIMIT, "the revive", running).await;
+    assert_eq!(revived.program, Some(on_release()));
+    assert!(revived.restarts >= 1, "{revived:?}");
     within(registry.shutdown()).await;
 }
 

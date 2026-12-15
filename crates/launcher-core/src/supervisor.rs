@@ -135,7 +135,9 @@ pub struct SupervisorConfig {
     pub restart: RestartPolicy,
     /// When to start zebrad again after it gave up ([`Phase::Failed`](launcher_types::Phase)),
     /// unless a stop was asked for or the failure cannot change by itself
-    /// ([`crate::policy::revivable`]). `None` (the desktop) waits for the user.
+    /// ([`crate::policy::revivable`]). `None` (the desktop) waits for the user. A revive that
+    /// comes due is announced ([`SupervisorHandle::revives_due`]) and its node starts it
+    /// ([`SupervisorHandle::revive`]), as it does a start: with its program resolved again.
     pub revive: Option<RevivePolicy>,
     /// Where to record the running zebrad's pid, if anywhere.
     pub pidfile: Option<PathBuf>,
@@ -424,6 +426,11 @@ enum Cmd {
     Ready {
         run: u64,
     },
+    /// The revive that came due, prepared or not: see [`SupervisorHandle::revive`].
+    Revive {
+        prepared: Result<StartOptions, String>,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    },
 }
 
 /// A cloneable handle to the supervisor actor.
@@ -436,6 +443,8 @@ pub struct SupervisorHandle {
     stop_grace: Duration,
     /// Every stop sent, counted as it is sent ([`SupervisorHandle::stops`]).
     stops: Arc<watch::Sender<u64>>,
+    /// Every revive that came due ([`SupervisorHandle::revives_due`]).
+    revives_due: watch::Receiver<u64>,
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
@@ -453,10 +462,19 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     let (probe_tx, probe_rx) = watch::channel(None);
     let (log_counts_tx, log_counts_rx) = watch::channel(LogCounts::default());
     let (stops, stops_rx) = watch::channel(0);
+    let (revives_due_tx, revives_due) = watch::channel(0);
     let stop_grace = config.stop_grace;
     let mut span = config.log_span.clone().here();
     let actor = span.get().in_scope(|| {
-        actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx, stops_rx)
+        actor::Actor::new(
+            config,
+            cmd_rx,
+            status_tx,
+            probe_tx,
+            log_counts_tx,
+            stops_rx,
+            revives_due_tx,
+        )
     })?;
     tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
@@ -466,6 +484,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
         log_counts: log_counts_rx,
         stop_grace,
         stops: Arc::new(stops),
+        revives_due,
     })
 }
 
@@ -514,6 +533,27 @@ impl SupervisorHandle {
     /// a stop comes ([`StartOptions::stops_seen`]). A restart's own stop is not counted.
     pub fn stops(&self) -> watch::Receiver<u64> {
         self.stops.subscribe()
+    }
+
+    /// Counts the revives that came due ([`SupervisorConfig::revive`]): the node's runtime
+    /// starts each ([`Self::revive`]). The sender closes when the actor ends.
+    pub fn revives_due(&self) -> watch::Receiver<u64> {
+        self.revives_due.clone()
+    }
+
+    /// Starts the revive that came due ([`Self::revives_due`]) with `prepared`'s options, once
+    /// its node holds a start permit and resolved the program again, as for a start. It counts
+    /// in [`Status::restarts`]; one that cannot start anything schedules the next. `Err(why)`
+    /// says the node could not prepare it: the node stays failed until the next revive. A stop
+    /// or a start since it came due ended it: then this starts nothing and answers
+    /// [`SupervisorError::Cancelled`]. Answered as [`Self::start`] is.
+    pub async fn revive(
+        &self,
+        prepared: Result<StartOptions, String>,
+    ) -> Result<(), SupervisorError> {
+        let (reply, response) = oneshot::channel();
+        self.send(Cmd::Revive { prepared, reply }).await?;
+        response.await.map_err(|_| SupervisorError::Closed)?
     }
 
     /// The current stop count, for a restart-like operation such as config apply.

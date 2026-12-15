@@ -185,12 +185,20 @@ scheduled an hour after the give-up, then 2 h, 4 h and so on up to 24 h after ea
   another program holds that way. A node the user stopped is never revived.
 - A user's Stop cancels the revive and leaves the node Stopped; a user's Start replaces it and
   starts the count over. A run that is Running for an hour starts the count over too.
-- The phase stays `Failed` until the revive; `Status.revive_at` says when it comes. The status
-  strip shows it, offers Stop, and the GAVE UP alert names it ([ALERTS.md](ALERTS.md)). A data
-  change waits for the node to be stopped, as it does while the node runs.
+- The revive starts through the node, as a user's Start does: when it comes due, the
+  supervisor announces it (`SupervisorHandle::revives_due`), and the node takes a start permit,
+  resolves its program again (a release downloaded and verified first) and hands the start
+  back (`SupervisorHandle::revive`). So a release that could not be downloaded at the give-up
+  (GitHub down, the network not up yet) runs once it can be. A node that cannot take the permit
+  (a data change or a config apply under way) waits for the next revive.
+- The phase stays `Failed` until the revive spawns; `Status.revive_at` says when it comes, and
+  stays set while the node prepares it. The status strip shows it, offers Stop, and the GAVE UP
+  alert names it ([ALERTS.md](ALERTS.md)). A data change waits for the node to be stopped, as it
+  does while the node runs.
 - Each revive counts in `Status.restarts`, and the run it spawns is a run of its own in
   `runs.jsonl`, so the comparisons show it. A revive that cannot start anything fails at once
-  and doubles the wait as a failed run does.
+  and doubles the wait as a failed run does, and so does one that finds a zebrad an earlier
+  Zeal left running on the node.
 
 ### Picked programs
 

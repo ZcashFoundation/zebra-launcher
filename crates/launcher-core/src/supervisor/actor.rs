@@ -268,8 +268,11 @@ pub(super) struct Actor {
     /// The give-ups since the node last ran an hour, if it is revived
     /// ([`SupervisorConfig::revive`]).
     revives: Option<RestartTracker>,
-    /// When the scheduled revive starts zebrad again.
-    revive_until: Option<Instant>,
+    /// The revive to come, if one is scheduled or due; a stop or a start ends it.
+    revive: Option<Revive>,
+    /// Bumped as each revive comes due, for the node to start it
+    /// ([`super::SupervisorHandle::revives_due`]).
+    revives_due: watch::Sender<u64>,
     child_tx: mpsc::Sender<ChildEvent>,
     child_rx: mpsc::Receiver<ChildEvent>,
     run: Option<Run>,
@@ -294,6 +297,16 @@ pub(super) struct Actor {
     stops: watch::Receiver<u64>,
 }
 
+/// A revive of a node that gave up ([`SupervisorConfig::revive`]). Until it spawns, the status
+/// shows when it comes ([`Status::revive_at`]), so no caller reads the node as settled meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Revive {
+    /// Scheduled for this instant.
+    At(Instant),
+    /// Due: the node prepares its start ([`super::SupervisorHandle::revive`]).
+    Due,
+}
+
 impl Actor {
     pub(super) fn new(
         mut config: SupervisorConfig,
@@ -302,6 +315,7 @@ impl Actor {
         probe: watch::Sender<Option<TreeProbe>>,
         log_counts_tx: watch::Sender<LogCounts>,
         stops: watch::Receiver<u64>,
+        revives_due: watch::Sender<u64>,
     ) -> io::Result<Self> {
         // The caller's thread, or one of the supervisor's own; held by the field alone.
         let spawner = match config.spawner.take() {
@@ -331,7 +345,8 @@ impl Actor {
         let mut actor = Self {
             restarts: RestartTracker::new(config.restart.clone()),
             revives: config.revive.as_ref().map(|revive| revive.tracker()),
-            revive_until: None,
+            revive: None,
+            revives_due,
             history: VecDeque::with_capacity(config.history_capacity.min(10_000)),
             config,
             cmd_rx,
@@ -430,7 +445,11 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let mut deadline = self.backoff_until.or(self.revive_until);
+        let revive = match self.revive {
+            Some(Revive::At(at)) => Some(at),
+            _ => None,
+        };
+        let mut deadline = self.backoff_until.or(revive);
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
                 RunState::Starting if !run.start_replies.is_empty() => {
@@ -484,6 +503,7 @@ impl Actor {
             },
             Cmd::Downloading(tag) => self.status.send_modify(|s| s.downloading = tag),
             Cmd::Ready { run } => self.on_ready(run),
+            Cmd::Revive { prepared, reply } => self.on_revive(prepared, reply).await,
         }
     }
 
@@ -545,7 +565,7 @@ impl Actor {
                 }
             });
         }
-        if self.revive_until.take().is_some() {
+        if self.revive.take().is_some() {
             self.status.send_modify(|s| s.revive_at = None);
         }
         self.restarts.reset();
@@ -1049,7 +1069,7 @@ impl Actor {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
             self.note("scheduled restart cancelled".to_string());
         }
-        if self.revive_until.take().is_some() {
+        if self.revive.take().is_some() {
             self.status.send_modify(|s| {
                 s.phase = Phase::Stopped;
                 s.revive_at = None;
@@ -1118,17 +1138,54 @@ impl Actor {
                 .send_modify(|s| s.restarts = s.restarts.saturating_add(1));
             self.spawn_run(StartOptions::default(), Vec::new()).await;
         }
-        if self.revive_until.is_some_and(|until| now >= until) {
-            self.revive_until = None;
-            self.status.send_modify(|s| {
-                s.restarts = s.restarts.saturating_add(1);
-                s.revive_at = None;
-            });
-            // A start of its own: the crashes before the give-up no longer count.
-            self.restarts.reset();
-            let program = self.program();
-            self.note(format!("reviving {program}"));
-            self.spawn_run(StartOptions::default(), Vec::new()).await;
+        if let Some(Revive::At(until)) = self.revive
+            && now >= until
+        {
+            // The node starts it as it does a start, which resolves the program again
+            // (`Self::on_revive`); the status shows it until then.
+            self.revive = Some(Revive::Due);
+            self.revives_due
+                .send_modify(|due| *due = due.wrapping_add(1));
+        }
+    }
+
+    /// Starts the revive that came due with the options its node `prepared`, or schedules the
+    /// next when the node could not prepare it, or when a zebrad left behind by an earlier run
+    /// holds the node ([`Self::report_stale`]): it may be gone by then. A stop or a start since
+    /// it came due ended it.
+    async fn on_revive(
+        &mut self,
+        prepared: Result<StartOptions, String>,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    ) {
+        if self.revive != Some(Revive::Due) {
+            let _ = reply.send(Err(SupervisorError::Cancelled));
+            return;
+        }
+        // Nothing runs while a revive is scheduled or due, so this spawns no second run.
+        self.revive = None;
+        let program = self.program();
+        match prepared {
+            Ok(options) => {
+                self.status
+                    .send_modify(|s| s.restarts = s.restarts.saturating_add(1));
+                // A start of its own: the crashes before the give-up no longer count.
+                self.restarts.reset();
+                self.note(format!("reviving {program}"));
+                self.spawn_run(options, vec![reply]).await;
+            }
+            Err(why) => {
+                self.note(format!("not reviving {program}: {why}"));
+                let _ = reply.send(Err(SupervisorError::Spawn(io::Error::other(why))));
+            }
+        }
+        if self.run.is_none() && self.revive.is_none() {
+            let class = match self.status.borrow().phase {
+                Phase::Failed { class } => class,
+                _ => ExitClass::Crash,
+            };
+            let revive_at = self.schedule_revive(class, SystemTime::now());
+            self.status.send_modify(|s| s.revive_at = revive_at);
         }
     }
 
@@ -1391,7 +1448,7 @@ impl Actor {
         let Decision::RestartAfter(wait) = revives.on_exit(ExitClass::Crash, now.into_std()) else {
             return None;
         };
-        self.revive_until = Some(now.checked_add(wait)?);
+        self.revive = Some(Revive::At(now.checked_add(wait)?));
         let program = self.program();
         self.note(format!("reviving {program} in {wait:?}"));
         at.checked_add(wait)

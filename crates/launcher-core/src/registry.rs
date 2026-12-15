@@ -593,6 +593,29 @@ impl NodeHandle {
         self.set_program(true).await
     }
 
+    /// Starts the revive its supervisor announced ([`supervisor::SupervisorHandle::revives_due`])
+    /// as [`Self::start`] does a start: holding a start permit until zebrad's RPC answered, after
+    /// [`Self::prepare`], which resolves the program again (a release downloaded first), so a
+    /// program that did not resolve at the give-up may now. One that cannot be prepared leaves
+    /// the node failed until the next revive; a stop sent meanwhile ends it.
+    async fn revive(&self) {
+        let seen = *self.supervisor.stops().borrow();
+        let prepared = async {
+            let permit = self.gates.start_permit().map_err(StartError::Refused)?;
+            Ok::<_, StartError>(self.prepare(seen, false).await?.then_some(permit))
+        };
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..StartOptions::default()
+        };
+        // The supervisor notes in the node's log how the revive went.
+        let _ = match prepared.await {
+            Ok(None) => return,
+            Ok(Some(_permit)) => self.supervisor.revive(Ok(options)).await,
+            Err(err) => self.supervisor.revive(Err(err.to_string())).await,
+        };
+    }
+
     /// zebrad runs or will without the user: its phase is active
     /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
     /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a
@@ -1545,7 +1568,8 @@ impl Actor {
     }
 
     /// The runtime for `spec`: its spec watch, its supervisor (on the shared
-    /// spawner), monitor and poller, its track on the hub, and its gates.
+    /// spawner), monitor and poller, its track on the hub, its gates, and in headless the task
+    /// that starts its revives ([`NodeHandle::revive`]).
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
         // Made first: the hub names the node from it, so a rename reaches its lines.
@@ -1598,7 +1622,7 @@ impl Actor {
         });
         let serial = self.next_serial;
         self.next_serial += 1;
-        Ok(Runtime {
+        let runtime = Runtime {
             handle: NodeHandle {
                 id: spec.id,
                 serial,
@@ -1623,7 +1647,19 @@ impl Actor {
             spec: spec_tx,
             launched,
             removing: false,
-        })
+        };
+        // Each revive that comes due (headless) starts through the node, as a start does. The task
+        // ends with the supervisor.
+        if self.config.revive.is_some() {
+            let node = runtime.handle.clone();
+            tokio::spawn(async move {
+                let mut due = node.supervisor.revives_due();
+                while due.changed().await.is_ok() {
+                    node.revive().await;
+                }
+            });
+        }
+        Ok(runtime)
     }
 
     fn specs(&self) -> Vec<NodeSpec> {
