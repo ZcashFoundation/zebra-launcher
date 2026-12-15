@@ -1172,7 +1172,10 @@ the page.
 chart data and the page order; the cards are in `ui/src/pages/dashboard/`. `status_card.rs`
 shows the verdict with its actions and the Copy summary button beside the sync hero
 (figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
-metrics and the log). `tiles.rs` holds the range row with its freshness sentence and the
+metrics and the log). A node runs for days, so the times that are often from an earlier day
+(full validation since, here, in the Chain card and in This run; the mempool's start in This
+run; the process table's Started) give their day once it is over: `14:02` on the day itself,
+`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its freshness sentence and the
 six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
 from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
 minute from the heights; `count_change`), the statistics history, the metrics and the free space on

@@ -1460,7 +1460,8 @@ keeps working while a node's RPC is silent.
   range reads "No samples in the last hour" (`resource_chart_empty_text`).
 - **Process table** (`chart-table`, captioned "Processes of this node").
   - Columns: Process (indented under its parent), PID, CPU (cores over the last minute),
-    Memory, Read and Written (over the last minute), Threads, Started.
+    Memory, Read and Written (over the last minute), Threads, Started (`10:42`, or
+    `3 Dec, 10:42` for a process started on an earlier day than the sample).
   - It is in tree order. zebrad is one row, or two while a block notify command runs; a
     wrapper shows its children. Past `MAX_MEMBERS` it ends with "and 12 more".
   - At narrow width only Process, CPU and Memory remain.

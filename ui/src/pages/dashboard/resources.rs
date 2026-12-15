@@ -15,12 +15,12 @@ use leptos::prelude::*;
 
 use crate::{
     charts::{
-        ChartData, Range, Unit, byte_rate, hhmm,
+        ChartData, Range, Unit, byte_rate,
         line_chart::LineChart,
-        tz_offset_min_at, uptime_text,
+        uptime_text,
         widgets::{StatTile, Tone},
     },
-    format::{bytes, cores, cores_number, mem_bytes, mem_of, share, thousands},
+    format::{bytes, cores, cores_number, local_when_short, mem_bytes, mem_of, share, thousands},
     insights::SyncStage,
     machine_history::volume_fresh,
     resource_history::{ProcessRate, RATE_WINDOW, RunSummary},
@@ -355,7 +355,8 @@ pub struct ProcessRow {
     /// The name of the process that started it, when that one is in the table: the indent
     /// shows it, and the row says it to screen readers.
     pub parent: Option<String>,
-    pub started_at: SystemTime,
+    /// When it started: `10:42`, or `3 Dec, 10:42` on an earlier day than the sample's.
+    pub started: String,
     /// Cores over the last minute, `5.6`.
     pub cpu: String,
     pub memory: String,
@@ -388,7 +389,7 @@ pub fn process_rows(sample: &NodeResources, rates: &[ProcessRate]) -> Vec<Proces
                 name: member.name.clone(),
                 depth,
                 parent: parent.map(|(_, name)| name),
-                started_at: member.started_at,
+                started: local_when_short(member.started_at, sample.at),
                 cpu: rate
                     .and_then(|rate| rate.cores)
                     .map_or_else(dash, cores_number),
@@ -626,7 +627,6 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                 let threads = platform != Platform::Windows;
                 let columns = if threads { "8" } else { "7" };
                 let process_row = move |row: ProcessRow| {
-                    let started = hhmm(row.started_at, tz_offset_min_at(row.started_at));
                     view! {
                         <tr>
                             <td>
@@ -646,7 +646,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                             <td class="dash-resources-wide">{row.read}</td>
                             <td class="dash-resources-wide">{row.written}</td>
                             {threads.then(|| view! { <td class="dash-resources-wide">{row.threads.clone()}</td> })}
-                            <td class="dash-resources-wide">{started}</td>
+                            <td class="dash-resources-wide">{row.started}</td>
                         </tr>
                     }
                 };
@@ -1122,6 +1122,19 @@ mod tests {
         assert_eq!(rows[0].cpu, "—", "no rate yet");
         assert_eq!(rows[0].memory, "40 MiB");
         assert_eq!(rows[0].threads, "2");
+        assert_eq!(
+            rows[0].started, "00:16",
+            "started the sample's day (UTC natively)"
+        );
+        let days_later = NodeResources {
+            at: at(3 * 86_400 + 2000),
+            ..sample.clone()
+        };
+        assert_eq!(
+            process_rows(&days_later, &rates)[0].started,
+            "1 Jan, 00:16",
+            "a process started on an earlier day than the sample is dated"
+        );
         assert_eq!(more_text(&sample), Some("and 11 more".to_owned()));
         let all = NodeResources {
             processes: 5,

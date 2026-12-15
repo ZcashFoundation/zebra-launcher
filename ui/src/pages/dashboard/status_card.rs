@@ -11,13 +11,13 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::Tab,
-    charts::{hhmm, phase_note, sync_summary, tz_offset_min_at, widgets::Meter},
+    charts::{phase_note, sync_summary, widgets::Meter},
     clipboard::copy_to_clipboard,
     components::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::{named, thousands},
+    format::{local_when_short, named, thousands},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
@@ -140,7 +140,8 @@ pub fn hero_line(
 
 /// The hero's muted second line: `Checkpoints · verified to 2,500,000` while the checkpoint
 /// verifier is at work (`checkpoint`, from [`super::MetricsFacts::checkpoint_at_work`]), else
-/// `Full validation since 14:02` when the log said so, else nothing.
+/// `Full validation since 14:02` when the log said so (`11 Dec, 14:02` on an earlier day,
+/// [`local_when_short`]), else nothing.
 pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
     match checkpoint {
         Some(checkpoint) => Some(format!(
@@ -238,11 +239,6 @@ fn action_view(dash: Dash, action: Action, commands: RwSignal<NodeCommands<Strin
     }
 }
 
-/// `time` as `HH:MM` in the browser's zone at that instant.
-fn local_hhmm(time: SystemTime) -> String {
-    hhmm(time, tz_offset_min_at(time))
-}
-
 #[component]
 pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     let state = dash.state;
@@ -322,6 +318,17 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             )
         })
     });
+    // Dated once the day it began is over: the clock is read only here, so the note is not
+    // built again every second.
+    let full_since = Memo::new(move |_| {
+        let now = state.now.get();
+        state.node().insights.with(|insights| {
+            insights
+                .checkpoints()
+                .final_reached
+                .map(|at| local_when_short(at, now))
+        })
+    });
     let note = Memo::new(move |_| {
         let height = dash.latest.get()?.height;
         let checkpoint = dash.metrics.get().and_then(|facts| {
@@ -330,11 +337,7 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
                 .history
                 .with(|history| facts.checkpoint_at_work(history, height))
         });
-        let full_since = state
-            .node()
-            .insights
-            .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
-        verification_note(checkpoint, full_since.as_deref())
+        full_since.with(|since| verification_note(checkpoint, since.as_deref()))
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
 
