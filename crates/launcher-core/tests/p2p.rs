@@ -196,6 +196,25 @@ async fn one_entry_is_a_dump_unless_it_is_the_peer_and_no_getaddr_ends_at_the_ha
 }
 
 #[tokio::test]
+async fn a_probe_keeps_its_handshake_when_the_remote_closes_at_getaddr() {
+    let script = Script {
+        fault: Fault::HangupAtGetaddr,
+        ..sends([])
+    };
+    let start = Instant::now();
+    let (end, log, ..) = connect(script, PROBE, LIMITS).await;
+    let probe = end.expect("the remote completed the handshake");
+    assert_eq!(
+        (probe.version, probe.start_height),
+        (fake::VERSION, fake::HEIGHT)
+    );
+    assert_eq!(probe.addr_recv, Some(peer(fake::ZEAL)));
+    assert!(probe.addrs.is_empty());
+    assert!(start.elapsed() < LIMITS.addr, "the close ends the wait");
+    assert_eq!(commands(&log), ["version", "verack", "getaddr"]);
+}
+
+#[tokio::test]
 async fn each_misbehaviour_closes_with_its_own_kind() {
     let short = Limits {
         shake: ms(300),

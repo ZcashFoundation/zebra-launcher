@@ -41,6 +41,9 @@ pub enum Fault {
     NotReading,
     /// Closes after its `version`, as a Zebra refusing Zeal's does.
     Hangup,
+    /// Closes at Zeal's `getaddr`, as a node that restarts, or drops this IP's newer connection,
+    /// may.
+    HangupAtGetaddr,
 }
 
 /// What the fake says and does.
@@ -142,6 +145,10 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
                 log.push((command, body));
                 break;
             }
+        }
+        if command == "getaddr" && script.fault == Fault::HangupAtGetaddr {
+            log.push((command, body));
+            break;
         }
         if command == "getaddr" {
             for entries in addrs.by_ref() {

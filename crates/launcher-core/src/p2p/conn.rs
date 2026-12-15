@@ -162,8 +162,12 @@ pub async fn run(
         Mode::Probe { getaddr: false } => Ok(probe),
         Mode::Probe { getaddr: true } => {
             conn.send(Out::GetAddr).await?;
-            let dumped = timeout(limits.addr, conn.serve(dump)).await;
-            probe.addrs = dumped.unwrap_or(Ok(Vec::new()))?;
+            // No dump in time, or the remote closing or resetting the connection, keeps the probe.
+            match timeout(limits.addr, conn.serve(dump)).await {
+                Ok(Ok(addrs)) => probe.addrs = addrs,
+                Ok(Err(close)) if !close.dropped() => return Err(close),
+                _ => {}
+            }
             Ok(probe)
         }
         Mode::Listen { id, age } => match timeout(age, conn.serve(|m| heard(id, m))).await {
