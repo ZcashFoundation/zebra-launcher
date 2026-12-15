@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     alerts::Forget,
     firstrun::{self, Measure},
-    fsutil, impls,
+    impls,
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
     registry::{NodeHandle, RegistryHandle},
@@ -350,9 +350,7 @@ pub fn spawn(
             let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
             if state != before {
                 let json = serde_json::to_vec(&state).expect("plain data serializes");
-                let saved = (file.parent().map_or(Ok(()), fs::create_dir_all))
-                    .and_then(|()| fsutil::write_atomic(&file, &json));
-                if let Err(err) = saved {
+                if let Err(err) = crate::alerts::store::save(&file, &json) {
                     tracing::warn!(%err, "follow mode could not save follow.json");
                 }
             }

@@ -40,8 +40,9 @@ use super::{
     actor::{NotifierHealth, caught},
     digest,
     rules::unix,
+    store,
 };
-use crate::{fsutil::write_atomic, paths::Paths, recorder::Latest};
+use crate::{paths::Paths, recorder::Latest};
 
 /// The most alerts the outbox holds: a new one past it drops the oldest, which is counted.
 pub const MAX_QUEUE: usize = 200;
@@ -455,10 +456,7 @@ impl Notifier<'_> {
     async fn save(&mut self) {
         let bytes = serde_json::to_vec(&self.outbox).expect("alerts and counts serialize");
         let path = self.config.outbox.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            path.parent().map_or(Ok(()), fs::create_dir_all)?;
-            write_atomic(&path, &bytes)
-        });
+        let saved = tokio::task::spawn_blocking(move || store::save(&path, &bytes));
         if let Ok(Err(err)) = saved.await {
             tracing::warn!(%err, "could not save the webhook's outbox");
         }

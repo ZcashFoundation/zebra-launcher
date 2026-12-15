@@ -70,7 +70,8 @@ pub fn load(path: &Path) -> Saved {
     Saved::default()
 }
 
-/// Replaces `alerts.json` at `path` with `bytes` ([`encode`]).
+/// Replaces `path` with `bytes` through a temporary file, creating its folder: `alerts.json`
+/// ([`encode`]), the Notifier's `outbox.json` and follow mode's `follow.json`.
 pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     folder(path)?;
     write_atomic(path, bytes)
