@@ -401,7 +401,10 @@ pub async fn get_node_docs<R: Runtime>(
 /// With `since` (Unix seconds), the `at` of the answer before, only the
 /// points of rows taken after it, so a chart that refreshes gets a few; a
 /// `since` past `at` (the clock stepped back) gets the whole span, and the
-/// answer's `since` is then empty.
+/// answer's `since` is then empty. A node's height, blocks behind and
+/// by-height series hold only the rows taken since its network last changed
+/// (`node.json`'s `network`), and a `since` from before that change also
+/// gets the whole span, with the answer's `since` empty.
 #[tauri::command]
 pub async fn get_series(
     state: State<'_, AppState>,

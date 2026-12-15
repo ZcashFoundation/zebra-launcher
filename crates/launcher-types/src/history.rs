@@ -228,7 +228,9 @@ pub struct SeriesReply {
     /// which go after the chart's own; `None` when they are the whole span, which replace the
     /// chart's. A `since` later than `at` gets the whole span: the clock stepped back after
     /// the answer that gave it, and the chart's points from before the step lie after the
-    /// new ones.
+    /// new ones. A node's height, blocks behind and by-height series hold only the rows taken
+    /// since its network last changed (`node.json`'s `network`), and a `since` from before
+    /// that change also gets the whole span: the chart's points are of another chain.
     pub since: Option<u64>,
     /// The series of each name asked for that has one, in the order asked.
     pub series: Vec<Series>,
