@@ -27,6 +27,7 @@ const REPROBE: u64 = 6 * HOUR;
 const RETRY: [u64; 2] = [HOUR, 6 * HOUR];
 /// The waits after the 1st to 5th dial in a row that a busy remote turned away; a 6th rests the
 /// entry for a day. A Zebra frees an inbound slot as a peer leaves, and this IP's 119 s pass.
+/// Busy dials are counted apart from the other failed ones: neither moves the other's schedule.
 const BUSY: [u64; 5] = [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR];
 /// Dials an hour to entries that never completed a handshake.
 const UNTRIED_PER_HOUR: usize = 300;
@@ -70,7 +71,8 @@ enum State {
 }
 
 /// A table entry, its times in ms (0 for never): `probed` once it completed a handshake with
-/// Zeal, not only with an own node; no probe before `due`, no listener connection before `rest`;
+/// Zeal, not only with an own node; `busy` and `failures` its busy and other failed dials in a
+/// row since its last handshake; no probe before `due`, no listener connection before `rest`;
 /// `claimed` (Unix ms) is the last contact an answer claimed, which orders untried dials and
 /// eviction; `implementation` is set by each handshake that makes it reachable.
 #[derive(Default)]
@@ -79,6 +81,7 @@ struct Entry {
     seed: bool,
     state: State,
     probed: bool,
+    busy: u8,
     failures: u8,
     due: u64,
     rest: u64,
@@ -108,20 +111,27 @@ impl Entry {
     }
 
     fn reached(&mut self, current: bool, now: u64) {
-        (self.state, self.failures) = (State::Reachable { at: now, current }, 0);
+        self.state = State::Reachable { at: now, current };
+        (self.busy, self.failures) = (0, 0);
         self.due = now.saturating_add(REPROBE);
     }
 
-    /// A failed dial: retried after [`RETRY`], or [`BUSY`] when the remote was busy, by the
-    /// failures in a row; resting a day after the last, or at once after misbehaving.
+    /// Whether its last dial failed, busy or not.
+    fn failing(&self) -> bool {
+        self.busy > 0 || self.failures > 0
+    }
+
+    /// A failed dial: retried after [`BUSY`] by the busy dials in a row when the remote was busy,
+    /// else after [`RETRY`] by the other failed dials in a row; resting a day once that schedule
+    /// runs out, or at once after misbehaving.
     fn failed(&mut self, fault: Fault, now: u64) {
-        self.failures = self.failures.saturating_add(1);
-        let waits: &[u64] = match fault {
-            Fault::Busy => &BUSY,
-            Fault::Failed => &RETRY,
-            Fault::Misbehaved => &[],
+        let (count, waits): (&mut u8, &[u64]) = match fault {
+            Fault::Busy => (&mut self.busy, &BUSY),
+            Fault::Failed => (&mut self.failures, &RETRY),
+            Fault::Misbehaved => (&mut self.failures, &[]),
         };
-        let wait = waits.get(usize::from(self.failures) - 1);
+        *count = count.saturating_add(1);
+        let wait = waits.get(usize::from(*count) - 1);
         if wait.is_none() {
             self.state = State::Resting;
         }
@@ -132,7 +142,7 @@ impl Entry {
     /// contacted over [`GAP`] ago.
     fn eligible(&self, now: u64) -> bool {
         let idle = self.contacted.saturating_add(GAP) <= now && self.rest <= now;
-        self.reachable(now) == Some(true) && self.probed && self.failures == 0 && idle
+        self.reachable(now) == Some(true) && self.probed && !self.failing() && idle
     }
 }
 
@@ -289,7 +299,7 @@ impl<S: BuildHasher> Crawl<S> {
     fn insert(&mut self, ip: Ipv4Addr, entry: Entry) -> Option<&mut Entry> {
         if self.table.len() >= MAX_ENTRIES && !self.table.contains_key(&ip) {
             let victim = (self.table.iter())
-                .filter(|(_, old)| old.state == State::Untried && old.failures == 0)
+                .filter(|(_, old)| old.state == State::Untried && !old.failing())
                 .min_by_key(|(ip, old)| (old.claimed, **ip))
                 .map(|(ip, _)| *ip)?;
             self.table.remove(&victim);
@@ -380,7 +390,7 @@ impl<S: BuildHasher> Crawl<S> {
                 continue;
             }
             let reachable = matches!(entry.state, State::Reachable { .. });
-            let fresh = entry.failures == 0 && entry.asked.saturating_add(DAY) <= now;
+            let fresh = !entry.failing() && entry.asked.saturating_add(DAY) <= now;
             let askable = reachable && asking && fresh;
             if askable && ask.is_none_or(|old| (entry.asked, *ip) < old) {
                 ask = Some((entry.asked, *ip));
@@ -967,6 +977,45 @@ mod tests {
             getaddr: false,
         };
         assert_eq!(crawl.next(at + HOUR + 10 * MINUTE), Some(reprobe));
+    }
+
+    /// Dials `faults` in turn to one seed, each as soon as it is due: the wait after each.
+    fn waits(faults: &[Fault]) -> Vec<u64> {
+        let (mut crawl, mut now) = (Test::default(), T0);
+        seed(&mut crawl, [nth(1)], T0);
+        let mut waits = Vec::new();
+        for &fault in faults {
+            assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+            crawl.done(nth(1), Err(fault), now);
+            let entry = &crawl.table[&ip("11.1.0.1")];
+            assert_eq!(entry.state, State::Untried, "not resting");
+            waits.push(entry.due - now);
+            now = entry.due;
+        }
+        waits
+    }
+
+    /// Busy dials and the other failed ones count apart, so neither moves the other's schedule:
+    /// a failed dial after 2 busy ones is the first failed one, and a busy dial after a failed one
+    /// the first busy one.
+    #[test]
+    fn busy_and_failed_dials_each_keep_their_own_schedule() {
+        let (busy, failed) = (Fault::Busy, Fault::Failed);
+        assert_eq!(
+            waits(&[busy, busy, failed, busy]),
+            [10 * MINUTE, 30 * MINUTE, HOUR, HOUR]
+        );
+        assert_eq!(
+            waits(&[failed, busy, failed, busy]),
+            [HOUR, 10 * MINUTE, 6 * HOUR, 30 * MINUTE]
+        );
+        let mut many = vec![busy; 5];
+        many.extend([failed, failed]);
+        assert_eq!(
+            waits(&many),
+            [10, 30, 60, 180, 360, 60, 360].map(|m| m * MINUTE),
+            "5 busy dials, then 2 failed ones, rest nothing yet"
+        );
     }
 
     /// The first pass waits until each own node lists 25 outbound peers, or 30 minutes after the
