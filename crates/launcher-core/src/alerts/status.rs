@@ -132,7 +132,6 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
         NodeKind::Zebrad => "sigstore".to_owned(),
         NodeKind::Zakura => "minisign".to_owned(),
     });
-    let ready = stats.is_some_and(|s| s.ready == Some(true));
     let peers = sample(obs, i.now).map(|s| {
         // Joined and left, each direction's lifetime counter's rise over the last day.
         let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
@@ -182,7 +181,7 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
         lifetime: recent.map(|r| lifetime(&r.now, n.peak_rss)),
         data_bytes: recent.and_then(|r| r.now.data),
         sync: record.map(sync),
-        efficiency: recent.map(|r| efficiency(r, record, ready)),
+        efficiency: recent.map(|r| efficiency(r, record)),
         eos: stats.and_then(|s| s.eos.as_ref()).map(|e| EosStatus {
             block_height: e.block_height,
             estimated_time: unix(e.estimated_time),
@@ -254,9 +253,10 @@ fn sync(r: &SyncRecord) -> SyncStatus {
     }
 }
 
-/// The sync's costs per block, from its first start to its sync or, while it syncs, to now;
-/// at the tip, over the last day of a node `ready` now that had synced before it.
-fn efficiency(r: &Recent, record: Option<&SyncRecord>, ready: bool) -> Efficiency {
+/// The sync's costs per block, from its first start to its sync or, while it syncs, to now.
+/// At the tip they come only from the ready window (DESIGN-PERF §4), which the Recorder does
+/// not keep yet: the newest row less the day-old one can hold a restart and its catch-up.
+fn efficiency(r: &Recent, record: Option<&SyncRecord>) -> Efficiency {
     let sync = record.and_then(|s| {
         // Synced without counters taken then: no end, as in its sync block.
         let end = match s.synced_at {
@@ -265,12 +265,10 @@ fn efficiency(r: &Recent, record: Option<&SyncRecord>, ready: bool) -> Efficienc
         };
         per_block(&s.at_start?, &end, 1_000)
     });
-    let synced_by = |t| record.is_none_or(|s| s.synced_at.is_some_and(|at| at <= t));
-    let day = r.day.filter(|day| ready && synced_by(day.t));
     let data = r.now.data.zip(r.now.height);
     Efficiency {
         sync,
-        tip_24h: day.and_then(|day| per_block(&day, &r.now, 100)),
+        tip_24h: None,
         data_per_block: data.and_then(|(data, height)| data.checked_div(u64::from(height))),
     }
 }
@@ -647,8 +645,8 @@ mod tests {
     }
 
     /// The field names of work/DESIGN-M3-M6.md §4.5, with DESIGN-PEERS §4.5's `peer_set` and
-    /// `book` and runziggurat §3.2's `out_top_group` and `reachable`; `tip_24h` also has
-    /// `net_in_per_block`.
+    /// `book` and runziggurat §3.2's `out_top_group` and `reachable`; `tip_24h` is `null`
+    /// until the ready window lands.
     const SHAPE: &[&str] = &[
         "alerts",
         "alerts[].at",
@@ -692,9 +690,6 @@ mod tests {
         "nodes[].efficiency.sync.net_in_per_block",
         "nodes[].efficiency.sync.written_per_block",
         "nodes[].efficiency.tip_24h",
-        "nodes[].efficiency.tip_24h.cpu_secs_per_kblock",
-        "nodes[].efficiency.tip_24h.net_in_per_block",
-        "nodes[].efficiency.tip_24h.written_per_block",
         "nodes[].eos",
         "nodes[].eos.block_height",
         "nodes[].eos.estimated_time",
@@ -848,10 +843,9 @@ mod tests {
         // A row's written bytes are 100 per second of its time.
         let written = 52_200 * 100 / 3_600_000;
         assert_eq!(zebrad["efficiency"]["sync"]["written_per_block"], written);
-        assert_eq!(
-            zebrad["efficiency"]["tip_24h"]["cpu_secs_per_kblock"],
-            1_000.0 * 10_000.0 / 1_198.0
-        );
+        // At the tip, costs come from the ready window alone, never from the newest row less
+        // the day-old one, which here would span a ready node synced long before it.
+        assert_eq!(zebrad["efficiency"]["tip_24h"], Value::Null);
         assert_eq!(
             zebrad["efficiency"]["data_per_block"],
             268_000_000_000 / 3_651_198_u64

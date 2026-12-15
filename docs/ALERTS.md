@@ -175,7 +175,7 @@ the `version` its RPC reports, its `network`, and:
 | `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10 |
 | `lifetime`, `data_bytes` | Its lifetime counters (`cpu_secs`, `read`, `written`, `net_in`, `net_out`, `up_secs`), its current run's `peak_rss`, and its state folder's size |
 | `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written`. `null` for a node that synced before Zeal saw it |
-| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: the same over the last 24 h of a node at the tip since before then, once that spans 100; `data_per_block` |
+| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: the same over its ready time in the last 24 h (`ready_window`, summed over consecutive minutes it was ready, so a restart and its catch-up stay out), once that spans 100; `null` until Zeal records ready time; `data_per_block` |
 | `eos` | Its release's end of support: `block_height`, `estimated_time` |
 | `zeal_requests_per_min` | Zeal's requests to it, over the last 10 minutes |
 | `peer_set` | From a PeerWatch sample the peer-set rules may read: `in`, `out`, `out_top_group`, `joined_24h` and `left_24h` (peers that joined and left in the last day; `null` while a row from a day before is missing, or after its counter fell), and `reachable` (`null` until known) |

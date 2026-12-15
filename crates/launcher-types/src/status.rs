@@ -198,7 +198,8 @@ pub struct SyncStatus {
 }
 
 /// Costs per block: over the sync, from the first start to the sync or, while it syncs, to now,
-/// once it spans 1,000 blocks; and at the tip over the last 24 h, once they span 100.
+/// once it spans 1,000 blocks; and at the tip over the node's ready time in the last 24 h (the
+/// ready window), once it spans 100: `None` until the Recorder keeps that window.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Efficiency {
     pub sync: Option<PerBlock>,
