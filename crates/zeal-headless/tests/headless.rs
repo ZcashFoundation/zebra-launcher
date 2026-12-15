@@ -1,4 +1,5 @@
-//! The `zeal-headless` binary on a temporary config whose nodes are fake-zebrad, picked as files.
+//! The `zeal-headless` binary on a temporary config whose nodes are fake-zebrad, picked as files,
+//! with a local HTTP sink as its webhook and heartbeat where a test needs one.
 //! fake-zebrad is launcher-core's: `cargo test --workspace` builds it beside this binary.
 #![cfg(target_os = "linux")]
 
@@ -32,11 +33,26 @@ fn fake_zebrad() -> PathBuf {
     fake
 }
 
+/// The `[[node]]` table of `fake-<index>` on `ports`: P2P, RPC, metrics and health.
+fn node(index: usize, ports: &[u16]) -> String {
+    let [p2p, rpc, metrics, health] = ports else {
+        unreachable!("four ports a node")
+    };
+    format!(
+        "[[node]]\nid = \"fake-{index}\"\nkind = \"zebrad\"\nnetwork = \"testnet\"\n\
+         program = {{ file = {:?} }}\n\
+         ports = {{ p2p = {p2p}, rpc = {rpc}, metrics = {metrics}, health = {health} }}\n",
+        fake_zebrad()
+    )
+}
+
 /// A temporary data folder and a config with `nodes` fake nodes and a free status port.
 struct Setup {
     dir: tempfile::TempDir,
     config: PathBuf,
     port: u16,
+    /// `$ZEAL_WEBHOOK_URL`.
+    webhook: String,
 }
 
 impl Setup {
@@ -44,26 +60,30 @@ impl Setup {
         let dir = tempfile::tempdir().expect("the temporary directory can be created");
         // Given, not assigned at start: two instances starting at once could pick the same.
         let ports = free_ports(1 + 4 * nodes);
-        let port = ports[0];
-        let data = dir.path().join("data");
-        let mut text = format!(
-            "data_dir = {data:?}\nname = \"bench\"\nstatus_addr = \"127.0.0.1:{port}\"\n\
-             {extra}\n[alerts]\nwebhook_url = \"{FILE_URL}\"\n"
-        );
-        for (index, ports) in ports[1..].chunks(4).enumerate() {
-            let [p2p, rpc, metrics, health] = ports else {
-                unreachable!("four ports a node")
-            };
-            text += &format!(
-                "[[node]]\nid = \"fake-{index}\"\nkind = \"zebrad\"\nnetwork = \"testnet\"\n\
-                 program = {{ file = {:?} }}\n\
-                 ports = {{ p2p = {p2p}, rpc = {rpc}, metrics = {metrics}, health = {health} }}\n",
-                fake_zebrad()
-            );
-        }
         let config = dir.path().join("headless.toml");
-        fs::write(&config, text).expect("the config can be written");
-        Self { dir, config, port }
+        let webhook = ENV_URL.to_string();
+        let setup = Self {
+            dir,
+            config,
+            port: ports[0],
+            webhook,
+        };
+        let nodes = ports[1..].chunks(4).enumerate();
+        let nodes: String = nodes.map(|(index, ports)| node(index, ports)).collect();
+        setup.write(&format!(
+            "{extra}\n[alerts]\nwebhook_url = \"{FILE_URL}\"\n{nodes}"
+        ));
+        setup
+    }
+
+    /// Writes the config: the data folder, the name and the status address, then `rest`.
+    fn write(&self, rest: &str) {
+        let data = self.dir.path().join("data");
+        let port = self.port;
+        let text = format!(
+            "data_dir = {data:?}\nname = \"bench\"\nstatus_addr = \"127.0.0.1:{port}\"\n{rest}"
+        );
+        fs::write(&self.config, text).expect("the config can be written");
     }
 
     fn command(&self, cmd: &str) -> Command {
@@ -71,7 +91,7 @@ impl Setup {
         command
             .args([cmd, "--config"])
             .arg(&self.config)
-            .env("ZEAL_WEBHOOK_URL", ENV_URL)
+            .env("ZEAL_WEBHOOK_URL", &self.webhook)
             .env("ZEAL_LOG", "info")
             .env_remove("ZEAL_HEARTBEAT_URL");
         command
@@ -305,4 +325,202 @@ fn a_second_signal_kills_the_nodes() {
         assert!(Instant::now() < deadline, "the node {pid} still runs");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A local HTTP sink that answers 200 to every request: its base URL, and each request's method
+/// and body.
+fn sink() -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let url = format!("http://{}", listener.local_addr().expect("bound"));
+    let (tx, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().filter_map(Result::ok) {
+            let (mut bytes, mut buf) = (Vec::new(), [0; 4096]);
+            let (head, body) = loop {
+                let read = stream.read(&mut buf).unwrap_or(0);
+                if read == 0 {
+                    break (String::new(), String::new());
+                }
+                bytes.extend_from_slice(&buf[..read]);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let len = (head.lines())
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length:")?
+                            .trim()
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    break (head.to_string(), body.to_string());
+                }
+            };
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let method = head.split(' ').next().unwrap_or_default().to_string();
+            let _ = tx.send((method, body));
+        }
+    });
+    (url, got)
+}
+
+/// Each node of the status document: its id and state.
+fn states(doc: &serde_json::Value) -> Vec<(String, String)> {
+    let nodes = doc["nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let field =
+        |node: &serde_json::Value, key: &str| node[key].as_str().unwrap_or_default().to_string();
+    nodes
+        .iter()
+        .map(|node| (field(node, "id"), field(node, "state")))
+        .collect()
+}
+
+impl Setup {
+    /// The pid in the node's pid file, if it has one.
+    fn pid(&self, id: &str) -> Option<String> {
+        let file = self
+            .dir
+            .path()
+            .join("data/nodes")
+            .join(id)
+            .join("zebrad.pid");
+        let pid = fs::read_to_string(file).ok()?;
+        pid.lines().next().map(str::to_string)
+    }
+
+    /// `launcher.json`'s node list.
+    fn saved_nodes(&self) -> Vec<serde_json::Value> {
+        let saved = fs::read_to_string(self.dir.path().join("data/launcher.json"));
+        let saved: serde_json::Value = serde_json::from_str(&saved.expect("saved")).expect("json");
+        saved["nodes"].as_array().cloned().unwrap_or_default()
+    }
+}
+
+fn sighup(Running(child): &Running) {
+    let pid = i32::try_from(child.id()).expect("a pid fits in a pid_t");
+    kill(Pid::from_raw(pid), Signal::SIGHUP).expect("the signal is sent");
+}
+
+#[test]
+fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
+    let (url, posts) = sink();
+    let mut setup = Setup::new(2, "");
+    setup.webhook = format!("{url}/hook");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let running = |id: &str| (id.to_string(), "running".to_string());
+    setup.status_until(|doc| states(doc) == [running("fake-0"), running("fake-1")]);
+    let before = setup.pid("fake-0").expect("fake-0 runs");
+
+    // fake-0 on new ports, fake-1 dropped, fake-2 added, and fake-3 added on an RPC port this
+    // test holds, so it gives up at once and its GAVE UP goes out, now as JSON.
+    let held = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let ports = free_ports(12);
+    let fake3 = [
+        ports[8],
+        held.local_addr().expect("bound").port(),
+        ports[10],
+        ports[11],
+    ];
+    let nodes = node(0, &ports[..4]) + &node(2, &ports[4..8]) + &node(3, &fake3);
+    setup.write(&format!("[alerts]\nwebhook_format = \"json\"\n{nodes}"));
+    sighup(&child);
+    setup.status_until(|doc| {
+        let states = states(doc);
+        let failed = |(id, state): &(String, String)| id == "fake-3" && state.starts_with("failed");
+        states.len() == 3
+            && states.contains(&running("fake-0"))
+            && states.contains(&running("fake-2"))
+            && states.iter().any(failed)
+            && setup.pid("fake-0").is_some_and(|pid| pid != before)
+    });
+    // fake-1's folder stays; fake-0 runs on its new ports.
+    assert!(setup.dir.path().join("data/nodes/fake-1").is_dir());
+    let saved = setup.saved_nodes();
+    let fake0 = saved
+        .iter()
+        .find(|node| node["id"] == "fake-0")
+        .expect("fake-0 saved");
+    let saved: Vec<_> = (fake0["ports"].as_array().expect("ports").iter())
+        .map(|port| port["port"].clone())
+        .collect();
+    assert!(
+        ports[..4]
+            .iter()
+            .all(|port| saved.contains(&(*port).into())),
+        "{fake0}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let gave_up = loop {
+        let (method, body) = posts.recv_timeout(Duration::from_secs(60)).expect("a POST");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        if method == "POST" && body["alert"]["kind"] == "gave_up" {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "no GAVE UP as JSON");
+    };
+    assert_eq!(gave_up["zeal"], "bench");
+    assert_eq!(gave_up["alert"]["node"], "fake-3");
+
+    // A config that does not parse changes nothing.
+    setup.write("colour = \"blue\"\n");
+    sighup(&child);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !setup.stderr().contains("unknown field `colour`") {
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
+
+    // A file with no node left removes them all, their folders kept.
+    setup.write("");
+    sighup(&child);
+    setup.status_until(|doc| states(doc).is_empty());
+    for id in ["fake-0", "fake-2", "fake-3"] {
+        assert!(
+            setup.dir.path().join("data/nodes").join(id).is_dir(),
+            "{id}"
+        );
+    }
+    drop(held);
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+#[test]
+fn notify_test_reaches_a_local_sink() {
+    let (url, got) = sink();
+    let setup = Setup::new(0, "");
+    let output = (setup.command("notify-test"))
+        .env("ZEAL_WEBHOOK_URL", format!("{url}/hook"))
+        .env("ZEAL_HEARTBEAT_URL", format!("{url}/beat"))
+        .output()
+        .expect("notify-test runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stdout, "webhook   200\nheartbeat 200\n");
+    let minute = Duration::from_secs(60);
+    let post = got.recv_timeout(minute).expect("a POST");
+    let get = got.recv_timeout(minute).expect("a GET");
+    let body: serde_json::Value = serde_json::from_str(&post.1).expect("json");
+    assert_eq!(post.0, "POST");
+    assert!(
+        body["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[bench] TEST")),
+        "{body}"
+    );
+    assert_eq!(get.0, "GET");
 }

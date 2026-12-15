@@ -2,12 +2,14 @@
 //! It runs the nodes its config names, serves the status document and sends the alerts, on the
 //! same core as the desktop app.
 //!
-//! Exit codes: 0 after a clean stop, 1 when Zeal fails or a second signal cuts the stop short,
-//! 2 for an invalid config (and on any system but Linux), 3 when another instance holds the
-//! data folder.
+//! Exit codes: 0 after a clean stop, 1 when Zeal fails, a second signal cuts the stop short or
+//! `notify-test` gets no 2xx, 2 for an invalid config (and on any system but Linux), 3 when
+//! another instance holds the data folder.
 
 #[cfg(target_os = "linux")]
 mod config;
+#[cfg(target_os = "linux")]
+mod reconcile;
 #[cfg(target_os = "linux")]
 mod sd_notify;
 
@@ -26,6 +28,7 @@ fn main() -> ExitCode {
     let (cmd, path) = match args.split_first() {
         Some((first, rest)) if first == "run" => ("run", rest),
         Some((first, rest)) if first == "check" => ("check", rest),
+        Some((first, rest)) if first == "notify-test" => ("notify-test", rest),
         Some((first, [])) if first == "--version" => ("--version", &[][..]),
         _ => ("run", &args[..]),
     };
@@ -34,7 +37,8 @@ fn main() -> ExitCode {
         [flag, path] if flag == "--config" => Some(std::path::PathBuf::from(path)),
         _ => {
             eprintln!(
-                "usage: zeal-headless [run] [--config PATH] | check [--config PATH] | --version"
+                "usage: zeal-headless [run] [--config PATH] | check [--config PATH] | \
+                 notify-test [--config PATH] | --version"
             );
             return ExitCode::from(headless::INVALID);
         }
@@ -50,11 +54,14 @@ fn main() -> ExitCode {
             return ExitCode::from(headless::INVALID);
         }
     };
-    if cmd == "check" {
-        println!("{}", config.plan());
-        return ExitCode::SUCCESS;
+    match cmd {
+        "check" => {
+            println!("{}", config.plan());
+            ExitCode::SUCCESS
+        }
+        "notify-test" => ExitCode::from(headless::notify_test(&config)),
+        _ => ExitCode::from(headless::run(config)),
     }
-    ExitCode::from(headless::run(config))
 }
 
 #[cfg(target_os = "linux")]
@@ -62,6 +69,7 @@ mod headless {
     use std::{path::PathBuf, sync::Arc, time::Duration};
 
     use launcher_core::{
+        alerts::notifier,
         instance::{self, ClaimError},
         logging::{NOTE_QUEUE, NoteLayer, RoutedNote, forwarded},
         panics,
@@ -69,9 +77,9 @@ mod headless {
         policy::RevivePolicy,
         registry,
         settings::SettingsError,
-        supervisor::StartOptions,
         zeal::{self, Headless, StartupError, Zeal, ZealConfig},
     };
+    use launcher_types::{Settings, alerts::AlertSettings, status::Mode};
     use nix::{
         sys::signal::{Signal, kill},
         unistd::Pid,
@@ -82,7 +90,7 @@ mod headless {
     };
     use tracing_subscriber::{EnvFilter, Layer, filter, fmt, prelude::*};
 
-    use crate::{config::Config, sd_notify::notify};
+    use crate::{config::Config, reconcile, sd_notify::notify};
 
     pub const FAILED: u8 = 1;
     pub const INVALID: u8 = 2;
@@ -135,12 +143,46 @@ mod headless {
         code
     }
 
+    /// `notify-test`: one TEST alert to the webhook and one GET of the heartbeat URL, with the
+    /// URLs of the environment and the file and the file's format, each answer printed without
+    /// its URL. 0 when each URL set answered 2xx, 1 otherwise or with neither set.
+    pub fn notify_test(config: &Config) -> u8 {
+        let mut settings = Settings {
+            alerts: AlertSettings::for_mode(Mode::Headless),
+            ..Settings::default()
+        };
+        (config.reconcile(&mut settings, &mut Vec::new()))
+            .expect("an empty node list has no node whose kind could change");
+        let Ok(runtime) = tokio::runtime::Runtime::new() else {
+            eprintln!("zeal-headless: could not start the async runtime");
+            return FAILED;
+        };
+        let answers = runtime.block_on(notifier::send_test(&settings.alerts, &config.name));
+        let mut ok = answers.iter().any(Option::is_some);
+        for (what, answer) in ["webhook", "heartbeat"].into_iter().zip(answers) {
+            let said = match answer {
+                None => "not set".into(),
+                Some(Ok(status)) => {
+                    ok &= (200..300).contains(&status);
+                    status.to_string()
+                }
+                Some(Err(err)) => {
+                    ok = false;
+                    err
+                }
+            };
+            println!("{what:<9} {said}");
+        }
+        if ok { 0 } else { FAILED }
+    }
+
     async fn serve(config: Config, notes: mpsc::Receiver<RoutedNote>) -> u8 {
-        let (Ok(mut term), Ok(mut int)) = (
+        let (Ok(mut term), Ok(mut int), Ok(hup)) = (
             signal(SignalKind::terminate()),
             signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
         ) else {
-            tracing::error!("could not handle SIGTERM and SIGINT");
+            tracing::error!("could not handle SIGTERM, SIGINT and SIGHUP");
             return FAILED;
         };
         let data = config.data_dir.clone();
@@ -168,11 +210,12 @@ mod headless {
             "zeal-headless starting"
         );
         let revive = config.revive.then(RevivePolicy::default);
+        let config = Arc::new(config);
         let headless = Headless {
             name: config.name.clone(),
             keep: config.keep,
             reconcile: Box::new({
-                let config = Arc::new(config);
+                let config = config.clone();
                 move |settings, nodes| config.reconcile(settings, nodes)
             }),
         };
@@ -203,13 +246,9 @@ mod headless {
         };
         let (settings, nodes) = (zeal.settings.current(), zeal.registry.nodes());
         for node in nodes.iter().filter(|node| node.spec().autostart) {
-            let (node, settings) = (node.clone(), settings.clone());
-            tokio::spawn(async move {
-                if let Err(err) = node.start(&settings, StartOptions::default()).await {
-                    tracing::warn!(node = %node.id, %err, "the node did not start");
-                }
-            });
+            reconcile::start(node.clone(), settings.clone(), false);
         }
+        let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), config, hup));
         tracing::info!(nodes = nodes.len(), "zeal-headless is ready");
         notify("READY=1");
         // The Alerts task publishes the status document at each tick: the watchdog's beat.
@@ -223,6 +262,7 @@ mod headless {
         };
         tracing::info!("{name}: stopping the nodes");
         notify("STOPPING=1");
+        reloads.abort();
         tokio::select! {
             () = stop(&zeal) => 0,
             _ = term.recv() => kill_nodes(&zeal),

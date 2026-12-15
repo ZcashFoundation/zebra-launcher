@@ -151,6 +151,7 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| resolver(spec));
     config.customize = customize;
     config.revive = revive;
+    config.keep_one = mode == Mode::Desktop;
     config.sizes = sizes.clone();
     // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
     #[cfg(target_os = "linux")]

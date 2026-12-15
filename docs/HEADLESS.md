@@ -28,8 +28,9 @@ From a checkout: `cargo build --release -p zeal-headless`.
 
 | Command | What it does |
 |---|---|
-| `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT |
+| `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT; SIGHUP applies the config again ([Reloading](#reloading)) |
 | `zeal-headless check [--config PATH]` | Checks the config and prints the plan, then exits 0, or 2 with the mistake |
+| `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It reads the URLs of the environment and the file only, not `launcher.json`'s |
 | `zeal-headless --version` | Prints the version |
 
 The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
@@ -38,7 +39,7 @@ The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if
 | Exit code | Meaning |
 |---|---|
 | 0 | Stopped cleanly |
-| 1 | Zeal could not start, or a second signal cut the stop short |
+| 1 | Zeal could not start, a second signal cut the stop short, or `notify-test` got no 2xx |
 | 2 | The config is invalid (or this is not Linux) |
 | 3 | Another `zeal-headless` holds the data folder (`<data>/zeal.lock`) |
 
@@ -106,7 +107,28 @@ between runs, ports given at the first start included:
   its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
 
-The config is read once, at the start: restart to apply a change.
+### Reloading
+
+On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied to the running
+nodes in the same way:
+
+- A node the file no longer names is stopped and removed, its folder kept, even the last one.
+  The removals come first, so a new node may take their ports.
+- A new node is added and started. One the file names again finds its folder, with its chain,
+  where it was left.
+- A node whose program or ports changed is restarted with them; any other node runs on.
+- `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
+  environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
+  win over the file's.
+- A new `name`, `status_addr`, `revive` or `[releases] keep` waits for a restart, which the log
+  says.
+
+A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
+`prune` changed are logged as an error, and change nothing: the running config stays. A node
+that cannot be added, changed or removed (one still starting cannot be removed) is logged, and
+the rest applies; a later SIGHUP tries it again. A restart that fails (a release that cannot be
+downloaded) leaves the node running as it was, with the new program or ports saved for its next
+start.
 
 ## Running
 
@@ -140,6 +162,8 @@ sudo systemctl enable --now zeal-headless
 - **Notify.** `Type=notify`: `READY=1` once the nodes were started, `WATCHDOG=1` at each tick
   of the alerts (every 10 s) against `WatchdogSec=180`, and `STOPPING=1` when the stop begins,
   each a datagram to `$NOTIFY_SOCKET` (a path, or an abstract name after `@`).
+- **Reload.** `ExecReload` runs `check` first, so `systemctl reload` fails on a broken file,
+  then sends SIGHUP.
 - **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
   `TimeoutStopSec` must cover their stop: `check` prints the least value (100 s with the
   default grace); the unit has 130.

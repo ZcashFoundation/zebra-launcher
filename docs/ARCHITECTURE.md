@@ -144,6 +144,9 @@ files are brought up to date and its actors started in
   Change… picks another folder. The
   node's folder and minimal `zebrad.toml` are written, and its runtime created, before the
   list is saved; both go again if the runtime cannot be created or the save fails.
+  `RegistryHandle::add_spec`, `zeal-headless`'s on SIGHUP, takes a config file's node as a
+  start takes the list's: its missing ports are assigned, its folder may hold a chain kept
+  when the file dropped it, and nothing deletes that folder.
 - **Changing** (`plan_update`): a name, start at launch, stop grace (next launch), or
   network. A new network moves the ports to that network's defaults around the other
   nodes', renames a default name ("Zebra · Testnet"), and rewrites the managed keys at
@@ -152,7 +155,8 @@ files are brought up to date and its actors started in
   run is not done: then the first node takes its network's id (`zebrad-testnet`), as
   nothing ran or depends on it yet, and the registry publishes it as a new handle.
 - **Removing**: refused for the last node, and for the last one not already being
-  removed, so two removals at once cannot empty the list. The removal takes all of the
+  removed, so two removals at once cannot empty the list; in headless, whose list may be
+  empty, the last node goes too (`RegistryConfig::keep_one`). The removal takes all of the
   node's start permits and its config permit (no start or apply can begin), stops it,
   and checks the pid file: the supervisor removes it when its own run ends, so a live
   zebrad there is one an earlier launcher run left, and the removal fails naming its pid

@@ -121,6 +121,8 @@ pub enum AlertKind {
     Reachable,
     Versions,
     Digest,
+    /// `zeal-headless notify-test`'s; no rule raises it.
+    Test,
 }
 
 #[cfg(test)]

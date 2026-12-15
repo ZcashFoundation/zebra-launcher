@@ -144,10 +144,55 @@ pub fn spawn(
     sources: Sources,
     health: watch::Sender<NotifierHealth>,
 ) -> JoinHandle<()> {
+    tokio::spawn(supervise(config, alerts, sources, health))
+}
+
+/// The Notifier's HTTP client: Zeal's user agent, `timeout` a request, no redirect followed.
+fn client(timeout: Duration) -> Result<Client, reqwest_tls::Error> {
     // reqwest's rustls comes without a provider: ring, as the updater installs it. Only the
     // first install in the process takes.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    tokio::spawn(supervise(config, alerts, sources, health))
+    let builder = Client::builder().user_agent("zeal").timeout(timeout);
+    builder.redirect(redirect::Policy::none()).build()
+}
+
+/// `zeal-headless notify-test`: POSTs one TEST alert to the webhook, in its format, and GETs the
+/// heartbeat URL once, as the Notifier does. Each answer is its HTTP status, or the error
+/// without the URL; `None` for a URL not set.
+pub async fn send_test(settings: &AlertSettings, name: &str) -> [Option<Result<u16, String>>; 2] {
+    let alert = Alert {
+        at: unix(SystemTime::now()),
+        kind: AlertKind::Test,
+        network: None,
+        node: None,
+        text: "TEST from zeal-headless notify-test".into(),
+        detail: None,
+    };
+    let client = client(Timing::default().timeout).map_err(|err| err.without_url().to_string());
+    let body = payload(&alert, settings.webhook_format, name);
+    let post = |client: &Client, url: &String| {
+        let post = client.post(url).header(CONTENT_TYPE, "application/json");
+        post.body(body.clone())
+    };
+    let requests: [Option<Result<_, &String>>; 2] = [
+        (settings.webhook_url.as_ref()).map(|url| Ok(post(client.as_ref()?, url))),
+        (settings.heartbeat_url.as_ref()).map(|url| Ok(client.as_ref()?.get(url))),
+    ];
+    let mut answers = [None, None];
+    for (answer, request) in answers.iter_mut().zip(requests) {
+        *answer = match request {
+            None => None,
+            Some(Err(err)) => Some(Err(err.clone())),
+            Some(Ok(request)) => {
+                let got = request
+                    .send()
+                    .await
+                    .map_err(|err| err.without_url().to_string());
+                Some(got.map(|got| got.status().as_u16()))
+            }
+        };
+    }
+    answers
 }
 
 /// Runs the Notifier, and after a panic, or without an HTTP client, `retry_first` later a new
@@ -159,12 +204,7 @@ async fn supervise(
     health: watch::Sender<NotifierHealth>,
 ) {
     loop {
-        let client = Client::builder()
-            .user_agent("zeal")
-            .timeout(config.timing.timeout)
-            .redirect(redirect::Policy::none())
-            .build();
-        match client {
+        match client(config.timing.timeout) {
             Ok(client) => {
                 let path = config.outbox.clone();
                 let outbox = tokio::task::spawn_blocking(move || load(&path)).await;

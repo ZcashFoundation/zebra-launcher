@@ -36,9 +36,9 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
-    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, Phase, PortRole, RpcProblem,
-    Settings, ZebradChannel,
+    ConfigDocument, LogCounts, MAX_NODES, MetricsSnapshot, NodeDetails, NodeDraft, NodeId,
+    NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, Phase,
+    PortRole, RpcProblem, Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -104,6 +104,8 @@ pub struct RegistryConfig {
     pub customize: Option<Customize>,
     /// When a node that gave up is started again ([`SupervisorConfig::revive`]): headless only.
     pub revive: Option<RevivePolicy>,
+    /// The last node cannot be removed: true but in headless, whose list may be empty.
+    pub keep_one: bool,
     /// How often each node's RPC monitor polls each of its tiers.
     pub monitor_cadence: Cadence,
     /// How often each node's metrics page is read.
@@ -158,6 +160,7 @@ impl RegistryConfig {
             resolver: Arc::new(resolver),
             customize: None,
             revive: None,
+            keep_one: true,
             monitor_cadence: Cadence::default(),
             metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
             resource_interval: resources::INTERVAL,
@@ -660,6 +663,10 @@ enum Cmd {
         draft: NodeDraft,
         reply: Reply<NodeInfo>,
     },
+    AddSpec {
+        spec: NodeSpec,
+        reply: Reply<NodeInfo>,
+    },
     Update {
         id: NodeId,
         update: NodeUpdate,
@@ -1099,6 +1106,14 @@ impl RegistryHandle {
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
+    /// Adds `spec`, a node `zeal-headless`'s config names, stopped, as a start of the registry
+    /// takes the list's nodes: the ports it lacks are given, and its folder may hold what it
+    /// kept when the config dropped it ([`runtime::prepare_files`]), which nothing deletes.
+    /// Refused when the list would break [`nodes::check_list`] or hold more than [`MAX_NODES`].
+    pub async fn add_spec(&self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+        self.ask(|reply| Cmd::AddSpec { spec, reply }).await
+    }
+
     /// Changes a node ([`nodes::plan_update`], probed with
     /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
     /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
@@ -1227,9 +1242,9 @@ impl RegistryHandle {
     /// id is held back from a new node only while `<data>/nodes/<id>` exists
     /// ([`nodes::plan_new_node`]), so the first node's, whose files are the
     /// launcher's own, is free again once it is removed. Refused for
-    /// the last node, while the node is starting or its data or config is
-    /// being changed, and while a zebrad from an earlier launcher run holds
-    /// it. Returns the bytes freed as far as they are known (0 for unknown or
+    /// the last node (but in headless, [`RegistryConfig::keep_one`]), while
+    /// the node is starting or its data or config is being changed, and while
+    /// a zebrad from an earlier launcher run holds it. Returns the bytes freed as far as they are known (0 for unknown or
     /// kept); [`NodeError::LeftBehind`] names what could not be deleted once
     /// the node had left the list.
     pub async fn remove(&self, id: &NodeId, delete_data: bool) -> Result<u64, NodeError> {
@@ -1765,6 +1780,9 @@ impl Actor {
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Add { draft, reply } => self.begin_add(draft, reply).await,
+            Cmd::AddSpec { spec, reply } => {
+                let _ = reply.send(self.add_spec(spec).await);
+            }
             Cmd::Update {
                 id,
                 update,
@@ -1827,7 +1845,7 @@ impl Actor {
             Event::Checked { id, result, reply } => {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
-                    Ok(spec) => self.add(spec).await,
+                    Ok(spec) => self.add(spec, false).await,
                     Err(err) => {
                         self.publish_summaries();
                         Err(err)
@@ -1865,7 +1883,7 @@ impl Actor {
             }
         };
         let Some(dir) = spec.data_dir.clone() else {
-            let result = self.add(spec).await;
+            let result = self.add(spec, false).await;
             let _ = reply.send(result);
             return;
         };
@@ -1908,13 +1926,29 @@ impl Actor {
         );
     }
 
-    /// Adds the planned node `spec`, whose data folder was checked.
-    async fn add(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+    /// [`RegistryHandle::add_spec`].
+    async fn add_spec(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+        let mut specs = self.planned();
+        if specs.len() >= MAX_NODES {
+            return Err(NodeError::TooMany);
+        }
+        specs.push(spec);
+        let in_use = self.config.port_in_use.clone();
+        nodes::add_missing_ports(&mut specs, &|role, port| in_use(role, port).is_some());
+        nodes::check_list(&specs).map_err(|err| NodeError::Failed(err.to_string()))?;
+        let spec = specs.pop().expect("the node was pushed above");
+        self.check_not_deleting(&spec)?;
+        self.add(spec, true).await
+    }
+
+    /// Adds the planned node `spec`, whose data folder was checked. `kept`: its folder may hold
+    /// a chain, so it is prepared as at a start and never removed.
+    async fn add(&mut self, spec: NodeSpec, kept: bool) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
         let specs = self.specs();
-        // The folder is new: a removed node's folder keeps its id from being
+        // The folder is new unless `kept`: a removed node's folder keeps its id from being
         // planned. Created, and the node's runtime with it, before the list
         // is saved; both go again if either of the next steps fails, so the
         // list on disk never has a node the registry does not run. A folder
@@ -1922,14 +1956,19 @@ impl Actor {
         let files = spec.paths(&self.config.paths);
         let keys = spec.managed_keys(&self.config.paths);
         let created = files.clone();
+        let (paths, prepared) = (self.config.paths.clone(), spec.clone());
         blocking(move || {
+            if kept {
+                runtime::prepare_files(&paths, &prepared);
+                return Ok(());
+            }
             let made = created
                 .ensure_dirs()
                 .and_then(|()| config::ensure(&created, &keys).map_err(io::Error::other));
             if made.is_err() {
                 let _ = std::fs::remove_dir_all(created.data_dir());
             }
-            made
+            made.map(drop)
         })
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
@@ -1937,7 +1976,9 @@ impl Actor {
         let runtime = match self.new_runtime(spec.clone()) {
             Ok(runtime) => runtime,
             Err(err) => {
-                let _ = remove_folder(folder).await;
+                if !kept {
+                    let _ = remove_folder(folder).await;
+                }
                 return Err(NodeError::Failed(format!(
                     "could not start the node's supervisor: {err}"
                 )));
@@ -1951,7 +1992,9 @@ impl Actor {
             // files) keeps a folder with an open file: `remove_folder` retries
             // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
-            let _ = remove_folder(folder).await;
+            if !kept {
+                let _ = remove_folder(folder).await;
+            }
             return Err(err);
         }
         let info = runtime.handle.info();
@@ -2212,7 +2255,7 @@ impl Actor {
             .iter()
             .enumerate()
             .any(|(other, runtime)| other != index && !runtime.removing);
-        if !others_stay {
+        if !others_stay && self.config.keep_one {
             let name = self.nodes[index].spec.borrow().name.clone();
             let _ = reply.send(Err(NodeError::LastNode(name)));
             return;

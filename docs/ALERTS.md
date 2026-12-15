@@ -87,7 +87,8 @@ known before either. A node whose sibling has inbound peers can be not reachable
 UNREACHABLE.
 
 Alert kinds for follow mode exist in the type and get their rules later in M5. The daily
-digest is the Notifier's ([Digest](#digest)).
+digest is the Notifier's ([Digest](#digest)). TEST is `zeal-headless notify-test`'s
+([HEADLESS.md](HEADLESS.md#commands)), sent once to the webhook and recorded nowhere.
 
 ## Time
 

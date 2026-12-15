@@ -741,6 +741,53 @@ async fn an_add_whose_list_cannot_be_saved_leaves_the_list_as_it_was() {
     within(fx.registry.shutdown()).await;
 }
 
+/// `zeal-headless`'s add on SIGHUP: a config file's node whose folder holds the chain it kept
+/// keeps it, also when the add fails; the ports it lacks are given, and its id is not given twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_nodes_add_keeps_its_folder_and_gives_the_ports_it_lacks() {
+    let fx = fixture().await;
+    let kept = id("kept");
+    let p2p = NodePort {
+        role: PortRole::P2p,
+        port: free_ports(1)[0],
+    };
+    let spec = NodeSpec {
+        id: kept.clone(),
+        name: "kept".into(),
+        ports: vec![p2p],
+        layout: NodeLayout::Folder,
+        from_file: true,
+        ..NodeSpec::first(Network::Testnet)
+    };
+    let chain = fx.paths.node_folder(&kept).data_dir().join("state/chain");
+    fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+    fs::write(&chain, "blocks").expect("a chain");
+
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+    let err = within(fx.registry.add_spec(spec.clone()))
+        .await
+        .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert!(chain.exists(), "a failed add leaves the kept chain");
+    fs::remove_dir_all(&settings_file).expect("out of the way");
+
+    within(fx.registry.add_spec(spec.clone()))
+        .await
+        .expect("added");
+    assert!(chain.exists());
+    let saved = fx.settings.nodes();
+    let saved = saved.iter().find(|node| node.id == kept).expect("saved");
+    assert!(saved.from_file && saved.ports.contains(&p2p), "{saved:?}");
+    assert_eq!(saved.ports.len(), 4, "{saved:?}");
+    let err = within(fx.registry.add_spec(spec))
+        .await
+        .expect_err("the id is taken");
+    assert!(err.to_string().contains("kept"), "{err}");
+    within(fx.registry.shutdown()).await;
+}
+
 // Linux only: macOS refuses to create a folder whose name is not UTF-8
 // (EILSEQ), so there a zebrad.toml can never fail this way.
 #[cfg(target_os = "linux")]
