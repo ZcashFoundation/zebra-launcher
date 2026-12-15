@@ -96,6 +96,10 @@ pub struct NodeState {
     /// save (a `reset_config` from any page), so the Configure page (always mounted) re-reads
     /// it.
     pub config_changed: RwSignal<u64>,
+    /// Bumped by [`NodeState::forget_chain`], so a Dashboard on screen when Delete node data
+    /// ends starts its series of the stored history over: the backend forgot them, and a
+    /// refresh, which asks only for the rows after those the page has, would keep its points.
+    pub chain_forgotten: RwSignal<u64>,
     /// The reactive owner of the signals above, and of what the shell makes for the node under
     /// it ([`NodeState::within`]: its effect and its status read), which go with the node
     /// when it leaves the list ([`NodeState::dispose`]). Kept here, inside it: an owner that is
@@ -140,6 +144,7 @@ impl NodeState {
             resource_history: RwSignal::new(ResourceHistory::default()),
             phase_since: RwSignal::new(now),
             config_changed: RwSignal::new(0),
+            chain_forgotten: RwSignal::new(0),
         })
     }
 
@@ -289,12 +294,15 @@ impl NodeState {
     /// Forgets what the node kept of its chain once Delete node data deleted it, as the backend
     /// forgot its stored series: the statistics and metrics histories and the last details,
     /// which the Dashboard's hero, tiles and Chain card would otherwise show until the next run
-    /// answers. A stopped node publishes no statistics, details or metrics. Its logs, their
+    /// answers, and, by bumping [`NodeState::chain_forgotten`], the series a Dashboard on
+    /// screen drew. A stopped node publishes no statistics, details or metrics. Its logs, their
     /// insights and its resource samples stay: they are of its runs, and the logs stay on disk.
     pub fn forget_chain(&self) {
         self.history.set(StatsHistory::default());
         self.metrics_history.set(MetricsHistory::default());
         self.last_details.set(None);
+        self.chain_forgotten
+            .update(|forgotten| *forgotten = forgotten.wrapping_add(1));
     }
 
     /// Publishes the peer list asked for at `at` (`None`: the node does not run) and keeps its

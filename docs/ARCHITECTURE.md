@@ -1062,7 +1062,10 @@ come only from the peer lists). The page asks for them at once and every 30 s wh
 on screen in a shown window, each time with `since` from where the last answers reached,
 and takes the answers of all kinds together, one ask at a time. Answers that land after the
 series started over, for another node or span or for the same one picked again (the series'
-version moved), are dropped: they follow points the series no longer has. A node or range
+version moved), are dropped: they follow points the series no longer has. Delete node data
+starts them over too (`NodeState.chain_forgotten`), on a page on screen when it ends: the
+backend forgot the node's series, and an answer that follows a `since` with no points changes
+none. A node or range
 picked, or the page shown again, while an ask is out is asked for as soon as that ask
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
@@ -1216,8 +1219,9 @@ statistics, the details, the settings, the metrics and the log facts. A stopped 
 card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
 outlive the page, which is mounted only while it is shown. Delete node data forgets them,
 with the statistics and metrics histories whose newest values the hero and tiles show
-(`NodeState::forget_chain`), so the page shows no figure of the deleted chain. Every other slot
-renders in every state: loading, running, stopped and refetching replace values in place.
+(`NodeState::forget_chain`), and starts the page's series over (above), so the page shows no
+figure of the deleted chain, whether it is on screen when the deletion ends or shown after.
+Every other slot renders in every state: loading, running, stopped and refetching replace values in place.
 
 **Peers page.** `ui/src/pages/peers.rs` compares the Running nodes on the selected node's
 network, the first 8 in node order, as `get_peers` reports them ([PEERS.md](PEERS.md)). Each
