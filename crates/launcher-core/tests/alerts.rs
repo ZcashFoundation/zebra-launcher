@@ -34,8 +34,8 @@ use launcher_core::{
     supervisor::StartOptions,
 };
 use launcher_types::{
-    MachineResources, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, Phase, PortRole,
-    VolumeUsage,
+    MachineResources, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, NodeUpdate,
+    Phase, PortRole, VolumeUsage,
     alerts::{Alert, AlertKind},
     map::GeoState,
     peers::PEERS_EVERY,
@@ -534,7 +534,9 @@ async fn a_stalled_node_recovers_and_a_stalled_chain_resumes() {
 
 /// A node that syncs to its `/ready`: SYNCED with its wall time, its running time and costs
 /// from the Recorder's rows, and its tip. Deleting its data forgets its record, so its next
-/// sync raises SYNCED again; removing it forgets it too.
+/// sync raises SYNCED again. Moving it to another network forgets it too: that chain's sync is
+/// timed from its own first start, never from the other's (bugs-sweep-2 T4), and a record of
+/// a sync done would hold back its SYNCED and SYNC TIMEOUT. Removing it forgets it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_first_sync_is_raised_with_its_times_and_forgotten_with_the_node() {
     let syncs = fake("start=3551144,rate=10,headers_ahead=2000,ready_at=3551204");
@@ -562,6 +564,19 @@ async fn a_first_sync_is_raised_with_its_times_and_forgotten_with_the_node() {
     assert_eq!(again.node.as_ref(), Some(&id));
     // Its running time counts from this start, not from the counters of the data deleted.
     assert!(!again.text.contains("(running 0s, "), "{}", again.text);
+
+    zeal.sync_records(|sync| sync.get(id.as_str()).is_some())
+        .await;
+    within(node.supervisor.stop()).await.expect("stopped");
+    let testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    within(zeal.registry.update(&id, testnet))
+        .await
+        .expect("moved to Testnet");
+    zeal.sync_records(|sync| sync.is_object() && unknown(sync))
+        .await;
 
     within(zeal.registry.remove(&id, false))
         .await

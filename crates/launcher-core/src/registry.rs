@@ -119,8 +119,9 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
-    /// The Alerts task's sender ([`crate::alerts::channel`]), told of each node removed or whose
-    /// data is deleted, so its next start is a first start for the alerts.
+    /// The Alerts task's sender ([`crate::alerts::channel`]), told of each node removed, whose
+    /// data is deleted or whose network changes, so its next start is a first start for the
+    /// alerts.
     pub alerts: Option<mpsc::Sender<Forget>>,
     /// The perf plans and Alerts' queue of sightings, for each node's monitor
     /// ([`crate::perf`]); `None` probes no node.
@@ -1166,7 +1167,8 @@ impl RegistryHandle {
     /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
     /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
     /// rewrites the managed keys of its `zebrad.toml` right away, only while
-    /// the node is stopped or failed and nothing starts it; new ports rewrite them
+    /// the node is stopped or failed and nothing starts it, and has the Alerts task forget
+    /// the node's sync record ([`Forget::Data`]); new ports rewrite them
     /// right away then too, and otherwise at the node's next spawn, a crash restart's
     /// included, which checks and records the ports it writes. Both take effect on
     /// the node's next start, a new stop grace period on the next launch. A new
@@ -2191,6 +2193,14 @@ impl Actor {
         }
         let runtime = &mut self.nodes[index];
         runtime.spec.send_replace(next.clone());
+        if next.network != current.network {
+            // Another chain: its sync is timed from its own first start, as after a deletion of
+            // the node's data. The record is under the id the Alerts task saw.
+            forget_alerts(
+                self.config.alerts.as_ref(),
+                Forget::Data(current.id.clone()),
+            );
+        }
         if next.id != current.id {
             // The first run gave the node its network's id: a new handle.
             runtime.handle.id = next.id.clone();

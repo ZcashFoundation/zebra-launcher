@@ -199,9 +199,9 @@ pub struct RuleState {
 }
 
 impl RuleState {
-    /// Drops `node`'s sync record and its polls at the tip, when its data is deleted: its next
-    /// start is a first start. What it raised stays, so a failure or an end of support it is
-    /// still in raises nothing again.
+    /// Drops `node`'s sync record and its polls at the tip, when its data is deleted or its
+    /// network changes: its next start is a first start. What it raised stays, so a failure or
+    /// an end of support it is still in raises nothing again.
     pub fn forget_sync(&mut self, node: &NodeId) {
         self.sync.remove(node);
         self.streaks.remove(&format!("at_tip/{node}"));

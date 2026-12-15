@@ -155,7 +155,8 @@ impl Sources {
 /// What the task forgets of a node, or an alert raised outside its rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forget {
-    /// Its data was deleted: its sync record ([`RuleState::forget_sync`]).
+    /// Its data was deleted, or its network changed: its sync record
+    /// ([`RuleState::forget_sync`]).
     Data(NodeId),
     /// It was removed: all ([`RuleState::forget`]).
     Node(NodeId),

@@ -113,7 +113,9 @@ recorded seconds, and every other series' lifetime CPU-seconds by name, from the
 newest rows), and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
 synced before Zeal saw it: its record says so and times no sync. Deleting a node's data forgets
-the record, so its next start is a first start; what the node raised stays, so a failure or an
+the record, so its next start is a first start, and so does moving the node to another network,
+whose chain's sync is timed from its own first start (or is one before Zeal saw it, over a
+synced state of that network); what the node raised stays, so a failure or an
 end of support it is still in raises nothing again. Removing the node forgets every state about it,
 and so does a `zeal-headless` start whose config no longer names it.
 
@@ -141,7 +143,8 @@ PeerWatch's samples, the releases, the webhook's health and the crawl's cost.
   `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
   the Notifier does not take (its channel full or the Notifier gone) is not sent, with a
   warning. In that order: a crash in between loses an alert rather than sending it twice.
-- **Forgetting.** Deleting a node's data, or removing the node, has the registry tell the task,
+- **Forgetting.** Deleting a node's data, moving it to another network, or removing the node,
+  has the registry tell the task,
   which forgets the node's sync record, or every state about the removed node
   ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
   the next step does not bring it back, for a node that may get the same id.
