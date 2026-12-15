@@ -681,8 +681,9 @@ impl MachineSampler {
   node's newest run that ended (`NodeTick::ended`, see "The run's last sample" under
   [The ResourceHub](#the-resourcehub)). The snapshot commands are gone too: the full tick
   the UI asks for as it starts, and for each new node, brings every value. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
-- **App state.** `AppState` holds the `machine` receiver and Zeal's row (`zeal`, from the
-  hub); each node's receiver is in the registry, with its other handles.
+- **App state.** `AppState` holds the `Zeal` handles, with the `machine` receiver; the bridge
+  takes Zeal's row from the hub, and each node's receiver is in the registry, with its other
+  handles.
 - **Wiring in `start`** (`crates/launcher-core/src/zeal.rs`): the registry tracks every node on its hub
   ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
   registry's data folders:
@@ -874,7 +875,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   `recorder::spawn` starts the thread on the receiver with
   `Sources::of(&registry, machine, peers.samples, counters)`: the node list (a `NodeFeed` per
   node, made from its handle every tick), the hub's row of Zeal, the computer's samples,
-  PeerWatch's, and the crawler's `P2pCounters`. `AppState::recorder` keeps the `RecorderHandle`.
+  PeerWatch's, and the crawler's `P2pCounters`. `Zeal::recorder` keeps the `RecorderHandle`.
 - **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
   (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
 - **Each tick:**

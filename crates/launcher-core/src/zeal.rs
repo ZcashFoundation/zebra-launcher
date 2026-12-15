@@ -59,6 +59,7 @@ pub const BUNDLED_REFUSED: &str = "bundled zebrad is desktop-only; use a release
 /// The handles of the actors [`start`] started, which the app's state holds.
 #[derive(Clone, Debug)]
 pub struct Zeal {
+    /// The nodes and their runtimes.
     pub registry: RegistryHandle,
     pub settings: SettingsHandle,
     pub machine: watch::Receiver<Option<MachineResources>>,
@@ -69,15 +70,17 @@ pub struct Zeal {
     pub crawl: watch::Receiver<Arc<CrawlView>>,
     /// The blocks first heard while Network crawling is on.
     pub origins: OriginsHandle,
+    /// A row of every node, of Zeal and of the computer every 10 s; the app's exit flow flushes
+    /// it once the nodes stopped.
     pub recorder: RecorderHandle,
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
     pub status: watch::Receiver<Arc<StatusDoc>>,
-    /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's, the Alerts task's
-    /// and the Notifier's), which raise ZEAL ERROR.
-    pub restarts: Arc<AtomicU64>,
     /// The webhook's health, with what its outbox holds.
     pub notifier: watch::Receiver<NotifierHealth>,
+    /// The alpha.4 state size, measured once per launcher session by the app's
+    /// `get_first_run_info` and reused by `delete_legacy_state`; the registry shares it for
+    /// removals and `delete_node_data`.
     pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
@@ -282,7 +285,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         recorder,
         herd,
         status,
-        restarts,
         notifier,
         sizes,
         #[cfg(target_os = "linux")]

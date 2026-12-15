@@ -5,103 +5,50 @@
 //! monitors, gates) are in the registry, found by id.
 
 use std::{
+    ops::Deref,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[cfg(target_os = "linux")]
-use launcher_core::releases::ReleasesHandle;
 use launcher_core::{
-    exit::ExitGuard,
-    firstrun::{LegacyLocations, SizeCache},
-    geo::GeoHandle,
-    herd::HerdHandle,
-    instance::InstanceLock,
-    origins::OriginsHandle,
-    p2p::CrawlView,
-    paths::Paths,
-    peers::PeerWatchHandle,
-    recorder::RecorderHandle,
-    registry::{NodeHandle, RegistryHandle},
-    settings::SettingsHandle,
-    zeal::Zeal,
+    exit::ExitGuard, firstrun::LegacyLocations, instance::InstanceLock, paths::Paths,
+    registry::NodeHandle, zeal::Zeal,
 };
-use launcher_types::{MachineResources, NodeId, NodeResources, status::StatusDoc};
-use tokio::sync::watch;
+use launcher_types::NodeId;
 
-/// Managed with `app.manage` once startup succeeds.
+/// Managed with `app.manage` once startup succeeds. [`Zeal`]'s handles are read through it.
 #[derive(Clone, Debug)]
 pub struct AppState {
     /// The launcher's file layout.
     pub paths: Paths,
-    /// The nodes and their runtimes.
-    pub registry: RegistryHandle,
-    /// The launcher settings actor.
-    pub settings: SettingsHandle,
-    /// The newest sample of the computer's CPU and memory, `None` until the
-    /// first reading and on a platform that is not measured yet. Each node's
-    /// process tree is in the registry, with its other handles.
-    pub machine: watch::Receiver<Option<MachineResources>>,
-    /// Zeal's own row from the ResourceHub
-    /// ([`HubHandle::zeal`](launcher_core::resources::HubHandle::zeal)), for
-    /// the bridge's ticks.
-    pub zeal: watch::Receiver<Option<NodeResources>>,
-    /// Each network's herd: whether the nodes agree on one chain.
-    pub herd: HerdHandle,
-    /// Each Running node's peers, polled once a minute: `get_node_peers` answers from it.
-    pub peers: PeerWatchHandle,
-    /// GeoIP: the table PeerWatch places peers with, and its download, which runs only when asked.
-    pub geo: GeoHandle,
-    /// The crawl's cells and counts, `None` while Network crawling is off: `get_peers` puts it
-    /// on Mainnet's map.
-    pub crawl: watch::Receiver<Arc<CrawlView>>,
-    /// The blocks first heard while Network crawling is on: `get_origins` reads its view.
-    pub origins: OriginsHandle,
-    /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
-    /// The exit flow flushes it once the nodes stopped.
-    pub recorder: RecorderHandle,
-    /// The status document, which the Alerts task builds every 10 s.
-    pub status: watch::Receiver<Arc<StatusDoc>>,
+    pub core: Zeal,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
     /// Set once the tray icon exists, so closing the window may hide it
     /// instead of quitting.
     pub tray_ready: Arc<AtomicBool>,
-    /// The alpha.4 state size, measured once per launcher session by
-    /// `get_first_run_info` and reused by `delete_legacy_state`; the registry
-    /// shares it for removals and `delete_node_data`.
-    pub sizes: Arc<SizeCache>,
     /// Held for as long as Zeal runs, so a second Zeal refuses to start;
     /// `None` when the lock file could not be used.
     pub instance: Option<InstanceLock>,
-    /// Zebra's and Zakura's releases, which nodes run once downloaded and verified.
-    #[cfg(target_os = "linux")]
-    pub releases: ReleasesHandle,
+}
+
+impl Deref for AppState {
+    type Target = Zeal;
+
+    fn deref(&self) -> &Zeal {
+        &self.core
+    }
 }
 
 impl AppState {
-    /// Bundles the handles. Zeal's row comes from the registry's hub.
-    pub fn new(paths: Paths, started: Zeal, instance: Option<InstanceLock>) -> Self {
-        let zeal = started.registry.hub().zeal();
+    pub fn new(paths: Paths, core: Zeal, instance: Option<InstanceLock>) -> Self {
+        let (exit, tray_ready) = (Arc::default(), Arc::default());
         Self {
             paths,
-            registry: started.registry,
-            settings: started.settings,
-            machine: started.machine,
-            zeal,
-            herd: started.herd,
-            peers: started.peers,
-            geo: started.geo,
-            crawl: started.crawl,
-            origins: started.origins,
-            recorder: started.recorder,
-            status: started.status,
-            exit: Arc::new(ExitGuard::default()),
-            tray_ready: Arc::new(AtomicBool::new(false)),
-            sizes: started.sizes,
+            core,
+            exit,
+            tray_ready,
             instance,
-            #[cfg(target_os = "linux")]
-            releases: started.releases,
         }
     }
 
