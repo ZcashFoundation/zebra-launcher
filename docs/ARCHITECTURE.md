@@ -899,9 +899,10 @@ tip, so `eos_from` moves the date earlier by the node's lag, and a node with no 
 no date (`end_of_support`). Neither does a node more than 4 weeks behind its estimated height
 (`MAX_DATED_LAG`), such as a first sync, which is not asked until it catches up to that:
 zebrad projects the estimate from its tip block's time at target spacing, and the chain has
-run about 0.5 % slower, so from an old tip the estimate is days past the network's height and
-the date would be days early, often "End of support reached". The dashboard's countdown, the
-health verdict and the updater's `eos_within` read the corrected date. The monitor publishes
+run about 0.5 % slower, so from a tip months or years old the estimate is days past the
+network's height and the date would be days early, often "End of support reached". The
+dashboard's countdown, the health verdict and the updater's `eos_within` read the corrected
+date. The monitor publishes
 `watch<Option<NodeStats>>`
 (`best`, the best block's height and hash from one state read, which the herd compares;
 `warning`, zebrad's own `getinfo.errors`; `ready`, whether `/ready` last answered 200)

@@ -354,7 +354,8 @@ enum EosCheck {
     /// which says nothing of when the node halts.
     NoTip,
     /// The node's tip is more than [`MAX_DATED_LAG`] behind its estimated height, which is then
-    /// past the network's by days: a date corrected by it would be days early.
+    /// past the network's by about 0.5 % of the lag, days for a tip months or years old (17 days
+    /// near genesis): a date corrected by it would be early by as much.
     FarBehind,
 }
 

@@ -202,7 +202,8 @@ System Settings → Network → Firewall → Options.
 On Mainnet, zebrad warns about 42 days and refuses to run about 56 days after its release.
 The launcher shows a countdown, then a blocking card. A node more than 4 weeks behind, such
 as one in its first sync, shows no countdown until it is within 4 weeks of the network: until
-then its own estimate of the network's height is days off. Install the latest launcher
+then its own estimate of the network's height can be well off, by about 0.5 % of how far
+behind it is, which is days for a node in its first sync. Install the latest launcher
 release, or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
