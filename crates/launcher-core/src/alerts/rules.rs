@@ -500,15 +500,23 @@ impl Rules {
     }
 
     /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen above its highest for
-    /// 30 min on Mainnet or 60 min on Testnet, while one of its nodes has synced. A top below
+    /// 30 min on Mainnet or 60 min on Testnet, while a node with that top is at the tip. A top below
     /// the highest is unknown: the node that had it restarted, failed or went stale, and a lower
     /// node's climb is no block of the chain's. Such a step counts no time and acts on nothing.
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
-        let sync = &self.state.sync;
-        let synced = |r: &SyncRecord| r.synced_at.is_some() || r.synced_before;
-        let synced = |n: &NodeObs| sync.get(&n.id).is_some_and(synced);
-        let synced = obs.nodes.iter().any(|n| n.network == network && synced(n));
+        // A node at the tip now, not one that synced once: a syncing node that stalls is no
+        // stalled chain.
+        let tip = |s: &NodeStats| {
+            let at = at_tip(s.height, s.estimated_height, s.verification_progress);
+            s.height == top && (s.ready == Some(true) || (top > 0 && at))
+        };
+        let ours = |n: &&NodeObs| n.network == network && n.phase.is_active();
+        let synced = obs
+            .nodes
+            .iter()
+            .filter(ours)
+            .any(|n| fresh(n, now.wall).is_some_and(tip));
         let t = &self.thresholds;
         let limit = match network {
             Network::Mainnet => t.chain_stall_mainnet,
@@ -2424,6 +2432,24 @@ mod tests {
             kinds(&fake.step(30, back(2_099_960))),
             [AlertKind::Recovered]
         );
+    }
+
+    #[test]
+    fn a_syncing_node_that_stalls_is_no_stalled_chain() {
+        let mut fake = Fake::new();
+        // alpha synced, then stops; Zeal starts again, and bravo stalls mid-sync alone.
+        let alpha = |wall| look(vec![running("alpha", 3_700_000, 3_700_000, wall)]);
+        assert_eq!(fake.run(10 * MIN, alpha), []);
+        assert!(fake.rules.state.sync[&id("alpha")].synced_before);
+        let saved = serde_json::to_string(&fake.rules.state).unwrap();
+        fake.rules.state = serde_json::from_str(&saved).unwrap();
+        let bravo = |wall| {
+            look(vec![
+                node("alpha", Phase::Stopped),
+                running("bravo", 2_100_000, 3_700_000, wall),
+            ])
+        };
+        assert_eq!(kinds(&fake.run(HOUR, bravo)), [AlertKind::Stalled]);
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
