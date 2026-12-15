@@ -228,8 +228,9 @@ the families the UI reads, so none of them rides the tick but their sums:
 Both are lifetime counters in each node's history, on its 10-minute rows only (`ht` and `hs`,
 [History on disk](RESOURCES.md#history-on-disk)). The status document's `peer_set` shows their
 rise over the last 24 h: `turned_away_24h`, and `handshake_ms_24h`, the mean ms of the day's
-successful handshakes ([ALERTS.md](ALERTS.md#status-document)). They are TCP only: Zakura
-counts its QUIC (P2P v2) connections apart.
+successful handshakes ([ALERTS.md](ALERTS.md#status-document)), both `null` for a day after the
+node's network changes, since its rows from before counted the other network's. They are TCP
+only: Zakura counts its QUIC (P2P v2) connections apart.
 
 ## What the data can and cannot say
 

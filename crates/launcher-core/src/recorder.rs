@@ -343,8 +343,8 @@ impl RecorderConfig {
 /// it counts the seconds the clock jumped.
 ///
 /// A node's rows from before its network last changed are kept, as its CPU, memory and disk
-/// are its own whichever chain it ran, but their heights are another chain's: a reader of the
-/// heights takes a row from before through [`Recent::of_chain`].
+/// are its own whichever chain it ran, but their heights and handshakes are another chain's: a
+/// reader of those takes a row from before through [`Recent::of_chain`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recent {
     /// The row of the last tick.

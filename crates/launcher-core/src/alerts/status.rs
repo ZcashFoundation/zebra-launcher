@@ -153,8 +153,10 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
         let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
         let rose = |k: usize| day.and_then(|(now, day)| now[k].checked_sub(day[k]));
         let sum = |a, b| rose(a)?.checked_add(rose(b)?);
-        let ht = recent.and_then(|r| r.now.turned_away.zip(r.day?.turned_away));
-        let hs = recent.and_then(|r| r.now.handshakes.zip(r.day?.handshakes));
+        // Handshakes are the network's: none from a day row of the network before.
+        let day_row = recent.and_then(|r| r.of_chain(r.day));
+        let ht = recent.and_then(|r| r.now.turned_away.zip(day_row?.turned_away));
+        let hs = recent.and_then(|r| r.now.handshakes.zip(day_row?.handshakes));
         PeerSetStatus {
             inbound: s.inbound,
             outbound: s.outbound,
@@ -1325,9 +1327,10 @@ mod tests {
         assert_eq!(build(&world.inputs()).nodes[0].peer_set, None);
     }
 
-    /// The failed handshakes are null without a row from a day before, without them in a row
-    /// (one stored before them), or when a counter fell; their mean ms also when no handshake
-    /// succeeded. The ping times are the sample's.
+    /// The failed handshakes are null without a row from a day before, with one from before
+    /// the node's network last changed, without them in a row (one stored before them), or
+    /// when a counter fell; their mean ms also when no handshake succeeded. The ping times are
+    /// the sample's.
     #[test]
     fn turned_away_and_the_handshake_mean_are_null_under_their_rules() {
         let mut world = World::new();
@@ -1341,6 +1344,12 @@ mod tests {
             (peer_set(&world).rtt_ms, peer_set(&world).ping_stalled),
             (Some([85, 240]), 2)
         );
+        // Moved to Testnet 5 minutes ago: the day row counted Mainnet's handshakes.
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        recent.chain_since = T - 300;
+        assert_eq!(both(&world), (None, None));
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        recent.chain_since = 0;
         fn day(world: &mut World) -> &mut Row {
             let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
             recent.day.as_mut().expect("a day row")
