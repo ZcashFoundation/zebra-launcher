@@ -374,11 +374,12 @@ async fn resolve(seeders: Vec<String>, found: mpsc::Sender<Vec<SocketAddr>>) {
 }
 
 /// How a close counts against its IP: a refused or dropped handshake (the remote closing or
-/// resetting it, too), a frame the codec refused or a byte budget passed rests it a day; a failed
-/// connect, a slow remote or one that closes or resets the connection after the handshake is
-/// retried.
+/// resetting it after its first byte, too), a frame the codec refused or a byte budget passed
+/// rests it a day; a busy remote, a failed connect, a slow remote or one that closes or resets
+/// the connection after the handshake is retried.
 fn fault(close: Close) -> Fault {
     match close {
+        Close::Busy => Fault::Busy,
         Close::Connect | Close::Slow | Close::Idle | Close::Write | Close::Age => Fault::Failed,
         close if close.dropped() => Fault::Failed,
         Close::Handshake | Close::Codec(_) => Fault::Misbehaved,

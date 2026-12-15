@@ -46,6 +46,11 @@ pub enum Fault {
     /// Closes at Zeal's `getaddr`, as a node that restarts, or drops this IP's newer connection,
     /// may.
     HangupAtGetaddr,
+    /// Sends nothing and drops the connection with Zeal's `version` unread, which resets it, as a
+    /// Zebra with its inbound slots full, or that heard from this IP within 119 s, does.
+    Reset,
+    /// Reads Zeal's `version`, then closes without sending a byte.
+    Refuse,
 }
 
 /// What the fake says and does.
@@ -82,6 +87,10 @@ pub async fn spawn(script: Script) -> (SocketAddr, JoinHandle<Vec<Sent>>) {
 }
 
 async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
+    if script.fault == Fault::Reset {
+        let _ = stream.readable().await;
+        return Vec::new();
+    }
     let me = stream.local_addr().expect("a connected stream's address");
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -97,6 +106,9 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
         return log;
     };
     log.push(first);
+    if script.fault == Fault::Refuse {
+        return log;
+    }
     let magic = if script.fault == Fault::WrongMagic {
         TESTNET
     } else {

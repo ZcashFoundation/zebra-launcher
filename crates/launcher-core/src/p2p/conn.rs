@@ -73,11 +73,15 @@ impl fmt::Debug for Probe {
 
 /// Why a connection ended: past a limit (`Slow` for a late handshake, [`BUDGET`] for the bytes), a
 /// frame the codec refused ([`Close::dropped`] when the remote closed or reset it after the
-/// handshake), or `Handshake`: another message in place of their `version` or `verack`, or the
-/// remote closing or resetting it before both came. A listener connection always ends with one.
+/// handshake), `Busy`: the remote closed or reset it before its first byte, as Zebra and Zakura
+/// turn an IP away at accept while their inbound slots are full or within 119 s of its last
+/// connection, or `Handshake`: another message in place of their `version` or `verack`, or the
+/// remote closing or resetting it after its first byte and before both came. A listener
+/// connection always ends with one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
     Connect,
+    Busy,
     Handshake,
     Codec(CodecError),
     Slow,
@@ -118,6 +122,7 @@ pub async fn run(
         counters,
         since,
         used: 0,
+        heard: false,
     };
     let hello = Out::Version(params.version, addr, params.start_height);
     let by = Instant::now() + limits.shake;
@@ -175,13 +180,14 @@ pub async fn run(
 }
 
 /// A connection's stream, which counts the bytes it reads and writes into the counters and the
-/// hour's budget, past which a read fails with `QuotaExceeded`.
+/// hour's budget, past which a read fails with `QuotaExceeded`, and whether the remote sent any.
 struct Conn<'a> {
     stream: TcpStream,
     params: &'a Params,
     counters: &'a P2pCounters,
     since: Instant,
     used: u64,
+    heard: bool,
 }
 
 impl fmt::Debug for Conn<'_> {
@@ -206,6 +212,7 @@ impl AsyncRead for Conn<'_> {
         ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
         let n = (buf.filled().len() - before) as u64; // lossless: a usize fits in a u64
         self.counters.bytes_in.fetch_add(n, Relaxed);
+        self.heard |= n > 0;
         Poll::Ready(self.spend(n))
     }
 }
@@ -231,15 +238,20 @@ impl Conn<'_> {
 
     /// Sends `out`, then reads the remote's next message, whole by `by`, the handshake's end,
     /// else it is `Slow`, as a busy Zebra accepting one connection a second can be. A remote that
-    /// closes or resets the connection here refuses the handshake, as Zebra does.
+    /// closes or resets the connection here refuses the handshake, as Zebra does, or, before its
+    /// first byte, was busy.
     async fn shake(&mut self, out: Out<'_>, by: Instant) -> Result<Message, Close> {
+        let conn = &mut *self;
         let read = async move {
-            self.send(out).await?;
-            Ok::<_, Close>(codec::read(self, false).await)
+            conn.send(out).await?;
+            Ok::<_, Close>(codec::read(conn, false).await)
         };
         let read = timeout_at(by, read).await.map_err(|_| Close::Slow)??;
-        let read = read.map_err(Close::Codec);
-        read.map_err(|c| if c.dropped() { Close::Handshake } else { c })
+        read.map_err(|c| match Close::Codec(c) {
+            c if !c.dropped() => c,
+            _ if self.heard => Close::Handshake,
+            _ => Close::Busy,
+        })
     }
 
     /// The next message: its first byte within the idle limit, the rest within the message limit.
@@ -302,6 +314,7 @@ mod tests {
             counters: &counters,
             since,
             used: 0,
+            heard: false,
         };
         assert_eq!(format!("{conn:?}"), "Conn { used: 0 }");
         drop(conn);

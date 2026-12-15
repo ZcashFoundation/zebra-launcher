@@ -210,6 +210,24 @@ async fn a_probe_keeps_its_handshake_when_the_remote_closes_at_getaddr() {
     assert_eq!(commands(&log), ["version", "verack", "getaddr"]);
 }
 
+/// A remote that resets or closes the connection before its first byte turned this IP away at
+/// accept, as a Zebra or Zakura with its inbound slots full, or that heard from this IP within
+/// 119 s, does: `Busy`. One that closes it after its `version` refused Zeal's handshake.
+#[tokio::test]
+async fn a_close_before_the_remotes_first_byte_is_busy_and_after_it_a_refused_handshake() {
+    let cases = [
+        (Fault::Reset, Close::Busy),
+        (Fault::Refuse, Close::Busy),
+        (Fault::Hangup, Close::Handshake),
+    ];
+    for (fault, want) in cases {
+        let script = Script { fault, ..sends([]) };
+        let (end, log, ..) = connect(script, PROBE, LIMITS).await;
+        assert_eq!(end.err(), Some(want), "{fault:?}");
+        assert!(commands(&log).len() <= 1, "{fault:?}: only Zeal's version");
+    }
+}
+
 #[tokio::test]
 async fn each_misbehaviour_closes_with_its_own_kind() {
     let short = Limits {
@@ -382,7 +400,7 @@ mod crawler {
     use std::fmt::{self, Write as _};
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use std::hash::RandomState;
@@ -702,6 +720,34 @@ mod crawler {
         sleep(ms(300)).await;
         crawler.ahead.fetch_add(HOUR + 2 * 60_000, Relaxed);
         until("it is probed again", || a.accepted() == 2).await;
+        crawler.off().await;
+    }
+
+    /// A remote that turns Zeal away before its first byte, as a node with its inbound slots full
+    /// or that heard from this IP within 119 s does, is tried again 10 minutes later, not rested
+    /// a day as one that refused Zeal's handshake.
+    #[tokio::test]
+    async fn a_remote_that_turns_zeal_away_is_tried_again_10_minutes_later() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let a = fake::node(at(74, 0), move || Script {
+            fault: if busy.swap(false, SeqCst) {
+                Fault::Reset
+            } else {
+                Fault::None
+            },
+            ..zebra()
+        })
+        .await;
+        let mut crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
+        until("the seed is probed", || a.accepted() == 1).await;
+        until("its probe ends", || a.open() == 0).await;
+        sleep(ms(300)).await;
+        crawler.ahead.fetch_add(9 * 60_000, Relaxed);
+        sleep(ms(300)).await;
+        assert_eq!(a.accepted(), 1, "not within 10 minutes");
+        crawler.ahead.fetch_add(60_000, Relaxed);
+        until("it is probed again", || a.accepted() == 2).await;
+        crawler.view(|layer| layer.current == 1).await;
         crawler.off().await;
     }
 

@@ -24,6 +24,9 @@ const GAP: u64 = 2 * MINUTE;
 const REPROBE: u64 = 6 * HOUR;
 /// The waits after a 1st and a 2nd failed dial in a row; a 3rd rests the entry for a day.
 const RETRY: [u64; 2] = [HOUR, 6 * HOUR];
+/// The waits after the 1st to 5th dial in a row that a busy remote turned away; a 6th rests the
+/// entry for a day. A Zebra frees an inbound slot as a peer leaves, and this IP's 119 s pass.
+const BUSY: [u64; 5] = [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR];
 /// Dials an hour to entries that never completed a handshake.
 const UNTRIED_PER_HOUR: usize = 300;
 /// Bytes in and out a UTC day.
@@ -103,12 +106,16 @@ impl Entry {
         self.due = now.saturating_add(REPROBE);
     }
 
-    /// A failed dial: retried after [`RETRY`]; resting a day after the 3rd in a row, or at once
-    /// after misbehaving.
+    /// A failed dial: retried after [`RETRY`], or [`BUSY`] when the remote was busy, by the
+    /// failures in a row; resting a day after the last, or at once after misbehaving.
     fn failed(&mut self, fault: Fault, now: u64) {
         self.failures = self.failures.saturating_add(1);
-        let wait = RETRY.get(usize::from(self.failures) - 1);
-        let wait = wait.filter(|_| fault == Fault::Failed);
+        let waits: &[u64] = match fault {
+            Fault::Busy => &BUSY,
+            Fault::Failed => &RETRY,
+            Fault::Misbehaved => &[],
+        };
+        let wait = waits.get(usize::from(self.failures) - 1);
         if wait.is_none() {
             self.state = State::Resting;
         }
@@ -123,10 +130,12 @@ impl Entry {
     }
 }
 
-/// Why a dial or a connection failed: `Failed` (refused, timed out, dropped) is retried;
-/// `Misbehaved` (a malformed frame, a byte budget passed, a refused handshake) rests the IP a day.
+/// Why a dial or a connection failed: `Busy` (turned away before the remote's first byte) is
+/// retried within minutes, `Failed` (refused, timed out, dropped) within hours; `Misbehaved` (a
+/// malformed frame, a byte budget passed, a refused handshake) rests the IP a day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
+    Busy,
     Failed,
     Misbehaved,
 }
@@ -908,6 +917,40 @@ mod tests {
             (State::Resting, now + 2 * DAY + SECOND),
             "at once"
         );
+    }
+
+    /// A remote that turned Zeal away before its first byte (its inbound slots full, or this IP
+    /// within its 119 s) is tried again after 10 and 30 minutes, then 1, 3 and 6 hours; the 6th
+    /// in a row rests it a day. A listener connection turned away is probed again 10 minutes later.
+    #[test]
+    fn a_busy_remote_is_tried_again_within_minutes_then_less_often_then_rests_a_day() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        let mut now = T0;
+        for wait in [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR] {
+            assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+            crawl.done(nth(1), Err(Fault::Busy), now);
+            assert_eq!(crawl.next(now + wait - 1), None);
+            now += wait;
+        }
+        assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+        crawl.done(nth(1), Err(Fault::Busy), now);
+        let entry = &crawl.table[&ip("11.1.0.1")];
+        assert_eq!((entry.state, entry.due), (State::Resting, now + DAY));
+
+        let mut crawl = Test::default();
+        let at = reach(&mut crawl, &[nth(2)], 0, T0);
+        quiet(&mut crawl, at);
+        let Some(Dial::Listen { id, .. }) = crawl.next(at + HOUR) else {
+            panic!("a listener")
+        };
+        crawl.closed(id, Err(Fault::Busy), at + HOUR);
+        assert_eq!(crawl.next(at + HOUR + 10 * MINUTE - 1), None);
+        let reprobe = Dial::Probe {
+            addr: nth(2),
+            getaddr: false,
+        };
+        assert_eq!(crawl.next(at + HOUR + 10 * MINUTE), Some(reprobe));
     }
 
     #[test]
