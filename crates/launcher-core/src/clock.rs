@@ -39,43 +39,25 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// The CPU time the calling thread has used.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn thread_cpu_time() -> Option<Duration> {
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
-        .ok()
-        .map(Duration::from)
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID);
+    time.ok().map(Duration::from)
 }
 
 /// The CPU time the calling thread has used: its kernel plus user time.
 #[cfg(windows)]
 pub fn thread_cpu_time() -> Option<Duration> {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetCurrentThread, GetThreadTimes},
-    };
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    // Its creation, exit, kernel and user times, in 100 ns units.
+    let mut times = [FILETIME::default(); 4];
+    let [creation, exit, kernel, user] = times.each_mut().map(std::ptr::from_mut);
     // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
     // and the four FILETIMEs are writable for the duration of the call.
-    let ok = unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    };
-    // FILETIME durations are in 100 ns units.
-    let units =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    (ok != 0).then(|| {
-        Duration::from_nanos(
-            units(kernel)
-                .saturating_add(units(user))
-                .saturating_mul(100),
-        )
-    })
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
+    let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let [_, _, kernel, user] = times.map(units);
+    let ns = kernel.saturating_add(user).saturating_mul(100);
+    (ok != 0).then(|| Duration::from_nanos(ns))
 }
 
 /// The CPU time the calling thread has used: not read on other systems.
