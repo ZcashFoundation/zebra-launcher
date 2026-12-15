@@ -8,7 +8,6 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
 
-use launcher_types::Network;
 use launcher_types::map::{CrawlLayer, P2pCost, Place};
 
 use super::conn::Probe;
@@ -140,12 +139,11 @@ pub enum Dial {
     Listen { id: u64, addr: PeerAddr, until: u64 },
 }
 
-/// A block's first sighting, 10 s after it: when (Unix ms) and where it was first announced, by
-/// which implementation, how long before a second connection announced it, and by how many of the
-/// open listener connections. No IP.
+/// A Mainnet block's first sighting, 10 s after it: when (Unix ms) and where it was first
+/// announced, by which implementation, how long before a second connection announced it, and by
+/// how many of the open listener connections. No IP.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Heard {
-    pub network: Network,
     pub hash: [u8; 32],
     pub at: u64,
     pub place: Option<Place>,
@@ -485,11 +483,9 @@ impl<S: BuildHasher> Crawl<S> {
         }
         let entry = self.table.get(&conn.ip);
         let (place, implementation) = entry.map_or((None, 3), |e| (e.place, e.implementation));
-        let (network, at) = (Network::Mainnet, now);
         let heard = Heard {
-            network,
             hash,
-            at,
+            at: now,
             place,
             implementation,
             ..Heard::default()
@@ -1222,7 +1218,6 @@ mod tests {
         assert_eq!(crawl.settled(now + 10 * SECOND - 1), []);
         let first = place(at_a.to_connect().ip()).expect("placed");
         let heard = Heard {
-            network: Network::Mainnet,
             hash: [7; 32],
             at: now,
             place: Some(first),

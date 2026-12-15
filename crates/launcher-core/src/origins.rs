@@ -1,5 +1,5 @@
 //! Origins ([MAP.md](../../../docs/MAP.md#block-origins)): the crawler's first sightings
-//! ([`Heard`]), confirmed on an own node's best chain by `getblock <hash> 2`, which gives each
+//! ([`Heard`]) on Mainnet, confirmed on an own node's best chain by `getblock <hash> 2`, which gives each
 //! block's pool tag and template mark too. In memory only, with no IP, and only while crawling
 //! is on; the call and the answer's read run under [`panics::catch_expected`], and a failure is
 //! logged by its kind, a panic with a fixed text, never with a tag.
@@ -12,9 +12,9 @@ use tokio::{sync::mpsc, sync::watch, task::JoinSet, time::Instant};
 use crate::{herd::MemberInput, herd::members_of, rpc::Block, rpc::RpcClient, rpc::RpcError};
 use crate::{p2p::crawl::Heard, panics, peers::expected, registry::RegistryHandle};
 
-/// The most blocks a network keeps.
+/// The most blocks kept.
 const KEEP: usize = 1_000;
-/// A network's bucket of 6 tokens gets one back each 10 s (ms); a lone announcer's hash leaves 3.
+/// The bucket of 6 tokens gets one back each 10 s (ms); a lone announcer's hash leaves 3.
 const TOKEN: u64 = 10_000;
 const TOKENS: u64 = 6;
 const RESERVE: u64 = 3;
@@ -28,17 +28,11 @@ type Answer = Option<Result<Block, RpcError>>;
 /// A block's height, tag and template mark, or whether it is stale (else skipped).
 type Kept = Result<(u32, Option<String>, Option<NodeKind>), bool>;
 
-/// Mainnet's and Testnet's blocks, read with no round trip to the actor.
+/// Mainnet's blocks, read with no round trip to the actor: when it last changed (Unix ms),
+/// strictly growing; the blocks with each one's hash and adding `at`; when the bucket is full again.
 #[derive(Clone, Default)]
 pub struct OriginsView {
-    /// When it last changed (Unix ms), strictly growing.
     pub at: u64,
-    nets: [Held; 2],
-}
-
-/// A network's blocks with each one's hash and adding `at`, and when its bucket is full again.
-#[derive(Clone, Default)]
-struct Held {
     shown: Origins,
     added: Vec<(u64, [u8; 32])>,
     full_at: u64,
@@ -47,22 +41,19 @@ struct Held {
 /// Counts only: a block's tag never reaches a log.
 impl fmt::Debug for OriginsView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [main, test] = self.nets.each_ref().map(|net| net.added.len());
-        write!(
-            f,
-            "OriginsView {{ at: {}, blocks: [{main}, {test}] }}",
-            self.at
-        )
+        let (at, blocks) = (self.at, self.added.len());
+        write!(f, "OriginsView {{ at: {at}, blocks: {blocks} }}")
     }
 }
 
 impl OriginsView {
-    /// `network`'s counts and blocks added after `since`, an earlier answer's `at`.
+    /// `network`'s counts and blocks added after `since`, an earlier answer's `at`: none on
+    /// Testnet, which is not crawled.
     pub fn origins(&self, network: Network, since: u64) -> Origins {
-        let held = &self.nets[usize::from(network == Network::Testnet)];
-        let added = held.added.iter().take_while(|(at, _)| *at > since);
-        let mut origins = held.shown.clone();
-        origins.blocks.truncate(added.count());
+        let added = self.added.iter().take_while(|(at, _)| *at > since).count();
+        let shown = (network == Network::Mainnet).then(|| self.shown.clone());
+        let mut origins = shown.unwrap_or_default();
+        origins.blocks.truncate(added);
         origins.at = self.at;
         origins
     }
@@ -71,15 +62,14 @@ impl OriginsView {
     /// only one of several connections announced it. A block held is left alone; one with no
     /// `node` or token is skipped.
     fn ask<C>(&mut self, sighting: &Heard, (now, unix): (u64, u64), node: Option<C>) -> Option<C> {
-        let net = &mut self.nets[usize::from(sighting.network == Network::Testnet)];
-        if net.added.iter().any(|(_, hash)| *hash == sighting.hash) {
+        if self.added.iter().any(|(_, hash)| *hash == sighting.hash) {
             return None;
         }
         let lone = sighting.heard == 1 && sighting.sampled >= 2;
-        let (from, need) = (net.full_at.max(now), if lone { RESERVE + 1 } else { 1 });
+        let (from, need) = (self.full_at.max(now), if lone { RESERVE + 1 } else { 1 });
         let node = node.filter(|_| from + need * TOKEN <= now + TOKENS * TOKEN);
         match node {
-            Some(_) => net.full_at = from + TOKEN,
+            Some(_) => self.full_at = from + TOKEN,
             None => self.end(sighting, unix, Err(false)),
         }
         node
@@ -121,8 +111,7 @@ impl OriginsView {
     /// Ends the asking for `sighting`'s block at `unix`, as `kept`.
     fn end(&mut self, sighting: &Heard, unix: u64, kept: Kept) {
         self.at = unix.max(self.at.saturating_add(1));
-        let net = &mut self.nets[usize::from(sighting.network == Network::Testnet)];
-        let shown = &mut net.shown;
+        let shown = &mut self.shown;
         let count = match kept {
             Ok((height, tag, template)) => {
                 let origin = Origin {
@@ -135,9 +124,9 @@ impl OriginsView {
                     tag,
                     template,
                 };
-                net.added.insert(0, (self.at, sighting.hash));
+                self.added.insert(0, (self.at, sighting.hash));
                 shown.blocks.insert(0, origin);
-                net.added.truncate(KEEP);
+                self.added.truncate(KEEP);
                 shown.blocks.truncate(KEEP);
                 &mut shown.first_by[sighting.implementation.min(3)]
             }
@@ -193,7 +182,7 @@ async fn run(
             continue;
         }
         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let node = pick(ours(&members.borrow(), sighting.network), sighting.hash[0]);
+        let node = pick(ours(&members.borrow()), sighting.hash[0]);
         if let Some(client) = view.ask(&sighting, (now, unix()), node) {
             let answer = expected(client.get_block(sighting.hash)).await;
             if let Some(sighting) = view.read(sighting, answer, retried, unix()) {
@@ -209,9 +198,9 @@ async fn run(
     }
 }
 
-/// The clients of `network`'s Running nodes, each with its height and whether it is at the tip.
-fn ours(members: &[MemberInput], network: Network) -> Vec<(u64, bool, RpcClient)> {
-    let ours = |m: &&MemberInput| m.runs() && m.network() == network;
+/// The clients of the Running Mainnet nodes, each with its height and whether it is at the tip.
+fn ours(members: &[MemberInput]) -> Vec<(u64, bool, RpcClient)> {
+    let ours = |m: &&MemberInput| m.runs() && m.network() == Network::Mainnet;
     let node = |m: &MemberInput| {
         let (stats, rpc) = (m.stats.borrow(), m.rpc.borrow().clone()?);
         let s = stats.as_ref()?;
@@ -387,9 +376,8 @@ mod tests {
         });
         let mut hash = [0; 32];
         hash[..2].copy_from_slice(&n.to_le_bytes());
-        let (network, at, implementation, lead_ms) = (Network::Mainnet, n.into(), 1, Some(40));
+        let (at, implementation, lead_ms) = (n.into(), 1, Some(40));
         Heard {
-            network,
             hash,
             at,
             place,
@@ -439,7 +427,7 @@ mod tests {
         assert_eq!(
             view.origins(Network::Testnet, 0).skipped,
             0,
-            "each network has its own"
+            "Testnet is not crawled"
         );
 
         // No node: skipped, and no token spent.

@@ -1,4 +1,4 @@
-//! Zcash P2P frames: the network's magic, the command (ASCII padded with NUL), the body's length
+//! Zcash P2P frames: Mainnet's magic, the command (ASCII padded with NUL), the body's length
 //! (u32 LE) and the first 4 B of its SHA256d, then the body. [`read`] checks the length first, keeps
 //! a bounded prefix of the body, and checks the checksum before parsing. No `Debug` prints an IP.
 
@@ -7,7 +7,6 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, io};
 
-use launcher_types::Network;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -18,12 +17,8 @@ pub const MAX_ENTRIES: usize = 1_000;
 
 type Result<T> = std::result::Result<T, CodecError>;
 
-pub fn magic(network: Network) -> [u8; 4] {
-    match network {
-        Network::Mainnet => [0x24, 0xe9, 0x27, 0x64],
-        Network::Testnet => [0xfa, 0x1a, 0xf9, 0xbf],
-    }
-}
+/// Mainnet's magic: Zeal crawls Mainnet only.
+pub const MAGIC: [u8; 4] = [0x24, 0xe9, 0x27, 0x64];
 
 /// Why a frame is refused, by kind only. A stream that ends inside a frame is `Incomplete`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +98,7 @@ pub enum Out<'a> {
 }
 
 impl Out<'_> {
-    pub fn frame(&self, network: Network) -> Vec<u8> {
+    pub fn frame(&self) -> Vec<u8> {
         let (command, body) = match *self {
             Out::Version(version, to, height) => ("version", version_body(version, to, height)),
             Out::Verack => ("verack", Vec::new()),
@@ -116,7 +111,7 @@ impl Out<'_> {
         };
         let len = u32::try_from(body.len()).expect("Zeal's bodies hold 1,000 entries at most");
         let sum = Sha256::digest(Sha256::digest(&body));
-        let mut frame = magic(network).to_vec();
+        let mut frame = MAGIC.to_vec();
         frame.extend(command.bytes().chain([0; 12]).take(12));
         frame.extend(len.to_le_bytes().into_iter().chain(sum.into_iter().take(4)));
         frame.extend(body);
@@ -147,12 +142,12 @@ fn ensure(ok: bool, error: CodecError) -> Result<()> {
     ok.then_some(()).ok_or(error)
 }
 
-/// Reads one message for `net`. Until `shaken` (the handshake's end) a body is ≤ 1 KiB.
-pub async fn read<R: AsyncRead + Unpin>(r: &mut R, net: Network, shaken: bool) -> Result<Message> {
+/// Reads one message. Until `shaken` (the handshake's end) a body is ≤ 1 KiB.
+pub async fn read<R: AsyncRead + Unpin>(r: &mut R, shaken: bool) -> Result<Message> {
     let mut header = [0; 24];
     r.read_exact(&mut header).await?;
     let [m0, m1, m2, m3, command @ .., l0, l1, l2, l3, s0, s1, s2, s3] = header;
-    ensure([m0, m1, m2, m3] == magic(net), CodecError::Magic)?;
+    ensure([m0, m1, m2, m3] == MAGIC, CodecError::Magic)?;
     let (name, pad) = command.split_at(command.iter().position(|&b| b == 0).unwrap_or(12));
     let ascii = name.iter().all(u8::is_ascii_graphic) && pad.iter().all(|&b| b == 0);
     ensure(ascii, CodecError::Command)?;
@@ -299,7 +294,6 @@ mod tests {
 
     use super::*;
 
-    const MAINNET: Network = Network::Mainnet;
     /// A Mainnet `verack`, written out from the header's layout.
     const VERACK: &str = "24e92764 76657261636b000000000000 00000000 5df6e0e2";
     /// The inventory types of a block and of a ZIP 239 transaction (`MSG_WTX`, 68 B).
@@ -364,7 +358,7 @@ mod tests {
     }
 
     fn decode(bytes: &[u8], shaken: bool) -> Result<Message> {
-        now(read(&mut &bytes[..], MAINNET, shaken))
+        now(read(&mut &bytes[..], shaken))
     }
 
     fn peer(ip: &str, port: u16) -> PeerAddr {
@@ -386,35 +380,37 @@ mod tests {
     #[test]
     fn headers_round_trip() {
         let verack = hex(VERACK);
-        assert_eq!(Out::Verack.frame(MAINNET), verack);
+        assert_eq!(Out::Verack.frame(), verack);
         assert_eq!(decode(&verack, false), Ok(Message::Verack));
 
-        let pong = hex("fa1af9bf 706f6e670000000000000000 08000000 33bc15e5 efcdab8967452301");
+        let pong = hex("24e92764 706f6e670000000000000000 08000000 33bc15e5 efcdab8967452301");
         let nonce = 0x0123_4567_89ab_cdef;
-        assert_eq!(Out::Pong(nonce).frame(Network::Testnet), pong);
-        let read_pong = now(read(&mut &pong[..], Network::Testnet, false));
-        assert_eq!(read_pong, Ok(Message::Pong(nonce)));
+        assert_eq!(Out::Pong(nonce).frame(), pong);
+        assert_eq!(decode(&pong, false), Ok(Message::Pong(nonce)));
+        // Testnet's magic is another network's: Zeal crawls Mainnet only.
+        let testnet = [hex("fa1af9bf"), pong[4..].to_vec()].concat();
+        assert_eq!(decode(&testnet, false), Err(CodecError::Magic));
 
         // An empty `addr`, `inv` and `headers` hold a count of 0: SHA256d(00) starts 1406e058.
         let empty = |name: &str| hex(&format!("24e92764 {name} 01000000 1406e058 00"));
         let addr = empty("616464720000000000000000");
         let inv = empty("696e76000000000000000000");
         let headers = empty("686561646572730000000000");
-        assert_eq!(Out::NoAddr.frame(MAINNET), addr);
-        assert_eq!(Out::NoInv.frame(MAINNET), inv);
-        assert_eq!(Out::NoHeaders.frame(MAINNET), headers);
+        assert_eq!(Out::NoAddr.frame(), addr);
+        assert_eq!(Out::NoInv.frame(), inv);
+        assert_eq!(Out::NoHeaders.frame(), headers);
         assert_eq!(decode(&addr, true), Ok(Message::Addr(Vec::new())));
         assert_eq!(decode(&inv, true), Ok(Message::Inv(Vec::new())));
         assert_eq!(decode(&headers, true), Ok(Message::Headers));
 
         let getaddr = frame(b"getaddr", &[]);
-        assert_eq!(Out::GetAddr.frame(MAINNET), getaddr);
+        assert_eq!(Out::GetAddr.frame(), getaddr);
         assert_eq!(decode(&getaddr, true), Ok(Message::GetAddr));
 
         // A `getdata` for one block is answered with a `notfound` for the same block.
         let body = [hex("01"), entry(BLOCK, 0xbb)].concat();
         assert_eq!(
-            Out::NotFound(&answer(&body)).frame(MAINNET),
+            Out::NotFound(&answer(&body)).frame(),
             frame(b"notfound", &body)
         );
 
@@ -479,7 +475,7 @@ mod tests {
         };
         let before = secs();
         let (a, b) = (Out::Version(170_200, to, 7), Out::Version(170_200, to, 7));
-        let (a, b) = (a.frame(MAINNET), b.frame(MAINNET));
+        let (a, b) = (a.frame(), b.frame());
         let after = secs();
         let agent = zeal_agent().0;
         let body = |at: usize, n: usize| &a[24 + at..24 + at + n];
@@ -715,9 +711,9 @@ mod tests {
         body.resize(2 << 20, 0xaa);
         let stream = [frame(b"ping", &body), hex(VERACK)].concat();
         let mut r = &stream[..];
-        let ping = now(read(&mut r, MAINNET, true));
+        let ping = now(read(&mut r, true));
         assert_eq!(ping, Ok(Message::Ping(0x0123_4567_89ab_cdef)));
-        assert_eq!(now(read(&mut r, MAINNET, true)), Ok(Message::Verack));
+        assert_eq!(now(read(&mut r, true)), Ok(Message::Verack));
         assert!(r.is_empty());
         let short = frame(b"ping", &[1; 7]);
         assert_eq!(decode(&short, true), Err(CodecError::Malformed));
@@ -786,7 +782,7 @@ mod tests {
             0 => {
                 let version = u32::from_le_bytes(rng.bytes());
                 let (to, start_height) = (random_peer(rng), u32::from_le_bytes(rng.bytes()));
-                let frame = Out::Version(version, to, start_height).frame(MAINNET);
+                let frame = Out::Version(version, to, start_height).frame();
                 let addr_recv = Some(to);
                 let agent = zeal_agent();
                 (
@@ -799,15 +795,15 @@ mod tests {
                     },
                 )
             }
-            1 => (Out::Verack.frame(MAINNET), Message::Verack),
+            1 => (Out::Verack.frame(), Message::Verack),
             2 => {
                 let nonce = rng.next();
-                (Out::Pong(nonce).frame(MAINNET), Message::Pong(nonce))
+                (Out::Pong(nonce).frame(), Message::Pong(nonce))
             }
-            3 => (Out::GetAddr.frame(MAINNET), Message::GetAddr),
-            4 => (Out::NoAddr.frame(MAINNET), Message::Addr(Vec::new())),
-            5 => (Out::NoInv.frame(MAINNET), Message::Inv(Vec::new())),
-            6 => (Out::NoHeaders.frame(MAINNET), Message::Headers),
+            3 => (Out::GetAddr.frame(), Message::GetAddr),
+            4 => (Out::NoAddr.frame(), Message::Addr(Vec::new())),
+            5 => (Out::NoInv.frame(), Message::Inv(Vec::new())),
+            6 => (Out::NoHeaders.frame(), Message::Headers),
             _ => {
                 // Now and then a count past 252, which takes 3 B.
                 let most = if rng.below(20) == 0 {
@@ -817,7 +813,7 @@ mod tests {
                 };
                 let n = rng.below(most);
                 let answer = answer(&random_getdata(rng, n));
-                let mut frame = Out::NotFound(&answer).frame(MAINNET);
+                let mut frame = Out::NotFound(&answer).frame();
                 frame[4..16].copy_from_slice(b"getdata\0\0\0\0\0");
                 (frame, Message::GetData(answer))
             }
@@ -931,8 +927,8 @@ mod tests {
                 rng: Rng(rng.next()),
             };
             for message in &messages {
-                assert_eq!(now(read(&mut whole, MAINNET, true)).as_ref(), Ok(message));
-                assert_eq!(now(read(&mut chunks, MAINNET, true)).as_ref(), Ok(message));
+                assert_eq!(now(read(&mut whole, true)).as_ref(), Ok(message));
+                assert_eq!(now(read(&mut chunks, true)).as_ref(), Ok(message));
             }
             assert!(whole.is_empty() && chunks.data.is_empty());
         });

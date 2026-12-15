@@ -241,12 +241,12 @@ one block at a time:
   read" and height 0. No other call is made for it.
 - **Not found.** After an RPC error, such as a block the node does not have yet, the block is
   asked for once more 20 s later, and then counts as skipped, as after any other failure.
-- **Rate.** Each network's bucket holds 6 calls and gets one back every 10 s: 6 at once, then
+- **Rate.** The bucket holds 6 calls and gets one back every 10 s: 6 at once, then
   one every 10 s, so at most 11 in any one minute and 6 a minute sustained, a second call for a
   block included. A hash that only one of several open connections announced takes one only
   while 4 or more are left, so a node announcing made-up hashes cannot starve real blocks, which
   several connections announce. A block with no node to ask or no call left is skipped.
-- **Kept.** One block per hash, at most 1,000 per network, newest first, with the counts of the
+- **Kept.** One block per hash, at most 1,000 (Mainnet's, the one network crawled), newest first, with the counts of the
   skipped and the stale blocks and of the first sightings by the announcer's implementation
   (Zebra, Zakura, zcashd, other). `get_origins` answers from Origins' view, with the blocks added
   since the caller's last answer, and never waits on a node.

@@ -8,7 +8,6 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use std::{fmt, mem};
 
-use launcher_types::Network;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -41,10 +40,9 @@ pub const LIMITS: Limits = Limits {
     bytes: 4 << 20,
 };
 
-/// What Zeal's `version` says: the network's highest own protocol version and tip.
+/// What Zeal's `version` says, Mainnet's highest own protocol version and tip, and the limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
-    pub network: Network,
     pub version: u32,
     pub start_height: u32,
     pub limits: Limits,
@@ -228,7 +226,7 @@ impl Conn<'_> {
     }
 
     async fn send(&mut self, out: Out<'_>) -> Result<(), Close> {
-        let frame = out.frame(self.params.network);
+        let frame = out.frame();
         let n = frame.len() as u64; // lossless: a usize fits in a u64
         self.counters.bytes_out.fetch_add(n, Relaxed);
         self.spend(n).map_err(|_| BUDGET)?;
@@ -240,10 +238,9 @@ impl Conn<'_> {
     /// else it is `Slow`, as a busy Zebra accepting one connection a second can be. A remote that
     /// closes or resets the connection here refuses the handshake, as Zebra does.
     async fn shake(&mut self, out: Out<'_>, by: Instant) -> Result<Message, Close> {
-        let network = self.params.network;
         let read = async move {
             self.send(out).await?;
-            Ok::<_, Close>(codec::read(self, network, false).await)
+            Ok::<_, Close>(codec::read(self, false).await)
         };
         let read = timeout_at(by, read).await.map_err(|_| Close::Slow)??;
         let read = read.map_err(Close::Codec);
@@ -252,10 +249,10 @@ impl Conn<'_> {
 
     /// The next message: its first byte within the idle limit, the rest within the message limit.
     async fn next(&mut self) -> Result<Message, Close> {
-        let (limits, network) = (self.params.limits, self.params.network);
+        let limits = self.params.limits;
         let first = timeout(limits.idle, self.stream.peek(&mut [0])).await;
         let _ = first.map_err(|_| Close::Idle)?; // a failed peek fails the read
-        let read = timeout(limits.message, codec::read(self, network, true)).await;
+        let read = timeout(limits.message, codec::read(self, true)).await;
         read.map_err(|_| Close::Slow)?.map_err(Close::Codec)
     }
 
@@ -298,7 +295,6 @@ mod tests {
         let at = listener.local_addr().expect("a bound address");
         let stream = TcpStream::connect(at).await.expect("a loopback connect");
         let params = Params {
-            network: Network::Mainnet,
             version: 170_200,
             start_height: 1,
             limits: LIMITS,

@@ -318,8 +318,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                         tokio::spawn(resolve(config.seeders.clone(), seeds_tx.clone()));
                     }
                     if let Some(dial) = crawl.next(now) {
-                        let (network, limits) = (Network::Mainnet, config.limits);
-                        let params = Params { network, version, start_height, limits };
+                        let params = Params { version, start_height, limits: config.limits };
                         let (addr, mode) = match dial {
                             Dial::Probe { addr, getaddr } => (addr, Mode::Probe { getaddr }),
                             Dial::Listen { id, addr, until } => {

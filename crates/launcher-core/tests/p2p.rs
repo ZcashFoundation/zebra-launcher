@@ -21,7 +21,6 @@ use launcher_core::net::PeerAddr;
 use launcher_core::p2p::P2pCounters;
 use launcher_core::p2p::codec::CodecError;
 use launcher_core::p2p::conn::{self, BUDGET, Close, LIMITS, Limits, Mode, Params, Probe};
-use launcher_types::Network;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
@@ -49,7 +48,6 @@ fn doc(n: u8) -> SocketAddr {
 
 fn params(limits: Limits) -> Params {
     Params {
-        network: Network::Mainnet,
         version: 170_200,
         start_height: 3_676_800,
         limits,
@@ -670,7 +668,6 @@ mod crawler {
         crawler.ahead.fetch_add(10_000, Relaxed);
         let heard = timeout(LIMIT, crawler.handle.heard.recv()).await;
         let heard = heard.expect("settled 10 s later").expect("the crawl runs");
-        assert_eq!(heard.network, Network::Mainnet);
         assert_eq!((heard.hash, heard.place), ([9; 32], Some(place())));
         assert_eq!(heard.implementation, 1, "A, a Zakura, announced it first");
         assert_eq!((heard.heard, heard.sampled), (2, 2));
