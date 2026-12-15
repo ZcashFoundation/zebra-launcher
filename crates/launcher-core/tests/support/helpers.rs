@@ -70,37 +70,31 @@ const TEST_PORTS: Range<u16> = 20_000..26_000;
 const BLOCK: u16 = 100;
 
 /// The first port of the block this binary hands ports out of and how many of its ports it
-/// handed out, as `first << 16 | handed_out`; [`NO_BLOCK`] before its first block, and
-/// [`RESERVING`] while a thread reserves the next one.
+/// handed out, as `first << 16 | handed_out`; [`NO_BLOCK`] before its first block.
 static HANDING_OUT: AtomicU32 = AtomicU32::new(NO_BLOCK);
 const NO_BLOCK: u32 = u32::MAX;
-const RESERVING: u32 = u32::MAX - 1;
 
-/// Reserves a block of [`TEST_PORTS`] for this binary while it runs: it binds the block's first
-/// port, which no test is handed, and keeps that listener open, so another test binary that
-/// runs meanwhile finds the port held and takes another block. The first block tried depends on
-/// the process id, so binaries that run at once seldom try the same ones. `None` when every
-/// block is held.
-fn reserve_block() -> Option<u16> {
+/// A block of [`TEST_PORTS`] for this binary: its first port, which no test is handed, and a
+/// listener on that port. While the listener is open, another test binary that runs meanwhile
+/// finds the port held and takes another block. The first block tried depends on the process id,
+/// so binaries that run at once seldom try the same ones. `None` when every block is held.
+fn reserve_block() -> Option<(u16, std::net::TcpListener)> {
     let blocks = (TEST_PORTS.end - TEST_PORTS.start) / BLOCK;
     let start = u16::try_from(std::process::id() % u32::from(blocks)).expect("below `blocks`");
     (0..blocks)
         .map(|i| TEST_PORTS.start + (start + i) % blocks * BLOCK)
-        .find(|&first| {
+        .find_map(|first| {
             let lock = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, first));
-            lock.map(std::mem::forget).is_ok()
+            lock.ok().map(|lock| (first, lock))
         })
 }
 
 /// The next port of this binary's block, which no other test got, of this binary or of
-/// another that runs meanwhile.
+/// another that runs meanwhile. No thread waits on another: a thread that finds the block used
+/// up reserves the next one, and keeps it only if no other thread moved to a block first.
 fn next_port() -> u16 {
     loop {
         let state = HANDING_OUT.load(Ordering::SeqCst);
-        if state == RESERVING {
-            std::thread::yield_now();
-            continue;
-        }
         let first = u16::try_from(state >> 16).expect("16 bits");
         let handed_out = u16::try_from(state & 0xFFFF).expect("16 bits");
         if state != NO_BLOCK && handed_out < BLOCK - 1 {
@@ -109,15 +103,24 @@ fn next_port() -> u16 {
             if taken.is_ok() {
                 return first + 1 + handed_out;
             }
-        } else if HANDING_OUT
-            .compare_exchange(state, RESERVING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            let block = reserve_block();
-            let next = block.map_or(NO_BLOCK, |first| u32::from(first) << 16);
-            HANDING_OUT.store(next, Ordering::SeqCst);
-            block.expect("a block of test ports no other test binary holds");
+            continue;
         }
+        let (first, lock) =
+            reserve_block().expect("a block of test ports no other test binary holds");
+        let moved = HANDING_OUT.compare_exchange(
+            state,
+            (u32::from(first) << 16) | 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        if moved.is_ok() {
+            // Held for as long as the binary runs.
+            std::mem::forget(lock);
+            return first + 1;
+        }
+        // Another thread moved to a block first: this one is freed, and the port comes from
+        // that thread's block.
+        drop(lock);
     }
 }
 
