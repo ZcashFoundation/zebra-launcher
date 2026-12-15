@@ -44,6 +44,9 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 # The notes layer (src/logging.rs), and span lookups in tests that a node's actors log in its span.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# IPv6-only sockets: the QUIC port probe's (src/supervisor.rs), and a listener for the port probe's
+# test. Already in the tree through tokio.
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
@@ -82,8 +85,6 @@ windows-sys = { workspace = true, features = [
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
-# An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
-socket2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `p2p`: an in-process session bus for the instance module's tests. It adds no crate.
