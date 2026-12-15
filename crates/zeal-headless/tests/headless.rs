@@ -358,6 +358,21 @@ fn check_refuses_what_launcher_json_would_refuse() {
     );
 }
 
+/// A launcher.json from a newer Zeal is no failure a restart mends: exit 2, which the unit's
+/// `RestartPreventExitStatus` names, not 1 every 30 s.
+#[test]
+fn a_launcher_json_from_a_newer_zeal_exits_2() {
+    let setup = Setup::new(0, "");
+    let data = setup.dir.path().join("data");
+    fs::create_dir_all(&data).expect("the data folder can be created");
+    let newer = r#"{"schema_version": 1000000}"#;
+    fs::write(data.join("launcher.json"), newer).expect("launcher.json can be written");
+    assert_eq!(setup.check().status.code(), Some(2));
+    let (mut child, _notify) = setup.run("ok");
+    let status = wait(&mut child, Duration::from_secs(60));
+    assert_eq!(status.code(), Some(2), "{}", setup.stderr());
+}
+
 #[test]
 fn runs_two_nodes_under_systemd_and_stops_them_on_sigterm() {
     let setup = Setup::new(2, "");

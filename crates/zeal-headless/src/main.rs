@@ -3,8 +3,8 @@
 //! same core as the desktop app.
 //!
 //! Exit codes: 0 after a clean stop, 1 when Zeal fails, a second signal cuts the stop short or
-//! `notify-test` gets no 2xx, 2 for an invalid config (and on any system but Linux), 3 when
-//! another instance holds the data folder.
+//! `notify-test` gets no 2xx, 2 for an invalid config or a `launcher.json` from a newer Zeal (and
+//! on any system but Linux), 3 when another instance holds the data folder.
 
 #[cfg(target_os = "linux")]
 mod config;
@@ -140,9 +140,6 @@ mod headless {
                     "launcher.json not read ({err}): a start may refuse it"
                 ));
             }
-            Err(StartupError::Settings(err @ SettingsError::Newer { .. })) => {
-                (FAILED, err.to_string())
-            }
             Err(StartupError::Settings(err)) => (INVALID, err.to_string()),
             Err(err) => (INVALID, err.to_string()),
         };
@@ -277,7 +274,9 @@ mod headless {
                     err,
                     StartupError::Config(_)
                         | StartupError::Settings(
-                            SettingsError::Nodes(_) | SettingsError::InvalidWebhookUrl
+                            SettingsError::Nodes(_)
+                                | SettingsError::InvalidWebhookUrl
+                                | SettingsError::Newer { .. }
                         )
                 );
                 return if invalid { INVALID } else { FAILED };
