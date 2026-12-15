@@ -54,6 +54,7 @@ use crate::{
     },
     recorder::{Latest, MACHINE, RecorderHandle},
     registry::{NodeHandle, RegistryHandle},
+    resources::HubHandle,
 };
 
 /// How often the status document is built.
@@ -127,6 +128,8 @@ pub struct Sources {
     pub notifier: watch::Receiver<NotifierHealth>,
     /// Whether perf measures, and the baselines.
     pub settings: watch::Receiver<Settings>,
+    /// The registry's resource hub, which feeds the Recorder's rows.
+    pub hub: Option<HubHandle>,
 }
 
 impl Sources {
@@ -149,6 +152,7 @@ impl Sources {
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
+            hub: Some(registry.hub().clone()),
         }
     }
 }
@@ -358,7 +362,10 @@ impl Actor<'_> {
             releases: sources.releases.borrow().to_vec(),
             zeal: ZealObs {
                 restarts: self.config.restarts.load(Ordering::Relaxed),
-                recorder_failing: latest.failing_since.is_some(),
+                // A Recorder or a hub that ended after a panic writes no row again.
+                recorder_failing: latest.failing_since.is_some()
+                    || sources.latest.has_changed().is_err()
+                    || sources.hub.as_ref().is_some_and(HubHandle::ended),
                 webhook_failing: notifier.failing,
             },
             load: load_at(&latest),
@@ -722,6 +729,7 @@ mod tests {
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
+            hub: None,
         };
         let (forget, forgets) = channel();
         let (mut doc, _raised) = spawn(config, sources, forgets, None);
@@ -745,6 +753,38 @@ mod tests {
             .expect("saved before the next step");
     }
 
+    /// A Recorder whose thread ended after a panic writes no row again, and never sets
+    /// `failing_since`: its closed `latest` is a failing Recorder all the same.
+    #[tokio::test]
+    async fn a_recorder_that_ended_is_a_zeal_error() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = AlertsConfig {
+            every: Duration::from_millis(10),
+            thresholds: Thresholds {
+                recorder_failing: 0,
+                ..Thresholds::default()
+            },
+            ..AlertsConfig::new(Paths::under(dir.path()), Mode::Headless, Arc::default())
+        };
+        let ended = watch::channel(Arc::default()).1;
+        let sources = Sources {
+            nodes: Arc::new(Arc::<Vec<NodeHandle>>::default),
+            herd: HerdHandle::default(),
+            latest: ended,
+            machine: watch::channel(None).1,
+            peers: watch::channel(Samples::default()).1,
+            releases: watch::channel(Arc::default()).1,
+            notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
+            hub: None,
+        };
+        let (_forget, forgets) = channel();
+        let (_doc, mut raised) = spawn(config, sources, forgets, None);
+        let sent = tokio::time::timeout(Duration::from_secs(10), raised.recv()).await;
+        let alert = sent.expect("raised").expect("the task runs");
+        assert_eq!(alert.text, "ZEAL ERROR recorder: failing for 0s");
+    }
+
     /// Follow mode's VERSIONS goes where the rules' alerts go: the newest alerts, `events.jsonl`
     /// and the Notifier, without waiting for a step.
     #[tokio::test]
@@ -764,6 +804,7 @@ mod tests {
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
+            hub: None,
         };
         let (raise, raises) = channel();
         let (mut doc, mut raised) = spawn(config, sources, raises, None);

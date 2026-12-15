@@ -155,7 +155,8 @@ pub struct Observation {
 pub struct ZealObs {
     /// Its tasks' restarts after a panic since it started: the shared counter.
     pub restarts: u64,
-    /// The Recorder's writes fail (`Latest::failing_since` is set).
+    /// The Recorder's writes fail (`Latest::failing_since` is set), or it or the resource hub
+    /// ended after a panic.
     pub recorder_failing: bool,
     /// The webhook's deliveries fail.
     pub webhook_failing: bool,

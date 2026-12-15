@@ -164,6 +164,11 @@ impl HubHandle {
         samples
     }
 
+    /// Whether the hub's task has ended, as after a panic: no node is sampled again.
+    pub fn ended(&self) -> bool {
+        self.cmds.is_closed()
+    }
+
     /// Zeal's own row (docs/RESOURCES.md, "Zeal's own row"): Zeal's process and its descendants
     /// in no node's tree. Its first sample has no `cpu_cores`. `None` before the first reading,
     /// on Windows, where it is not measured, and after a reader panic.
