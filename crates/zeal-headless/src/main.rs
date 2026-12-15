@@ -284,7 +284,7 @@ mod headless {
         }
         let (settings, nodes) = (zeal.settings.current(), zeal.registry.nodes());
         for node in nodes.iter().filter(|node| node.spec().autostart) {
-            reconcile::start(node.clone(), settings.clone(), false);
+            node.clone().start_detached(settings.clone(), false);
         }
         let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), config, hup));
         tracing::info!(nodes = nodes.len(), "zeal-headless is ready");

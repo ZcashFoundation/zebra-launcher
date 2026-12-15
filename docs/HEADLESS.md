@@ -182,9 +182,10 @@ start:
   `follow_prune` is on, and started at once. Only when the volume of `<data>/nodes` has
   `follow_min_free_gb` free for it beyond what each node follow mode made, the newer releases'
   new nodes in the same minute included, may still take of its own `follow_min_free_gb` (a node
-  made a minute ago is nearly empty; their folders are sized every 10 minutes, a node made since
-  as empty); otherwise VERSIONS says "not started: low disk" once, with the free space left
-  after that, and the node is made once there is room.
+  made a minute ago is nearly empty; their chain states are the Recorder's sizes, taken every 10
+  minutes, a node made since or a state too large to size as empty); otherwise VERSIONS says
+  "not started: low disk" once, with the free space left after that, and the node is made once
+  there is room.
 - A node follow mode made whose release left the window (superseded, published over 120 days
   ago, or halted at its end of support) is stopped and removed **with its data**: two archives
   take about 600 GB. One still starting is removed at a later minute.

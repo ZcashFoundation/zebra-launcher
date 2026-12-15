@@ -10,10 +10,9 @@ use std::sync::Arc;
 use launcher_core::{
     nodes::{NodeError, NodeSpec},
     registry::NodeHandle,
-    supervisor::StartOptions,
     zeal::Zeal,
 };
-use launcher_types::{NodeUpdate, Settings};
+use launcher_types::NodeUpdate;
 use tokio::{signal::unix::Signal, task::JoinSet};
 
 use crate::config::{self, Config};
@@ -163,8 +162,7 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
         }
     }
     match zeal.registry.node(id) {
-        Ok(node) => start(
-            node,
+        Ok(node) => node.start_detached(
             zeal.settings.current(),
             change.update.is_some() && !change.stopped,
         ),
@@ -175,18 +173,4 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
 /// The same ports for each role, in any order.
 fn same_ports(a: &NodeSpec, b: &NodeSpec) -> bool {
     a.ports.len() == b.ports.len() && a.ports.iter().all(|port| b.ports.contains(port))
-}
-
-/// Starts `node`, or restarts it, in a task: a start waits for the node's RPC.
-pub fn start(node: NodeHandle, settings: Settings, restart: bool) {
-    tokio::spawn(async move {
-        let started = match restart {
-            true => node.restart(&settings).await,
-            false => node.start(&settings, StartOptions::default()).await,
-        };
-        if let Err(err) = started {
-            let what = if restart { "restart" } else { "start" };
-            tracing::warn!(node = %node.id, %err, "the node did not {what}");
-        }
-    });
 }

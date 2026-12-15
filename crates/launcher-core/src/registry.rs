@@ -652,6 +652,21 @@ impl NodeHandle {
         };
         unless_cancelled(self.supervisor.restart_with(options).await)
     }
+
+    /// Starts the node, or restarts it, in a task, logging a failure: a start waits for the
+    /// node's RPC.
+    pub fn start_detached(self, settings: Settings, restart: bool) {
+        tokio::spawn(async move {
+            let started = match restart {
+                true => self.restart(&settings).await,
+                false => self.start(&settings, StartOptions::default()).await,
+            };
+            if let Err(err) = started {
+                let what = if restart { "restart" } else { "start" };
+                tracing::warn!(node = %self.id, %err, "the node did not {what}");
+            }
+        });
+    }
 }
 
 /// A start that a later stop cancelled ([`SupervisorError::Cancelled`]) did not fail: the stop

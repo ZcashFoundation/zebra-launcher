@@ -22,22 +22,18 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     alerts::{Forget, rules::network_alert, store},
-    firstrun::{self, Measure},
-    impls,
+    firstrun, impls,
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
+    recorder::Latest,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
-    supervisor::StartOptions,
 };
 
 /// How often follow mode compares the nodes with the window.
 pub const EVERY: Duration = Duration::from_secs(60);
 /// A release whose download or verification has failed this long, in seconds, is unavailable.
 pub const UNAVAILABLE_AFTER: u64 = 2 * 86_400;
-/// Every how many passes the followed nodes' folders are walked: every 10 minutes, as the
-/// Recorder sizes the chain states. A walk of a Mainnet archive takes about 0.2 s.
-const SIZE_PASSES: u64 = 10;
 /// A gigabyte, as `follow_min_free_gb` counts it.
 const GB: u64 = 1_000_000_000;
 /// The most bytes of `follow.json` read: it names a few releases.
@@ -75,7 +71,8 @@ pub struct FollowState {
 pub struct Disk {
     /// The bytes free on its volume.
     pub free: u64,
-    /// The bytes each followed node's folder takes; one left out takes none.
+    /// The bytes each followed node's chain state takes, as the Recorder last sized it; one left
+    /// out takes none.
     pub sizes: BTreeMap<NodeId, u64>,
     /// The names of the folders in it, where follow mode never makes a node: a node the config
     /// file dropped keeps its chain in its folder.
@@ -83,9 +80,8 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// Reads `nodes_dir`, missing before the first node, its volume and the folders of the
-    /// followed `nodes`, a folder that cannot be read taking none. Blocking: it walks each folder.
-    pub fn read(nodes_dir: &Path, nodes: &[NodeSpec]) -> io::Result<Self> {
+    /// Reads `nodes_dir`, missing before the first node, and its volume, with no size.
+    pub fn read(nodes_dir: &Path) -> io::Result<Self> {
         let folders = match fs::read_dir(nodes_dir) {
             Ok(entries) => (entries
                 .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())))
@@ -93,14 +89,9 @@ impl Disk {
             Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
             Err(err) => return Err(err),
         };
-        let size = |node: &NodeSpec| {
-            let dir = nodes_dir.join(node.id.as_str());
-            let size = firstrun::dir_size(&dir, firstrun::SIZE_WALK_LIMIT, Measure::Allocated);
-            (node.id.clone(), size.map_or(0, |(bytes, _)| bytes))
-        };
         Ok(Self {
             free: firstrun::free_space(nodes_dir)?,
-            sizes: nodes.iter().filter(|n| n.followed).map(size).collect(),
+            sizes: BTreeMap::new(),
             folders,
         })
     }
@@ -138,7 +129,7 @@ pub fn plan(
             continue;
         }
         // Newest first, by semver, as `window` gives them: the list is by publication time. A
-        // window tag is `vX.Y.Z`.
+        // window tag is `vX.Y.Z`. Not `releases::version`: that module is Linux only.
         let numbers = |r: &&ReleaseInfo| -> Vec<u64> {
             (r.tag.trim_start_matches('v').split('.'))
                 .map(|n| n.parse().unwrap_or(0))
@@ -287,12 +278,7 @@ pub async fn apply(
         let added = registry.add_spec(spec).await;
         match added.and_then(|_| registry.node(&id)) {
             Ok(node) => {
-                let settings = settings.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = node.start(&settings, StartOptions::default()).await {
-                        tracing::warn!(node = %node.id, %err, "the followed node did not start");
-                    }
-                });
+                node.start_detached(settings.clone(), false);
                 alerts.push(versions(now, network, Some(&id), text));
             }
             Err(err) => tracing::warn!(node = %id, %err, "follow mode could not add the node"),
@@ -303,13 +289,15 @@ pub async fn apply(
 
 /// Runs follow mode every [`EVERY`], from one after the start (the nodes set to start at launch
 /// have been started, and the release lists fetched), while the releases task runs: its alerts
-/// go to the Alerts task on `alerts`, and what it remembers to `<data>/zeal/follow.json`.
+/// go to the Alerts task on `alerts`, and what it remembers to `<data>/zeal/follow.json`. The
+/// followed nodes' sizes are the Recorder's (`latest`).
 pub fn spawn(
     config: FollowConfig,
     paths: &Paths,
     registry: &RegistryHandle,
     settings: &SettingsHandle,
     releases: watch::Receiver<Arc<Vec<ReleaseInfo>>>,
+    latest: watch::Receiver<Arc<Latest>>,
     alerts: mpsc::Sender<Forget>,
 ) {
     let file = paths.releases_file().with_file_name("follow.json");
@@ -322,28 +310,26 @@ pub fn spawn(
         let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
         // A pass that waits for a node's stop delays the next one.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The followed nodes' sizes at the last walk. A chain grows, so between walks a size is
-        // low and holds back more; a node made since takes none.
-        let (mut sizes, mut passes) = (BTreeMap::new(), 0u64);
         while releases.has_changed().is_ok() {
             every.tick().await;
             let nodes: Vec<NodeSpec> = registry.nodes().iter().map(NodeHandle::spec).collect();
-            let walk = passes % SIZE_PASSES == 0;
-            passes = passes.wrapping_add(1);
-            let (dir, seen) = (dir.clone(), if walk { nodes.clone() } else { Vec::new() });
-            let disk = tokio::task::spawn_blocking(move || Disk::read(&dir, &seen)).await;
+            let dir = dir.clone();
+            let disk = tokio::task::spawn_blocking(move || Disk::read(&dir)).await;
             // Without its folders, a pass might take one: it waits for the next minute.
             let Ok(mut disk) = (disk.map_err(io::Error::other).flatten())
                 .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read <data>/nodes"))
             else {
                 continue;
             };
-            if walk {
-                sizes.clone_from(&disk.sizes);
-            } else {
-                sizes.retain(|id, _| nodes.iter().any(|node| node.id == *id));
-                disk.sizes.clone_from(&sizes);
-            }
+            // Sized every 10 minutes: a chain grows, so between sizes one is low and holds back
+            // more, and a node made since takes none.
+            let latest = latest.borrow().clone();
+            let size = |n: &NodeSpec| Some((n.id.clone(), latest.get(n.id.as_str())?.now.data?));
+            disk.sizes = nodes
+                .iter()
+                .filter(|n| n.followed)
+                .filter_map(size)
+                .collect();
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
             let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);

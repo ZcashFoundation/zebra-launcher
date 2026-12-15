@@ -310,9 +310,10 @@ fn low_disk_starts_nothing_and_raises_versions_once() {
     assert_eq!(ids(&two.add), ["zebrad-v7-3-0-mainnet"]);
 }
 
-/// [`Disk::read`] measures the folders of the followed nodes, and only theirs, and lists them all.
+/// [`Disk::read`] lists every folder in `<data>/nodes` and reads its volume; the sizes are the
+/// Recorder's.
 #[test]
-fn the_disk_measures_each_followed_nodes_folder() {
+fn the_disk_lists_every_folder_in_nodes() {
     let dir = tempfile::tempdir().expect("a temporary folder");
     let paths = Paths::under(dir.path());
     let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
@@ -321,14 +322,10 @@ fn the_disk_measures_each_followed_nodes_folder() {
         node("mine", zebrad, mainnet, "v7.4.0", false),
     ];
     for node in &nodes {
-        let chain = paths.node_folder(&node.id).data_dir().join("state/chain");
-        fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
-        fs::write(&chain, vec![1; 1 << 20]).expect("a chain");
+        fs::create_dir_all(paths.node_folder(&node.id).data_dir()).expect("a state folder");
     }
-    let disk = Disk::read(&paths.nodes_dir(), &nodes).expect("the disk reads");
-    assert!(disk.free > 0, "{disk:?}");
-    assert_eq!(disk.sizes.keys().collect::<Vec<_>>(), [&nodes[0].id]);
-    assert!(disk.sizes[&nodes[0].id] >= 1 << 20, "{disk:?}");
+    let disk = Disk::read(&paths.nodes_dir()).expect("the disk reads");
+    assert!(disk.free > 0 && disk.sizes.is_empty(), "{disk:?}");
     let folders: Vec<&str> = disk.folders.iter().map(String::as_str).collect();
     assert_eq!(folders, ["mine", "zebrad-v7-4-0-mainnet"]);
 }
@@ -643,7 +640,7 @@ async fn a_folder_left_in_nodes_is_never_taken() {
 
     let (follow, releases) = (config_free(&[NodeKind::Zebrad]), [listed("v7.3.0")]);
     let mut state = FollowState::default();
-    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let disk = Disk::read(&paths.nodes_dir()).expect("the disk reads");
     let plan = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW);
     let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
     assert!(registry.node(&left).is_err(), "{alerts:?}");
@@ -658,7 +655,7 @@ async fn a_folder_left_in_nodes_is_never_taken() {
     assert_eq!(again, Plan::default(), "told once");
 
     fs::remove_dir_all(paths.node_folder(&left).data_dir()).expect("the folder goes");
-    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let disk = Disk::read(&paths.nodes_dir()).expect("the disk reads");
     let made = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW + 120);
     assert_eq!(ids(&made.add), [left.as_str()]);
     within(registry.shutdown()).await;
@@ -677,7 +674,7 @@ async fn a_followed_node_that_cannot_be_saved_leaves_no_folder() {
     let made = id("zebrad-v7-3-0-mainnet");
     let (follow, releases) = (config_free(&[NodeKind::Zebrad]), [listed("v7.3.0")]);
     let mut state = FollowState::default();
-    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let disk = Disk::read(&paths.nodes_dir()).expect("the disk reads");
     let plan = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW);
     let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
     assert!(registry.node(&made).is_err(), "{alerts:?}");
@@ -685,7 +682,7 @@ async fn a_followed_node_that_cannot_be_saved_leaves_no_folder() {
     assert!(!folder.exists(), "{alerts:?}");
 
     fs::remove_dir_all(&file).expect("the folder goes");
-    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let disk = Disk::read(&paths.nodes_dir()).expect("the disk reads");
     let again = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW + 60);
     assert_eq!(ids(&again.add), [made.as_str()]);
     within(registry.shutdown()).await;

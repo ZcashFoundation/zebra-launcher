@@ -276,12 +276,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let (perf_link, perf_ends) = crate::perf::link();
     config.perf = Some(perf_link);
     let registry = registry::spawn(config, settings.clone())?;
-    // The newest releases as nodes, when headless's config follows a kind.
-    #[cfg(target_os = "linux")]
-    if !follow.kinds.is_empty() {
-        let watch = releases.watch();
-        crate::follow::spawn(follow, &paths, &registry, &settings, watch, forget_tx);
-    }
     // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
         logging::forward_notes(notes, registry.clone());
@@ -309,6 +303,14 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .map_err(StartupError::Recorder)?;
+    // The newest releases as nodes, when headless's config follows a kind.
+    #[cfg(target_os = "linux")]
+    if !follow.kinds.is_empty() {
+        let (watch, latest) = (releases.watch(), recorder.latest());
+        crate::follow::spawn(
+            follow, &paths, &registry, &settings, watch, latest, forget_tx,
+        );
+    }
     // Each network's herd compares its nodes' chains through their own RPC.
     let config = HerdConfig {
         restarts: restarts.clone(),
