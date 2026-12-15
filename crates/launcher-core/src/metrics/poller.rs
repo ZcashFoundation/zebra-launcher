@@ -476,9 +476,9 @@ mod tests {
         let zakura = fetch(&client, addr, crate::impls::ZAKURA.metric_renames)
             .await
             .expect("Zakura's page");
-        assert_eq!(zakura.turned_away, Some([4, 9, 7]));
-        assert_eq!(zakura.handshake, Some((12.5, 50)));
-        for (snapshot, total) in [(&zebrad, 100.0), (&zakura, 20.0)] {
+        assert_eq!(zakura.turned_away, Some([10, 20, 70]));
+        assert_eq!(zakura.handshake, Some((9.0, 9)));
+        for (snapshot, total) in [(&zebrad, 100.0), (&zakura, 100.0)] {
             for family in &snapshot.families {
                 assert_ne!(family.name, HANDSHAKE_SECONDS);
                 let labels = family.samples.iter().flat_map(|s| &s.labels);
@@ -507,14 +507,14 @@ mod tests {
         let read = |page: &str| turned_away(&parse(page, SystemTime::UNIX_EPOCH).expect("parses"));
         let page = |reason: &str, value: &str| {
             ZAKURA_PAGE.replace(
-                "{reason=\"io_error\"} 2",
+                "{reason=\"io_error\"} 30",
                 &format!("{{reason=\"{reason}\"}} {value}"),
             )
         };
-        assert_eq!(read(&page("Timeout", "2")), Some([4, 9, 7]));
-        assert_eq!(read(&page("timeout ", "2")), Some([4, 9, 7]));
-        assert_eq!(read(&page("timeout", "2")), Some([4, 11, 5]));
-        assert_eq!(read(&page("brand_new", "1e12")), Some([4, 9, u32::MAX]));
+        assert_eq!(read(&page("Timeout", "30")), Some([10, 20, 70]));
+        assert_eq!(read(&page("timeout ", "30")), Some([10, 20, 70]));
+        assert_eq!(read(&page("timeout", "30")), Some([10, 50, 40]));
+        assert_eq!(read(&page("brand_new", "1e12")), Some([10, 20, u32::MAX]));
         for bad in ["NaN", "-1"] {
             assert_eq!(read(&page("io_error", bad)), None, "{bad}");
         }
@@ -526,10 +526,10 @@ mod tests {
     #[test]
     fn only_successful_handshakes_are_read_and_a_bad_sum_gives_none() {
         let read = |page: &str| handshake(&parse(page, SystemTime::UNIX_EPOCH).expect("parses"));
-        let sum = "_sum{result=\"success\"} 12.5";
+        let sum = "_sum{result=\"success\"} 9";
         let with =
             |value: &str| ZAKURA_PAGE.replace(sum, &format!("_sum{{result=\"success\"}} {value}"));
-        assert_eq!(read(&with("0")), Some((0.0, 50)));
+        assert_eq!(read(&with("0")), Some((0.0, 9)));
         for bad in ["NaN", "-0.5", "+Inf"] {
             assert_eq!(read(&with(bad)), None, "{bad}");
         }

@@ -261,7 +261,7 @@ async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes_and_static_files() {
     // Its TCP handshakes, as zebrad's: by reason, and the successful ones' time.
     assert_eq!(
         (snapshot.turned_away, snapshot.handshake),
-        (Some([4, 9, 7]), Some((12.5, 50)))
+        (Some([10, 20, 70]), Some((9.0, 9)))
     );
-    assert_eq!(snapshot.total(names::HANDSHAKE_FAILURES), Some(20.0));
+    assert_eq!(snapshot.total(names::HANDSHAKE_FAILURES), Some(100.0));
 }

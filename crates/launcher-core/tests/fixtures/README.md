@@ -62,7 +62,9 @@ in the exporter's format of the zebrad page above:
   counters, its address book's unlabelled `candidate_set_*` gauges and its
   `zakura_p2p_conn_active` gauge, its TCP handshakes' `zcash_net_peer_handshake_failures_total{reason}`
   and `zcash_net_peer_handshake_duration_seconds{result}` (`zakura-network/src/peer/handshake.rs`;
-  a summary, as its exporter writes histograms), with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
+  a summary, as its exporter writes histograms; its handshake values are round placeholders, not
+  measurements, and say nothing of Zakura's handshakes beside zebrad's), with a few families Zeal
+  keeps from zebrad's page. `fake-zebrad` serves it
   with `FAKE_ZEBRAD_IMPL=zakura`. Replace it with a captured page once a Zakura node runs
   in Zeal.
 
