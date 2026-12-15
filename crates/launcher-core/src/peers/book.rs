@@ -29,10 +29,12 @@ pub(super) struct BookEntry {
     /// The node's own time of the peer's last message, in Unix seconds: 0 for none, and
     /// [`FUTURE`] more than 10 min after the fetch.
     pub(super) last_response: u32,
-    /// Its agent's implementation (`PeerCounts::implementations`), kept when the agent is not.
+    /// Its IP's implementation (`PeerCounts::implementations`), that of the agent below, kept
+    /// when the agent is not.
     pub(super) implementation: Option<u8>,
-    /// Its IP's one agent in [`Book::agents`], on each of the IP's entries, so a state that
-    /// keeps any of them keeps the agent.
+    /// Its IP's one agent in [`Book::agents`], that of the IP's newest entry with one, on each
+    /// of the IP's entries, so a state that keeps any of them keeps the agent and its
+    /// implementation together.
     pub(super) agent: Option<u16>,
 }
 
@@ -74,9 +76,9 @@ impl fmt::Debug for Book {
 }
 
 impl Book {
-    /// Reads an answer: each entry with a usable address, its agent [`printable`] and its
-    /// implementation; then each IP keeps the agent of its newest entry, while there is room,
-    /// on all its entries.
+    /// Reads an answer: each entry with a usable address and its agent [`printable`]; then each
+    /// IP keeps the agent of its newest entry with one, while there is room, and that agent's
+    /// implementation, on all its entries.
     pub(super) fn read(
         answer: Bounded<NodeAddress, 5_001>,
         at: u64,
@@ -113,17 +115,19 @@ impl Book {
             let newest = (same.iter_mut())
                 .filter(|(_, agent)| agent.is_some())
                 .max_by_key(|(entry, _)| entry.last_response);
-            let Some((_, Some(agent))) = newest else {
+            let Some((newest, Some(agent))) = newest else {
                 continue;
             };
-            if slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str()) {
+            let implementation = newest.implementation;
+            let room = slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str());
+            let slot = room.then(|| {
                 let next = u16::try_from(slots.len()).expect("at most 256 agents, which fit a u16");
-                let slot = *slots.entry(std::mem::take(agent)).or_insert(next);
-                same.iter_mut()
-                    .for_each(|(entry, _)| entry.agent = Some(slot));
-            } else {
-                dropped = dropped.saturating_add(1);
-            }
+                *slots.entry(std::mem::take(agent)).or_insert(next)
+            });
+            dropped = dropped.saturating_add(u32::from(!room));
+            same.iter_mut().for_each(|(entry, _)| {
+                (entry.implementation, entry.agent) = (implementation, slot)
+            });
         }
         let mut agents: Vec<(u16, String)> = slots.into_iter().map(|(a, s)| (s, a)).collect();
         agents.sort_unstable();

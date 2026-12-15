@@ -90,9 +90,10 @@ A report comes from PeerWatch's memory and asks no node. Overlap is keyed by IP,
 inbound peer connects from an ephemeral port; a chip change narrows the report's membership
 patterns to the chosen nodes exactly, with no new report. With a state picked, an IP is in a
 node's set when any of its entries is in that state. Implementations and agents count each IP
-once, from its entry with the newest `last_response` that has an agent, so a peer with thousands
-of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
-groups' prefixes and each node's 5 most common agents; never an IP.
+once, from its entry with the newest `last_response` that has an agent, whatever that entry's
+state, so both name the same agent for an IP and a peer with thousands of inbound book entries
+counts once. A report carries numbers, plus for the desktop the largest groups' prefixes and
+each node's 5 most common agents; never an IP.
 
 ## What the data can and cannot say
 

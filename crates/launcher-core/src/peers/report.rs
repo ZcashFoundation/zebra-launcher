@@ -589,8 +589,9 @@ mod tests {
         let failed = report(AT + 10, mono, book(Some(BookState::Failed)), &ids);
         assert_eq!(failed.nodes[1].source, fetched);
         assert_eq!(failed.masks, [(1, 2)]);
-        assert_eq!(failed.nodes[0].counts.implementations, [0, 1, 1, 0]);
-        // Its failed entry carries the IP's one agent, that of its newest entry.
+        // Its failed entry carries the IP's one agent and implementation, those of its newest
+        // entry.
+        assert_eq!(failed.nodes[0].counts.implementations, [1, 1, 0, 0]);
         assert_eq!(failed.detail.agents[0], agents);
         let live = report(AT + 10, mono, book(Some(BookState::Live)), &ids);
         assert_eq!((live.masks, live.nodes[0].counts.total), (vec![(1, 1)], 1));
@@ -602,5 +603,51 @@ mod tests {
             (stale.nodes[0].source, stale.masks),
             (SetSource::Waiting, vec![])
         );
+    }
+
+    #[test]
+    fn under_a_state_an_ips_implementation_and_agent_come_from_one_entry() {
+        use launcher_types::peers::BookState;
+        use serde_json::json;
+
+        const AT: u64 = 1_800_000_000;
+        let (time, mono) = (u32::try_from(AT).expect("a 32-bit time"), Instant::now());
+        // Two IPs live outbound as Zebra and Zakura, each with an older failed inbound entry:
+        // the first's from a zcashd behind the same NAT, the second's with no agent.
+        let entries = [
+            json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
+                   "last_response": time - 5, "subver": "/Zebra:7.3.0/"}),
+            json!({"address": "192.0.2.1", "port": 40_001, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 900, "subver": "/MagicBean:6.10.0/"}),
+            json!({"address": "192.0.2.2", "port": 8233, "connection_state": "connected",
+                   "last_response": time - 5, "subver": "/Zakura:1.9.1/"}),
+            json!({"address": "192.0.2.2", "port": 40_002, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 900}),
+        ];
+        let items = entries
+            .into_iter()
+            .map(|entry| serde_json::from_value(entry).expect("a getnodeaddresses entry"));
+        let answer = crate::rpc::Bounded {
+            items: items.collect(),
+            truncated: false,
+        };
+        let mut run = RunPeers::new(1, 1);
+        run.took_book(Ok(answer), AT, mono);
+        let ids = [(NodeId::new("n0").expect("an id"), Some(&run))];
+        let agent = |name: &str| (name.to_owned(), 1);
+        let want = vec![agent("/Zebra:7.3.0/"), agent("/Zakura:1.9.1/")];
+        for state in [None, Some(BookState::Failed)] {
+            let query = PeersQuery {
+                network: Network::Mainnet,
+                set: PeerSetKind::Book { state },
+            };
+            let report = report(AT + 10, mono, query, &ids);
+            let kinds = report.nodes[0].counts.implementations;
+            assert_eq!(
+                (kinds, &report.detail.agents[0]),
+                ([1, 1, 0, 0], &want),
+                "{state:?}: both bars name the agent of each IP's newest entry with one"
+            );
+        }
     }
 }
