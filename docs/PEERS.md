@@ -136,7 +136,7 @@ While the tab is shown, every report it asks for carries the map; the nodes are 
 more. While Block origins is on, the card also asks `get_origins` every 10 s for the blocks
 added since its last answer, which Origins answers from memory ([MAP.md](MAP.md#block-origins));
 it holds at most 1,000, and asks for all of them again when it is turned on or the page is shown
-again.
+again. Of a run of failed asks, only the first shows in the error banner, as for the report's.
 
 ### The block list
 

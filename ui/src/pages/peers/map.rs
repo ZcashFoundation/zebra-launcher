@@ -282,12 +282,12 @@ pub(super) fn MapCard(
     let ask = move |&network: &Network| {
         let since = held.with_untracked(|held| held.at);
         spawn_local(async move {
-            match api::get_origins(network, since).await {
+            match page.failed(2, api::get_origins(network, since).await) {
                 Ok(new) if wanted.try_get_untracked().flatten() == Some(network) => {
                     _ = held.try_update(|held| merge(held, since, new));
                 }
-                Ok(_) => {}
-                Err(error) => banner.set(Some(format!("Reading the block origins: {error}"))),
+                Ok(_) | Err(None) => {}
+                Err(Some(error)) => banner.set(Some(format!("Reading the block origins: {error}"))),
             }
         })
     };

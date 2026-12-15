@@ -98,9 +98,9 @@ struct PeersPage {
     /// The wanted query's number, which each new query counts up, and the quick asks made for
     /// it: those of an earlier query stop.
     quick: StoredValue<(u32, u8)>,
-    /// The last ask for the report, and for the history, failed: only the first failure of a
-    /// streak goes to the banner.
-    failing: StoredValue<[bool; 2]>,
+    /// The last ask for the report, for the history, and for the map's block origins failed:
+    /// only the first failure of a streak goes to the banner.
+    failing: StoredValue<[bool; 3]>,
 }
 
 impl PeersPage {
@@ -150,7 +150,7 @@ impl PeersPage {
             history_of: StoredValue::new(None),
             no_book: RwSignal::new(Vec::new()),
             quick: StoredValue::new((0, 0)),
-            failing: StoredValue::new([false; 2]),
+            failing: StoredValue::new([false; 3]),
         }
     }
 
@@ -223,10 +223,10 @@ impl PeersPage {
         }
     }
 
-    /// Notes whether the last ask for the report (`which` 0) or the history (1) failed: the
-    /// error's text for the first failure of a streak only.
+    /// Notes whether the last ask for the report (`which` 0), the history (1) or the block origins
+    /// (2) failed: the error's text for the first failure of a streak only.
     fn failed<T>(self, which: usize, result: ApiResult<T>) -> Result<T, Option<String>> {
-        let was = |failing: &mut [bool; 2]| std::mem::replace(&mut failing[which], result.is_err());
+        let was = |failing: &mut [bool; 3]| std::mem::replace(&mut failing[which], result.is_err());
         let was = self.failing.try_update_value(was);
         result.map_err(|error| (was == Some(false)).then(|| error.to_string()))
     }
@@ -808,6 +808,22 @@ mod tests {
             let held = page.report.get_untracked().map(|(set, _)| set);
             let all = Some(PeerSetKind::Book { state: None });
             assert_eq!(held, all, "the last report stays, with the set it answered");
+        });
+    }
+
+    /// Each kind of ask has a failure streak of its own, the map's block origins (`which` 2), asked
+    /// every 10 s, among them: only the first failure after a success goes to the banner.
+    #[test]
+    fn only_the_first_failure_of_a_streak_goes_to_the_banner() {
+        Owner::new().with(|| {
+            let (page, ..) = page(vec![running_node("zebra-a", 1)]);
+            let fail = |which| page.failed::<()>(which, Err(ApiError("refused".into())));
+            let first = Err(Some("refused".to_owned()));
+            assert_eq!(fail(2), first);
+            assert_eq!(fail(2), Err(None), "the same streak");
+            assert_eq!(fail(0), first, "the report's streak is its own");
+            assert_eq!(page.failed(2, Ok(())), Ok(()));
+            assert_eq!(fail(2), first, "a new streak");
         });
     }
 
