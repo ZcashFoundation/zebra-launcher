@@ -233,7 +233,8 @@ digest before. The digest goes only to the webhook.
 
 ## On the desktop
 
-- **Alert list.** The Overview lists the status document's alerts about the network it shows,
+- **Alert list.** The Overview, or with one node, which has no Overview, its Dashboard, lists
+  the status document's alerts about the network it shows,
   and those about no network (Zeal, a volume), newest first, each with its time; the text
   starts with the kind and names the node. It asks for the document at once and every 30 s
   while it is on screen in a visible window, with the `get_status_doc {alerts}` command, which

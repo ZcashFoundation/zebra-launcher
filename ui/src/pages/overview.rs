@@ -321,13 +321,19 @@ fn alert_rows(doc: &StatusDoc, network: Network) -> Vec<(String, String)> {
     doc.alerts.iter().rev().filter(about).map(row).collect()
 }
 
+/// The tab the alert list is on: the Overview, or the Dashboard when the shell has one node,
+/// and so no Overview.
+fn alerts_tab(herd: bool) -> Tab {
+    if herd { Tab::Overview } else { Tab::Dashboard }
+}
+
 /// The newest alerts (docs/ALERTS.md) about the network shown, from the status document, asked
-/// for at once and every [`ALERTS_EVERY`] while the Overview is on screen.
+/// for at once and every [`ALERTS_EVERY`] while their tab ([`alerts_tab`]) is on screen.
 #[component]
-fn AlertList() -> impl IntoView {
+pub(crate) fn AlertList() -> impl IntoView {
     let state = AppState::get();
     let (doc, failing) = (RwSignal::new(None::<StatusDoc>), StoredValue::new(false));
-    let shown = move || state.tab.get() == Tab::Overview && state.shown.get();
+    let shown = move || state.tab.get() == alerts_tab(state.herd()) && state.shown.get();
     let ask = move |_: &()| {
         spawn_local(async move {
             let result = api::get_status_doc(true).await;
@@ -464,6 +470,13 @@ mod tests {
     use launcher_types::{NodeId, Phase, Status};
 
     use super::*;
+
+    /// A shell with one node has no Overview, so its alerts are on its Dashboard.
+    #[test]
+    fn the_alert_list_is_on_a_tab_the_shell_shows() {
+        assert_eq!(alerts_tab(false), Tab::Dashboard);
+        assert_eq!(alerts_tab(true), Tab::Overview);
+    }
     use crate::api::ApiError;
 
     /// A node named after its `id`, in `phase`.
