@@ -1265,8 +1265,9 @@ impl RegistryHandle {
             .await
             .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
         {
+            let program = handle.spec().kind.program();
             return Err(NodeError::Failed(format!(
-                "a zebrad from an earlier launcher run is still running (pid {}) with the chain \
+                "a {program} from an earlier launcher run is still running (pid {}) with the chain \
                  open: stop it (or start the node and let Zeal stop it, then stop the node), then \
                  delete the node data",
                 stale.pid
@@ -2390,8 +2391,9 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
         .await
         .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
     {
+        let program = node.spec().kind.program();
         return Err(NodeError::Failed(format!(
-            "a zebrad from an earlier launcher run is still running (pid {}): stop it, or start \
+            "a {program} from an earlier launcher run is still running (pid {}): stop it, or start \
              the node and let Zeal stop it, then remove the node",
             stale.pid
         )));

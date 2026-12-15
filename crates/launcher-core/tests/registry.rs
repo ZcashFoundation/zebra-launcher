@@ -2743,6 +2743,60 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_data_from_being
     within(fx.registry.shutdown()).await;
 }
 
+/// V3 review: the refusals of Delete node data and Remove named "a zebrad" for every node, so a
+/// zakurad left by an earlier run was one the user could not find under that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakurad_left_by_an_earlier_launcher_run_is_named_as_zakurad() {
+    let fx = fixture().await;
+    let (_link, zakurad) = fake_named("zakurad");
+    let mut ports = zebrad_ports();
+    ports.push(NodePort {
+        role: PortRole::Quic,
+        port: free_ports(1)[0],
+    });
+    let added = within(fx.registry.add(NodeDraft {
+        kind: NodeKind::Zakura,
+        ports: Some(ports),
+        program: NodeProgram::File {
+            path: zakurad.display().to_string(),
+        },
+        ..draft(Network::Mainnet, "Zakura · Mainnet")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let mut orphan = std::process::Command::new(&zakurad)
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &zakurad).expect("pid file");
+
+    let deleting = within(fx.registry.delete_data(&added.id)).await;
+    let removing = within(fx.registry.remove(&added.id, true)).await;
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    let expected = format!(
+        "a zakurad from an earlier launcher run is still running (pid {})",
+        orphan.id()
+    );
+    for refused in [
+        deleting.expect_err("the orphan was still running"),
+        removing.expect_err("the orphan was still running"),
+    ] {
+        let refused = refused.to_string();
+        assert!(refused.contains(&expected), "{refused}");
+        assert!(!refused.contains("zebrad"), "{refused}");
+    }
+    within(fx.registry.shutdown()).await;
+}
+
 /// Sweep 4 V1: a start refused because a zebrad from an earlier launcher
 /// run still holds the node leaves it stopped, and the list the tray reads
 /// had only the phase: it counted the node as stopped and offered Start all,

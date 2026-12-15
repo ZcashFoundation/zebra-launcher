@@ -111,8 +111,9 @@ Until then the node reads "An earlier zebrad is still running" on its overview c
 counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
 again once the node is stopped, so the removal never leaves it running unseen. Settings →
-Delete node data is refused too, naming its pid, even before a start has met it: that
-zebrad has the chain open, so deleting it would free none of its space.
+Delete node data is refused too, even before a start has met it: that zebrad has the chain
+open, so deleting it would free none of its space. Both refusals name its program
+(zakurad for a Zakura node) and pid.
 
 The launcher never reuses a terminal zebrad's state directory, so otherwise this means two
 launchers or a manual zebrad pointed at the launcher's data dir.
