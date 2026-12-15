@@ -128,10 +128,11 @@ sighting goes to the [block origins](#block-origins) with no IP.
 **What it costs.** The thread reads its own CPU clock every 10 s (`clock_gettime` with
 `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS, `GetThreadTimes` on Windows), and the connections
 count their bytes in and out, their dials, the connections open, and the `getheaders`,
-`getblocks` and `getdata` that remotes asked. The map shows these since crawling started, and
-whether the daily budget paused it. The thread is part of Zeal's process, so Zeal's own row
-holds its CPU and memory too, and the history files its bytes in and out as that row's `ni` and
-`no` ([RESOURCES.md](RESOURCES.md#zeals-own-row)). The estimates are in
+`getblocks` and `getdata` that remotes asked. The map shows the day's bytes against the daily
+budget (from 00:00 UTC, or from the crawl's start on its first day), the rest since crawling
+started, and whether the budget paused it. The thread is part of Zeal's process, so Zeal's own
+row holds its CPU and memory too, and the history files its bytes in and out as that row's `ni`
+and `no` ([RESOURCES.md](RESOURCES.md#zeals-own-row)). The estimates are in
 [RESOURCES.md](RESOURCES.md#what-network-crawling-costs).
 
 ### Memory only

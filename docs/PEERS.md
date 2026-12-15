@@ -127,9 +127,10 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   crawling started; "Paused: daily budget, resumes at 00:00 UTC"; and "Listening to k of E
   eligible". A table with nothing to place says "No peers to place yet".
 - **Footer.** The attribution, whose DB-IP and CC BY 4.0 open in the browser; the month of the
-  table in use; and while crawling, its cost since it started: the P2P thread's CPU share, bytes
-  in and out against the 100 MB daily budget, probe and listener connections, dials an hour, and
-  the requests nodes sent it.
+  table in use; and while crawling, its cost: today's bytes in and out against the 100 MB daily
+  budget ("2.5 MB in, 600.0 kB out today (budget 100 MB)"), the probe and listener connections
+  open, and since crawling started the P2P thread's CPU share, dials an hour, and the requests
+  nodes sent it.
 
 While the tab is shown, every report it asks for carries the map; the nodes are asked nothing
 more. While Block origins is on, the card also asks `get_origins` every 10 s for the blocks
@@ -166,9 +167,10 @@ filled in: "On Mainnet" while an own node runs there, else "On Mainnet, once one
 runs there" (Testnet is never crawled). It names the connections, the typical and the most
 bytes a day, Zeal's user agent `/Zeal:x.y.z/` with this version, and that every reachable node
 sees this computer's public IP and that an operator who blocks Zeal blocks the own nodes on this
-IP too. While crawling is on and the page is shown, it also shows the crawler's cost since
-crawling started, the line of the map's footer, from Mainnet's connected report once a minute:
-PeerWatch answers that report from memory, so no node is asked.
+IP too. While crawling is on and the page is shown, it also shows the crawler's cost, the line
+of the map's footer (today's bytes against the daily budget, the rest since crawling started),
+from Mainnet's connected report once a minute: PeerWatch answers that report from memory, so no
+node is asked.
 
 ## The map
 

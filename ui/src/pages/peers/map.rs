@@ -235,7 +235,8 @@ fn crawl_counts(crawl: &CrawlLayer, blocks: &[Origin]) -> [String; 2] {
     })
 }
 
-/// The crawler's cost since crawling started (docs/MAP.md, "What it costs").
+/// The crawler's cost (docs/MAP.md, "What it costs"): today's bytes against the daily budget, the
+/// rest since crawling started.
 pub(crate) fn cost_line(crawl: &CrawlLayer) -> String {
     let cost = crawl.cost;
     let secs = crawl.at.saturating_sub(cost.since).max(1);
@@ -247,7 +248,7 @@ pub(crate) fn cost_line(crawl: &CrawlLayer) -> String {
     let (sent, got) = (bytes(cost.bytes_out), bytes(cost.bytes_in));
     let asked = thousands(cost.asked);
     format!(
-        "P2P thread: {cpu:.3} % CPU · {got} in, {sent} out (100 MB a day at most) · {probes} + \
+        "P2P thread: {cpu:.3} % CPU · {got} in, {sent} out today (budget 100 MB) · {probes} + \
          {listening} connections · {dials} dials/h · {asked} requests from nodes, since crawling \
          started"
     )
@@ -777,7 +778,7 @@ mod tests {
         // 720 ms of CPU in 1,000 s: 0.072 %; 500 dials in 1,000 s: 1,800 an hour.
         assert_eq!(
             cost_line(&crawl(10_000, 9_000, false)),
-            "P2P thread: 0.072 % CPU · 2.5 MB in, 600.0 kB out (100 MB a day at most) · 3 + 6 \
+            "P2P thread: 0.072 % CPU · 2.5 MB in, 600.0 kB out today (budget 100 MB) · 3 + 6 \
              connections · 1,800 dials/h · 14 requests from nodes, since crawling started"
         );
     }

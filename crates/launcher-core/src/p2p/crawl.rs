@@ -181,10 +181,10 @@ pub struct Crawl<S = RandomState> {
     ids: u64,
     /// Each first sighting, the connections that announced it, and whether it settled.
     seen: VecDeque<(Heard, Vec<u64>, bool)>,
-    /// The UTC day, the byte count at its start, and whether the day's budget is spent (or the
-    /// thread pauses Mainnet, which no own node runs).
+    /// The UTC day, the bytes in and out at its start, and whether the day's budget is spent (or
+    /// the thread pauses Mainnet, which no own node runs).
     day: u64,
-    base: u64,
+    base: [u64; 2],
     pub(super) paused: bool,
     /// Tests only: loopback IPs are dialable, and `port` is canonical too.
     pub loopback: bool,
@@ -443,14 +443,15 @@ impl<S: BuildHasher> Crawl<S> {
     }
 
     /// Counts `total`, Zeal's P2P bytes in and out so far, against the [`DAILY`] budget from 00:00
-    /// UTC, or from the crawl's start on its first day: true while it is spent, which pauses every
-    /// dial and closes the sample until the next 00:00 UTC.
-    pub fn budget(&mut self, total: u64, now: u64) -> bool {
+    /// UTC, or from the crawl's start on its first day, and gives the day's bytes in and out. While
+    /// their sum is spent, it pauses every dial and closes the sample until the next 00:00 UTC.
+    pub fn budget(&mut self, total: [u64; 2], now: u64) -> [u64; 2] {
         if now / DAY != self.day {
             (self.day, self.base) = (now / DAY, total);
         }
-        self.paused = total.saturating_sub(self.base) >= DAILY;
-        self.paused
+        let today = [0, 1].map(|i| total[i].saturating_sub(self.base[i]));
+        self.paused = today[0].saturating_add(today[1]) >= DAILY;
+        today
     }
 
     /// Block `hash`, which listener connection `id` announced at `now`. A connection times at
@@ -1080,18 +1081,25 @@ mod tests {
         let mut crawl = Test::default();
         let at = reach(&mut crawl, &[nth(1)], 0, T0);
         seed(&mut crawl, [nth(2)], at);
-        assert!(!crawl.budget(5_000, at));
+        let today = crawl.budget([4_000, 1_000], at);
+        assert_eq!((today, crawl.paused), ([0, 0], false), "day one");
         let Some(Dial::Listen { id, .. }) = crawl.next(at + GAP) else {
             panic!("a listener")
         };
-        assert!(!crawl.budget(5_000 + DAILY - 1, at + GAP));
-        assert!(crawl.budget(5_000 + DAILY, at + GAP + SECOND));
+        let today = crawl.budget([4_000 + DAILY - 2, 1_001], at + GAP);
+        assert_eq!((today, crawl.paused), ([DAILY - 2, 1], false));
+        crawl.budget([4_000 + DAILY - 1, 1_001], at + GAP + SECOND);
+        assert!(crawl.paused, "in and out together");
         assert_eq!(crawl.close(at + GAP + SECOND), [id]);
         let midnight = T0 - HOUR + DAY;
-        assert!(crawl.budget(5_000 + DAILY, midnight - 1));
+        crawl.budget([4_000 + DAILY, 1_001], midnight - 1);
+        assert!(crawl.paused);
         assert_eq!(crawl.next(midnight - 1), None, "paused");
-        assert!(!crawl.budget(5_000 + DAILY, midnight));
+        let today = crawl.budget([4_000 + DAILY, 1_001], midnight);
+        assert_eq!((today, crawl.paused), ([0, 0], false), "a new day");
         assert!(crawl.next(midnight).is_some(), "resumed");
+        let today = crawl.budget([4_500 + DAILY, 1_201], midnight + SECOND);
+        assert_eq!(today, [500, 200], "the day's bytes");
     }
 
     // Listener.

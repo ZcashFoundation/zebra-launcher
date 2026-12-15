@@ -81,8 +81,9 @@ pub struct CrawlLayer {
     pub cost: P2pCost,
 }
 
-/// What Zeal's P2P thread has cost since `since` (Unix seconds); `asked` counts the requests
-/// remotes sent, and `paused` holds until 00:00 UTC once the daily budget is spent.
+/// What Zeal's P2P thread has cost since `since` (Unix seconds), but for the bytes in and out,
+/// today's against the daily budget (from 00:00 UTC, or `since` on its first day); `asked` counts
+/// the requests remotes sent, and `paused` holds until 00:00 UTC once that budget is spent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct P2pCost {
     pub since: u64,

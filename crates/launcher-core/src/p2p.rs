@@ -295,8 +295,9 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                         crawl.own(net.tip, connected.copied(), outbound.copied(), now);
                     }
                 }
-                let [bytes_in, bytes_out, ..] = totals(&io.counters);
-                let paused = crawl.budget(bytes_in.saturating_add(bytes_out), now);
+                let total = totals(&io.counters);
+                let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], now);
+                let paused = crawl.paused;
                 // Mainnet with no Running own node is paused too: no dial, and the listener closes.
                 crawl.paused |= mainnet.is_none();
                 let gone = crawl.close(now);
@@ -335,7 +336,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     (located, published) = (table, now);
                     let mut spent = totals(&io.counters);
                     spent.iter_mut().zip(base).for_each(|(n, at)| *n = n.saturating_sub(at));
-                    let [bytes_in, bytes_out, dials, asked] = spent;
+                    let [_, _, dials, asked] = spent;
                     let cpu = crate::clock::thread_cpu_time().unwrap_or_default();
                     let cpu_ms = u64::try_from(cpu.as_millis()).unwrap_or(u64::MAX);
                     let open = u16::try_from(io.counters.open.load(Relaxed)).unwrap_or(u16::MAX);
