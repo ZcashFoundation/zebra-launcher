@@ -34,7 +34,7 @@ use launcher_core::settings::SettingsStore;
 use launcher_core::supervisor::StartOptions;
 use launcher_types::map::{Country, GeoState, Origins, Place, cell};
 use launcher_types::{Network, NodeKind, NodePort, Phase};
-use support::{LIMIT, fake_zebrad, free_ports, within};
+use support::{LIMIT, fake_zebrad, free_ports, ip_literals, within};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
@@ -80,16 +80,6 @@ fn hash(first: u8) -> [u8; 32] {
     let mut hash = [0x11; 32];
     (hash[0], hash[31]) = (0x07, first);
     hash
-}
-
-/// The IPv4 and IPv6 literals in `text`: 4 numbers joined by dots, or hex digits with 2 colons
-/// or more.
-fn ip_literals(text: &str) -> Vec<&str> {
-    let v4 = text.split(|c: char| !(c.is_ascii_digit() || c == '.'));
-    let v4 = v4.filter(|run| run.split('.').filter(|part| !part.is_empty()).count() >= 4);
-    let v6 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == ':'));
-    v4.chain(v6.filter(|run| run.matches(':').count() >= 2))
-        .collect()
 }
 
 /// A Running fake-zebrad on Mainnet, at the tip; it stops when the registry goes.
