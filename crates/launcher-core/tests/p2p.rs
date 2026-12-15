@@ -2,10 +2,15 @@
 //! handshake and its first real `addr` dump; the listener's answers, its block announcements and
 //! its age; each misbehaviour's own close; the counters; and, in every fake's log, that Zeal
 //! never sent a forbidden command. No `Debug` of the connection's types prints an address. Then
-//! the crawler on its thread (`mod crawler`), and that no log holds an IP or an agent.
+//! the crawler on its thread (`mod crawler`), and privacy end to end: with Geo, PeerWatch, the
+//! crawler and Origins running together, no log, `Debug`, map payload or file holds a peer's IP.
 
+#[path = "../src/bin/fake/chain.rs"]
+mod chain;
 #[path = "support/p2p.rs"]
 mod fake;
+#[path = "support/helpers.rs"]
+mod support;
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering::Relaxed;
@@ -386,11 +391,33 @@ mod crawler {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use launcher_core::geo::{GeoTable, GeoView, Limits as GeoLimits, table::build};
+    use std::hash::RandomState;
+    use std::net::IpAddr;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use launcher_core::geo::{
+        self, GeoConfig, GeoTable, GeoView, Limits as GeoLimits, table::build,
+    };
+    use launcher_core::monitor::Cadence;
+    use launcher_core::net::PeerAddr;
+    use launcher_core::nodes::{NodeLayout, NodeSpec};
+    use launcher_core::origins;
+    use launcher_core::p2p::conn::Probe;
+    use launcher_core::p2p::crawl::Crawl;
     use launcher_core::p2p::{self, OwnNet, OwnNets, P2pConfig, P2pCounters, P2pHandle, P2pInputs};
-    use launcher_types::Network;
+    use launcher_core::paths::Paths;
+    use launcher_core::peers;
+    use launcher_core::recorder::{self, RecorderConfig, Sources};
+    use launcher_core::registry::{self, RegistryConfig, RegistryHandle};
+    use launcher_core::resources::MachineSampler;
+    use launcher_core::settings::SettingsStore;
+    use launcher_core::supervisor::StartOptions;
     use launcher_types::map::{Country, CrawlLayer, GeoState, Place, cell};
-    use tokio::sync::watch;
+    use launcher_types::peers::{PeerSetKind, PeersQuery};
+    use launcher_types::{Network, NodeKind, NodePort, Phase};
+    use serde_json::json;
+    use tokio::sync::{mpsc, watch};
     use tokio::time::{sleep, timeout};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id};
@@ -398,7 +425,8 @@ mod crawler {
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     use super::fake::{self, Fault, Script};
-    use super::{LIMIT, LIMITS, Limits, ZEBRA, ms, peer};
+    use super::support::{fake_zebrad, free_ports, ip_literals, within};
+    use super::{LIMIT, LIMITS, Limits, ZEBRA, chain, ms, peer};
 
     const ZAKURA: &str = "/Zakura:1.9.1/";
     const HOUR: u64 = 3_600_000;
@@ -462,16 +490,31 @@ mod crawler {
     struct Crawler {
         on: watch::Sender<bool>,
         own: watch::Sender<Arc<OwnNets>>,
-        _geo: watch::Sender<GeoView>,
+        _geo: Option<watch::Sender<GeoView>>,
         counters: Arc<P2pCounters>,
         ahead: Arc<AtomicU64>,
         handle: P2pHandle,
     }
 
-    /// Crawling, on, with `seeds` as the DNS seeders and short handshake and `addr` limits.
+    /// Crawling, on, with `seeds` as the DNS seeders, short handshake and `addr` limits, and
+    /// [`table`].
     fn start(seeds: &[SocketAddr], port: u16, own: OwnNets) -> Crawler {
-        let ((on, on_rx), (own, own_rx)) = (watch::channel(true), watch::channel(Arc::new(own)));
         let (geo, geo_rx) = watch::channel(table());
+        let crawler = crawl(seeds, port, own, geo_rx);
+        Crawler {
+            _geo: Some(geo),
+            ..crawler
+        }
+    }
+
+    /// [`start`] with the GeoIP view `geo`.
+    fn crawl(
+        seeds: &[SocketAddr],
+        port: u16,
+        own: OwnNets,
+        geo_rx: watch::Receiver<GeoView>,
+    ) -> Crawler {
+        let ((on, on_rx), (own, own_rx)) = (watch::channel(true), watch::channel(Arc::new(own)));
         let (counters, ahead) = (
             Arc::new(P2pCounters::default()),
             Arc::new(AtomicU64::new(0)),
@@ -498,7 +541,7 @@ mod crawler {
         Crawler {
             on,
             own,
-            _geo: geo,
+            _geo: None,
             counters,
             ahead,
             handle,
@@ -705,15 +748,157 @@ mod crawler {
         }
     }
 
-    /// Hostile nodes, one of each misbehaviour, and a forced panic on a `zeal-p2p` thread: no log
-    /// line at any level, from any test of this binary meanwhile, holds an IP or an agent.
-    #[tokio::test]
-    async fn no_log_holds_an_ip_or_an_agent() {
+    /// The addresses fake-zebrad lists as its peers: public, so Geo's table places them, with
+    /// octets that no other run of bytes in the data folder is likely to hold.
+    const LISTED: [&str; 3] = [
+        "185.199.108.153:8233",
+        "140.82.112.3:8233",
+        "[2a00:1450:4001:80b::200e]:8233",
+    ];
+    /// Hostile text, which no log line may hold: an agent with an IP in it, and the pool tags of
+    /// fake-zebrad's blocks.
+    const AGENT: &str = "/Hostile:6.6.6 127.66.0.1/";
+    const TAGS: [&str; 2] = ["Foundry", "Evil"];
+
+    /// Every IP the test's peers have: the crawled fakes', the listed peers', the one the hostile
+    /// agent and panic name, and the one the fakes name as Zeal's.
+    fn fixtures(crawled: &[SocketAddr]) -> Vec<IpAddr> {
+        let listed = LISTED.map(|at| at.parse::<SocketAddr>().expect("an address").ip());
+        let named = ["127.66.0.1", "127.66.0.2"].map(|ip| ip.parse().expect("an IP"));
+        let crawled = crawled.iter().map(SocketAddr::ip);
+        crawled
+            .chain(listed)
+            .chain(named)
+            .chain([fake::ZEAL.ip()])
+            .collect()
+    }
+
+    /// Geo's table, from a fixture over [`LISTED`]'s ranges, where Geo looks for it at start.
+    fn install_table(paths: &Paths) {
+        let csv = "140.82.112.0,140.82.112.255,EU,DE,Berlin,Berlin,52.52,13.4\n\
+                   185.199.108.0,185.199.108.255,NA,US,California,San Francisco,37.77,-122.42\n\
+                   2a00:1450::,2a00:1450:ffff:ffff:ffff:ffff:ffff:ffff,EU,IE,Leinster,Dublin,53.35,-6.26\n";
+        let dir = paths.geoip_dir();
+        std::fs::create_dir_all(&dir).expect("the GeoIP folder");
+        let mut file = std::fs::File::create(dir.join("dbip-city-lite-2026-12.zgeo"))
+            .expect("the table's file");
+        let limits = GeoLimits {
+            rows: 10,
+            bytes: 1 << 10,
+            countries: 3,
+        };
+        build(csv.as_bytes(), &mut file, "2026-12", &limits, |_| true).expect("a CSV");
+    }
+
+    /// A synced fake-zebrad on Mainnet whose peers are [`LISTED`], with a hostile agent, from a
+    /// file in `outside`; its blocks carry the hostile and benign tags. It records to `history`.
+    async fn listing_node(
+        paths: &Paths,
+        outside: &Path,
+        history: recorder::RecorderSender,
+    ) -> RegistryHandle {
+        let settings = SettingsStore::open(paths).expect("settings");
+        let ports = NodeKind::Zebrad.default_ports(Network::Mainnet);
+        let free = free_ports(ports.len()).into_iter();
+        let ports =
+            (ports.into_iter().zip(free)).map(|(port, free)| NodePort { port: free, ..port });
+        let spec = NodeSpec {
+            ports: ports.collect(),
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(Network::Mainnet)
+        };
+        within(settings.save_nodes(vec![spec]))
+            .await
+            .expect("the node");
+        within(settings.update(|settings| settings.first_run_done = true))
+            .await
+            .expect("first run done");
+        let listed = LISTED.iter().enumerate().map(|(i, at)| {
+            json!({"addr": at, "inbound": i == 1, "subver": AGENT, "version": 170_140,
+                   "connection_state": "connected"})
+        });
+        let file = outside.join("peers.json");
+        let peers = json!({ "peers": listed.collect::<Vec<_>>() }).to_string();
+        std::fs::write(&file, peers).expect("the peers file");
+        let mut config = RegistryConfig::new(paths.clone(), fake_zebrad());
+        config.customize = Some(Arc::new(move |_, supervisor| {
+            supervisor.command.env = vec![
+                ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into()),
+                ("FAKE_ZEBRAD_SYNCED".into(), "1".into()),
+                ("FAKE_ZEBRAD_PEERS".into(), file.clone().into_os_string()),
+            ];
+            supervisor.stop_grace = Duration::from_secs(3);
+        }));
+        config.monitor_cadence = Cadence::uniform(ms(200));
+        config.recorder = Some(history);
+        let registry = registry::spawn(config, settings.clone()).expect("the registry");
+        let node = &registry.nodes()[0];
+        within(node.start(&settings.current(), StartOptions::default()))
+            .await
+            .expect("fake-zebrad starts");
+        within(
+            node.supervisor
+                .wait_until(|status| status.phase == Phase::Running),
+        )
+        .await
+        .expect("the supervisor runs");
+        let mut stats = node.stats.clone();
+        within(stats.wait_for(Option::is_some))
+            .await
+            .expect("stats");
+        registry
+    }
+
+    /// Every file under `dir`.
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).expect("a folder of the test's");
+        let mut found = Vec::new();
+        for entry in entries.map(|entry| entry.expect("an entry").path()) {
+            if entry.is_dir() {
+                found.extend(files(&entry));
+            } else {
+                found.push(entry);
+            }
+        }
+        found
+    }
+
+    /// Privacy end to end ([MAP.md](../../../docs/MAP.md#memory-only)), in one data folder with
+    /// Geo, PeerWatch, the crawler, Origins and the history recorder running together: hostile
+    /// nodes to crawl, one of each misbehaviour and one listened to, all with [`AGENT`]; a synced
+    /// fake-zebrad that lists [`LISTED`] peers with that agent and gives hostile and benign pool
+    /// tags; and a forced panic on a `zeal-p2p` thread. Then:
+    /// - no log line at any level (TRACE included: the capture has no filter), from any test of
+    ///   this binary meanwhile, holds a fixture IP, the agent or a tag;
+    /// - no `Debug` of `PeerAddr`, the crawl table, `OwnNets`, `Probe`, `GeoTable` or the actors'
+    ///   views prints an address;
+    /// - the map's payloads hold no IP literal: `get_peers`' map with the crawl, as the app
+    ///   attaches it, the crawl's layer and `get_origins`' answer;
+    /// - once crawling is off and the node stopped, no file in the data folder holds a fixture
+    ///   IP, as text or as bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn privacy_end_to_end() {
         let (tx, logged) = std::sync::mpsc::channel();
         let capture = tracing_subscriber::registry().with(Capture(tx));
         tracing::subscriber::set_global_default(capture).expect("this binary's only subscriber");
         launcher_core::panics::install_hook();
-        const AGENT: &str = "/Hostile:6.6.6 127.66.0.1/";
+
+        // The data folder, with a GeoIP table, and the node's peers file outside it.
+        let (dir, outside) = (tempfile::tempdir(), tempfile::tempdir());
+        let (dir, outside) = (dir.expect("a folder"), outside.expect("a folder"));
+        let paths = Paths::under(dir.path());
+        paths.ensure_dirs().expect("the launcher's folders");
+        install_table(&paths);
+        let geo = geo::spawn(GeoConfig::new(&paths));
+        let mut view = geo.view.clone();
+        let ready = view.wait_for(|view| matches!(view.state, GeoState::Ready { .. }));
+        drop(within(ready).await.expect("Geo runs"));
+        let (history, history_rx) = recorder::channel();
+        let registry = listing_node(&paths, outside.path(), history.clone()).await;
+        let peers = peers::spawn(&registry, ms(500), geo.view.clone());
+
+        // Hostile nodes to crawl, placed by Geo's table (which places no loopback IP), with
+        // Origins asking the node for the blocks the one listened to announces.
         let hostile = |fault| {
             move || Script {
                 agent: AGENT,
@@ -734,27 +919,172 @@ mod crawler {
             nodes.push(fake::node(at(x, port), hostile(fault)).await);
         }
         let seeds: Vec<SocketAddr> = nodes.iter().map(|node| node.at).collect();
-        let crawler = start(&seeds, port, mainnet(fake::HEIGHT, &[]));
+        let mut crawler = crawl(&seeds, port, mainnet(fake::HEIGHT, &[]), geo.view.clone());
+        let heard = std::mem::replace(&mut crawler.handle.heard, mpsc::channel(1).1);
+        let origins = origins::spawn(&registry, crawler.on.subscribe(), heard);
+        // Zeal's history, with the crawler's counts of its P2P bytes in Zeal's row.
+        let machine = MachineSampler::spawn(registry.watch_data_dirs());
+        let counters = Arc::clone(&crawler.counters);
+        let sources = Sources::of(&registry, machine, peers.samples.clone(), counters);
+        let config = RecorderConfig::new(paths.clone());
+        let recorder = recorder::spawn(config, (history, history_rx), sources).expect("a thread");
         let probed = || {
             nodes
                 .iter()
-                .all(|node| node.accepted() == 1 && node.open() == 0)
+                .all(|node| node.accepted() >= 1 && node.open() <= 1)
         };
         until("each node is probed", probed).await;
+        let ahead = Arc::clone(&crawler.ahead);
+        // The crawl's clock moves 10 s every 100 ms until `holds`.
+        let moving = async |holds: &dyn Fn() -> bool| {
+            while !holds() {
+                ahead.fetch_add(10_000, Relaxed);
+                sleep(ms(100)).await;
+            }
+        };
+        let listened = || nodes[0].accepted() == 2 && nodes[0].open() == 1;
+        within(moving(&listened)).await;
+        sleep(ms(200)).await;
+        let block = |first: u8| {
+            let mut hash = [0x11; 32];
+            (hash[0], hash[31]) = (0x07, first);
+            (2, hash)
+        };
+        let [benign, hostile] = [chain::BLOCKS[0].0, chain::BLOCKS[1].0].map(block);
+        let inv = fake::msg("inv", &fake::inventory(&[benign, hostile]));
+        nodes[0].announce.send_replace(inv);
+        let kept = || {
+            origins
+                .view
+                .borrow()
+                .origins(Network::Mainnet, 0)
+                .blocks
+                .len()
+                == 2
+        };
+        within(moving(&kept)).await;
         let thread = std::thread::Builder::new().name("zeal-p2p-test".into());
         let panicked = thread.spawn(|| panic!("{AGENT} at 127.66.0.2:8233"));
         assert!(panicked.expect("a thread").join().is_err());
+
+        // The map's payloads: `get_peers`' map, with the crawl as the app attaches it on
+        // Mainnet, once Geo placed the listed peers; the crawl's layer; `get_origins`' answer.
+        let query = PeersQuery {
+            network: Network::Mainnet,
+            set: PeerSetKind::Connected,
+            map: true,
+        };
+        let placed = async {
+            loop {
+                let report = peers.report(query).await;
+                let map = report
+                    .expect("PeerWatch answers")
+                    .map
+                    .expect("the map asked for");
+                if map.peers.len() == LISTED.len() {
+                    break map;
+                }
+                sleep(ms(200)).await;
+            }
+        };
+        let mut map = within(placed).await;
+        let crawl = crawler.handle.view.borrow().clone();
+        map.crawl = Option::clone(&crawl);
+        let crawl = Option::clone(&crawl).expect("crawling is on");
+        let origins_now = origins.view.borrow().origins(Network::Mainnet, 0);
+        let tags: Vec<_> = (origins_now.blocks.iter()).map(|o| o.tag.clone()).collect();
+        assert!(tags.contains(&Some("Evil Pool [31m".into())), "{tags:?}");
+        let payloads = [
+            serde_json::to_string(&map),
+            serde_json::to_string(&crawl),
+            serde_json::to_string(&origins_now),
+        ];
+        for payload in payloads {
+            let payload = payload.expect("JSON");
+            assert_eq!(ip_literals(&payload), Vec::<&str>::new(), "{payload}");
+        }
+
+        // `Debug` of what holds addresses: a crawl table and a probe with one of each family,
+        // the own nodes from PeerWatch, Geo's table and every actor's view.
+        let fixtures = fixtures(&seeds);
+        let now = 1_765_000_000_000;
+        let addrs: Vec<PeerAddr> = (fixtures.iter())
+            .map(|ip| PeerAddr::new(*ip, 8233).expect("a usable address"))
+            .collect();
+        let mut table = Crawl::<RandomState>::default();
+        table.loopback = true;
+        table.add(addrs.iter().map(|addr| (now, Some(*addr))), true, now);
+        table.own(fake::HEIGHT, fixtures.iter().copied(), [(addrs[0], 1)], now);
+        let probe = Probe {
+            version: fake::VERSION,
+            implementation: 3,
+            start_height: fake::HEIGHT,
+            addr_recv: Some(addrs[1]),
+            addrs: addrs.iter().map(|addr| (1, Some(*addr))).collect(),
+            rtt: ms(5),
+        };
+        let own = Arc::clone(&peers.own.borrow());
+        assert!(
+            own.0
+                .iter()
+                .any(|(_, net)| net.connected.len() == LISTED.len())
+        );
+        let printed = format!(
+            "{addrs:?} {table:?} {own:?} {probe:?} {:?} {:?} {:?} {peers:?}",
+            *geo.view.borrow(),
+            *crawler.handle.view.borrow(),
+            *origins.view.borrow(),
+        );
+        assert!(printed.contains("known: ") && printed.contains("GeoTable(2026-12"));
+        for ip in &fixtures {
+            assert!(!printed.contains(&ip.to_string()), "{ip}: {printed}");
+        }
+
+        // Crawling off; the node stops and the history is written.
         crawler.off().await;
+        within(registry.shutdown()).await;
+        assert!(recorder.flush().await, "the recorder writes its files");
+        drop(peers);
 
         let logged: Vec<String> = logged.try_iter().collect();
         let location =
             |line: &String| line.contains("P2P thread panicked") && line.contains("p2p.rs");
         assert!(logged.iter().any(location), "{logged:#?}");
+        let mut quoted: Vec<String> = fixtures.iter().map(IpAddr::to_string).collect();
+        // Every fake of this binary's tests is at 127.x.0.1, x from 20 to 79.
+        quoted.extend((2..8).map(|x| format!("127.{x}")));
+        quoted.extend(["Hostile", "aaaa"].map(String::from));
+        quoted.extend(TAGS.map(String::from));
         for line in &logged {
-            let leaks = ["127.", "Hostile", "aaaa"]
+            let leak = quoted.iter().find(|text| line.contains(text.as_str()));
+            assert!(leak.is_none(), "{leak:?} in {line}");
+        }
+
+        // No fixture IP in any file of the data folder, as text or as bytes.
+        let forms = |ip: &IpAddr| -> Vec<Vec<u8>> {
+            let text = ip.to_string().into_bytes();
+            match ip {
+                IpAddr::V4(v4) => vec![
+                    text,
+                    v4.octets().to_vec(),
+                    v4.to_ipv6_mapped().octets().to_vec(),
+                ],
+                IpAddr::V6(v6) => vec![text, v6.octets().to_vec()],
+            }
+        };
+        let forms: Vec<Vec<u8>> = fixtures.iter().flat_map(forms).collect();
+        let files = files(dir.path());
+        assert!(
+            files
                 .iter()
-                .any(|text| line.contains(text));
-            assert!(!leaks, "{line}");
+                .any(|file| file.extension() == Some("zgeo".as_ref()))
+        );
+        for file in &files {
+            let bytes = std::fs::read(file).expect("a file of the test's");
+            for form in &forms {
+                let found = bytes.windows(form.len()).any(|run| run == &form[..]);
+                assert!(!found, "{form:?} in {}", file.display());
+            }
         }
     }
 }

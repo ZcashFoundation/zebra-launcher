@@ -393,7 +393,7 @@ longer than asked, and its shown half ends with the moments it waits after the h
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
 | History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
-| Requests per minute to each fake: per method, `GET /metrics`, `GET /ready`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
+| Requests per minute to each fake: per method (`getblock` among them, which stays 0 with crawling off: only Origins asks it), `GET /metrics`, `GET /ready`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
 | Events, replies to the pages' asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
@@ -451,6 +451,14 @@ has the latest figures.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
 webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows.
+
+What Network crawling asks of the nodes is checked by a short test in the same file,
+`crawling_asks_one_getblock_per_block_within_the_bucket`, which runs with the others: two
+synced fakes on Mainnet, fake peers at 127.x.0.1 and Origins. Off, nothing is dialed and no
+fake gets a `getblock`. On, each block costs one `getblock`, however many connections
+announce it, spread over the synced fakes, and their other requests keep to the budget above;
+made-up hashes get no more than Origins' bucket gives: 6 at once, then one every 10 s
+([MAP.md](MAP.md#block-origins)).
 
 ## Observability stack
 
