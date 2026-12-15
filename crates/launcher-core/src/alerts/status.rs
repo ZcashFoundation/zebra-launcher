@@ -613,7 +613,9 @@ mod tests {
                 kind: AlertKind::GaveUp,
                 network: Some(Network::Mainnet),
                 node: Some(id("zakura-b")),
-                text: format!("GAVE UP zakura-b: port_in_use after {n} automatic restarts"),
+                text: format!(
+                    "GAVE UP zakura-b: port_in_use, {n} automatic restarts since Zeal started"
+                ),
                 detail: Some(format!("address {PEER_IP}:8233 in use")),
             };
             World {

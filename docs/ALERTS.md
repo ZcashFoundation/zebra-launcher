@@ -18,7 +18,7 @@ Overview lists the alerts and Settings holds the webhook's settings ([below](#on
 | `at` | When it was raised, in Unix seconds |
 | `kind` | `chain_split`, `stalled`, `gave_up`, … (the tables below) |
 | `network`, `node` | What it is about; `node` is absent (not `null`) for an alert about a network, and both are for one about a volume, a release or Zeal |
-| `text` | One line, starting with the kind in capitals: `GAVE UP zebrad-mainnet: port_in_use after 0 automatic restarts` |
+| `text` | One line, starting with the kind in capitals: `GAVE UP zebrad-mainnet: port_in_use, 0 automatic restarts since Zeal started` |
 | `detail` | What the node or the system said, free text, at most 1,000 bytes; often absent |
 
 `text` is built only from typed values: node ids, the network, heights, hashes, the phase,
@@ -44,7 +44,7 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 | SYNC TIMEOUT | A node that started at height 0 is not synced 96 h, in wall time, after its first start | Once per node |
 | END OF SUPPORT | The release's estimated end of support is 14 days away or less | Once per node and end-of-support height |
 | RETIRED | The node halted at its end of support, or the network's top passed that height | Once per node and end-of-support height, or per halt, by its time, when the height is not known. A halted node has no statistics, so its halt is known by the height its statistics last gave, the end of support its top passed before its hourly check halted it. Not per run: run ids start again at 1 with Zeal, and the saved state outlives them |
-| GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's. In headless, where Zeal revives a node that gave up ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)), the text ends with the revive's time in UTC: `GAVE UP zebrad-b: crash after 4 automatic restarts; revive at 14:05 UTC` | Once per failure: the next failed start raises it again, a revive's included |
+| GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's. In headless, where Zeal revives a node that gave up ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)), the text ends with the revive's time in UTC: `GAVE UP zebrad-b: crash, 4 automatic restarts since Zeal started; revive at 14:05 UTC`. The restarts are all the node's since Zeal started, revives included, not only this failure's | Once per failure: the next failed start raises it again, a revive's included |
 
 ### Disk, releases and Zeal
 

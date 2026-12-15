@@ -420,7 +420,9 @@ impl Rules {
             && first(format!("gave_up/{id}"), exited)
         {
             let (class, restarts) = (wire(&class), node.restarts);
-            let mut text = format!("{id}: {class} after {restarts} automatic restarts");
+            // Status.restarts counts since Zeal started, revives included, not this failure's.
+            let mut text =
+                format!("{id}: {class}, {restarts} automatic restarts since Zeal started");
             if let Some(at) = node.revive_at {
                 let secs = unix(at) % 86_400;
                 let (hour, minute) = (secs / 3_600, secs / 60 % 60);
@@ -1506,7 +1508,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let delta = (
-            "GAVE UP delta: port_in_use after 4 automatic restarts".to_owned(),
+            "GAVE UP delta: port_in_use, 4 automatic restarts since Zeal started".to_owned(),
             Some("in use".to_owned()),
         );
         assert_eq!(
@@ -1544,7 +1546,8 @@ mod tests {
             .map(|a| a.text)
             .collect();
         // T0 + 1 h is 06:46:40 UTC.
-        let text = "GAVE UP delta: crash after 4 automatic restarts; revive at 06:46 UTC";
+        let text =
+            "GAVE UP delta: crash, 4 automatic restarts since Zeal started; revive at 06:46 UTC";
         assert_eq!(texts, [text]);
     }
 
