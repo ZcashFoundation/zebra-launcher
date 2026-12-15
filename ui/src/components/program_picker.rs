@@ -79,6 +79,9 @@ pub struct ProgramChoice {
     reads: StoredValue<u64>,
     /// Whether "Download now" waits for its download.
     fetching: RwSignal<bool>,
+    /// Why "Look now" did not fetch every kind's list, shown under it while no release is
+    /// listed. A list that comes ends it, so another kind's failure does not stay under it.
+    unlisted: RwSignal<Option<String>>,
     /// How many times a node's program was shown ([`show`](Self::show)): a file picked for one
     /// is dropped once another is shown.
     shown: StoredValue<u64>,
@@ -96,6 +99,7 @@ impl ProgramChoice {
             releases: RwSignal::new(Vec::new()),
             reads: StoredValue::new(0),
             fetching: RwSignal::new(false),
+            unlisted: RwSignal::new(None),
             shown: StoredValue::new(0),
         }
     }
@@ -107,6 +111,7 @@ impl ProgramChoice {
         self.show(&NodeProgram::Bundled);
         self.new_read();
         self.fetching.set(false);
+        self.unlisted.set(None);
         self.releases.set(Vec::new());
         self.source.set(if kind.bundled() {
             Source::Bundled
@@ -229,10 +234,14 @@ impl ProgramChoice {
     }
 
     /// Takes the `list` that the read `mine` gave, unless a newer read started. With no tag
-    /// picked, it picks the newest release a node can take. Whether to read again.
+    /// picked, it picks the newest release a node can take. A list with releases ends a "Look
+    /// now" failure. Whether to read again.
     fn take_releases(self, list: Vec<ReleaseInfo>, mine: u64) -> bool {
         if self.reads.try_get_value() != Some(mine) {
             return false;
+        }
+        if !list.is_empty() {
+            self.unlisted.set(None);
         }
         if self.tag.with_untracked(String::is_empty)
             && let Some(newest) =
@@ -269,8 +278,9 @@ fn read_on_screen(
 /// The program picker: the sources a node of `kind` may take, and the pick of the one chosen.
 /// The release list is read each time the picker comes on screen, and while it is, when the
 /// kind changes or a start of the node begins or ends a download ([`read_on_screen`]); then
-/// again every 2 s while a release downloads, until the choice starts over. Off Linux there
-/// are no releases to pick.
+/// again every 2 s while a release downloads, until the choice starts over. While it lists
+/// none, "Look now" fetches the lists and says why one was not. Off Linux there are no
+/// releases to pick.
 #[component]
 pub fn ProgramPicker(
     choice: ProgramChoice,
@@ -324,10 +334,11 @@ pub fn ProgramPicker(
         read();
     };
     let refresh = move |_| {
-        failure.set(None);
+        choice.unlisted.set(None);
         spawn_local(async move {
             if let Err(why) = api::refresh_releases().await {
-                failure.try_set(Some(format!("Could not list the releases: {why}")));
+                let why = format!("Could not list the releases: {why}");
+                choice.unlisted.try_set(Some(why));
             }
             read();
         });
@@ -374,6 +385,7 @@ pub fn ProgramPicker(
                     "Zeal has not listed any releases yet. "
                     <button type="button" on:click=refresh>"Look now"</button>
                 </p>
+                {move || choice.unlisted.get().map(|text| view! { <p class="error" role="alert">{text}</p> })}
             })}
         }
     };
@@ -597,6 +609,35 @@ mod tests {
         choice.start_over(NodeKind::Zebrad);
         assert!(!choice.take_releases(downloading(), mine));
         assert!(choice.releases.with_untracked(Vec::is_empty));
+    }
+
+    /// Sweep 3 U6 review: "Look now" fails when any kind's list is not fetched. A Zebra picker
+    /// whose "Look now" listed Zebra's releases while GitHub refused Zakura's kept "Could not
+    /// list the releases: Zakura: ... 403" under them until "Download now" or "Choose…".
+    #[test]
+    fn a_look_now_failure_ends_once_the_releases_are_listed() {
+        let owner = Owner::new();
+        let choice = owner.with(ProgramChoice::new);
+        choice.source.set(Source::Release);
+        let refused = || Some("Could not list the releases: Zakura: 403 Forbidden".to_owned());
+        let mine = choice.new_read().expect("the choice lives");
+        choice.unlisted.set(refused());
+        // Nothing listed yet: the failure says why.
+        choice.take_releases(Vec::new(), mine);
+        assert_eq!(choice.unlisted.get_untracked(), refused());
+        let zebra = ReleaseInfo {
+            kind: NodeKind::Zebrad,
+            tag: "v7.3.0".into(),
+            published_at: 1,
+            in_window: true,
+            state: ReleaseState::Listed,
+        };
+        choice.take_releases(vec![zebra], mine);
+        assert_eq!(choice.unlisted.get_untracked(), None);
+        // The add-node dialog keeps its choice: a failure does not show again when it reopens.
+        choice.unlisted.set(refused());
+        choice.start_over(NodeKind::Zebrad);
+        assert_eq!(choice.unlisted.get_untracked(), None);
     }
 
     #[test]

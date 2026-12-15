@@ -268,7 +268,8 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
   newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
   `refresh_releases` fetches the lists now, and fails with each kind whose list was not
-  fetched and why, which the program picker's "Look now" shows.
+  fetched and why, which the program picker shows under its "Look now" until it lists the
+  kind's releases.
 
 ```text
 <app data>/programs/zebrad/v7.3.0/{zebrad, verified.json}
