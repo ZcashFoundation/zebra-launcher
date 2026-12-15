@@ -1,7 +1,5 @@
 //! The daily digest (docs/ALERTS.md, "Digest"): one DIGEST alert built from the status document,
-//! with the Recorder's rows for the last 24 h. Its text is a headline; its detail, which only
-//! the webhook carries, has a line per network, split and node, one per network measured for
-//! perf, and one for Zeal.
+//! with the Recorder's rows for the last 24 h.
 
 use std::collections::BTreeMap;
 

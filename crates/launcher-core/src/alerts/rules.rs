@@ -1,11 +1,6 @@
-//! The alert rules (docs/ALERTS.md, "Rules"): [`Rules::step`] turns one [`Observation`] of the
-//! nodes and their herds into the alerts it raises. It does no I/O and reads no clock: the
-//! caller passes a [`Clock`], so the tests drive it with fake ones.
-//!
-//! Timers add up the monotonic seconds between steps, so they start at 0 after a Zeal restart
-//! and a suspended computer never makes a node look stalled; only SYNC TIMEOUT, END OF SUPPORT
-//! and the hour between two ZEAL ERRORs of a kind read the wall clock. [`RuleState`]'s
-//! serialized part is what `alerts.json` keeps, so a restart sends nothing again.
+//! The alert rules (docs/ALERTS.md, "Rules", "Time" and "State across restarts"):
+//! [`Rules::step`] turns one [`Observation`] into the alerts it raises. It does no I/O and reads
+//! no clock: the caller passes a [`Clock`], so the tests drive it with fake ones.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,53 +20,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::peers::PeerSample;
 
-/// The rules' thresholds, in seconds unless named otherwise. The tests shorten them.
+/// The rules' thresholds (docs/ALERTS.md, "Rules", whose tables give each), in seconds unless
+/// named otherwise. The tests shorten them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
-    /// Evaluations in a row a split must be seen to raise CHAIN SPLIT, and missed to clear it.
     pub split_confirm: u32,
-    /// How long Mainnet's highest tip may stay put before CHAIN STALLED.
     pub chain_stall_mainnet: u64,
-    /// The same on Testnet.
     pub chain_stall_testnet: u64,
-    /// How long a node that should run may make no progress before STALLED.
     pub stall: u64,
-    /// The same while it is Starting, which a database migration makes long.
     pub stall_starting: u64,
-    /// The wall time from its first start a node syncing from genesis may take to sync.
     pub sync_timeout: u64,
-    /// How long before a release's estimated end of support END OF SUPPORT warns.
     pub eos_window: u64,
     /// The most monotonic seconds one step counts, should a platform's clock count a suspend.
     pub max_step: u64,
-    /// A volume is low under the larger of `disk_floor` bytes and `disk_percent` % of its size,
-    /// for `disk_for`, or under `disk_critical` bytes at once; DISK OK needs 1.25 times the
-    /// threshold for `disk_for`.
     pub disk_floor: u64,
     pub disk_percent: u64,
     pub disk_critical: u64,
     pub disk_for: u64,
-    /// How long the Recorder's writes, and the webhook's deliveries, may fail before ZEAL ERROR.
     pub recorder_failing: u64,
     pub webhook_failing: u64,
-    /// The least wall time between two ZEAL ERRORs of one kind.
     pub zeal_error_every: u64,
-    /// How long a Running node may have no outbound peer before NO OUTBOUND, and must have one
-    /// again before PEERS OK.
     pub no_outbound: u64,
     pub peers_ok: u64,
-    /// A Mainnet node with `crowd_min` outbound peers or more, half of them in one group, for
-    /// `concentrated` is CONCENTRATED; below for as long, SPREAD.
     pub crowd_min: u16,
     pub concentrated: u64,
-    /// How long a Running node and its Running siblings may have no inbound peer before
-    /// UNREACHABLE.
     pub unreachable: u64,
-    /// How long a node is in its perf probe set before it counts, and how long after `t0` a
-    /// perf record not every node showed finalizes (docs/PERF.md, "Records").
+    /// docs/PERF.md, "Records" and "Figures".
     pub perf_warmup: u64,
     pub perf_close: u64,
-    /// The blocks a perf lag difference needs to be shown.
     pub perf_min_n: usize,
 }
 
@@ -105,60 +81,46 @@ impl Default for Thresholds {
     }
 }
 
-/// One node, as a step sees it.
+/// One node, as a step sees it: its supervisor's [`launcher_types::Status`], its statistics and
+/// best header, the Recorder's newest row (`counters`) and its PeerWatch sample.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeObs {
     pub id: NodeId,
     pub network: Network,
     pub phase: Phase,
-    /// Its current run, or its last one ([`launcher_types::Status::run`]).
     pub run: u64,
-    /// Its automatic restarts since Zeal started ([`launcher_types::Status::restarts`]).
     pub restarts: u32,
-    /// Its latest statistics, with `/ready` and its release's end of support.
     pub stats: Option<NodeStats>,
-    /// The height of its best header ([`launcher_types::NodeDetails::headers`]).
     pub headers: Option<u64>,
-    /// Its lifetime counters: the Recorder's newest row.
     pub counters: Option<Row>,
-    /// The kind of Zeal's failing calls to its RPC, while they fail.
     pub rpc_problem: Option<RpcProblemKind>,
     pub last_exit: Option<ExitInfo>,
-    /// When it is started again after it gave up ([`launcher_types::Status::revive_at`]).
     pub revive_at: Option<SystemTime>,
-    /// The user asked it to stop.
     pub stop_requested: bool,
-    /// Its latest PeerWatch sample.
     pub peers: Option<PeerSample>,
-    /// It is a Zakura with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers
-    /// page's caption): the peer-set rules skip it.
+    /// A Zakura with P2P v2 connections, which its `getpeerinfo` leaves out: the peer-set rules
+    /// skip it.
     pub v2_peers: bool,
 }
 
-/// What one step sees. A network's top is its nodes' highest fresh tip.
+/// What one step sees (docs/ALERTS.md, "Rules"). A network's top is its nodes' highest fresh
+/// tip.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Observation {
     pub nodes: Vec<NodeObs>,
-    /// Each network's [`launcher_types::herd::HerdView::splits`].
     pub splits: Vec<(Network, Split)>,
-    /// The volumes that hold the nodes' data folders ([`launcher_types::MachineResources`]).
     pub volumes: Vec<VolumeUsage>,
-    /// The releases Zeal lists or keeps.
     pub releases: Vec<ReleaseInfo>,
     pub zeal: ZealObs,
-    /// The load on the computer at the Recorder's newest rows, for the sync records.
     pub load: Option<LoadAt>,
 }
 
-/// Zeal's own health, as a step sees it.
+/// Zeal's own health (docs/ALERTS.md, "Disk, releases and Zeal").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ZealObs {
-    /// Its tasks' restarts after a panic since it started: the shared counter.
+    /// The shared counter of its tasks' restarts after a panic.
     pub restarts: u64,
-    /// The Recorder's writes fail (`Latest::failing_since` is set), or it or the resource hub
-    /// ended after a panic.
     pub recorder_failing: bool,
-    /// The webhook's deliveries fail.
     pub webhook_failing: bool,
 }
 
@@ -171,9 +133,7 @@ pub struct Clock {
     pub wall: u64,
 }
 
-/// The load on the computer at one moment of a sync, from the Recorder's newest rows: its busy
-/// CPU-seconds and the seconds it was recorded, and each other series' lifetime CPU-seconds by
-/// name, so the load beside a sync is the difference of two.
+/// The load on the computer at one moment of a sync (docs/ALERTS.md, "Sync record").
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoadAt {
     pub machine_cpu: f64,
@@ -181,28 +141,22 @@ pub struct LoadAt {
     pub cpu: Vec<(String, f64)>,
 }
 
-/// How a node's sync went (docs/ALERTS.md, "Sync record"), kept from the first time Zeal saw it
-/// start until [`RuleState::forget_sync`] or [`RuleState::forget`].
+/// How a node's sync went (docs/ALERTS.md, "Sync record"), kept until
+/// [`RuleState::forget_sync`] or [`RuleState::forget`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncRecord {
-    /// When Zeal first saw it start, in Unix seconds.
     pub first_started_at: u64,
-    /// Its height at its first answer: above 0, the sync is partial.
     pub start_height: Option<u64>,
-    /// Its lifetime counters when Zeal first had them.
     pub at_start: Option<Row>,
     pub synced_at: Option<u64>,
     pub synced_height: Option<u64>,
     pub at_synced: Option<Row>,
-    /// The load on the computer at its first step, and at its sync; `None` in a record from
-    /// before Zeal kept them.
+    /// `None` in a record from before Zeal kept them.
     pub load_at_start: Option<LoadAt>,
     pub load_at_synced: Option<LoadAt>,
-    /// SYNC TIMEOUT was raised.
     pub timed_out: bool,
-    /// Its first answer was at the tip (`/ready`, or [`at_tip`] above height 0): it synced
-    /// before Zeal saw it, so the record times no sync and SYNCED is never raised.
+    /// Its first answer was at the tip: SYNCED is never raised.
     pub synced_before: bool,
 }
 
@@ -230,8 +184,7 @@ pub struct RuleState {
     /// `since:<split key>`, when each split in `open` was raised, in Unix seconds.
     pub once: BTreeMap<String, u64>,
     pub sync: BTreeMap<NodeId, SyncRecord>,
-    /// Whether a node is reachable: from its first inbound peer, and no longer once it had none
-    /// in 6 h of Running. A node without an entry is not known yet.
+    /// Whether a node is reachable (docs/ALERTS.md, "Peer sets"); not known without an entry.
     pub reachable: BTreeMap<NodeId, bool>,
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
@@ -347,8 +300,7 @@ impl Rules {
         out
     }
 
-    /// The sync record: SYNCED, at the first `/ready` 200 or, without a health port, the second
-    /// poll in a row at the tip; SYNC TIMEOUT.
+    /// The sync record, SYNCED and SYNC TIMEOUT (docs/ALERTS.md, "Rules").
     fn sync(&mut self, node: &NodeObs, load: Option<&LoadAt>, wall: u64) -> Option<Alert> {
         let RuleState { sync, streaks, .. } = &mut self.state;
         let first = SyncRecord {
@@ -399,8 +351,7 @@ impl Rules {
         Some(alert(wall, AlertKind::SyncTimeout, node, text))
     }
 
-    /// END OF SUPPORT, once per (node, height); RETIRED, once per (node, height); GAVE UP, once
-    /// per failure, which only a start ends, with the time of the revive that will start it.
+    /// END OF SUPPORT, RETIRED and GAVE UP (docs/ALERTS.md, "Rules").
     fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
         let (id, state) = (&node.id, &mut self.state);
         let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
@@ -451,10 +402,7 @@ impl Rules {
         }
     }
 
-    /// STALLED and RECOVERED: a node that should run (Starting, Running or Backoff) whose
-    /// height and headers have not risen for 30 min, or 2 h while Starting, every step of which
-    /// it was stale, more than 3 blocks below the network's top, not at the tip by its own
-    /// statistics, or still Starting. Its restarts do not end the count.
+    /// STALLED and RECOVERED (docs/ALERTS.md, "Rules").
     fn stall(&mut self, node: &NodeObs, top: Option<u64>, now: Clock) -> Option<Alert> {
         let (id, key) = (&node.id, format!("stalled/{}", node.id));
         let timers = &mut self.state.timers;
@@ -507,11 +455,8 @@ impl Rules {
         Some(alert(now.wall, AlertKind::Stalled, node, text))
     }
 
-    /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen above its highest for
-    /// 30 min on Mainnet or 60 min on Testnet, while a node with that top is at the tip. A top
-    /// below the highest is unknown: the node that had it restarted, failed or went stale, and a
-    /// lower node's climb is no block of the chain's. Such a step counts no time and acts on
-    /// nothing.
+    /// CHAIN STALLED and CHAIN RESUMED on `network` (docs/ALERTS.md, "Rules"). A step whose top
+    /// is below the highest counts no time and acts on nothing.
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         // A node at the tip now, not one that synced once: a syncing node that stalls is no
@@ -548,11 +493,8 @@ impl Rules {
         Some(network_alert(now.wall, kind, network, text))
     }
 
-    /// CHAIN SPLIT, once a split is seen on `split_confirm` evaluations in a row, and SPLIT
-    /// RESOLVED once it is missed on as many. A split is known by its fork, so a side that
-    /// gains or loses a node is the same split. The herd cannot check a split while one of its
-    /// nodes is away, so a miss of an open split counts only while every node its key names is
-    /// Running with fresh statistics; otherwise the evaluation is unknown.
+    /// CHAIN SPLIT and SPLIT RESOLVED (docs/ALERTS.md, "Rules"): a split is known by its fork,
+    /// and a miss counts only while every node its key names is [`watched`].
     fn splits(&mut self, obs: &Observation, wall: u64, out: &mut Vec<Alert>) {
         let RuleState {
             open,
@@ -607,9 +549,7 @@ impl Rules {
         }
     }
 
-    /// NO OUTBOUND and PEERS OK; CONCENTRATED and SPREAD, on Mainnet only. A node that is not
-    /// Running ends both counts; a sample it may not read holds them. One with P2P v2
-    /// connections, which Zeal cannot count, closes these and UNREACHABLE, and ends its counts.
+    /// NO OUTBOUND, PEERS OK, CONCENTRATED and SPREAD (docs/ALERTS.md, "Peer sets").
     fn peer_set(&mut self, node: &NodeObs, now: Clock, out: &mut Vec<Alert>) {
         let (t, id) = (self.thresholds, &node.id);
         if node.v2_peers {
@@ -665,13 +605,9 @@ impl Rules {
         }
     }
 
-    /// UNREACHABLE and REACHABLE, and each node's [`RuleState::reachable`], on `network`. A
-    /// node's quiet count holds its Running seconds without an inbound peer. The network's,
-    /// `quiet:<network>`, holds the seconds since any of its Running nodes last had one, and
-    /// stands still while none of them has a sample to read: a sibling that held the inbound
-    /// slots and stops, restarts or fails is still counted from its last inbound peer.
-    /// UNREACHABLE needs both counts at `unreachable` for every Running node of the network;
-    /// REACHABLE, one inbound peer on any of them.
+    /// UNREACHABLE, REACHABLE and each node's [`RuleState::reachable`] on `network`
+    /// (docs/ALERTS.md, "Peer sets"): `quiet/<node>` counts a node's Running seconds without an
+    /// inbound peer, and `quiet:<network>` the seconds since any of its Running nodes had one.
     fn reach(&mut self, obs: &Observation, network: Network, now: Clock, out: &mut Vec<Alert>) {
         let limit = self.thresholds.unreachable;
         let ours = |n: &&NodeObs| n.network == network && !n.v2_peers;
@@ -710,9 +646,8 @@ impl Rules {
         }
     }
 
-    /// DISK LOW and DISK OK, per volume read within [`VOLUME_FRESH`]. A volume that holds no
-    /// node's folder is not read: once it has been missing for `disk_for`, the rule forgets it,
-    /// and an open DISK LOW closes with no alert, so a later one on it is raised again.
+    /// DISK LOW and DISK OK, per volume read within [`VOLUME_FRESH`] (docs/ALERTS.md, "Disk,
+    /// releases and Zeal").
     fn disk(&mut self, volumes: &[VolumeUsage], now: Clock, out: &mut Vec<Alert>) {
         let t = self.thresholds;
         let name = |volume: &VolumeUsage| volume.label.replace(['/', ','], "|");
@@ -769,9 +704,7 @@ impl Rules {
         }
     }
 
-    /// ZEAL ERROR: a task restarted after a panic, the Recorder's writes failed for
-    /// `recorder_failing`, or the webhook's for `webhook_failing`; at most once per
-    /// `zeal_error_every` per kind.
+    /// ZEAL ERROR (docs/ALERTS.md, "Disk, releases and Zeal").
     fn zeal(&mut self, zeal: ZealObs, now: Clock, out: &mut Vec<Alert>) {
         let (t, n) = (self.thresholds, zeal.restarts);
         let rose = n > self.state.restarts;

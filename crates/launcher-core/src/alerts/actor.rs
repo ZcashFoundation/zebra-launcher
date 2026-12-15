@@ -1,14 +1,6 @@
-//! The Alerts task (docs/ALERTS.md, "The Alerts task"). Every [`EVERY`] it builds the status
-//! document from what Zeal's other actors publish, and every [`RULES_EVERY`]th tick it runs the
-//! rules first, saves their state and writes and sends their alerts. It makes no node request.
-//! A task beside the actor holds its outputs and its channel, and after a panic starts a new
-//! actor from `alerts.json` and adds to Zeal's restart counter, which raises ZEAL ERROR.
-//!
-//! With perf's ends (docs/PERF.md) each tick also steps each network's probe set, publishes
-//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder
-//! and to the last 7 days it keeps, loaded from the Recorder when it starts. When a record
-//! finalizes, it sums them into the network's figures ([`PerfState`]), which the status document
-//! reads.
+//! The Alerts task (docs/ALERTS.md, "The Alerts task"; its perf part, docs/PERF.md "Records"
+//! and "Figures"). A task beside the actor holds its outputs and its channel, and after a panic
+//! starts a new actor from `alerts.json` and adds to Zeal's restart counter.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

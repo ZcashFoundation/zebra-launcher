@@ -1,10 +1,5 @@
-//! The Notifier (docs/ALERTS.md, "Webhook"): it POSTs the alerts the Alerts task raises to the
-//! webhook, in order, from an outbox of at most [`MAX_QUEUE`] kept in `outbox.json`; GETs the
-//! heartbeat URL every 5 minutes while alerts flow; and queues a digest 10 minutes after the
-//! start, then every 24 h. Its health feeds the status document. No URL is ever logged: a
-//! request's error is logged [`without_url`](reqwest_tls::Error::without_url). After a panic a
-//! task beside it starts it again from `outbox.json` and adds to Zeal's restart counter, which
-//! raises ZEAL ERROR.
+//! The Notifier (docs/ALERTS.md, "Webhook"). No URL is ever logged: a request's error is logged
+//! [`without_url`](reqwest_tls::Error::without_url).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -48,21 +43,16 @@ pub const MAX_QUEUE: usize = 200;
 /// The most bytes of `outbox.json` read: 200 alerts with their details stay far below.
 const MAX_OUTBOX: u64 = 4 << 20;
 
-/// The Notifier's times; [`Timing::default`] has docs/ALERTS.md's.
+/// The Notifier's times; [`Timing::default`] has docs/ALERTS.md's ("Webhook").
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// A request's limit.
     pub timeout: Duration,
-    /// The wait after a failed POST, doubling up to `retry_max`. A longer `Retry-After` replaces
-    /// it, up to `retry_max` too; a shorter one does not shorten it. `retry_first` is the wait
-    /// before a new Notifier starts after a panic, too.
+    /// Also the wait before a new Notifier starts after a panic.
     pub retry_first: Duration,
     pub retry_max: Duration,
     pub heartbeat: Duration,
     pub digest_first: Duration,
     pub digest_every: Duration,
-    /// The heartbeat GET stops while an alert has waited this long for the webhook, or while
-    /// the status document has not changed for `stale`: the Alerts task stopped ticking.
     pub stuck: Duration,
     pub stale: Duration,
 }
