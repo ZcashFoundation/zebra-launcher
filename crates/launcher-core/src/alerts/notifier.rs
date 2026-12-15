@@ -51,8 +51,8 @@ pub struct Timing {
     pub heartbeat: Duration,
     pub digest_first: Duration,
     pub digest_every: Duration,
-    /// The heartbeat GET stops while an alert has waited this long, or while the status
-    /// document has not changed for `stale`: the Alerts task stopped ticking.
+    /// The heartbeat GET stops while an alert has waited this long for the webhook, or while
+    /// the status document has not changed for `stale`: the Alerts task stopped ticking.
     pub stuck: Duration,
     pub stale: Duration,
 }
@@ -296,16 +296,18 @@ impl Notifier<'_> {
     }
 
     /// Logs a `zeal::heartbeat` line, then GETs the heartbeat URL while the Alerts task ticks
-    /// and no alert is stuck.
+    /// and no alert is stuck at the webhook. Without one, the alerts kept wait for nothing.
     async fn heartbeat(&mut self) {
-        let t = self.config.timing;
+        let (t, settings) = (self.config.timing, self.settings());
         let ticking = self.ticked.elapsed() < t.stale;
-        let oldest = self.outbox.items.front().map(|item| item.queued_at);
+        let front = self.outbox.items.front();
+        let oldest = front.filter(|_| settings.webhook_url.is_some());
+        let oldest = oldest.map(|item| item.queued_at);
         let waited = oldest.map(|at| unix(SystemTime::now()).saturating_sub(at));
         let stuck = waited.is_some_and(|secs| secs > t.stuck.as_secs());
         let (pending, dropped) = (self.outbox.items.len(), self.outbox.dropped);
         tracing::info!(target: "zeal::heartbeat", pending, dropped, ticking, stuck, "Zeal runs");
-        let Some(url) = self.settings().heartbeat_url.filter(|_| ticking && !stuck) else {
+        let Some(url) = settings.heartbeat_url.filter(|_| ticking && !stuck) else {
             return;
         };
         let got = self

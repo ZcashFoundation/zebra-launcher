@@ -1,15 +1,15 @@
 //! The Notifier against a local HTTP sink: alerts reach it in order as text and as JSON; with the
 //! sink down the outbox survives a restart and drains in order; the 201st alert drops the
 //! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
-//! backoff; the heartbeat GET stops while an alert is stuck or the Alerts tick is stale;
-//! UNREACHABLE is not sent unless asked for; a digest goes out. No log line, whatever its level,
-//! holds a URL.
+//! backoff; the heartbeat GET stops while an alert is stuck at the webhook or the Alerts tick is
+//! stale; UNREACHABLE is not sent unless asked for; a digest goes out. No log line, whatever its
+//! level, holds a URL.
 
 use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -414,26 +414,17 @@ async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
         ..webhook(dead())
     };
     let run = start(&dir.path().join("outbox.json"), settings, timing());
-    let ticking = Arc::new(AtomicU64::new(1));
-    let (ticks, status) = (ticking.clone(), run.status.clone());
-    tokio::spawn(async move {
-        while !status.is_closed() {
-            if ticks.load(Ordering::SeqCst) == 1 {
-                status.send_modify(|_| {});
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
+    let ticking = ticks(&run.status);
     let beat = next(&mut got, 2).await.remove(1);
     assert_eq!(
         (beat.method.as_str(), beat.path),
         ("GET", format!("/beat/{SECRET}"))
     );
     // No tick for 0.5 s: the GETs stop (1.5 s leaves room for a GET under way).
-    ticking.store(0, Ordering::SeqCst);
+    ticking.store(false, Ordering::SeqCst);
     quiet(&mut got, Duration::from_millis(1_500)).await;
     // Ticks again, then an alert stays pending past 1 s: they stop again.
-    ticking.store(1, Ordering::SeqCst);
+    ticking.store(true, Ordering::SeqCst);
     next(&mut got, 1).await;
     run.send(alert("stuck", AlertKind::Stalled)).await;
     tokio::time::sleep(Duration::from_millis(3_000)).await;
@@ -443,6 +434,22 @@ async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
         lines.iter().any(|l| l.contains("zeal::heartbeat")),
         "{lines:?}"
     );
+}
+
+/// Changes the status document every 100 ms while the flag returned is set, as the Alerts task
+/// ticks.
+fn ticks(status: &watch::Sender<Arc<StatusDoc>>) -> Arc<AtomicBool> {
+    let (ticking, status) = (Arc::new(AtomicBool::new(true)), status.clone());
+    let on = ticking.clone();
+    tokio::spawn(async move {
+        while !status.is_closed() {
+            if on.load(Ordering::SeqCst) {
+                status.send_modify(|_| {});
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    ticking
 }
 
 /// After `settle`, no request for a second.
@@ -520,5 +527,26 @@ async fn a_retry_after_shorter_than_the_backoff_waits_the_backoff() {
     let waits = [got[1].at - got[0].at, got[2].at - got[1].at];
     assert!(waits[0] >= Duration::from_millis(500), "{waits:?}");
     assert!(waits[1] >= Duration::from_millis(1_000), "{waits:?}");
+    run.end().await;
+}
+
+#[tokio::test]
+async fn an_alert_kept_without_a_webhook_does_not_stop_the_heartbeat() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    let settings = AlertSettings {
+        heartbeat_url: Some(format!("{url}/beat/{SECRET}")),
+        ..webhook(dead())
+    };
+    let run = start(&dir.path().join("outbox.json"), settings, timing());
+    let _ticking = ticks(&run.status);
+    run.send(alert("stuck", AlertKind::Stalled)).await;
+    // Pending past 1 s at a webhook that is down: the GETs stop.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    quiet(&mut got, Duration::ZERO).await;
+    // Without a webhook the alert is kept but waits for nothing: they go on.
+    run.settings.send_modify(|s| s.alerts.webhook_url = None);
+    let beats = next(&mut got, 2).await;
+    assert!(beats.iter().all(|b| b.method == "GET"), "{beats:?}");
     run.end().await;
 }

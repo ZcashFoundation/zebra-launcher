@@ -182,8 +182,9 @@ loads without it, with a warning that does not name it either.
   have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`.
 - **Heartbeat.** Every 5 minutes Zeal logs a `zeal::heartbeat` line with the outbox's counts,
   and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s and no alert has
-  waited over 30 min: a monitor on the other end then hears of a Zeal that hangs or cannot
-  deliver as well as of one that stopped.
+  waited over 30 min for the webhook: a monitor on the other end then hears of a Zeal that
+  hangs or cannot deliver as well as of one that stopped. The alerts kept after the
+  `webhook_url` is removed wait for nothing, so they do not stop the GETs.
 
 ### Digest
 
