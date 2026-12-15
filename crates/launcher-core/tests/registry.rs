@@ -1596,6 +1596,8 @@ async fn a_revive_resolves_the_program_again_and_holds_the_node_while_it_spawns(
     let class = ExitClass::SpawnFailed;
     assert_eq!(failed.phase, Phase::Failed { class });
     assert!(failed.revive_at.is_some(), "{failed:?}");
+    // It runs again without the user: an update stops it and brings it back.
+    assert_eq!(fx.registry.running_nodes(), std::slice::from_ref(&node.id));
 
     resolves.store(true, Ordering::SeqCst);
     within(spawns.recv()).await.expect("the revive spawns");

@@ -616,14 +616,13 @@ impl NodeHandle {
         };
     }
 
-    /// zebrad runs or will without the user: its phase is active
-    /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
+    /// zebrad runs or will without the user: its phase is active or a revive is scheduled
+    /// ([`launcher_types::Status::will_run`]), or it is stopping on the way to a start, which
     /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a
     /// config apply, or a start sent while it stops. A node the user stops
     /// is left stopped.
     pub fn will_run(&self) -> bool {
-        let phase = self.supervisor.status().phase;
-        phase.is_active() || self.gates.start_in_flight()
+        self.supervisor.status().will_run() || self.gates.start_in_flight()
     }
 
     /// Stops the node, then starts it again, under the same rules as
@@ -1494,14 +1493,12 @@ impl RegistryHandle {
     }
 }
 
-/// Stops each node that is not settled, waits for a revive or has an in-flight start, side by
-/// side.
+/// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to come
+/// counts) or has an in-flight start, side by side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
     let mut stops = JoinSet::new();
     for node in nodes {
-        let status = node.supervisor.status();
-        if !status.phase.is_settled() || status.revive_at.is_some() || node.gates.start_in_flight()
-        {
+        if !node.supervisor.status().is_settled() || node.gates.start_in_flight() {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }
