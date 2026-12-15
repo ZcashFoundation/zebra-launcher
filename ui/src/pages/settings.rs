@@ -701,25 +701,10 @@ pub fn SettingsPage() -> impl IntoView {
                         |f, url| f.webhook_url = url,
                         |f| parse_alert_url(&f.webhook_url).err(),
                     )}
-                    <label class="field">
-                        <span>"Webhook format"</span>
-                        <select
-                            prop:value=move || draft.with(|d| match d.as_ref().map(|d| d.alerts.webhook_format) {
-                                Some(WebhookFormat::Json) => "json",
-                                _ => "text",
-                            })
-                            on:change=move |event| {
-                                let format = match event_target_value(&event).as_str() {
-                                    "json" => WebhookFormat::Json,
-                                    _ => WebhookFormat::Text,
-                                };
-                                draft.update(|d| if let Some(d) = d { d.alerts.webhook_format = format });
-                                outcome.clear();
-                            }
-                        >
-                            <option value="text">"Text (Slack, Google Chat)"</option>
-                            <option value="json">"JSON"</option>
-                        </select>
+                    <label class="check">
+                        <input type="checkbox" prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
+                            on:change=move |event| update(|s, json| s.alerts.webhook_format = if json { WebhookFormat::Json } else { WebhookFormat::Text }, event_target_checked(&event)) />
+                        "Send JSON ({\"zeal\",\"alert\"}) instead of text (Slack, Google Chat)"
                     </label>
                     {text_field(
                         ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
