@@ -3,7 +3,9 @@
 //! raised with its last common block and both hashes, then resolved once healed, also with one
 //! side syncing 2,000 blocks behind; a stall of one node and of the whole chain; a first sync
 //! with its times, forgotten with the node's data and at its removal; an end-of-support halt
-//! and a give-up; and a panic, after which the task starts again from `alerts.json`, raises
+//! and a give-up, and a halt that comes after the tip passed the end of support; NO OUTBOUND,
+//! PEERS OK, UNREACHABLE and REACHABLE from PeerWatch's samples; DISK LOW and DISK OK from the
+//! volumes; and a panic, after which the task starts again from `alerts.json`, raises
 //! ZEAL ERROR and sends nothing again. With perf on, its probe set probes the synced nodes and
 //! never a syncing one.
 
@@ -31,7 +33,8 @@ use launcher_core::{
     supervisor::StartOptions,
 };
 use launcher_types::{
-    Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, Phase, PortRole,
+    MachineResources, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, Phase, PortRole,
+    VolumeUsage,
     alerts::{Alert, AlertKind},
     peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
@@ -92,6 +95,19 @@ const PERF: Perf = Perf {
     m3_cadence: false,
 };
 
+/// What a test changes of Zeal besides its fakes.
+#[derive(Default)]
+struct Opts {
+    perf: Option<Perf>,
+    /// PeerWatch's poll: [`PEERS_EVERY`] when not set. Set, each node gets a peers file
+    /// (`FAKE_ZEBRAD_PEERS`), at first `{}`.
+    peers_every: Option<Duration>,
+    /// The computer and its volumes, which no sampler reads here.
+    machine: Option<watch::Receiver<Option<MachineResources>>>,
+    /// Shortens the rules' thresholds beyond the harness's.
+    tune: Option<fn(&mut Thresholds)>,
+}
+
 /// Zeal over the fakes, and what its Alerts task publishes.
 struct Zeal {
     _dir: tempfile::TempDir,
@@ -104,6 +120,8 @@ struct Zeal {
     alerts: mpsc::Receiver<Alert>,
     /// The control file of each node, by its position.
     controls: Vec<PathBuf>,
+    /// The peers file of each node, by its position, when [`Opts::peers_every`] is set.
+    peer_files: Vec<PathBuf>,
     /// Makes the task's next tick panic.
     panic: Arc<AtomicBool>,
     restarts: Arc<AtomicU64>,
@@ -131,6 +149,24 @@ async fn start(fakes: &[Fake]) -> Zeal {
 
 /// [`start`], measuring perf as `perf` says.
 async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
+    start_opts(
+        fakes,
+        Opts {
+            perf,
+            ..Opts::default()
+        },
+    )
+    .await
+}
+
+/// [`start`], with what `opts` changes.
+async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
+    let Opts {
+        perf,
+        peers_every,
+        machine,
+        tune,
+    } = opts;
     let dir = tempfile::tempdir().expect("a folder");
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("folders");
@@ -155,18 +191,36 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
     for control in &controls {
         std::fs::write(control, "").expect("an empty control file");
     }
-    let per_node: Vec<(NodeId, Fake, PathBuf)> = ids
+    let peer_files: Vec<PathBuf> = (0..fakes.len())
+        .filter(|_| peers_every.is_some())
+        .map(|i| dir.path().join(format!("peers-{i}.json")))
+        .collect();
+    for file in &peer_files {
+        std::fs::write(file, "{}").expect("a peers file");
+    }
+    let per_node: Vec<(NodeId, Fake, PathBuf, Option<PathBuf>)> = ids
         .iter()
         .cloned()
         .zip(fakes.iter().copied())
         .zip(controls.iter().cloned())
-        .map(|((id, fake), control)| (id, fake, control))
+        .enumerate()
+        .map(|(i, ((id, fake), control))| (id, fake, control, peer_files.get(i).cloned()))
         .collect();
     let mut config = RegistryConfig::with_resolver(paths.clone(), |_| Ok(fake_zebrad()));
     config.customize = Some(Arc::new(move |spec, supervisor| {
-        let (_, fake, control) = (per_node.iter())
+        let (_, fake, control, peers) = (per_node.iter())
             .find(|(id, ..)| *id == spec.id)
             .expect("every node is a fake");
+        if let Some(peers) = peers {
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_PEERS".into(), peers.into()));
+        }
+        if fake.mode == "eos-halt-later" {
+            let halt = ("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "5000".into());
+            supervisor.command.env.push(halt);
+        }
         supervisor.command.env.extend([
             ("FAKE_ZEBRAD_MODE".into(), fake.mode.into()),
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "200".into()),
@@ -215,8 +269,12 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
         within(registry.add(draft)).await.expect("added");
     }
     let restarts = Arc::new(AtomicU64::new(0));
-    let peers = peers::spawn(&registry, PEERS_EVERY, restarts.clone());
-    let machine = watch::channel(None).1;
+    let peers = peers::spawn(
+        &registry,
+        peers_every.unwrap_or(PEERS_EVERY),
+        restarts.clone(),
+    );
+    let machine = machine.unwrap_or_else(|| watch::channel(None).1);
     let recorder = recorder::spawn(
         RecorderConfig {
             every: Duration::from_millis(200),
@@ -245,16 +303,20 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
         ..alerts::Sources::of(&registry, &herd, &recorder, machine, &peers)
     };
     let timing = perf.unwrap_or(PERF);
+    let mut thresholds = Thresholds {
+        stall: 2,
+        chain_stall_mainnet: 2,
+        perf_warmup: timing.warmup,
+        perf_close: timing.close,
+        perf_min_n: timing.min_n,
+        ..Thresholds::default()
+    };
+    if let Some(tune) = tune {
+        tune(&mut thresholds);
+    }
     let config = AlertsConfig {
         every: Duration::from_millis(200),
-        thresholds: Thresholds {
-            stall: 2,
-            chain_stall_mainnet: 2,
-            perf_warmup: timing.warmup,
-            perf_close: timing.close,
-            perf_min_n: timing.min_n,
-            ..Thresholds::default()
-        },
+        thresholds,
         ..AlertsConfig::new(paths.clone(), Mode::Headless, restarts.clone())
     };
     let perf = perf.map(|_| (ends, recorder.clone()));
@@ -270,6 +332,7 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
         status,
         alerts,
         controls,
+        peer_files,
         panic,
         restarts,
     };
@@ -302,6 +365,16 @@ impl Zeal {
     /// Replaces node `i`'s control file with `text`.
     fn control(&self, i: usize, text: &str) {
         support::write_control(&self.controls[i], text);
+    }
+
+    /// Replaces node `i`'s peers file with `peers`, each `(n, inbound)` a peer at 192.0.2.n.
+    fn peers(&self, i: usize, peers: &[(u8, bool)]) {
+        let peer = |&(n, inbound): &(u8, bool)| {
+            json!({"addr": format!("192.0.2.{n}:8233"), "inbound": inbound,
+                   "connection_state": "connected", "subver": "/Zebra:7.3.0/", "version": 170_140})
+        };
+        let file = json!({"peers": peers.iter().map(peer).collect::<Vec<_>>()});
+        support::write_control(&self.peer_files[i], &file.to_string());
     }
 
     /// The next alert of `kind`, once the ones before it are skipped.
@@ -502,11 +575,7 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let nodes: Vec<_> = raised.iter().map(|a| a.node.clone()).collect();
     let ids = [&zeal.nodes[1].id, &zeal.nodes[2].id];
     assert_eq!(nodes, ids.map(|id| Some(id.clone())));
-    assert!(
-        raised[1].text.contains(": crash after "),
-        "{}",
-        raised[1].text
-    );
+    assert!(raised[1].text.contains(": crash, "), "{}", raised[1].text);
 
     zeal.panic.store(true, Ordering::SeqCst);
     let error = zeal.next(AlertKind::ZealError).await;
@@ -534,6 +603,125 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
         let written = events.iter().filter(|a| a.kind == kind);
         assert_eq!(written.count(), 1, "{kind:?} in {events:?}");
     }
+}
+
+/// A node whose tip passed its end of support runs on until zebrad's hourly check halts it:
+/// RETIRED once, by the end-of-support height, and not again at the halt, which the Monitor
+/// shows without the node's statistics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_is_raised_once_for_a_node_that_halts_after_its_end_of_support() {
+    // The fakes' end of support is block 3,706,000.
+    let halts = Fake {
+        mode: "eos-halt-later",
+        ..fake("start=3706008")
+    };
+    let mut zeal = start(&[fake("start=3706010"), halts]).await;
+    // Its end of support is read before the halt, so its RETIRED is by the height.
+    let node = zeal.nodes[1].clone();
+    let mut stats = node.stats.clone();
+    let read = |s: &Option<launcher_types::NodeStats>| s.as_ref().is_some_and(|s| s.eos.is_some());
+    within(stats.wait_for(read))
+        .await
+        .expect("its end of support is read");
+    let halted = |s: &launcher_types::Status| matches!(s.phase, Phase::Failed { .. });
+    within_limit(ALERT_WITHIN, "the halt", node.supervisor.wait_until(halted))
+        .await
+        .expect("halts");
+    let raised = zeal.during(3).await;
+    let retired = |id: &NodeId| {
+        let ours = |a: &&Alert| a.kind == AlertKind::Retired && a.node.as_ref() == Some(id);
+        raised.iter().filter(ours).count()
+    };
+    let ids = [&zeal.nodes[0].id, &node.id];
+    assert_eq!(ids.map(retired), [1, 1], "{raised:?}");
+}
+
+/// The peer-set rules over PeerWatch's samples of the fakes' `getpeerinfo`: NO OUTBOUND, then
+/// PEERS OK once the node has an outbound peer; UNREACHABLE once neither Running node has an
+/// inbound peer, and REACHABLE at the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_set_rules_read_peerwatch() {
+    let opts = Opts {
+        peers_every: Some(Duration::from_millis(300)),
+        tune: Some(|t| (t.no_outbound, t.peers_ok, t.unreachable) = (2, 2, 2)),
+        ..Opts::default()
+    };
+    let mut zeal = start_opts(&[fake("start=3551204"), fake("start=3551204")], opts).await;
+    zeal.peers(0, &[(1, true)]);
+    zeal.peers(1, &[(2, false), (3, true)]);
+    let raised = zeal.next(AlertKind::NoOutbound).await;
+    assert_eq!(raised.node.as_ref(), Some(&zeal.nodes[0].id));
+    zeal.peers(0, &[(1, false)]);
+    zeal.peers(1, &[(2, false)]);
+    zeal.next(AlertKind::PeersOk).await;
+    let unreachable = [
+        zeal.next(AlertKind::Unreachable).await,
+        zeal.next(AlertKind::Unreachable).await,
+    ];
+    let mut nodes: Vec<_> = unreachable.iter().filter_map(|a| a.node.clone()).collect();
+    let mut ids: Vec<_> = zeal.nodes.iter().map(|n| n.id.clone()).collect();
+    (nodes.sort(), ids.sort());
+    assert_eq!(nodes, ids);
+    zeal.peers(1, &[(2, false), (4, true)]);
+    zeal.next(AlertKind::Reachable).await;
+}
+
+/// DISK LOW from the volumes the sampler publishes, at once while critical, then DISK OK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_low_reads_the_volumes() {
+    let (volumes, machine) = watch::channel(None);
+    let opts = Opts {
+        machine: Some(machine),
+        tune: Some(|t| t.disk_for = 1),
+        ..Opts::default()
+    };
+    let mut zeal = start_opts(&[fake("start=3551204")], opts).await;
+    let id = zeal.nodes[0].id.clone();
+    let reading = |free_gb: u64| {
+        Some(MachineResources {
+            at: std::time::SystemTime::now(),
+            logical_cpus: 4,
+            cpu_busy_cores: None,
+            memory_total_bytes: 1 << 34,
+            memory_available_bytes: None,
+            swap_total_bytes: None,
+            swap_used_bytes: None,
+            commit_bytes: None,
+            commit_limit_bytes: None,
+            pressure: None,
+            volumes: vec![VolumeUsage {
+                label: "/mnt/zcash".into(),
+                total_bytes: 2_000 << 30,
+                free_bytes: free_gb << 30,
+                nodes: vec![id.clone()],
+                measured_at: std::time::SystemTime::now(),
+            }],
+        })
+    };
+    volumes.send_replace(reading(5));
+    let low = zeal.next(AlertKind::DiskLow).await;
+    assert!(low.text.ends_with(", critical"), "{}", low.text);
+    // The reader reads again every minute; here, every half second.
+    let ok = within_limit(ALERT_WITHIN, "DISK OK", async {
+        loop {
+            volumes.send_replace(reading(500));
+            tokio::select! {
+                alert = zeal.alerts.recv() => {
+                    let alert = alert.expect("the task runs");
+                    if alert.kind == AlertKind::DiskOk {
+                        return alert;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        ok.text.starts_with(&format!("DISK OK {id}: ")),
+        "{}",
+        ok.text
+    );
 }
 
 /// What `node`'s fake received, by method.

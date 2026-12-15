@@ -19,6 +19,7 @@
 //! | `config-error` | prints zebrad's config error to stderr and exits 1 |
 //! | `eos-warn` | like `ok`, plus the end-of-support warning on every heartbeat |
 //! | `eos-halt` | aborts with the end-of-support panic after start-up |
+//! | `eos-halt-later` | like `ok`, then aborts with the end-of-support panic once `FAKE_ZEBRAD_EXIT_AFTER_MS` has passed, as zebrad's hourly check does on a tip past its end of support |
 //! | `port-in-use` | aborts with the metrics-port panic before `Starting zebrad` |
 //! | `db-locked` | aborts with the database-lock panic during start-up |
 //! | `hang-on-signal` | ignores shutdown requests, so the supervisor must kill it |
@@ -650,14 +651,7 @@ async fn run(
             );
             return ExitCode::SUCCESS;
         }
-        "eos-halt" => panic_and_abort(
-            "zebrad/src/components/sync/end_of_support.rs:91:9",
-            &format!(
-                "{} refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
-                product(),
-                reported_version()
-            ),
-        ),
+        "eos-halt" => eos_halt(),
         "non-utf8" => {
             let mut stdout = std::io::stdout().lock();
             let _ = stdout.write_all(b"\xff\xfe invalid utf-8 bytes on this line\n");
@@ -683,6 +677,9 @@ async fn run(
             // `FAKE_ZEBRAD_EXIT_AFTER_MS`: done, once the burn is.
             if let Some(burn) = burn {
                 let _ = burn.join();
+            }
+            if mode == "eos-halt-later" {
+                eos_halt();
             }
             log(
                 "INFO",
@@ -1746,6 +1743,18 @@ fn log(level: &str, spans: Option<&str>, target: &str, message: &str) {
 /// Mimics a release-build panic: Rust's panic header on stderr, the message on
 /// the next line, then an abort (release zebrad uses `panic = "abort"`), or
 /// as Zakura, whose panics unwind, exit code 101.
+/// zebrad's end-of-support panic.
+fn eos_halt() -> ! {
+    panic_and_abort(
+        "zebrad/src/components/sync/end_of_support.rs:91:9",
+        &format!(
+            "{} refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
+            product(),
+            reported_version()
+        ),
+    )
+}
+
 fn panic_and_abort(location: &str, message: &str) -> ! {
     eprintln!(
         "\nthread 'main' ({}) panicked at {location}:",
