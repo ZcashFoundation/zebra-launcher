@@ -68,6 +68,10 @@ pub fn thread_cpu_time() -> Option<Duration> {
     None
 }
 
+/// The task reads the wall clock at least this often, so a refresh or a retry that came due
+/// while the computer slept runs soon after it wakes ([`Due`]).
+pub(crate) const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
+
 /// When a refresh or a retry is due: once either the monotonic clock, which stops while the
 /// computer sleeps on Linux, or the wall clock, which goes on, says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    clock::Due,
+    clock::{Due, WALL_CLOCK_LOOK},
     fetch::{self, FetchError},
     fsutil,
     impls::{self, NoVersion},
@@ -64,9 +64,6 @@ const ZEAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// After a release's first, second and later failed download in a row, or failed refresh of the
 /// lists, the next try waits this many seconds.
 const RETRY_AFTER: [u64; 3] = [5 * 60, 30 * 60, 2 * 60 * 60];
-/// The task reads the wall clock at least this often, so a refresh or a retry that came due
-/// while the computer slept runs soon after it wakes ([`Due`]).
-const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// The largest release list read: Zebra's 100 newest, notes included, are a few MB.
 const MAX_LIST: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
