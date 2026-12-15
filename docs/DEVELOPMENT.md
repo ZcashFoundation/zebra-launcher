@@ -350,7 +350,8 @@ network error, worth a re-run first.
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
 four fake zebrads on Mainnet (`ZEAL_FOOTPRINT_FAKES` sets how many), wired the way the app
 wires them: the registry with production intervals, the computer's sampler, the history
-recorder, the herd, PeerWatch, and a model of
+recorder, the herd, PeerWatch with GeoIP, the crawler and Origins as `p2p::start` starts them
+(crawling off, as by default), and a model of
 `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event and log
 batch the bridge would send (each node's status, a tick every 5 s with what changed of the
 nodes' statistics, details, RPC problems, metrics, resources and log counts, the computer's

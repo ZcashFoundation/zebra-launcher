@@ -36,11 +36,11 @@ use std::{
 };
 
 use launcher_core::{
-    geo::{self, GeoConfig},
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
+    p2p::{self, P2pCounters},
     paths::Paths,
-    peers::{self, PeerWatchHandle},
+    peers::PeerWatchHandle,
     recorder::{self, MACHINE, RecorderConfig, RecorderHandle, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
@@ -267,19 +267,15 @@ async fn measure(reads: TreeReads) {
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    // As `start` in src-tauri/src/lib.rs.
+    // As `start` in src-tauri/src/lib.rs, with Network crawling off, as by default.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    let geo = geo::spawn(GeoConfig::new(&paths));
-    let peers = peers::spawn(&registry, PEERS_EVERY, geo.view.clone());
+    let counters = Arc::new(P2pCounters::default());
+    let (_geo, peers, _map) =
+        p2p::start(&paths, settings.watch(), &registry, Arc::clone(&counters));
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(
-            &registry,
-            machine.clone(),
-            peers.samples.clone(),
-            Arc::default(),
-        ),
+        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());

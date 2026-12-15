@@ -1,7 +1,8 @@
 //! Network crawling ([MAP.md](../../../docs/MAP.md#network-crawling)): Zeal's own Zcash P2P
 //! client ([`codec`], [`conn`], [`crawl`]), which [`spawn`]'s supervisor runs on the `zeal-p2p`
 //! thread while crawling is on. Only Mainnet is crawled, while an own node runs there. Results
-//! stay in the thread's memory, and nothing it logs holds an IP or an agent.
+//! stay in the thread's memory, and nothing it logs holds an IP or an agent. [`start`] starts
+//! the map's actors: Geo, PeerWatch, the crawler and Origins.
 
 use std::collections::HashMap;
 use std::hash::RandomState;
@@ -12,13 +13,15 @@ use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 
 use launcher_types::map::{CrawlLayer, P2pCost};
-use launcher_types::{Network, Settings};
+use launcher_types::{Network, Settings, peers::PEERS_EVERY};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
 
+use crate::geo::{self, GeoConfig, GeoHandle, GeoView};
 use crate::origins::{self, OriginsHandle};
-use crate::{geo::GeoView, net::PeerAddr, registry::RegistryHandle};
+use crate::peers::{self, PeerWatchHandle};
+use crate::{net::PeerAddr, paths::Paths, registry::RegistryHandle};
 use codec::CodecError;
 use conn::{Close, Mode, Params};
 use crawl::{Crawl, Dial, Fault, Heard};
@@ -126,26 +129,34 @@ type Out = (
     mpsc::Sender<Heard>,
 );
 
-/// The crawler and Origins, which follow the Network crawling setting in `settings`; Zeal's
-/// startup starts them after PeerWatch and Geo, whose `own` nodes and table the crawler follows,
-/// and a headless startup can alike. `counters` outlive the crawl. Gives the crawl's view and
+/// The map's actors, from the one function that Zeal's startup calls and a headless startup can
+/// alike: GeoIP, idle until the map asks for its download; PeerWatch, which asks each Running
+/// node for its peers every [`PEERS_EVERY`] and places them with Geo's table; and the crawler
+/// and Origins, which follow the Network crawling setting in `settings`, PeerWatch's own nodes
+/// and Geo's table. `counters` outlive the crawl. Gives Geo, PeerWatch, and the crawl's view and
 /// Origins'. Must run inside a runtime.
 pub fn start(
+    paths: &Paths,
     settings: watch::Receiver<Settings>,
     registry: &RegistryHandle,
-    (own, geo): (watch::Receiver<Arc<OwnNets>>, watch::Receiver<GeoView>),
     counters: Arc<P2pCounters>,
-) -> (watch::Receiver<Arc<CrawlView>>, OriginsHandle) {
+) -> (
+    GeoHandle,
+    PeerWatchHandle,
+    (watch::Receiver<Arc<CrawlView>>, OriginsHandle),
+) {
+    let geo = geo::spawn(GeoConfig::new(paths));
+    let peers = peers::spawn(registry, PEERS_EVERY, geo.view.clone());
     let (on_tx, on) = watch::channel(false);
     tokio::spawn(follow(settings, on_tx));
     let inputs = P2pInputs {
         on: on.clone(),
-        own,
-        geo,
+        own: peers.own.clone(),
+        geo: geo.view.clone(),
         counters,
     };
     let P2pHandle { view, heard } = spawn(inputs, P2pConfig::default());
-    (view, origins::spawn(registry, on, heard))
+    (geo, peers, (view, origins::spawn(registry, on, heard)))
 }
 
 /// Gives `on` the setting, then each change of it, until the settings' sender is gone; `on`'s

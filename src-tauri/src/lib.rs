@@ -30,11 +30,9 @@ use std::{sync::Arc, time::Duration};
 use launcher_core::releases::ReleasesConfig;
 use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
-    geo::{self, GeoConfig},
     herd::HerdConfig,
     instance::{self, ClaimError},
     p2p::{self, P2pCounters},
-    peers,
     pidfile::StaleProcess,
     recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
@@ -44,7 +42,7 @@ use launcher_core::{
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
 };
-use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events, peers::PEERS_EVERY};
+use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::Instrument;
@@ -362,15 +360,12 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // GeoIP, idle until the map asks for its download; PeerWatch places peers with its table.
-    let geo = geo::spawn(GeoConfig::new(&paths));
-    // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PEERS_EVERY, geo.view.clone());
     // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
     let counters = Arc::new(P2pCounters::default());
-    // While Network crawling is on: the crawler, and Origins, which confirms its first sightings.
-    let inputs = (peers.own.clone(), geo.view.clone());
-    let map = p2p::start(settings.watch(), &registry, inputs, Arc::clone(&counters));
+    // GeoIP, idle until the map asks for its download; each Running node's peers, asked once a
+    // minute through its own RPC and placed with GeoIP's table; and while Network crawling is
+    // on, the crawler, and Origins, which confirms its first sightings.
+    let (geo, peers, map) = p2p::start(&paths, settings.watch(), &registry, Arc::clone(&counters));
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
     // peer counts from PeerWatch and Zeal's P2P bytes.
     let recorder = recorder::spawn(
