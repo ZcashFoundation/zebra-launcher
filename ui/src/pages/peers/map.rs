@@ -134,7 +134,7 @@ fn tip(spot: &Spot, shown: [bool; 5]) -> Option<(String, Vec<String>)> {
     }
     let rows = (LAYERS.iter().zip(spot.counts).zip(shown))
         .filter(|((_, count), shown)| *count > 0 && *shown)
-        .map(|(((label, _), count), _)| format!("{} {label}", thousands(count.into())));
+        .map(|(((label, _), count), _)| format!("{label}: {}", thousands(count.into())));
     let rows: Vec<String> = rows.collect();
     (!rows.is_empty()).then(|| (countries.join(", "), rows))
 }
@@ -644,9 +644,9 @@ mod tests {
         assert_eq!(nearest(&spots, all, berlin, 10.0), Some(cell(52.5, 13.4)));
         let paris = spots.iter().find(|spot| spot.cell == cell(48.9, 2.4));
         let paris = paris.expect("Paris's cell");
-        let rows = ["1 seen within 24 h", "2 older or no time"].map(str::to_owned);
+        let rows = ["seen within 24 h: 1", "older or no time: 2"].map(str::to_owned);
         assert_eq!(tip(paris, all), Some(("FR, BE".to_owned(), rows.to_vec())));
-        let rows = vec!["1 seen within 24 h".to_owned()];
+        let rows = vec!["seen within 24 h: 1".to_owned()];
         assert_eq!(tip(paris, older_hidden), Some(("FR".to_owned(), rows)));
         let berlin = spots.iter().find(|spot| spot.cell == cell(52.5, 13.4));
         let berlin = berlin.expect("Berlin's cell");
@@ -818,7 +818,7 @@ mod tests {
         let rows = tip(amsterdam_spot.expect("Amsterdam's cell"), on)
             .expect("rows")
             .1;
-        assert_eq!(rows.last().map(String::as_str), Some("2 block origins"));
+        assert_eq!(rows.last().map(String::as_str), Some("block origins: 2"));
         assert_eq!(LAYERS[4], ("block origins", "map-origins"));
     }
 
