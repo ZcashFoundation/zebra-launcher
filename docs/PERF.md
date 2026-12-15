@@ -194,7 +194,7 @@ document reads.
 | Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, else its first zebrad node in the list. Every other node is compared with it |
 | Nodes shown | The network's nodes now, each with the records of the build it runs now: its figures restart at a new build, as perf.zfnd.org's history restarts at a release. A node with no such record is not shown |
 | Stale and split | Counted, and left out of every other figure |
-| Block sets | `getblock` distributions: the blocks every node shown has a time for (`common_n`). Lags: each node's own. A comparison: the blocks both nodes have a value for |
+| Block sets | `getblock` distributions: the blocks every node measured now (the probe set) has a time for (`common_n`); a node shown but not measured now (stopped, halted or behind) uses its own. Lags: each node's own. A comparison: the blocks both nodes have a value for |
 | Probe health | Every 10 minutes the task takes each node's probe counts (`ProbeTip`) into a ring of 144: a node's probes are those of the last 24 h, or since Zeal started |
 
 Each network's `perf` block in the status document ([ALERTS.md](ALERTS.md#status-document)):

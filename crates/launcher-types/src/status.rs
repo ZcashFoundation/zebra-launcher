@@ -99,7 +99,7 @@ pub struct PerfStatus {
     pub baseline: Option<NodeId>,
     /// The records kept since Zeal started: a new one changes it.
     pub seq: u64,
-    /// Records in the window, and those every node shown has a `getblock` time for.
+    /// Records in the window, and those every node measured now has a `getblock` time for.
     pub blocks: usize,
     pub common_n: usize,
     pub window: [u64; 2],
@@ -122,7 +122,8 @@ pub struct PerfNode {
     pub missing: usize,
     pub peers_median: Option<f64>,
     pub lag: LagStatus,
-    /// Over the blocks every node shown has a time for.
+    /// Over the blocks every node measured now has a time for; for a node not measured now,
+    /// over its own.
     pub getblock_ms: Distribution,
     pub getblock_fail: Fails,
     /// Its probes over the last 24 h, or since Zeal started.

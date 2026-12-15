@@ -613,7 +613,8 @@ async fn served_status(zeal: &Zeal) -> Value {
 /// syncing one, on a 250 ms grid with no warm-up, for 2 minutes. B shows each block 1,500 ms
 /// late, C answers `getblock` 20 ms slowly and stalls after a minute. The first node, the
 /// baseline, reads about 1,500 ms sooner than B and some times faster than C, C misses blocks,
-/// the syncing node is never probed, and `/status` has `perf` and `day`.
+/// A's `getblock` times go on past C's stall, the syncing node is never probed, and `/status`
+/// has `perf` and `day`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     let schedule = format!("start={H},rate=0.33333333,epoch_ms={}", now_ms());
@@ -655,6 +656,9 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
         perf.comparisons[&c]
     );
     assert!(perf.nodes[&c].missing > 0, "{:?}", perf.nodes[&c]);
+    // C left the probe set: the common block set no longer waits for its times.
+    let (a_n, c_seen) = (perf.nodes[&a].getblock_ms.n, perf.nodes[&c].seen);
+    assert!(a_n > c_seen, "A has {a_n} times, C saw {c_seen}");
     assert!(!perf.nodes.contains_key(&d));
     let digest =
         launcher_core::alerts::digest::build(&doc, &Default::default(), &Default::default());

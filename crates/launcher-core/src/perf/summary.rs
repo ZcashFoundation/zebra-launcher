@@ -2,7 +2,7 @@
 //! the last 7 days in a [`Store`], compact, and sums the 24 h up to the newest into the status
 //! document's `perf` block ([`Store::summary`]) when a record finalizes. Pure.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use launcher_types::{
     NodeId,
@@ -63,6 +63,8 @@ pub struct View<'a> {
     /// The network's nodes now, with the build each runs: a node's figures restart at a new one.
     pub nodes: &'a [(NodeId, Option<BuildTag>)],
     pub baseline: Option<&'a NodeId>,
+    /// The nodes measured now (the probe set), whose `getblock` distributions share a block set.
+    pub measured: BTreeSet<NodeId>,
     /// Each node's probes over the last 24 h ([`Health::day`]).
     pub probes: &'a BTreeMap<NodeId, ProbeCounts>,
     pub measuring: bool,
@@ -136,8 +138,12 @@ impl Store {
             _ => None,
         };
         let lag = |o: &Option<&Ob>| o.and_then(|o| o.lag_ms).map(f64::from);
-        let common: Vec<usize> = (0..kept.len())
-            .filter(|&k| cols.values().all(|col| ms(&col[k]).is_some()))
+        // The blocks every node measured now has a time for; another keeps its own blocks.
+        let measured: Vec<_> = (cols.iter())
+            .filter_map(|(id, col)| v.measured.contains(*id).then_some(col))
+            .collect();
+        let common: Vec<bool> = (0..kept.len())
+            .map(|k| !measured.is_empty() && measured.iter().all(|col| ms(&col[k]).is_some()))
             .collect();
         let nodes = cols.iter().map(|(&id, col)| {
             let has = || col.iter().flatten();
@@ -149,7 +155,10 @@ impl Store {
                 .collect();
             let lag_ms: Vec<f64> = lags.iter().map(|&(lag, _)| f64::from(lag)).collect();
             let peers: Vec<f64> = has().filter_map(|o| o.peers.map(f64::from)).collect();
-            let times: Vec<f64> = common.iter().filter_map(|&k| ms(&col[k])).collect();
+            let own = !v.measured.contains(id);
+            let times: Vec<f64> = (col.iter().zip(&common))
+                .filter_map(|(o, &both)| ms(o).filter(|_| own || both))
+                .collect();
             let p = v.probes.get(id).copied().unwrap_or_default();
             // Casts: counts and µs far below 2^53, exact enough as f64s for a mean.
             let rtt = (p.ok > 0).then(|| p.rtt_us as f64 / p.ok as f64 / 1_000.0);
@@ -200,7 +209,7 @@ impl Store {
             baseline: v.baseline.cloned(),
             seq: self.seq,
             blocks: day.len(),
-            common_n: common.len(),
+            common_n: common.iter().filter(|&&both| both).count(),
             window: [from / 1_000, newest / 1_000],
             busy_cores_median: median(&busy),
             stale: flagged(Flag::Stale),
@@ -286,10 +295,12 @@ mod tests {
 
     const NO_PROBES: &BTreeMap<NodeId, ProbeCounts> = &BTreeMap::new();
 
+    /// `nodes`, all measured, against `base`.
     fn view<'a>(nodes: &'a [(NodeId, Option<BuildTag>)], base: &'a NodeId) -> View<'a> {
         View {
             nodes,
             baseline: Some(base),
+            measured: nodes.iter().map(|(id, _)| id.clone()).collect(),
             probes: NO_PROBES,
             measuring: true,
             tick_ms: 250,
@@ -391,6 +402,31 @@ mod tests {
         let b = perf.comparisons[&id("node-b")];
         assert_eq!(b.lag_diff_ms.map(|d| (d.n, d.mean)), Some((4, 250.0)));
         assert_eq!(b.getblock.n, 4);
+    }
+
+    /// A node that stops being measured (stopped, halted or behind) keeps a distribution over
+    /// its own blocks, and the common block set of the nodes measured now keeps growing without
+    /// it.
+    #[test]
+    fn the_common_block_set_spans_the_nodes_measured_now() {
+        let mut store = Store::default();
+        for k in 0..40 {
+            let mut nodes = vec![("node-a", seen(0, 1.0, 1)), ("node-b", seen(0, 2.0, 1))];
+            if k < 15 {
+                nodes.push(("node-c", seen(0, 3.0, 1)));
+            }
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let nodes = ["node-a", "node-b", "node-c"].map(|n| (id(n), Some(BuildTag(1))));
+        let base = id("node-a");
+        let view = View {
+            measured: [id("node-a"), id("node-b")].into(),
+            ..view(&nodes, &base)
+        };
+        let perf = store.summary(&view).expect("records");
+        let n = |node: &str| perf.nodes[&id(node)].getblock_ms.n;
+        assert_eq!(perf.common_n, 40);
+        assert_eq!((n("node-a"), n("node-b"), n("node-c")), (40, 40, 15));
     }
 
     /// The window is the 24 h up to the newest record, and the store keeps 7 days.

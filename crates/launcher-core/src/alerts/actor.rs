@@ -563,6 +563,7 @@ impl Actor<'_> {
             let view = View {
                 nodes: &builds,
                 baseline: baseline.as_ref(),
+                measured: self.probe[i].members().map(|(id, _)| id.clone()).collect(),
                 probes: &probes,
                 measuring: measuring[i],
                 tick_ms,
