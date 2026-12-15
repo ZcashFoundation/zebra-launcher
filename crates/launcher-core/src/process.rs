@@ -6,7 +6,10 @@
 //! Windows the child is created suspended, put in its own job object, and
 //! resumed, which is simplest done synchronously. The registry starts one
 //! spawner for all its nodes, so every node's parent-death signal follows the
-//! same thread, which lives as long as the registry. The supervisor keeps a
+//! same thread, which lives as long as the registry. A spawn that does not
+//! return, such as one of a program on a share that stopped answering, holds up
+//! no other: after [`SPAWN_STALL`] the spawner starts another thread, which lives
+//! as long. The supervisor keeps a
 //! [`ChildHandle`] to stop the process and moves the `Child` itself into a
 //! task that waits for it.
 //!
@@ -16,6 +19,7 @@
 #[cfg(windows)]
 use std::sync::Weak;
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -24,13 +28,13 @@ use std::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     runtime::Handle,
-    sync::oneshot,
+    sync::{mpsc, oneshot},
 };
 
 use crate::impls::{self, Impl, ZEBRAD};
@@ -349,6 +353,12 @@ impl ChildHandle {
     }
 }
 
+/// How long a spawn may hold every spawner thread before a request waiting behind it gets a
+/// thread of its own. A spawn takes milliseconds, but opening a program on a drive or network
+/// share that stopped answering blocks in the kernel for minutes, and one node's program must
+/// not hold up every other node's start.
+pub const SPAWN_STALL: Duration = Duration::from_secs(2);
+
 struct SpawnRequest {
     command: ZebradCommand,
     reply: oneshot::Sender<io::Result<SpawnedChild>>,
@@ -357,11 +367,13 @@ struct SpawnRequest {
 /// Spawns zebrad processes from one dedicated thread, which ends when the last clone is
 /// dropped. The registry starts one and gives it to every node's supervisor, so the
 /// parent-death signal of every node follows that thread, which lives as long as the
-/// registry.
+/// registry. Each request waits for a thread that is not spawning: once every thread has been
+/// spawning for [`SPAWN_STALL`] (a program on a share that stopped answering), the spawner
+/// starts another thread, which lives as long.
 #[derive(Clone, Debug)]
 pub struct Spawner {
-    tx: std::sync::mpsc::Sender<SpawnRequest>,
-    /// How many processes the thread spawned.
+    tx: mpsc::UnboundedSender<SpawnRequest>,
+    /// How many processes the threads spawned.
     spawned: Arc<AtomicU64>,
 }
 
@@ -374,31 +386,23 @@ impl std::fmt::Debug for SpawnRequest {
 }
 
 impl Spawner {
-    /// Starts the spawner thread. `runtime` is the runtime the children's
-    /// pipes and exit notifications are registered with.
+    /// Starts the first spawner thread, and the task that hands it the requests. `runtime` is
+    /// the runtime the task runs on and the children's pipes and exit notifications are
+    /// registered with.
     pub fn new(runtime: Handle) -> io::Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+        let (tx, requests) = mpsc::unbounded_channel();
+        let (done, finished) = mpsc::unbounded_channel();
         let spawned = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&spawned);
-        std::thread::Builder::new()
-            .name("zebrad-spawner".into())
-            .spawn(move || {
-                let _guard = runtime.enter();
-                // Ends when the last Spawner is dropped.
-                while let Ok(request) = rx.recv() {
-                    let result = spawn_here(&request.command);
-                    if result.is_ok() {
-                        // Counted before the reply, which orders it before what the caller
-                        // reads next.
-                        count.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let _ = request.reply.send(result);
-                }
-            })?;
+        let start = {
+            let (runtime, spawned) = (runtime.clone(), Arc::clone(&spawned));
+            move |index| spawn_thread(runtime.clone(), index, done.clone(), Arc::clone(&spawned))
+        };
+        let first = start(0)?;
+        runtime.spawn(dispatch(requests, finished, first, start));
         Ok(Self { tx, spawned })
     }
 
-    /// How many processes this spawner's thread has spawned, for every supervisor it serves.
+    /// How many processes this spawner's threads have spawned, for every supervisor it serves.
     pub fn spawned(&self) -> u64 {
         self.spawned.load(Ordering::Relaxed)
     }
@@ -412,6 +416,97 @@ impl Spawner {
         response
             .await
             .map_err(|_| io::Error::other("the zebrad spawner thread dropped the request"))?
+    }
+}
+
+/// Starts spawner thread `index`, which spawns the requests sent to it one at a time and sends
+/// `done` its index after each. It ends when its sender is dropped.
+fn spawn_thread(
+    runtime: Handle,
+    index: usize,
+    done: mpsc::UnboundedSender<usize>,
+    spawned: Arc<AtomicU64>,
+) -> io::Result<std::sync::mpsc::Sender<SpawnRequest>> {
+    let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+    std::thread::Builder::new()
+        .name("zebrad-spawner".into())
+        .spawn(move || {
+            let _guard = runtime.enter();
+            while let Ok(request) = rx.recv() {
+                let result = spawn_here(&request.command);
+                if result.is_ok() {
+                    // Counted before the reply, which orders it before what the caller
+                    // reads next.
+                    spawned.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = request.reply.send(result);
+                let _ = done.send(index);
+            }
+        })?;
+    Ok(tx)
+}
+
+/// A spawner thread: where its requests go, and since when it has been spawning one.
+struct SpawnThread {
+    tx: std::sync::mpsc::Sender<SpawnRequest>,
+    busy_since: Option<tokio::time::Instant>,
+}
+
+/// The [`Spawner`]'s task. It hands each request to a thread that is not spawning, one at a
+/// time, so no request waits in a thread behind a spawn that does not return. While requests
+/// wait and every thread has been spawning for [`SPAWN_STALL`], it starts one more with
+/// `start`. It ends when the last `Spawner` is dropped, and its threads with it.
+async fn dispatch(
+    mut requests: mpsc::UnboundedReceiver<SpawnRequest>,
+    mut done: mpsc::UnboundedReceiver<usize>,
+    first: std::sync::mpsc::Sender<SpawnRequest>,
+    start: impl Fn(usize) -> io::Result<std::sync::mpsc::Sender<SpawnRequest>>,
+) {
+    let mut threads = vec![SpawnThread {
+        tx: first,
+        busy_since: None,
+    }];
+    let mut waiting = VecDeque::new();
+    loop {
+        while !waiting.is_empty()
+            && let Some(thread) = threads.iter_mut().find(|t| t.busy_since.is_none())
+        {
+            let request = waiting
+                .pop_front()
+                .expect("the loop runs while a request waits");
+            match thread.tx.send(request) {
+                Ok(()) => thread.busy_since = Some(tokio::time::Instant::now()),
+                // Not expected: an idle thread waits for its next request, and one whose spawn
+                // panicked never sent `done`, so it stays busy.
+                Err(std::sync::mpsc::SendError(request)) => {
+                    let ended = io::Error::other("the zebrad spawner thread has exited");
+                    let _ = request.reply.send(Err(ended));
+                }
+            }
+        }
+        // Every thread is spawning: all of them have stalled once the latest has.
+        let stalled = threads
+            .iter()
+            .filter_map(|thread| thread.busy_since)
+            .max()
+            .map_or_else(tokio::time::Instant::now, |since| since + SPAWN_STALL);
+        tokio::select! {
+            request = requests.recv() => match request {
+                Some(request) => waiting.push_back(request),
+                None => return,
+            },
+            Some(index) = done.recv() => threads[index].busy_since = None,
+            () = tokio::time::sleep_until(stalled), if !waiting.is_empty() => {
+                match start(threads.len()) {
+                    Ok(tx) => threads.push(SpawnThread { tx, busy_since: None }),
+                    Err(err) => {
+                        let request =
+                            waiting.pop_front().expect("the branch runs while a request waits");
+                        let _ = request.reply.send(Err(err));
+                    }
+                }
+            }
+        }
     }
 }
 

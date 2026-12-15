@@ -65,7 +65,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, commands |
 | Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
-| Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
+| Spawner, one | a task, and the thread `zebrad-spawner`: one more each time a request waits while every thread has spent `SPAWN_STALL` (2 s) on one spawn | every node's spawn; on Linux `PDEATHSIG` follows the thread that spawned it, and each thread lives as long as the registry | — | the supervisors |
 | RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the bridge's tick |
 | Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the bridge's tick |
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
@@ -543,8 +543,12 @@ notifications are registered with. It must not be a tokio blocking-pool thread, 
 Linux `PR_SET_PDEATHSIG` fires when the spawning *thread* exits. The registry starts one
 spawner and gives it to every node's supervisor (`SupervisorConfig::spawner`), so every
 node's parent-death signal follows that one thread, which lives as long as the registry;
-a supervisor given none (the tests) starts a thread of its own. `Spawner::spawned`
-counts the processes the thread spawned.
+a supervisor given none (the tests) starts a thread of its own. The spawner's task hands
+each request to a thread that is not spawning. A spawn can hang: opening a program on a
+drive or network share that stopped answering blocks in the kernel for minutes. So once
+every thread has spent `SPAWN_STALL` (2 s) on one spawn and a request waits, the task starts
+another thread, which lives as long, and no node's start waits behind another's.
+`Spawner::spawned` counts the processes its threads spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The

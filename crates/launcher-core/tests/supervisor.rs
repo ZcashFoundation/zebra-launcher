@@ -1984,3 +1984,61 @@ async fn stop_is_not_starved_during_a_stderr_flood() {
     assert_eq!(handle.status().phase, Phase::Stopped);
     within(handle.shutdown()).await.expect("shutdown");
 }
+
+/// Sweep-4 V12: every node spawns from the registry's one spawner, and a node whose program
+/// sits on a network share that stopped answering blocks it in `open()` for minutes. A FIFO
+/// plays that program: opening it to read waits for a writer. Another node's start on the same
+/// spawner waited behind it with no limit, and its actor answered no Stop or logs meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_does_not_open_holds_up_no_other_nodes_start() {
+    use launcher_core::process::Spawner;
+
+    /// Gives the blocked `open()` its writer, so the spawner thread goes on even if the test
+    /// fails.
+    struct Writer(PathBuf);
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&self.0);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hung_program = dir.path().join("zebrad");
+    nix::unistd::mkfifo(&hung_program, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+    let writer = Writer(hung_program.clone());
+    let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
+
+    let mut hung = Box::pin(spawner.spawn(ZebradCommand::new(
+        hung_program,
+        dir.path().join("zebrad.toml"),
+    )));
+    assert!(
+        timeout(Duration::from_millis(300), &mut hung)
+            .await
+            .is_err(),
+        "the spawner is blocked opening the hung node's program"
+    );
+
+    let mut fx = fixture("ok");
+    fx.config.spawner = Some(spawner.clone());
+    let handle = fx.spawn();
+    let limit = Duration::from_secs(10);
+    within_limit(limit, "the other node's start", handle.start())
+        .await
+        .expect("start");
+    assert_eq!(handle.status().phase, Phase::Running);
+    within_limit(limit, "the other node's stop", handle.stop())
+        .await
+        .expect("stop");
+    assert_eq!(handle.status().phase, Phase::Stopped);
+
+    drop(writer);
+    let spawned = within(hung).await;
+    assert!(spawned.is_err(), "a FIFO does not run");
+    within(handle.shutdown()).await.expect("shutdown");
+}

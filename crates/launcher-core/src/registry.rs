@@ -18,7 +18,7 @@
 //! ResourceHub, shared by every node, reads the process trees of the
 //! supervisors' runs, and one spawner thread spawns every node's zebrad, so
 //! each node's parent-death signal follows that thread, which lives as long as
-//! the registry. The
+//! the registry (another starts while a spawn hangs: [`Spawner`]). The
 //! registry actor only changes the list and saves it; starting, stopping and
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
