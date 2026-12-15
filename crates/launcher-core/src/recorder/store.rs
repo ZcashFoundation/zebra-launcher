@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{ExitClass, history::Row};
+use launcher_types::{ExitClass, Network, history::Row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -249,6 +249,10 @@ pub struct NodeJson {
     /// The run that was live when the file was written.
     #[serde(default)]
     pub open_run: Option<OpenRun>,
+    /// A node's network, and since when its rows are of it; `None` before the series noted
+    /// one ([`SeriesStore::note_network`]), as in Zeal's and the computer's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<OnNetwork>,
 }
 
 impl Default for NodeJson {
@@ -257,8 +261,19 @@ impl Default for NodeJson {
             v: NODE_JSON_VERSION,
             base: Counters::default(),
             open_run: None,
+            network: None,
         }
     }
+}
+
+/// The network a node's rows are of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnNetwork {
+    /// The node's network.
+    pub network: Network,
+    /// When the first row of it was taken after the node's network changed, in Unix seconds;
+    /// 0 when no change was seen. The heights of the rows before are another chain's.
+    pub since: u64,
 }
 
 /// A run that started and has not ended.
@@ -455,6 +470,7 @@ impl SeriesStore {
 
         let state = NodeJson {
             base,
+            network: stored.network,
             ..NodeJson::default()
         };
         if state != stored {
@@ -481,6 +497,25 @@ impl SeriesStore {
     /// The open run, if any.
     pub fn open_run(&self) -> Option<OpenRun> {
         self.state.open_run
+    }
+
+    /// The node's network, and since when its rows are of it.
+    pub fn network(&self) -> Option<OnNetwork> {
+        self.state.network
+    }
+
+    /// Notes that the rows from `now` on are of `network`. The first network noted stands for
+    /// the rows before too, which no change was seen in; another starts its rows at `now`.
+    /// Writes `node.json` when the note changed, and says how that went; `None` when it did
+    /// not change. A failed write is tried again at the next, as [`Self::start_run`]'s.
+    pub fn note_network(&mut self, network: Network, now: u64) -> Option<io::Result<()>> {
+        let since = match self.state.network {
+            Some(noted) if noted.network == network => return None,
+            Some(_) => now,
+            None => 0,
+        };
+        self.state.network = Some(OnNetwork { network, since });
+        Some(self.save_node_json())
     }
 
     /// The rows of `tier` not in its files yet, in the order they were taken: those buffered

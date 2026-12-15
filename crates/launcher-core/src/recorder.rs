@@ -31,7 +31,8 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
+    MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
+    Status,
     history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
     peers::{COLUMNS, PeerHistory, peer_columns},
 };
@@ -191,6 +192,11 @@ pub async fn forget(
         .ok()
 }
 
+/// Whether `kind` reads a node's chain: its heights, or what is counted against them.
+fn reads_the_chain(kind: SeriesKind) -> bool {
+    matches!(kind, SeriesKind::Height | SeriesKind::Behind) || kind.x_is_height()
+}
+
 /// What the Recorder borrows of a node every tick.
 #[derive(Clone, Debug)]
 pub struct NodeFeed {
@@ -200,6 +206,9 @@ pub struct NodeFeed {
     pub serial: u64,
     /// The name people see, which its chart series carries for a legend.
     pub name: String,
+    /// Its network, as its spec has it now. Rows taken on another network are of another
+    /// chain ([`store::OnNetwork`]).
+    pub network: Network,
     /// Its history's files, in its data folder: what tells one series from another.
     pub files: SeriesFiles,
     /// Its chain state folder, which the Recorder sizes.
@@ -225,10 +234,16 @@ pub struct NodeFeed {
 impl NodeFeed {
     /// The feed of a registry's node.
     pub fn of(node: &NodeHandle) -> Self {
+        let (name, network) = {
+            let spec = node.watch_spec();
+            let spec = spec.borrow();
+            (spec.name.clone(), spec.network)
+        };
         Self {
             id: node.id.clone(),
             serial: node.serial,
-            name: node.watch_spec().borrow().name.clone(),
+            name,
+            network,
             files: SeriesFiles::node(&node.paths),
             state: node.state_dir(),
             probe: node.supervisor.watch_probe(),
@@ -795,7 +810,10 @@ impl Recorder {
     /// that is the tick before, whose rows are the newest stored. With `since`, only the
     /// points of rows taken after it, the first rate counted from the row before them; a
     /// `since` later than the last tick's time, from before a backward step of the clock,
-    /// gets the whole span, and the answer says so ([`SeriesReply::since`]).
+    /// gets the whole span, and the answer says so ([`SeriesReply::since`]). A node's series
+    /// of a kind that reads its chain has only the rows taken since its network last
+    /// changed ([`store::OnNetwork`]), as those before are another chain's, and a `since`
+    /// from before that change gets the whole span too.
     pub fn series(
         &self,
         names: &[String],
@@ -809,7 +827,16 @@ impl Recorder {
             0 => unix(SystemTime::now()),
             at => at,
         };
-        let since = SeriesReply::follows(since, at);
+        // When the rows of `name` that `kind` reads start.
+        let start = |name: &str| {
+            (self.nodes.iter())
+                .filter(|_| reads_the_chain(kind))
+                .find(|node| node.feed.id.as_str() == name)
+                .and_then(|node| node.series.store.as_ref()?.network())
+                .map_or(0, |network| network.since)
+        };
+        let since = SeriesReply::follows(since, at)
+            .filter(|since| names.iter().all(|name| start(name) <= *since));
         let step = span.step_secs();
         let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
         // From the row before the first point, as far back as it can still be joined to it.
@@ -828,11 +855,14 @@ impl Recorder {
                         .find(|node| node.feed.id.as_str() == id)
                         .map(|node| (&node.series, node.feed.name.clone()))?,
                 };
+                let mut rows = series.rows(span, from, now);
+                let start = start(name);
+                rows.retain(|row| row.t >= start);
                 Some(history::Series {
                     node: name.clone(),
                     name: label,
                     x_is_height: kind.x_is_height(),
-                    points: series_from_rows(&series.rows(span, from, now), kind, step, after),
+                    points: series_from_rows(&rows, kind, step, after),
                 })
             })
             .collect();

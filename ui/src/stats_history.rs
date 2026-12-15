@@ -115,6 +115,8 @@ pub fn peer_split(peers: &[PeerInfo]) -> (u32, u32) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatsHistory {
     samples: Vec<Sample>,
+    /// The chain the samples are of ([`NodeStats::chain`]).
+    chain: String,
     /// The peer lists' counts, oldest first ([`StatsHistory::record_peers`]).
     peer_lists: Vec<PeerSplit>,
 }
@@ -125,10 +127,15 @@ impl StatsHistory {
     /// tip they followed, so the peers and the mempool of that round come that way, and a
     /// repeat replaces the sample with itself. An older time means the wall clock stepped back: every sample kept was
     /// taken before it, however it is dated, and how long before is not known, so the history
-    /// starts again from it and no rate, delta or change spans the step. Past [`MAX_SAMPLES`]
-    /// the oldest go.
+    /// starts again from it and no rate, delta or change spans the step. A value of another
+    /// chain, from a node moved to another network, starts it again too: the heights of two
+    /// chains do not compare. Past [`MAX_SAMPLES`] the oldest go.
     pub fn push(&mut self, stats: &NodeStats) {
         let sample = Sample::from_stats(stats);
+        if stats.chain != self.chain {
+            self.samples.clear();
+            self.chain.clone_from(&stats.chain);
+        }
         match self.samples.last() {
             Some(newest) if newest.at == sample.at => {
                 self.samples.pop();
@@ -443,6 +450,25 @@ mod tests {
             Some(111)
         );
         assert_eq!(history.oldest_from(Some(at(6))), None);
+    }
+
+    /// A node that Settings > Network moved from Mainnet near the tip to Testnet syncs another
+    /// chain from genesis: its samples start again, so the Height delta and the block rate
+    /// count only Testnet's blocks, not from Mainnet's height ("-3,100,000 in the last hour",
+    /// bugs-sweep-2 T4).
+    #[test]
+    fn a_sample_of_another_chain_starts_the_history_again() {
+        let mut history = history(&[(0, 3_150_000), (600, 3_150_050)]);
+        for (secs, height) in [(900, 10_000), (1_200, 12_000)] {
+            history.push(&NodeStats {
+                chain: "test".into(),
+                ..stats(secs, height)
+            });
+        }
+        let (hour, now) = (Some(Duration::from_secs(3_600)), at(1_200));
+        assert_eq!(history.window(hour, now).len(), 2);
+        assert_eq!(history.delta(Field::Height, hour, now), Some(2_000));
+        assert_eq!(history.block_rate(hour, now), Some(400.0));
     }
 
     /// M3 review: the monitor's `getinfo` and `getmempoolinfo` tiers publish their answers with

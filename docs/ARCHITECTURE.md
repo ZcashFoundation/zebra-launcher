@@ -1030,13 +1030,16 @@ lands, not 30 s later; the interval's own asks do not queue behind it. A range r
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
 all of the stored history. The Height and Peers tiles' deltas come from it over every
 range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
-of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
+of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). A
+node's heights are only those of its network since it last changed, as the backend serves
+them (docs/RESOURCES.md, "Chart series"). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
 the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
 gaps, and a memo compared by value would tell its readers it changed every time it ran.
 Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
-monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
+monitor's 10 s tips; a sample of another chain, from a node moved to another network,
+starts them again) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 60 s; a time reads the counts of the
 newest list at most 120 s before it). It answers, over a window, the block rate, the ETA to
 the tip, the last height change and how long the peer count has been low, and whether the

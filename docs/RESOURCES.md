@@ -377,7 +377,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `note_network`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -802,10 +802,16 @@ rows.
   the same day, but never the newest file of a tier, which rows go to. Only file names of a
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
-- **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
-  lifetime counters before the open run (under the row's keys, `pc` included), and the run while it is
-  live. It is replaced through a temporary file and a rename when a run starts and when it
-  ends.
+- **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null,
+  "network":{"network":"testnet","since":…}}`: the lifetime counters before the open run
+  (under the row's keys, `pc` included), the run while it is live, and a node's network
+  with the time of its first row after the network last changed (0 when no change was
+  seen). Each tick notes the network the node's spec has (`NodeFeed::network`,
+  `SeriesStore::note_network`): the first noted stands for the rows before too, and a
+  change of network (Settings > Network, which keeps the node's folder) starts its chain's
+  rows at that tick, since the heights before are another chain's (Chart series, below).
+  It is replaced through a temporary file and a rename when a run starts, when it ends and
+  when the network changes.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
   class and code, CPU-seconds, bytes read and written, heights at the start and the end,
   and `exact`. Runs leave it 2 years after their end. A node's line also says what the run
@@ -949,7 +955,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   loses no row, for the by-height kinds too, whose x is no time. A `since` later than `at`
   comes from before a backward step of the clock: it gets the whole span, and the answer's
   `since` is `None`, so the chart replaces its points instead of waiting, empty, until the
-  clock passes it again. A span reads the rows counting back from the newest, through the
+  clock passes it again. A node's height, blocks behind and the by-height kinds read only
+  its rows taken since its network last changed (`node.json`'s `network`): Mainnet's and
+  Testnet's heights in one line would give the Height tile and Blocks per minute a change
+  of minus the old chain's height. A `since` from before that change gets the whole span in
+  the same way, so a chart that drew the old chain's points replaces them. A span reads the rows counting back from the newest, through the
   rows not written yet and then each file from its end, until the first row taken before
   its start: rows before that one are older, or from before a backward step of the clock,
   which a chart does not show (below). `rows_back_to` reads a file in chunks from its end,
@@ -1031,7 +1041,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before
-  them; a series has at most 720 points, each still the run's rate; `zeal` and `machine`
+  them; a series has at most 720 points, each still the run's rate; after a network change
+  a node's height, blocks behind and CPU by height have only the new network's rows, also
+  for a `since` from before the change and after a restart, while its CPU keeps the rows
+  before; `zeal` and `machine`
   read their folders, through the thread's oneshot, as peer history comes; `pc` counts on from `node.json`'s base
   across a run's close and a restart, only from samples of the node's serial and run, and
   rides `Latest` and the coarse rows but no 10 s line; peer history reads each range's tier

@@ -678,6 +678,12 @@ impl NodeSeries {
             self.series.memory = 0;
             return None;
         }
+        // The row is of the network the node's spec has now.
+        if let Some(store) = &mut self.series.store
+            && let Some(noted) = store.note_network(self.feed.network, t)
+        {
+            self.series.wrote(noted, t);
+        }
         for message in closed {
             self.on_closed(message, t);
         }

@@ -195,6 +195,7 @@ impl FakeNode {
             id: NodeId::new(NODE).expect("a valid id"),
             serial: SERIAL,
             name: NAME.into(),
+            network: Network::Mainnet,
             files: self.files.clone(),
             state: self.state.clone(),
             probe: self.probe.subscribe(),
@@ -1894,6 +1895,152 @@ fn a_refresh_from_the_answers_time_loses_no_row() {
     // The time the first answer came, by a clock that had passed tick 11's, skips its row.
     let skipped = node_series(&recorder, kind, Span::H1, Some(T0 + 110));
     assert_eq!(skipped.points, [(112.0, Some(120.0))]);
+}
+
+/// A Recorder in `root` that reads `node` on the network `network` holds at each tick, as the
+/// node's spec has it once Settings > Network changed it, and appends its rows every tick.
+fn recorder_on(
+    root: &Path,
+    node: &FakeNode,
+    network: &watch::Sender<Network>,
+) -> (Recorder, RecorderSender) {
+    let (tx, rx) = recorder::channel();
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(Paths::under(root))
+    };
+    let feed = node.feed();
+    let on = network.subscribe();
+    let sources = Sources {
+        peers: node.peer_samples.subscribe(),
+        ..sources(move || {
+            vec![NodeFeed {
+                network: *on.borrow(),
+                ..feed.clone()
+            }]
+        })
+    };
+    (Recorder::new(config, rx, sources), tx)
+}
+
+/// Every point of the node's series of a chain's `kind` that `recorder` serves over `span` is
+/// of a row taken on Testnet: after `mainnet_until` for a series over time, below Mainnet's
+/// heights for one against the height. Some are drawn.
+fn assert_testnet_only(recorder: &Recorder, kind: SeriesKind, span: Span, mainnet_until: u64) {
+    let series = node_series(recorder, kind, span, None);
+    let what = format!("{kind:?} {span:?}");
+    assert!(
+        series.points.iter().any(|(_, y)| y.is_some()),
+        "{what}: nothing drawn"
+    );
+    for &(x, y) in &series.points {
+        if kind.x_is_height() {
+            assert!(x < 1_000_000.0, "{what}: a Mainnet height {x} ({y:?})");
+        } else {
+            assert!(
+                x > x_of(mainnet_until),
+                "{what}: a Mainnet row at {x} ({y:?})"
+            );
+        }
+    }
+}
+
+/// Settings > Network moved a stopped Mainnet node near the tip to Testnet, which syncs from
+/// genesis: its height, blocks behind and the series against its height are Testnet's from
+/// then on. Mainnet's heights are another chain's, from which the Height tile's change and
+/// Blocks per minute would count ("-3,100,000 in the last hour", "0.0" blocks a minute while
+/// it syncs thousands). Its CPU, the node's whichever chain it runs, still reaches back
+/// before the change. A chart refreshed with a `since` from before the change gets the whole
+/// span again, and Zeal started again keeps the change (bugs-sweep-2 T4).
+#[test]
+fn a_network_change_starts_the_chains_series_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+
+    // 30 minutes of a Mainnet run at the tip, a tick every 10 s.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=180u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(3_150_000 + u64::from(i / 60), 8)));
+        recorder.tick_at(at(t));
+    }
+    let mainnet_until = t;
+    // Stopped for 5 minutes, the network changed halfway.
+    node.stop();
+    node.stats.send_replace(None);
+    for i in 1..=30 {
+        if i == 15 {
+            network.send_replace(Network::Testnet);
+        }
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // 10 minutes of a Testnet run from genesis, 10 blocks a tick.
+    let spawned = t;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(10_000 + 10 * u64::from(i), 8)));
+        recorder.tick_at(at(t));
+    }
+
+    for kind in [
+        SeriesKind::Height,
+        SeriesKind::Behind,
+        SeriesKind::CpuByHeight,
+    ] {
+        for span in [Span::H1, Span::D1] {
+            assert_testnet_only(&recorder, kind, span, mainnet_until);
+        }
+    }
+    // The Height tile's change over the hour: Testnet's 590 blocks.
+    let heights = node_series(&recorder, SeriesKind::Height, Span::H1, None);
+    let drawn: Vec<f64> = heights.points.iter().filter_map(|&(_, y)| y).collect();
+    assert_eq!(
+        (drawn.first(), drawn.last()),
+        (Some(&10_010.0), Some(&10_600.0))
+    );
+    let cpu = node_series(&recorder, SeriesKind::CpuCores, Span::H1, None);
+    assert!(
+        cpu.points
+            .iter()
+            .any(|&(x, y)| x <= x_of(mainnet_until) && y.is_some()),
+        "the CPU before the change: {:?}",
+        cpu.points
+    );
+
+    // A chart whose last answer was before the change gets the whole span again; one after
+    // it gets only the newer points.
+    let names = [NODE.to_owned()];
+    let whole = recorder.series(&names, SeriesKind::Height, Span::H1, None);
+    let stale = recorder.series(&names, SeriesKind::Height, Span::H1, Some(mainnet_until));
+    assert_eq!((stale.at, stale.since), (t, None));
+    assert_eq!(stale.series, whole.series);
+    let since = t - 60;
+    let newer = recorder.series(&names, SeriesKind::Height, Span::H1, Some(since));
+    assert_eq!(newer.since, Some(since));
+    assert_eq!(newer.series[0].points.len(), 6);
+
+    // Zeal closes and opens again: the change is kept.
+    t += 10;
+    recorder.finish(at(t));
+    drop(recorder);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    t += 10;
+    node.sample(sample(2, spawned, t, 62.0, 0, GIB));
+    node.stats.send_replace(Some(stats(10_620, 8)));
+    recorder.tick_at(at(t));
+    for span in [Span::H1, Span::D1] {
+        assert_testnet_only(&recorder, SeriesKind::Height, span, mainnet_until);
+    }
 }
 
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
