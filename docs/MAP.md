@@ -124,7 +124,9 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 /16s. A node is eligible when it is current (within 1,000 blocks of the own tip), Zeal probed it
 itself, no own node is connected to it, its last contact ended over 150 s ago and it is not
 resting; the sample takes at most one node per /16, picked uniformly at random. Each connection
-lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample. A connection to an
+lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample, as it does after a
+listener connection that failed or was turned away: the listener dials an IP at most once in 6 h,
+since a nearly full remote may let a probe in and then turn the next dial away. A connection to an
 IP that an own node connects to closes at once.
 
 **First sightings.** For each block hash, the crawler keeps the time of its first announcement,

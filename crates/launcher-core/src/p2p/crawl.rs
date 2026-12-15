@@ -454,8 +454,10 @@ impl<S: BuildHasher> Crawl<S> {
         ids
     }
 
-    /// A listener connection's end, which counts as a probe unless it failed; its IP then rests
-    /// 6 h from the sample.
+    /// A listener connection's end, which counts as a probe unless it failed. However it ended,
+    /// its IP then rests 6 h from the sample, so the listener dials an IP at most once in 6 h: a
+    /// nearly full remote that turned it away may let a probe in minutes later, and be full again
+    /// by the listener's next dial.
     pub fn closed(&mut self, id: u64, end: Result<(), Fault>, now: u64) {
         let Some(i) = self.open.iter().position(|conn| conn.id == id) else {
             return;
@@ -464,13 +466,10 @@ impl<S: BuildHasher> Crawl<S> {
         let Some(entry) = self.table.get_mut(&ip) else {
             return;
         };
-        entry.contacted = now;
+        (entry.contacted, entry.rest) = (now, now.saturating_add(REPROBE));
         match (end, entry.state) {
             (Err(fault), _) => entry.failed(fault, now),
-            (Ok(()), State::Reachable { current, .. }) => {
-                entry.reached(current, now);
-                entry.rest = now.saturating_add(REPROBE);
-            }
+            (Ok(()), State::Reachable { current, .. }) => entry.reached(current, now),
             (Ok(()), _) => {}
         }
     }
@@ -977,6 +976,28 @@ mod tests {
             getaddr: false,
         };
         assert_eq!(crawl.next(at + HOUR + 10 * MINUTE), Some(reprobe));
+    }
+
+    /// A node whose listener dials are turned away while its probes get in, as a nearly full
+    /// remote's can be, gets at most 6 dials over the 10.7 h of [`BUSY`], as an always busy one
+    /// does: a listener connection's end rests its IP 6 h from the sample however it ended, so here
+    /// a listener dial and the busy retry 10 minutes later, twice.
+    #[test]
+    fn listener_dials_turned_away_between_probes_that_get_in_are_bounded() {
+        let mut crawl = Test::default();
+        let at = reach(&mut crawl, &[nth(1)], 0, T0);
+        quiet(&mut crawl, at);
+        let start = at + GAP;
+        let mut dials = Vec::new();
+        for now in (start..start + BUSY.iter().sum::<u64>()).step_by(1_000) {
+            match crawl.next(now) {
+                Some(Dial::Listen { id, .. }) => crawl.closed(id, Err(Fault::Busy), now),
+                Some(Dial::Probe { addr, .. }) => crawl.done(addr, Ok(reached(0)), now),
+                None => continue,
+            }
+            dials.push((now - start) / MINUTE);
+        }
+        assert_eq!(dials, [0, 10, 360, 370], "minutes from the first");
     }
 
     /// Dials `faults` in turn to one seed, each as soon as it is due: the wait after each.
