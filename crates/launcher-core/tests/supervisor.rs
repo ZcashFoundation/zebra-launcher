@@ -1749,11 +1749,22 @@ fn an_unreadable_process_of_the_same_user_is_not_stale() {
     let sleep = dir.path().join("sleep");
     std::fs::copy("/bin/sleep", &sleep).expect("copy sleep");
     std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o111)).expect("chmod");
-    let mut live = Command::new(&sleep)
-        .arg("30")
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("an execute-only sleep spawns");
+    // A test on another thread that forked while the copy was open for writing holds it open
+    // in its child until that child's exec, and the exec of the copy is refused meanwhile
+    // ("Text file busy"): tried again for up to 5 s. A link would not do: the binary must be
+    // execute-only.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut live = loop {
+        match Command::new(&sleep).arg("30").stdin(Stdio::null()).spawn() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            spawned => break spawned.expect("an execute-only sleep spawns"),
+        }
+    };
     let pid = live.id();
     // Until the exec, the child still shows the test binary.
     let readable = || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok();
