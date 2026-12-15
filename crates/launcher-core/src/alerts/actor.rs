@@ -634,11 +634,8 @@ fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, N
             .cloned(),
         v2_peers: metrics.and_then(|m| m.v2).is_some_and(|v2| v2 > 0),
     };
-    let peak_rss = node
-        .resources
-        .borrow()
-        .as_ref()
-        .map(|r| r.peak_memory_bytes);
+    let (peak_rss, fd_limit) = (node.resources.borrow().as_ref())
+        .map_or((None, None), |r| (Some(r.peak_memory_bytes), r.fd_limit));
     let logs = *node.log_counts.borrow();
     let (info, pruned) = (node.info(), spec.prune);
     (
@@ -649,6 +646,7 @@ fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, N
             logs,
             pruned,
             peak_rss,
+            fd_limit,
         },
     )
 }

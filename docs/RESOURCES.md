@@ -135,11 +135,11 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | The tree's live processes, their threads, and their open files (Unix) or handles (Windows). |
 | Unit | Counts. |
-| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`, listed only for a `Reader::trees` request that asks for them (`TreeRequest::descriptors`; `tree` always lists them). A reading without them carries no count, and the tree keeps the count it last published. |
+| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`, listed only for a `Reader::trees` request that asks for them (`TreeRequest::descriptors`; `tree` always lists them). A reading without them carries no count, and the tree keeps the count it last published. With them the reader reads the soft limit on the `Max open files` line of the root's `/proc/<pid>/limits`, at most 4 KiB (`NodeResources::fd_limit`): `None` for `unlimited`, a value over `u32`, a malformed line, or a root that is no member. A reading without the open files keeps the last limit too. |
 | macOS | `proc_pidinfo(PROC_PIDTASKALLINFO)` gives `pti_threadnum`, and also the name, parent, process group and start time. Open files: the bytes `proc_pidinfo(PROC_PIDLISTFDS)` fills ÷ `size_of::<proc_fdinfo>()`. |
 | Windows | The members come from the job's process list. Threads are not read, because that needs a machine-wide Toolhelp snapshot. Handles: `GetProcessHandleCount`. |
 | Cost | Linux: one directory listing per member (zebrad holds a few hundred files), on the readings that ask for it. macOS and Windows: one call per member. |
-| Caveats | Shown only, never used by a rule. zebrad manages its own file limit: it raises it to 1024 and gives RocksDB (limit − 48) / 2. |
+| Caveats | Shown only, never used by a rule. zebrad manages its own file limit: when it opens its database it raises a soft limit below 1024 to 1024 and gives RocksDB (limit − 48) / 2. That can come after the run's first reading, so the limit is read anew with every listing, not once per run. macOS and Windows read no limit. |
 
 ### The computer's CPU and memory
 
@@ -368,8 +368,8 @@ Windows needs none of this: the job keeps the totals.
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default), `RegistryConfig.hub` and `RegistryConfig.recorder`; `spawn` starts a hub when none is given, with the Recorder's sender; `RegistryHandle::hub`. |
 | `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
-| `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O from `getrusage(RUSAGE_SELF)`, without its reaped children's. |
+| `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `limits`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask, with the root's soft limit of open files from its `limits`; Zeal's own tree, by its pid, without the spawn check, and its I/O from `getrusage(RUSAGE_SELF)`, without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -480,9 +480,10 @@ impl FinalReadings {
    steps), or a burst of I/O, by those milliseconds: 0 or several cores, and a spike that
    would set the CPU and Written charts' scale for 4 h.
 4. **Open files.** Every 6th tick (`DESCRIPTORS_EVERY`, every 30 s) and the first read of
-   each run ask for the open files. The Linux reader lists the `fd` folders only then, and on
-   the other ticks the fold keeps the last count. A refusal is not hidden that way: it shows.
-   macOS and Windows count the open files on every read.
+   each run ask for the open files. The Linux reader lists the `fd` folders only then, and
+   reads the root's soft limit of open files with them; on the other ticks the fold keeps the
+   last count and limit. A refusal is not hidden that way: it shows. macOS and Windows count
+   the open files on every read.
 5. **A probe change during a read.** A reading whose node's probe names another run, or
    none, when the read ends belongs to a run that is over, and is dropped. The actor then
    follows the change.
@@ -1202,6 +1203,10 @@ pub struct NodeResources {
     /// Open files on Unix, handles on Windows.
     #[serde(default)]
     pub descriptors: Option<u32>,
+    /// Linux only: the soft limit of open files of the process Zeal started, read with the
+    /// open files. `None` for `unlimited`, and while that process is not a member.
+    #[serde(default)]
+    pub fd_limit: Option<u32>,
     /// The process Zeal started first, then the others by start time; at most MAX_MEMBERS.
     pub members: Vec<ProcessUsage>,
 }
@@ -1388,6 +1393,8 @@ pub struct TreeReading {
     pub members: Vec<MemberReading>,
     /// Windows: the job's totals, which replace the fold.
     pub job: Option<JobAccounting>,
+    /// Linux: the root's soft limit of open files, read when the open files are counted.
+    pub fd_limit: Option<u32>,
 }
 
 /// One tree to read in a `Reader::trees` call.
@@ -1857,7 +1864,9 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - a zombie's `status` without `VmRSS`;
   - `io`;
   - `/proc/stat` with its cpu line and btime;
-  - `meminfo`.
+  - `meminfo`;
+  - `limits` with a soft limit of open files that is a number, `unlimited`, over `u32`, or
+    malformed.
 
   Captures from a Mainnet-syncing zebrad 7.0.0 go under
   `crates/launcher-core/tests/fixtures/proc/`, documented in the fixtures README like the
@@ -1881,7 +1890,8 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A new run resets the counters.
   - Every sample carries the probe's `spawned_at`, across a sleep that `run_secs` misses.
   - An unreadable field keeps its last value in the totals.
-  - A reading that lists no member's open files, with none refused, keeps the last count.
+  - A reading that lists no member's open files, with none refused, keeps the last count and
+    the last soft limit of open files.
   - The peak follows its rule.
 - **`resources.rs`, the machine sampler with a scripted `MachineReader`.**
   - The machine's busy cores come from two readings.
@@ -1900,6 +1910,8 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A slow reader does not pile up reads.
   - Errors do not end sampling; a panic stops only its node, until the node's next run.
   - The open files are listed every 6th tick (the fold's tests keep the count between).
+  - A soft limit of open files that rises from 1,024 to 16,384 between two listings shows
+    16,384 after the second.
   - A node whose probe closes, or whose receivers are gone, is dropped.
   - The hub's warnings name the node's current id.
 - **Supervisor** (`tests/supervisor.rs`).
@@ -1930,6 +1942,7 @@ New fake-zebrad modes, documented in its mode table:
 | `FAKE_ZEBRAD_CHILD=session` | The child calls `setsid()` first, like Zebend's services. | It is a member: by parent link on Unix, by the job on Windows. |
 | `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms of CPU time and exits; this test samples every 3 s, so the child falls between the spawn's sample and the first tick, with seconds to spare. | Its CPU is still counted; it is never listed. |
 | `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms of CPU time and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
+| `FAKE_ZEBRAD_NOFILE=2000` | Unix: 2 s after `Starting zebrad`, sets its own soft limit of open files to 2,000, under its hard limit, as zebrad raises its own when it opens its database. | Linux (`a_raised_open_file_limit_shows`): every sample's `fd_limit` is this test's own soft limit until 2,000 shows, within 30 s. |
 | `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_tick_after_a_run_ended_carries_its_final_reading`, bugs-deferred row 8): a `TickBuilder` over the node's watches, built after the spawn's reading and again after the run's end, carries `resources: None` and the run's last sample, its final reading, in `ended`, with `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. |
 
 The ignored real-zebrad contract job (`tests/real_zebrad.rs`) gains one check: on Regtest,

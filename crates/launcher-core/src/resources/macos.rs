@@ -386,6 +386,7 @@ impl Reader for MacReader {
             members,
             denied,
             job: None,
+            fd_limit: None,
         })
     }
 }

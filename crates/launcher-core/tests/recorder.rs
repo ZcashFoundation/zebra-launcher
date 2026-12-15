@@ -89,6 +89,7 @@ fn sample(run: u64, spawned: u64, read_at: u64, cpu: f64, io: u64, memory: u64) 
         processes: 1,
         threads: Some(40),
         descriptors: Some(300),
+        fd_limit: None,
         members: Vec::new(),
     }
 }
@@ -3353,6 +3354,7 @@ impl Reader for FakeReader {
             }],
             denied: Denied::default(),
             job: None,
+            fd_limit: None,
         })
     }
 }

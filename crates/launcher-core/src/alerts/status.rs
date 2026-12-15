@@ -54,6 +54,8 @@ pub struct NodeIn {
     pub pruned: bool,
     /// The most memory its current run used ([`launcher_types::NodeResources`]).
     pub peak_rss: Option<u64>,
+    /// Its main process's soft limit of open files, from the same sample.
+    pub fd_limit: Option<u32>,
 }
 
 /// The status document of `i`.
@@ -203,10 +205,10 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
             warn: n.logs.warn,
             error: n.logs.error,
         },
-        now: recent.map(now),
+        now: recent.map(|r| now(r, n.fd_limit)),
         lifetime: recent.map(|r| lifetime(&r.now, n.peak_rss)),
         data_bytes: recent.and_then(|r| r.now.data),
-        sync: record.map(sync),
+        sync: record.map(|r| sync(r, id.as_str())),
         efficiency: recent.map(|r| efficiency(r, record, day)),
         eos: stats.and_then(|s| s.eos.as_ref()).map(|e| EosStatus {
             block_height: e.block_height,
@@ -243,7 +245,7 @@ fn state(phase: &Phase) -> String {
     }
 }
 
-fn now(r: &Recent) -> NowStatus {
+fn now(r: &Recent, fd_limit: Option<u32>) -> NowStatus {
     let bps = |f: fn(&Row) -> Option<u64>| r.rate(r.min1, |r| f(r).map(float)).map(whole);
     let disk = |f: fn(&Row) -> u64| r.io_rate(r.min1, f).map(whole);
     // Heights of the node's chain now: not those of the rows before its network changed.
@@ -256,6 +258,8 @@ fn now(r: &Recent) -> NowStatus {
         net_in_bps: bps(|r| r.net_in),
         net_out_bps: bps(|r| r.net_out),
         blocks_per_min: blocks.map(|b| b * 60.0),
+        fds: r.now.fds,
+        fd_limit,
     }
 }
 
@@ -271,8 +275,9 @@ fn lifetime(r: &Row, peak_rss: Option<u64>) -> LifetimeStatus {
     }
 }
 
-fn sync(r: &SyncRecord) -> SyncStatus {
+fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
     let span = r.at_start.zip(r.at_synced);
+    let [sibling_cores, elsewhere_cores] = load(r, id);
     SyncStatus {
         first_started_at: r.first_started_at,
         start_height: r.start_height,
@@ -285,7 +290,41 @@ fn sync(r: &SyncRecord) -> SyncStatus {
             .filter(|c| *c >= 0.0),
         written: (span.filter(|(a, b)| io_known(a, b)))
             .and_then(|(a, b)| b.written.checked_sub(a.written)),
+        sibling_cores,
+        elsewhere_cores,
     }
+}
+
+/// The cores Zeal and the nodes other than `id`, then the rest of the computer, used from the
+/// sync's first start to SYNCED, over the seconds the computer's row recorded then, never the
+/// node's running time, which a stop shortens. A series missing at the start counts from 0,
+/// and one missing at SYNCED (a node removed) counts as the rest. Each `None` without both
+/// loads, over no second, or when it is negative or not finite.
+fn load(r: &SyncRecord, id: &str) -> [Option<f64>; 2] {
+    let (Some(a), Some(b)) = (&r.load_at_start, &r.load_at_synced) else {
+        return [None; 2];
+    };
+    let secs = b
+        .machine_secs
+        .checked_sub(a.machine_secs)
+        .filter(|&s| s > 0);
+    let before = |name: &str| {
+        a.cpu
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0.0, |(_, c)| *c)
+    };
+    let rise = |(name, cpu): &(String, f64)| cpu - before(name);
+    let ours: f64 = b.cpu.iter().map(rise).sum();
+    let own: f64 = b.cpu.iter().filter(|(name, _)| name == id).map(rise).sum();
+    let cores = |cpu: f64| {
+        secs.map(|s| cpu / float(s))
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    };
+    [
+        cores(ours - own),
+        cores(b.machine_cpu - a.machine_cpu - ours),
+    ]
 }
 
 /// Whether `a` and `b`'s samples both had a CPU figure: the CPU-seconds between them are not
@@ -369,7 +408,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        alerts::{Clock, Observation, Rules},
+        alerts::{Clock, Observation, Rules, rules::LoadAt},
         peers::PeerSample,
     };
 
@@ -585,6 +624,7 @@ mod tests {
                     now: Row {
                         turned_away: Some([100, 500, 250]),
                         handshakes: Some([9_000_000, 30_000]),
+                        fds: Some(412),
                         ..row(T, 3_651_198, 51_234.0, [210, 230, 105, 100])
                     },
                     min1: Some(row(T - 64, 3_651_197, 51_202.0, [0; 4])),
@@ -677,6 +717,7 @@ mod tests {
                         ..LogCounts::new(1)
                     },
                     peak_rss: Some(3_400_000_000),
+                    fd_limit: Some(16_384),
                 })
                 .into(),
                 herds: vec![herd],
@@ -883,6 +924,8 @@ mod tests {
         "nodes[].now",
         "nodes[].now.blocks_per_min",
         "nodes[].now.cpu_cores",
+        "nodes[].now.fd_limit",
+        "nodes[].now.fds",
         "nodes[].now.net_in_bps",
         "nodes[].now.net_out_bps",
         "nodes[].now.read_bps",
@@ -914,8 +957,10 @@ mod tests {
         "nodes[].state",
         "nodes[].sync",
         "nodes[].sync.cpu_secs",
+        "nodes[].sync.elsewhere_cores",
         "nodes[].sync.first_started_at",
         "nodes[].sync.run_secs",
+        "nodes[].sync.sibling_cores",
         "nodes[].sync.start_height",
         "nodes[].sync.synced_at",
         "nodes[].sync.wall_secs",
@@ -1019,6 +1064,13 @@ mod tests {
         assert_eq!(zebrad["now"]["cpu_cores"], 0.5);
         assert_eq!(zebrad["now"]["write_bps"], 100);
         assert_eq!(zebrad["now"]["blocks_per_min"], 1.5);
+        assert_eq!(
+            (
+                zebrad["now"]["fds"].clone(),
+                zebrad["now"]["fd_limit"].clone()
+            ),
+            (412.into(), 16_384.into())
+        );
         assert_eq!(zebrad["zeal_requests_per_min"], 12);
         assert_eq!(json["zeal"]["requests_per_min"], 12);
         assert_eq!(json["zeal"]["p2p"]["bytes_in"], 6_000_000);
@@ -1083,6 +1135,82 @@ mod tests {
         record.synced_at = None;
         let sync = efficiency(&world).expect("it spans 1,000 blocks");
         assert_eq!(sync.cpu_secs_per_kblock, 1_000.0 * 51_234.0 / 3_651_198.0);
+    }
+
+    /// The load beside a sync over synthetic loads: zebrad-a synced over 100,000 s of Zeal's
+    /// recording, for 52,200 of which it ran (its rows), with 48,000 CPU-seconds. Zakura used a
+    /// core all along, Zeal a quarter, and the rest of the computer half a core.
+    #[test]
+    fn the_load_beside_a_sync_is_over_the_time_zeal_recorded() {
+        let mut world = World::new();
+        let at = |secs, machine, cpu: &[(&str, f64)]| LoadAt {
+            machine_cpu: machine,
+            machine_secs: secs,
+            cpu: cpu.iter().map(|&(name, c)| (name.to_owned(), c)).collect(),
+        };
+        let start = [("zeal", 1_000.0), ("zebrad-a", 0.0), ("zakura-b", 500.0)];
+        let synced = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 100_500.0),
+        ];
+        let mut load = |start: &[(&str, f64)], synced: &[(&str, f64)], machine: f64| {
+            let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+            record.load_at_start = Some(at(5_000, 10_000.0, start));
+            record.load_at_synced = Some(at(105_000, 10_000.0 + machine, synced));
+            let sync = build(&world.inputs()).nodes[0].sync.expect("a record");
+            assert_eq!(sync.run_secs, Some(52_200), "it ran about half the time");
+            (sync.sibling_cores, sync.elsewhere_cores)
+        };
+        // Over its own 52,200 s it would read 2.39 and 0.96 cores.
+        let machine = 48_000.0 + 100_000.0 + 25_000.0 + 50_000.0;
+        assert_eq!(load(&start, &synced, machine), (Some(1.25), Some(0.5)));
+        // Zakura added during the sync: all its CPU-seconds are the sync's.
+        let synced_new = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 100_000.0),
+        ];
+        assert_eq!(
+            load(&start[..2], &synced_new, machine),
+            (Some(1.25), Some(0.5))
+        );
+        // Zakura removed before SYNCED: what it used counts as the rest of the computer.
+        assert_eq!(load(&start, &synced[..2], machine), (Some(0.25), Some(1.5)));
+        // A negative figure, as when the computer counted less than the series, is null.
+        assert_eq!(load(&start, &synced, 100_000.0), (Some(1.25), None));
+        // So is one from a counter that fell: a node removed, then added again under its id.
+        let earlier = [
+            ("zeal", 1_000.0),
+            ("zebrad-a", 0.0),
+            ("zakura-b", 100_000.0),
+        ];
+        let again = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 0.0),
+        ];
+        assert_eq!(load(&earlier, &again, machine).0, None);
+        // No recorded second, or no load at either end: null.
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        record.load_at_synced = Some(at(5_000, 10_000.0 + machine, &synced));
+        let sync = |world: &World| build(&world.inputs()).nodes[0].sync.expect("a record");
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        record.load_at_synced = None;
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        (record.load_at_start, record.load_at_synced) = (None, Some(at(105_000, 0.0, &synced)));
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
     }
 
     /// A node under Rosetta has no CPU figure, and one whose I/O counters the OS refused has no

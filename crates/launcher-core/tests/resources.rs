@@ -420,6 +420,28 @@ async fn the_tick_after_a_run_ended_carries_its_final_reading() {
 
 /// Windows: the hub holds the run's job only while it reads, and what is left in the job
 /// dies when the supervisor finalizes the run (`KILL_ON_JOB_CLOSE`, and the handle's drop).
+/// zebrad raises its own soft limit of open files when it opens its database, which can be after
+/// the run's first reading: the hub reads the limit anew with every listing of the open files.
+/// The fake starts with this test's limit and sets 2,000, under every usual hard limit.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raised_open_file_limit_shows() {
+    use nix::sys::resource::{Resource, getrlimit};
+
+    let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE).expect("this test's limit");
+    let inherited = u32::try_from(soft).ok();
+    let mut live = Live::start(&[("FAKE_ZEBRAD_NOFILE", "2000")], INTERVAL).await;
+    let before = |sample: &NodeResources| {
+        let limit = sample.fd_limit;
+        assert!(limit == inherited || limit == Some(2_000), "{sample:?}");
+    };
+    let raised = |sample: &NodeResources| sample.fd_limit == Some(2_000);
+    let what = "the raised limit";
+    live.until(Duration::from_secs(30), what, before, raised)
+        .await;
+    live.stop().await;
+}
+
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_job_closes_when_the_run_is_finalized() {

@@ -1799,6 +1799,7 @@ mod tests {
             processes: 1,
             threads: Some(68),
             descriptors: Some(412),
+            fd_limit: None,
             members: vec![ProcessUsage {
                 pid: 4242,
                 parent: None,

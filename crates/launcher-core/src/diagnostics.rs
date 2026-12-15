@@ -951,6 +951,7 @@ mod tests {
             processes: 3,
             threads: Some(70),
             descriptors: Some(412),
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad"), member(4300, Some(4242), "sh")],
         }
     }

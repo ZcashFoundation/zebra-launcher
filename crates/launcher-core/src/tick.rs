@@ -438,6 +438,7 @@ mod tests {
             processes: 1,
             threads: Some(4),
             descriptors: Some(9),
+            fd_limit: None,
             members: Vec::new(),
         }
     }

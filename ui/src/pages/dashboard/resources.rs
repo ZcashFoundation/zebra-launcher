@@ -959,6 +959,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let idle = |pid| idle_line(pid, Some(&last), Some(&summary), "zebrad");
@@ -1086,6 +1087,7 @@ mod tests {
             processes: 16,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![
                 member(10, None, "python3"),
                 member(11, Some(10), "python3"),
@@ -1161,6 +1163,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();
@@ -1282,6 +1285,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();

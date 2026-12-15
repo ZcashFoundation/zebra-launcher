@@ -265,6 +265,10 @@ pub struct NowStatus {
     pub net_in_bps: Option<u64>,
     pub net_out_bps: Option<u64>,
     pub blocks_per_min: Option<f64>,
+    /// Open files (handles on Windows), from its newest row.
+    pub fds: Option<u32>,
+    /// Linux only: its main process's soft limit of open files, read with them every 30 s.
+    pub fd_limit: Option<u32>,
 }
 
 /// Its lifetime counters.
@@ -290,6 +294,10 @@ pub struct SyncStatus {
     pub run_secs: Option<u64>,
     pub cpu_secs: Option<f64>,
     pub written: Option<u64>,
+    /// The cores Zeal and the other nodes, then the rest of the computer, used from its first
+    /// start to SYNCED, over the seconds Zeal recorded then; `None` without the load at both.
+    pub sibling_cores: Option<f64>,
+    pub elsewhere_cores: Option<f64>,
 }
 
 /// Costs per block: over the sync, from the first start to the sync or, while it syncs, to now,

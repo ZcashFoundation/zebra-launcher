@@ -560,6 +560,8 @@ impl MockTree {
             } else {
                 self.root.files + CHILD_FILES * children
             }),
+            // zebrad's on a usual Linux, where it needs no raise.
+            fd_limit: (os.platform() == Platform::Linux).then_some(1_024),
             members,
         };
         if flags.unreadable {
