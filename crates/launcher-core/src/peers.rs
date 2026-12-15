@@ -851,6 +851,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
+        // With one dispatcher registered, tracing-core asks only the default of the thread that
+        // first reaches a callsite whether it is interested, and keeps the answer. Another test
+        // reaches this test's book line on a thread without a subscriber, which would leave it
+        // out. With a second dispatcher, idle, it asks every one registered.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let (out, _samples) = watch::channel(Samples::default());
         let (_cmds, mut cmds) = mpsc::channel(1);
         let node = NodeId::new("a").expect("a valid id");
