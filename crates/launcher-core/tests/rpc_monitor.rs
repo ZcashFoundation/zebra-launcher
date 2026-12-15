@@ -166,7 +166,7 @@ async fn rpc_client_calls_every_method() {
         .expect("getblockchaininfo");
     assert_eq!(chain.blocks, 2_500_000);
     assert_eq!(chain.estimated_height, 2_510_000);
-    assert_eq!(chain.verification_progress, 2_500_000.0 / 2_510_000.0);
+    assert_progress(chain.verification_progress);
     assert_eq!(chain.chain, "main");
     assert_eq!(chain.headers, Some(2_500_001));
     assert_eq!(chain.difficulty, Some(123_456_789.5));
@@ -570,7 +570,7 @@ async fn monitor_follows_the_supervisor_status() {
     .expect("some");
     assert_eq!(first.height, 2_500_000);
     assert_eq!(first.estimated_height, 2_510_000);
-    assert_eq!(first.verification_progress, 2_500_000.0 / 2_510_000.0);
+    assert_progress(first.verification_progress);
     assert_eq!(first.peers, 8);
     assert_eq!(first.mempool_transactions, 42);
     assert_eq!(first.chain, "main");
@@ -1322,4 +1322,16 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
         .expect("in time")
         .expect("the right cookie still gets answers");
     assert_eq!(info["blocks"], 2_500_000);
+}
+
+/// Checks fake-zebrad's verification progress, the tip's share of its estimated height.
+/// The value has no short decimal form, and serde_json's default float parser may read
+/// its JSON one unit in the last place away on some targets, so it is compared within
+/// that.
+fn assert_progress(progress: f64) {
+    let expected = 2_500_000.0 / 2_510_000.0;
+    assert!(
+        (progress - expected).abs() <= f64::EPSILON,
+        "{progress} is not {expected}"
+    );
 }
