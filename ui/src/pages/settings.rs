@@ -13,7 +13,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
-    app::AppState,
+    app::{AppState, Tab},
     clipboard::copy_to_clipboard,
     components::{
         icons::warning_icon, outcome_note::OutcomeNote, radio_choice::RadioChoice, rows::Rows,
@@ -646,19 +646,30 @@ fn take_free_space(
     }
 }
 
-/// Reads the free space at the folder in use with `read` when the row mounts and whenever the
-/// folder changes; the figure is unread until the read lands.
+/// Reads the free space at the folder in use with `read` each time the row comes `on_screen`,
+/// and while it is, when the folder changes or a deletion of the node data ends (`deleting`
+/// goes false). Settings stays mounted ([`crate::app::Tab::stays_mounted`]): its first read,
+/// while Zeal opens, would otherwise be its last, for days with the window in the tray. A new
+/// folder's figure is unread until its read lands; the same folder's stays until the new one.
 fn read_free_space(
     dir_in_use: Memo<Option<String>>,
+    on_screen: Signal<bool>,
+    deleting: Signal<bool>,
     free_in_use: RwSignal<Option<Option<u64>>>,
     read: impl Fn(String) + 'static,
 ) {
-    Effect::new(move |_| {
-        free_in_use.set(None);
-        let Some(dir) = dir_in_use.get() else {
-            return;
-        };
-        read(dir);
+    Effect::new(move |read_for: Option<Option<String>>| {
+        let dir = dir_in_use.get();
+        if read_for.as_ref() != Some(&dir) {
+            free_in_use.set(None);
+        }
+        if on_screen.get()
+            && !deleting.get()
+            && let Some(dir) = &dir
+        {
+            read(dir.clone());
+        }
+        dir
     });
 }
 
@@ -669,22 +680,31 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
     let state = AppState::get();
     let allowed = data_change_open(state);
     let outcome = Transient::<Result<String, String>>::new();
-    // The free space at the folder in use, read (read-only) when the row mounts and whenever
-    // the folder changes.
+    // The free space at the folder in use, read (read-only) each time the page comes on screen
+    // and while it is, when the folder changes or Delete node data ends ([`read_free_space`]).
     let dir_in_use = Memo::new(move |_| {
         state
             .nodes_loaded
             .get()
             .then(|| state.node().info.with(|info| info.data_dir.clone()))
     });
+    let on_screen = Memo::new(move |_| state.tab.get() == Tab::Settings && state.shown.get());
+    let deleting = Memo::new(move |_| busy.get() == Some(Mutation::DeleteNodeData));
     // `None` while unread; `Some(None)` when the backend could not tell.
     let free_in_use = RwSignal::new(None::<Option<u64>>);
-    read_free_space(dir_in_use, free_in_use, move |dir| {
+    let read = move |dir: String| {
         spawn_local(async move {
             let free = api::free_space(dir.clone()).await.ok().flatten();
             take_free_space(dir_in_use, free_in_use, &dir, free);
         });
-    });
+    };
+    read_free_space(
+        dir_in_use,
+        on_screen.into(),
+        deleting.into(),
+        free_in_use,
+        read,
+    );
 
     let change = move |_| {
         if busy.get_untracked().is_some() {
@@ -1053,6 +1073,60 @@ mod tests {
         owner.cleanup();
         take_free_space(dir_in_use, free_in_use, "/data", Some(2));
         assert!(free_in_use.is_disposed());
+    }
+
+    /// Sweep 2's T10: Settings stays mounted, so the data folder's free space was read once,
+    /// while Zeal opened. Days of sync later, or after Delete node data, the row still showed
+    /// that figure, with or without the low-space warning it had then.
+    #[test]
+    fn the_free_space_is_read_each_time_settings_comes_on_screen_and_after_a_deletion() {
+        use crate::app::tests::{run_tasks, test_tasks};
+
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let dir = RwSignal::new(Some("/data".to_owned()));
+            let dir_in_use = Memo::new(move |_| dir.get());
+            let (on_screen, deleting) = (RwSignal::new(true), RwSignal::new(false));
+            let free_in_use = RwSignal::new(None::<Option<u64>>);
+            let reads = StoredValue::new(Vec::<String>::new());
+            let read = move |dir| reads.update_value(|reads| reads.push(dir));
+            read_free_space(
+                dir_in_use,
+                on_screen.into(),
+                deleting.into(),
+                free_in_use,
+                read,
+            );
+            run_tasks();
+            assert_eq!(reads.get_value(), ["/data"], "the page shows");
+            free_in_use.set(Some(Some(400_000_000_000)));
+            // The Dashboard, or the window hidden to the tray, then Settings again.
+            on_screen.set(false);
+            run_tasks();
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the page shows again");
+            // The figure read before stays until the new one lands.
+            assert_eq!(free_in_use.get_untracked(), Some(Some(400_000_000_000)));
+            // Delete node data: read once it ends, not as it starts.
+            deleting.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the deletion starts");
+            deleting.set(false);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 3, "the deletion ends");
+            // Hidden, the folder changes: its old figure goes at once, and it is read as the
+            // page shows again.
+            on_screen.set(false);
+            dir.set(Some("/big".to_owned()));
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 3, "a hidden page reads nothing");
+            assert_eq!(free_in_use.get_untracked(), None);
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value()[3..], ["/big"]);
+        });
     }
 
     #[test]
