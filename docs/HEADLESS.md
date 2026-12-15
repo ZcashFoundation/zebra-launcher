@@ -124,6 +124,9 @@ nodes in the same way:
   added or changed, so that another node may take its old ports in the same reload; then it
   starts on the new ones. A node whose program alone changed is restarted with it; any other
   node runs on.
+- A node follow mode made that the file names becomes the file's at once, running on: follow
+  mode no longer touches it, even with a removal it planned before the reload. One whose
+  removal had already begun goes all the same, and the log says so.
 - A new node is added and started. One the file names again finds its folder, with its chain,
   where it was left.
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The

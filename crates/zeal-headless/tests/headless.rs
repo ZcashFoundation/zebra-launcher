@@ -670,6 +670,58 @@ fn sighup_moves_ports_between_nodes_in_one_reload() {
     );
 }
 
+/// A node follow mode made that a reload's file names becomes the file's at once, in the running
+/// registry, which saves it to launcher.json: follow mode no longer touches it, even when its
+/// program and ports stay as they were.
+#[test]
+fn sighup_hands_a_followed_node_to_the_file() {
+    let setup = Setup::new(1, "");
+    let names_fake0 = fs::read_to_string(&setup.config).expect("the config");
+    // A first run saves fake-0; launcher.json then has it as follow mode's, and the file names no
+    // node, so the next start keeps it as it is.
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(100)).code(), Some(0));
+    let file = setup.dir.path().join("data/launcher.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).expect("saved")).expect("json");
+    let fake0 = &mut saved["nodes"][0];
+    assert_eq!(fake0["id"], "fake-0");
+    fake0["followed"] = true.into();
+    fake0.as_object_mut().expect("a node").remove("from_file");
+    fs::write(&file, saved.to_string()).expect("launcher.json can be written");
+    setup.write("");
+    fs::remove_file(setup.dir.path().join("notify.sock")).expect("the old socket");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let saved = setup.saved_nodes();
+    assert!(
+        saved[0]["followed"] == true && saved[0]["from_file"].is_null(),
+        "{saved:?}"
+    );
+
+    // The same program and ports: only the owner changes.
+    fs::write(&setup.config, names_fake0).expect("the config can be written");
+    sighup(&child);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let node = setup.saved_nodes()[0].clone();
+        if node["from_file"] == true && node["followed"].is_null() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{node}\n{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
 #[test]
 fn notify_test_reaches_a_local_sink() {
     let (url, got) = sink();

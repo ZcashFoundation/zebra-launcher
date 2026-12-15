@@ -682,6 +682,10 @@ enum Cmd {
         id: NodeId,
         reply: Reply<()>,
     },
+    FromFile {
+        id: NodeId,
+        reply: Reply<()>,
+    },
     Remove {
         id: NodeId,
         delete_data: bool,
@@ -1114,6 +1118,14 @@ impl RegistryHandle {
         self.ask(|reply| Cmd::AddSpec { spec, reply }).await
     }
 
+    /// Makes a node the config file's ([`NodeSpec::from_file`]), as `zeal-headless`'s reload does
+    /// for each node its file names: follow mode no longer touches it, and it is never removed
+    /// with its data ([`Self::remove`]). Refused while the node is being removed.
+    pub async fn set_from_file(&self, id: &NodeId) -> Result<(), NodeError> {
+        let id = id.clone();
+        self.ask(|reply| Cmd::FromFile { id, reply }).await
+    }
+
     /// Changes a node ([`nodes::plan_update`], probed with
     /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
     /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
@@ -1243,8 +1255,9 @@ impl RegistryHandle {
     /// ([`nodes::plan_new_node`]), so the first node's, whose files are the
     /// launcher's own, is free again once it is removed. Refused for
     /// the last node (but in headless, [`RegistryConfig::keep_one`]), while
-    /// the node is starting or its data or config is being changed, and while
-    /// a zebrad from an earlier launcher run holds it. Returns the bytes freed as far as they are known (0 for unknown or
+    /// the node is starting or its data or config is being changed, while
+    /// a zebrad from an earlier launcher run holds it, and with `delete_data` for a node the
+    /// config file names ([`NodeSpec::from_file`]). Returns the bytes freed as far as they are known (0 for unknown or
     /// kept); [`NodeError::LeftBehind`] names what could not be deleted once
     /// the node had left the list.
     pub async fn remove(&self, id: &NodeId, delete_data: bool) -> Result<u64, NodeError> {
@@ -1800,6 +1813,9 @@ impl Actor {
                 let result = self.own_peer_cache(&id).await;
                 let _ = reply.send(result);
             }
+            Cmd::FromFile { id, reply } => {
+                let _ = reply.send(self.set_from_file(&id).await);
+            }
             Cmd::Remove {
                 id,
                 delete_data,
@@ -2233,6 +2249,32 @@ impl Actor {
         Ok(())
     }
 
+    /// [`RegistryHandle::set_from_file`].
+    async fn set_from_file(&mut self, id: &NodeId) -> Result<(), NodeError> {
+        if self.closed {
+            return Err(NodeError::Closed);
+        }
+        let index = self.index_of(id)?;
+        if self.nodes[index].removing {
+            return Err(NodeError::Failed("the node is being removed".into()));
+        }
+        let current = self.nodes[index].spec.borrow().clone();
+        let next = NodeSpec {
+            from_file: true,
+            followed: false,
+            ..current.clone()
+        };
+        if next == current {
+            return Ok(());
+        }
+        let mut specs = self.specs();
+        specs[index] = next.clone();
+        self.save(specs).await?;
+        self.nodes[index].spec.send_replace(next);
+        tracing::info!(node = %id, "the config file names the node: follow mode no longer touches it");
+        Ok(())
+    }
+
     fn begin_remove(&mut self, id: &NodeId, delete_data: bool, reply: Reply<u64>) {
         let index = match self.index_of(id) {
             Ok(index) if !self.closed => index,
@@ -2247,6 +2289,12 @@ impl Actor {
         };
         if self.nodes[index].removing {
             let _ = reply.send(Err(NodeError::Failed("the node is being removed".into())));
+            return;
+        }
+        // A follow pass may ask after a reload gave its node to the file.
+        if delete_data && self.nodes[index].spec.borrow().from_file {
+            let why = "the config file names the node: its data stays".into();
+            let _ = reply.send(Err(NodeError::Failed(why)));
             return;
         }
         // A node must stay: another one that is not being removed as well.

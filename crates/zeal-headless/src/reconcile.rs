@@ -1,9 +1,9 @@
 //! SIGHUP (docs/HEADLESS.md, "Reloading"): the config is read again and applied to the running
 //! Zeal as a start applies it to `launcher.json` ([`Config::reconcile`]), through the registry:
 //! a node the file drops is removed with its folder kept, one whose ports changed is stopped
-//! meanwhile and started on them, one whose program alone changed is restarted on it, and a new
-//! one is added and started. The settings go through the settings actor, whose watch the
-//! Notifier reads.
+//! meanwhile and started on them, one whose program alone changed is restarted on it, a node
+//! follow mode made that the file names becomes the file's, and a new one is added and started.
+//! The settings go through the settings actor, whose watch the Notifier reads.
 
 use std::sync::Arc;
 
@@ -76,6 +76,12 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
             });
             continue;
         };
+        // A node follow mode made is the file's once the file names it.
+        if (was.from_file, was.followed) != (spec.from_file, spec.followed)
+            && let Err(err) = zeal.registry.set_from_file(&spec.id).await
+        {
+            tracing::warn!(node = %spec.id, %err, "the config names the node, but it stays as it was");
+        }
         let program = (was.program != spec.program).then(|| spec.program.clone());
         let ports = (!same_ports(was, &spec)).then(|| spec.ports.clone());
         let stopped = ports.is_some();

@@ -1,7 +1,8 @@
 //! Follow mode (docs/HEADLESS.md, "Follow mode"): the plan over random release lists through
 //! `window`, the nodes it never touches, low disk, a release unavailable after two days of
-//! failures, follow mode off, and a pass applied to a registry of fake-zebrad nodes, where a
-//! superseded followed node goes with its data. Linux only, as releases are.
+//! failures, follow mode off, and passes applied to a registry of fake-zebrad nodes, where a
+//! superseded followed node goes with its data and one the config file names stays. Linux only,
+//! as releases are.
 
 #![cfg(target_os = "linux")]
 
@@ -20,9 +21,9 @@ use launcher_core::{
     follow::{self, FollowConfig, FollowState, Plan, UNAVAILABLE_AFTER},
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
-    registry::{self, RegistryConfig},
+    registry::{self, RegistryConfig, RegistryHandle},
     releases::{self, GhRelease},
-    settings::SettingsStore,
+    settings::{SettingsHandle, SettingsStore},
 };
 use launcher_types::{
     Network, NodeId, NodeKind, NodeProgram, Phase, ReleaseInfo, ReleaseState,
@@ -430,4 +431,75 @@ fn config_free(kinds: &[NodeKind]) -> FollowConfig {
         min_free_gb: BTreeMap::new(),
         ..config(kinds)
     }
+}
+
+/// A headless registry of fake-zebrad nodes in `dir`, with no node yet.
+fn headless_registry(dir: &std::path::Path) -> (Paths, SettingsHandle, RegistryHandle) {
+    let paths = Paths::under(dir);
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open_in(&paths, None, Mode::Headless).expect("settings");
+    let mut nodes = RegistryConfig::new(paths.clone(), fake_zebrad());
+    nodes.keep_one = false;
+    let registry = registry::spawn(nodes, settings.clone()).expect("the registry starts");
+    (paths, settings, registry)
+}
+
+/// A followed node the config file names ([`RegistryHandle::set_from_file`], as a reload does) is
+/// follow mode's no more, and saved so: a pass whose window left its release, or with a picked
+/// program, removes nothing, and the removals with their data planned before are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_node_the_file_names_is_never_removed() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (paths, settings, registry) = headless_registry(dir.path());
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let old = node("zebrad-v7-2-0-mainnet", zebrad, mainnet, "v7.2.0", true);
+    let path = fake_zebrad().display().to_string();
+    let picked = NodeSpec {
+        program: NodeProgram::File { path },
+        ..node("zebrad-v7-1-0-mainnet", zebrad, mainnet, "v7.1.0", true)
+    };
+    for spec in [&old, &picked] {
+        let spec = NodeSpec {
+            ports: Vec::new(),
+            ..spec.clone()
+        };
+        within(registry.add_spec(spec)).await.expect("added");
+    }
+    let chain = paths.node_folder(&old.id).data_dir().join("state/chain");
+    fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+    fs::write(&chain, "blocks").expect("a chain");
+    let left = release(zebrad, "v7.2.0", false, ReleaseState::Listed);
+    let (follow, releases) = (config_free(&[zebrad]), [listed("v7.3.0"), left]);
+    let specs = || -> Vec<NodeSpec> { registry.nodes().iter().map(|n| n.spec()).collect() };
+    let mut state = FollowState::default();
+    let before = follow::plan(&follow, &mut state, &releases, &specs(), u64::MAX, NOW);
+    assert_eq!(ids(&before.remove), [old.id.as_str(), picked.id.as_str()]);
+
+    for spec in [&old, &picked] {
+        within(registry.set_from_file(&spec.id))
+            .await
+            .expect("the file's");
+    }
+    let saved = settings.nodes();
+    assert!(
+        saved.iter().all(|n| n.from_file && !n.followed),
+        "{saved:?}"
+    );
+    let after = follow::plan(&follow, &mut state, &releases, &specs(), u64::MAX, NOW + 60);
+    assert!(after.remove.is_empty(), "{after:?}");
+    let before = Plan {
+        add: Vec::new(),
+        ..before
+    };
+    let alerts = within(follow::apply(
+        &registry,
+        &settings.current(),
+        before,
+        NOW + 60,
+    ))
+    .await;
+    assert!(alerts.is_empty(), "{alerts:?}");
+    assert_eq!(ids(&specs()), [old.id.as_str(), picked.id.as_str()]);
+    assert_eq!(fs::read(&chain).expect("the chain stays"), b"blocks");
+    within(registry.shutdown()).await;
 }
