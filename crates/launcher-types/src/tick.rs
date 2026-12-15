@@ -124,6 +124,8 @@ mod tests {
                 }],
             }],
             peers: None,
+            turned_away: None,
+            handshake: None,
         }
     }
 

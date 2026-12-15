@@ -173,6 +173,8 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
             counter("rpc_errors_total", 0.0),
         ],
         peers: Some(super::peers::gauges(stats.peers, input.tick)),
+        turned_away: None,
+        handshake: None,
     };
     // zebrad counts the refusals by version and keeps the newest refused peer's protocol
     // version, from its first refusal on.

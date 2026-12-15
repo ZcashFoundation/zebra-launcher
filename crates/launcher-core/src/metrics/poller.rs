@@ -5,8 +5,10 @@
 //! ([`crate::monitor`]): while the phase is [`Phase::Running`] and a metrics
 //! address is known, it reads the page every interval and publishes the parsed
 //! snapshot, its families named as zebrad names them ([`Impl::metric_renames`])
-//! and reduced to those in [`KEPT_FAMILIES`], with the address book's gauges read
-//! before that into [`MetricsSnapshot::peers`]; otherwise it
+//! and reduced to those in [`KEPT_FAMILIES`], with the address book's gauges, the failed
+//! TCP handshakes and the successful ones' time read before that into
+//! [`MetricsSnapshot::peers`], [`MetricsSnapshot::turned_away`] and
+//! [`MetricsSnapshot::handshake`]; otherwise it
 //! publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
 //! until a read succeeds again. Each read is added to the node's request
@@ -23,7 +25,8 @@ use std::{
 };
 
 use launcher_types::{
-    MetricFamily, MetricSample, MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES,
+    MetricFamily, MetricSample, MetricsSnapshot, Phase, Status,
+    metrics::{KEPT_FAMILIES, names},
     peers::PeerGauges,
 };
 use tokio::sync::watch;
@@ -82,9 +85,10 @@ pub fn client() -> reqwest::Client {
 }
 
 /// Reads and parses `http://<addr>/metrics` once, reads the address book's gauges
-/// into `peers` (about 30 B as JSON), renames its families with `renames`
-/// ([`Impl::metric_renames`]) and keeps only those in [`KEPT_FAMILIES`]: about
-/// 1 KB of the page's 17 KB as JSON, which every tick to the UI carries.
+/// into `peers` (about 30 B as JSON) and the handshakes into `turned_away` and `handshake`,
+/// renames its families with `renames` ([`Impl::metric_renames`]) and keeps only those in
+/// [`KEPT_FAMILIES`], the failed handshakes as their total: about 1 KB of the page's 17 KB
+/// as JSON, which every tick to the UI carries.
 pub async fn fetch(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -113,6 +117,8 @@ pub async fn fetch(
     })?;
     let mut snapshot = parse(&text, SystemTime::now())?;
     snapshot.peers = peer_gauges(&snapshot);
+    snapshot.turned_away = turned_away(&snapshot);
+    snapshot.handshake = handshake(&snapshot);
     let mut kept: Vec<MetricFamily> = Vec::new();
     for mut family in snapshot.families {
         if let Some(name) = renamed(&family.name, renames) {
@@ -126,22 +132,83 @@ pub async fn fetch(
         if !KEPT_FAMILIES.contains(&family.name.as_str()) {
             continue;
         }
+        // Its reasons are in `turned_away`, and the dashboard reads its total.
+        if family.name == names::HANDSHAKE_FAILURES {
+            family.samples = sum(&family.name, family.total().unwrap_or(0.0));
+        }
         match kept.iter_mut().find(|other| other.name == family.name) {
             // One sample with the sum, which the dashboard reads as the family's value.
             Some(other) => {
-                let sum = other.total().unwrap_or(0.0) + family.total().unwrap_or(0.0);
-                let name = other.name.clone();
-                other.samples = vec![MetricSample {
-                    name,
-                    labels: Vec::new(),
-                    value: sum,
-                }];
+                let total = other.total().unwrap_or(0.0) + family.total().unwrap_or(0.0);
+                other.samples = sum(&other.name, total);
             }
             None => kept.push(family),
         }
     }
     snapshot.families = kept;
     Ok(snapshot)
+}
+
+/// A family's samples as one, without labels, of `value`.
+fn sum(name: &str, value: f64) -> Vec<MetricSample> {
+    let name = name.to_owned();
+    vec![MetricSample {
+        name,
+        labels: Vec::new(),
+        value,
+    }]
+}
+
+/// The handshake histogram: with `_bucket` samples from zebrad 7.2, a summary from Zakura, each
+/// with its `_sum` and `_count`.
+const HANDSHAKE_SECONDS: &str = "zcash_net_peer_handshake_duration_seconds";
+
+/// Whether `sample` has the label `key` with `value`.
+fn labelled(sample: &MetricSample, key: &str, value: &str) -> bool {
+    sample.labels.iter().any(|(k, v)| k == key && v == value)
+}
+
+/// A page's failed TCP handshakes by `reason`: `obsolete_version`, `timeout` and every other
+/// reason, matched exactly, each summed and saturating at `u32`. Zeros without the family;
+/// `None` when a sample is not a count.
+fn turned_away(page: &MetricsSnapshot) -> Option<[u32; 3]> {
+    let mut sums = [0_u32; 3];
+    let family = page.family(names::HANDSHAKE_FAILURES);
+    for sample in family.map_or(&[][..], |family| &family.samples) {
+        let slot = if labelled(sample, "reason", "obsolete_version") {
+            0
+        } else if labelled(sample, "reason", "timeout") {
+            1
+        } else {
+            2
+        };
+        // A NaN fails the test. The cast drops a fraction and saturates at u32::MAX.
+        let count = (sample.value >= 0.0).then_some(sample.value as u32)?;
+        sums[slot] = sums[slot].saturating_add(count);
+    }
+    Some(sums)
+}
+
+/// The seconds and the count of a page's successful TCP handshakes: the `_sum` and `_count` of
+/// the `result="success"` series. Zeros without them; `None` with only one, or when the sum is
+/// not finite and ≥ 0 or the count is not a count.
+fn handshake(page: &MetricsSnapshot) -> Option<(f64, u64)> {
+    let family = page.family(HANDSHAKE_SECONDS);
+    let samples = family.map_or(&[][..], |family| &family.samples);
+    let total = |suffix: &str| {
+        let name = format!("{HANDSHAKE_SECONDS}{suffix}");
+        let ours = samples.iter().filter(|s| s.name == name);
+        let success = ours.filter(|s| labelled(s, "result", "success"));
+        success.map(|s| s.value).reduce(|a, b| a + b)
+    };
+    match (total("_sum"), total("_count")) {
+        (None, None) => Some((0.0, 0)),
+        // A NaN fails the tests. The cast drops a fraction and saturates at u64::MAX.
+        (Some(secs), Some(count)) if secs.is_finite() && secs >= 0.0 && count >= 0.0 => {
+            Some((secs, count as u64))
+        }
+        _ => None,
+    }
 }
 
 /// The address book's gauges in [`PeerGauges::book`]'s order, as zebrad (labelled with the
@@ -254,6 +321,9 @@ mod tests {
 
     const ZEBRAD_PAGE: &str = include_str!("../../tests/fixtures/zebrad-7.0.0-metrics.txt");
     const ZAKURA_PAGE: &str = include_str!("../../tests/fixtures/zakura-metrics.txt");
+    /// zebrad 7.2.0's handshake families, captured on Mainnet.
+    const ZEBRAD_HANDSHAKES: &str =
+        include_str!("../../tests/fixtures/zebrad-7.2.0-handshakes.txt");
 
     /// A loopback address nothing listens on.
     fn closed_port() -> SocketAddr {
@@ -385,6 +455,89 @@ mod tests {
                 assert_ne!(name, "zakura_p2p_conn_active");
             }
         }
+    }
+
+    /// The failed handshakes by reason and the successful ones' time and count, from zebrad's
+    /// histogram with buckets and Zakura's summary, are read before the page is reduced: the
+    /// kept snapshot has neither family's buckets, quantiles or reasons, only the failures'
+    /// total, which the dashboard reads. A page without a book gauge still gives them.
+    #[tokio::test]
+    async fn fetch_reads_the_handshakes_and_keeps_none_of_their_buckets() {
+        let zebrad_page = format!("{ZEBRAD_PAGE}{ZEBRAD_HANDSHAKES}");
+        let bookless = ZAKURA_PAGE.replace("candidate_set_pending 1", "");
+        let addr = serve(vec![zebrad_page, ZAKURA_PAGE.into(), bookless]).await;
+        let client = client();
+        let zebrad = fetch(&client, addr, crate::impls::ZEBRAD.metric_renames)
+            .await
+            .expect("zebrad's page");
+        // connection_closed 5 and serialization 95 are neither obsolete nor timed out.
+        assert_eq!(zebrad.turned_away, Some([0, 0, 100]));
+        assert_eq!(zebrad.handshake, Some((6.065_239_48, 9)));
+        let zakura = fetch(&client, addr, crate::impls::ZAKURA.metric_renames)
+            .await
+            .expect("Zakura's page");
+        assert_eq!(zakura.turned_away, Some([4, 9, 7]));
+        assert_eq!(zakura.handshake, Some((12.5, 50)));
+        for (snapshot, total) in [(&zebrad, 100.0), (&zakura, 20.0)] {
+            for family in &snapshot.families {
+                assert_ne!(family.name, HANDSHAKE_SECONDS);
+                let labels = family.samples.iter().flat_map(|s| &s.labels);
+                for (key, _) in labels {
+                    assert!(!["le", "quantile", "reason", "result"].contains(&key.as_str()));
+                }
+            }
+            let failures = snapshot.family(names::HANDSHAKE_FAILURES).expect("kept");
+            assert_eq!(failures.samples.len(), 1);
+            assert_eq!(snapshot.total(names::HANDSHAKE_FAILURES), Some(total));
+        }
+        let bookless = fetch(&client, addr, crate::impls::ZAKURA.metric_renames)
+            .await
+            .expect("Zakura's page without a book gauge");
+        assert_eq!(bookless.peers, None);
+        assert_eq!(
+            (bookless.turned_away, bookless.handshake),
+            (zakura.turned_away, zakura.handshake)
+        );
+    }
+
+    /// A reason is matched exactly, any other goes to other, and sums saturate; a sample that is
+    /// not a count gives none.
+    #[test]
+    fn an_unknown_reason_is_other_and_a_bad_count_gives_none() {
+        let read = |page: &str| turned_away(&parse(page, SystemTime::UNIX_EPOCH).expect("parses"));
+        let page = |reason: &str, value: &str| {
+            ZAKURA_PAGE.replace(
+                "{reason=\"io_error\"} 2",
+                &format!("{{reason=\"{reason}\"}} {value}"),
+            )
+        };
+        assert_eq!(read(&page("Timeout", "2")), Some([4, 9, 7]));
+        assert_eq!(read(&page("timeout ", "2")), Some([4, 9, 7]));
+        assert_eq!(read(&page("timeout", "2")), Some([4, 11, 5]));
+        assert_eq!(read(&page("brand_new", "1e12")), Some([4, 9, u32::MAX]));
+        for bad in ["NaN", "-1"] {
+            assert_eq!(read(&page("io_error", bad)), None, "{bad}");
+        }
+        assert_eq!(read(ZEBRAD_PAGE), Some([0; 3]), "no family, no failure");
+    }
+
+    /// Only the `result="success"` series is read, and a sum that is not finite and ≥ 0, or a
+    /// count without its sum, gives none.
+    #[test]
+    fn only_successful_handshakes_are_read_and_a_bad_sum_gives_none() {
+        let read = |page: &str| handshake(&parse(page, SystemTime::UNIX_EPOCH).expect("parses"));
+        let sum = "_sum{result=\"success\"} 12.5";
+        let with =
+            |value: &str| ZAKURA_PAGE.replace(sum, &format!("_sum{{result=\"success\"}} {value}"));
+        assert_eq!(read(&with("0")), Some((0.0, 50)));
+        for bad in ["NaN", "-0.5", "+Inf"] {
+            assert_eq!(read(&with(bad)), None, "{bad}");
+        }
+        let only_failures = ZAKURA_PAGE.replace("result=\"success\"", "result=\"failed\"");
+        assert_eq!(read(&only_failures), Some((0.0, 0)));
+        let no_sum = ZAKURA_PAGE.replace(&format!("{HANDSHAKE_SECONDS}{sum}"), "");
+        assert_eq!(read(&no_sum), None);
+        assert_eq!(read(ZEBRAD_PAGE), Some((0.0, 0)), "no family, no handshake");
     }
 
     /// A gauge that is not a count up to 65,535, or missing, gives no book; a bad v2 count

@@ -1618,6 +1618,8 @@ mod tests {
                 })
                 .collect(),
             peers: None,
+            turned_away: None,
+            handshake: None,
         }
     }
 

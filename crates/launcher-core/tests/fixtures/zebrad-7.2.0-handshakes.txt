@@ -1,0 +1,37 @@
+# HELP zcash_net_peer_handshake_failures_total Failed peer handshakes, by reason.
+# TYPE zcash_net_peer_handshake_failures_total counter
+zcash_net_peer_handshake_failures_total{reason="connection_closed"} 5
+zcash_net_peer_handshake_failures_total{reason="serialization"} 95
+
+# HELP zcash_net_peer_handshake_duration_seconds Time taken to complete or fail a peer handshake.
+# TYPE zcash_net_peer_handshake_duration_seconds histogram
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.01"} 0
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.025"} 0
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.05"} 0
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.1"} 1
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.25"} 4
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="0.5"} 4
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="1"} 7
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="2"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="3"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="5"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="10"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="30"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="success",le="+Inf"} 9
+zcash_net_peer_handshake_duration_seconds_sum{result="success"} 6.06523948
+zcash_net_peer_handshake_duration_seconds_count{result="success"} 9
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.01"} 0
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.025"} 10
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.05"} 34
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.1"} 45
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.25"} 85
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="0.5"} 95
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="1"} 97
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="2"} 100
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="3"} 100
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="5"} 100
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="10"} 100
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="30"} 100
+zcash_net_peer_handshake_duration_seconds_bucket{result="failure",le="+Inf"} 100
+zcash_net_peer_handshake_duration_seconds_sum{result="failure"} 17.184535029
+zcash_net_peer_handshake_duration_seconds_count{result="failure"} 100

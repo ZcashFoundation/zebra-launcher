@@ -66,6 +66,8 @@ pub fn parse(text: &str, at: SystemTime) -> Result<MetricsSnapshot, ParseError> 
         at,
         families: page.families,
         peers: None,
+        turned_away: None,
+        handshake: None,
     })
 }
 

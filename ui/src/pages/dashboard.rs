@@ -927,6 +927,8 @@ mod tests {
                 family(names::CHAIN_COUNT, MetricKind::Gauge, f64::NAN),
             ],
             peers: None,
+            turned_away: None,
+            handshake: None,
         };
         let mut history = MetricsHistory::default();
         history.push(&snapshot);
@@ -1054,6 +1056,8 @@ mod tests {
                 family(names::UNREADY_PEERS, MetricKind::Gauge, 1.0),
             ],
             peers: None,
+            turned_away: None,
+            handshake: None,
         });
         let table = peers_table(chart, &history, &metrics);
         let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
@@ -1525,6 +1529,8 @@ mod tests {
                     312_400_000_000.0,
                 )],
                 peers: None,
+                turned_away: None,
+                handshake: None,
             }));
             // The node stops: the page keeps its last values, muted.
             node.record_stats(None);

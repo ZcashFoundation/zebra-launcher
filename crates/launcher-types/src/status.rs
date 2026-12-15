@@ -316,8 +316,9 @@ pub struct EosStatus {
     pub estimated_time: u64,
 }
 
-/// Its connected peers, and how many joined and left in the last 24 h: `None` while a row from
-/// a day before is missing, or its counter fell.
+/// Its connected peers, and how many joined and left in the last 24 h, with its failed TCP
+/// handshakes and its successful ones' mean ms: each of these `None` while a row from a day
+/// before is missing, or its counter fell, and the mean also without a handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSetStatus {
     #[serde(rename = "in")]
@@ -330,6 +331,12 @@ pub struct PeerSetStatus {
     pub out_top_group: u16,
     /// From its first inbound peer; not after 6 h of Running without one; `None` before either.
     pub reachable: Option<bool>,
+    /// `[obsolete version, timeout, other]`.
+    pub turned_away_24h: Option<[u32; 3]>,
+    pub handshake_ms_24h: Option<u64>,
+    /// The sample's ping times' p50 and p90, and its peers whose ping has waited over 10 s.
+    pub rtt_ms: Option<[u16; 2]>,
+    pub ping_stalled: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

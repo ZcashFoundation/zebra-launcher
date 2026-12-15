@@ -207,7 +207,8 @@ mod tests {
             "now": {"rss": 3_100_000_000_u64}, "lifetime": {"cpu_secs": 1.0, "read": 0, "written": 0,
             "up_secs": 1, "peak_rss": 3_400_000_000_u64},
             "sync": {"first_started_at": T - 90_000, "synced_at": T - 73_740, "wall_secs": 16_260},
-            "peer_set": {"in": 12, "out": 25, "out_top_group": 3, "reachable": false},
+            "peer_set": {"in": 12, "out": 25, "out_top_group": 3, "reachable": false,
+                         "ping_stalled": 0},
             "book": {"live": 37, "stale": 300, "pending": 2, "new": 2_900, "failed": 1_600}});
         zebrad
             .as_object_mut()

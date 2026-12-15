@@ -1049,6 +1049,15 @@ pub struct MetricsSnapshot {
     /// lacks one or one is out of range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<peers::PeerGauges>,
+    /// Failed TCP handshakes by reason, `[obsolete_version, timeout, other]`, each a sum that
+    /// saturates, read before the families are reduced: zeros without the family; `None` when a
+    /// sample is not a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turned_away: Option<[u32; 3]>,
+    /// The seconds and the count of the successful TCP handshakes (`_sum` and `_count`), read
+    /// likewise: zeros without them; `None` when the sum is not finite and ≥ 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake: Option<(f64, u64)>,
 }
 
 impl MetricsSnapshot {
@@ -2057,6 +2066,8 @@ mod tests {
                 vec![sample("zcash_net_peers", &[("network", "main")], 8.0)],
             )],
             peers: None,
+            turned_away: None,
+            handshake: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["families"][0]["kind"], "gauge");
@@ -2118,6 +2129,8 @@ mod tests {
                 family("empty", MetricKind::Gauge, Vec::new()),
             ],
             peers: None,
+            turned_away: None,
+            handshake: None,
         };
         // A gauge with one labelled sample is still a single value.
         assert_eq!(snapshot.gauge("zcash_net_peers"), Some(8.0));

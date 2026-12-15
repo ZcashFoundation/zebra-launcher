@@ -758,7 +758,11 @@ The tick also carries each node's address-book gauges: the metrics poller reads 
 Zakura's `candidate_set_*` families and Zakura's `zakura_p2p_conn_active` into a typed
 `MetricsSnapshot::peers` (`PeerGauges`) before it keeps `KEPT_FAMILIES`, so the families
 themselves reach neither the tick nor the UI's history. That is about 30 B as JSON on each
-metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured).
+metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured). Its
+TCP handshakes go the same way, into `turned_away` and `handshake`
+([PEERS.md](PEERS.md#handshakes)): about 50 B more per read, while the handshake histogram's
+buckets (26 samples in zebrad 7.2) never reach the tick, and the failures' family reaches it as
+one sample, its total, not one per reason.
 
 ### What Network crawling costs
 
@@ -796,9 +800,9 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc`, `ab` and `rd` | 2 days |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc`, `ab`, `rd`, `ht` and `hs` | 2 days |
 | 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows, and `rd` is set when every row of the minute had it | 31 days |
-| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` and `rd` likewise | 2 years |
+| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` and `rd` likewise, with `ht` and `hs` too | 2 years |
 
 - **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
   no height, peers or data size, the computer's no network, and Zeal's none before its first
@@ -813,6 +817,14 @@ rows.
   about 50 to 60 B a row: about 79 KB a day of minute rows and 8 KB of 10-minute rows per
   node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
   measured).
+- **Handshakes.** A node's row also carries `ht`, its failed TCP handshakes `[obsolete version,
+  timeout, other]`, and `hs`, its successful ones' `[ms, count]`, from its metrics page
+  ([PEERS.md](PEERS.md#handshakes)): lifetime counters like `pc`, each present once a page of a
+  run gave it or the base counts any. Only the 10-minute rows store them, since the status
+  document reads them a day apart (`Recent.now` and `Recent.day`), though every row in memory
+  has them: about 40 B a row, so about 6 KB a day per node (estimate, not measured). After a
+  crash of Zeal their base comes from the newest 10-minute row, so the 10 minutes still open are
+  not counted, and no row falls below a stored one.
 - **Ready.** A node's row in memory has `rd` when its run is live and the node is ready:
   `/ready` answers 200, or without a health port its tip is at its estimate, by statistics that
   answered within 45 s of the row (a hung node keeps its last ones). A coarse row keeps
@@ -841,8 +853,8 @@ rows.
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null,
   "network":{"network":"testnet","since":…}}`: the lifetime counters before the open run
-  (under the row's keys, `pc` included), the run while it is live, and a node's network
-  with the time of its first row with a height after the network last changed (0 when no
+  (under the row's keys, `pc`, `ht` and `hs` included), the run while it is live, and a node's
+  network with the time of its first row with a height after the network last changed (0 when no
   change was seen). Each tick whose row has a height notes the network the node's spec has
   (`NodeFeed::network`, `SeriesStore::note_network`): the first noted stands for the rows
   before too, and a change of network (Settings > Network, which keeps the node's folder)
@@ -903,8 +915,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      metrics page (`zcash_net_{in,out}_bytes_total`, taken only from a page read after the
      run's spawn), Zeal's requests from `NodeHandle.requests`, and `pc` from PeerWatch's
      sample of the run (its joins and departures, when the sample's registry serial and run
-     are the node's; a PeerWatch that started again counts from 0, which reads as a fall).
-     `ab` is the metrics page's address book. `up` is whether the probe
+     are the node's; a PeerWatch that started again counts from 0, which reads as a fall),
+     and `ht` and `hs` from its metrics page, as the network bytes, each the largest the run's
+     pages gave. `ab` is the metrics page's address book. `up` is whether the probe
      names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
      memory of every sample the hub sent since the last row. Zeal's row counts from its
      base plus this session's, its `ni` and `no` from the P2P counters' bytes, and the

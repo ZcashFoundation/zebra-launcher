@@ -154,6 +154,18 @@ fn metrics(read_at: u64, net_in: f64, net_out: f64) -> MetricsSnapshot {
             counter(names::NET_OUT_BYTES, net_out),
         ],
         peers: None,
+        turned_away: None,
+        handshake: None,
+    }
+}
+
+/// A page read at `read_at` with `turned_away` handshakes and the successful ones' seconds and
+/// count.
+fn handshakes(read_at: u64, turned_away: [u32; 3], success: (f64, u64)) -> MetricsSnapshot {
+    MetricsSnapshot {
+        turned_away: Some(turned_away),
+        handshake: Some(success),
+        ..metrics(read_at, 0.0, 0.0)
     }
 }
 
@@ -365,6 +377,8 @@ fn assert_not_lower(before: &Row, after: &Row) {
         ]
         .into_iter()
         .chain(row.churn.unwrap_or_default().map(u64::from))
+        .chain(row.turned_away.unwrap_or_default().map(u64::from))
+        .chain(row.handshakes.unwrap_or_default())
     };
     assert!(
         after.cpu_secs >= before.cpu_secs,
@@ -715,6 +729,115 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     node.peers(SERIAL, 1, [5, 0, 0, 1]);
     recorder.tick_at(at(spawned + 10));
     assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
+}
+
+/// `ht` and `hs`, the failed handshakes and the successful ones' ms and count from the metrics
+/// page, count on from the base across a run's close, and after a kill of Zeal from the newest
+/// 10-minute row, the only tier that stores them: the open 10 minutes are lost, and no counter
+/// falls below a stored row. `Recent.now` carries them; rows and a `node.json` from before
+/// them still load.
+#[test]
+fn handshake_counters_count_on_across_runs_and_a_kill_and_ride_only_the_10_minute_tier() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut first, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    let counts = |row: Row| (row.turned_away, row.handshakes);
+
+    // Run 1: the page's counters, the ms rounded; a page from before the run counts nothing.
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 5, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(T0 - 5, [50; 3], (50.0, 50))));
+    for _ in 0..2 {
+        assert_eq!(counts(tick(&mut first, &mut rows)), (None, None));
+    }
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 5, [1, 2, 3], (1.5004, 3))));
+    let row = tick(&mut first, &mut rows);
+    assert_eq!(counts(row), (Some([1, 2, 3]), Some([1_500, 3])));
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 15, [2, 4, 6], (3.0, 6))));
+    tick(&mut first, &mut rows);
+
+    // Run 1 ends: its counts join the base, and run 2's count on from them.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 2, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    let stopped = tick(&mut first, &mut rows);
+    assert_eq!(counts(stopped), (Some([2, 4, 6]), Some([3_000, 6])));
+    node.probe.send_replace(Some(probe(2, T0 + 40)));
+    node.sample(sample(2, T0 + 40, T0 + 45, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 45, [1, 0, 0], (0.25, 1))));
+    while rows.last().expect("rows").t < T0 + 600 {
+        tick(&mut first, &mut rows);
+    }
+    let stored = |tier| -> Vec<Row> {
+        let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
+        let rows = files
+            .iter()
+            .map(|file| store::read_rows(file).expect("the rows read"));
+        rows.flatten().collect()
+    };
+    let ten_minutes = stored(Tier::TenMinutes);
+    assert_eq!(ten_minutes.len(), 1, "the first 10 minutes are written");
+    assert_eq!(counts(ten_minutes[0]), (Some([3, 4, 6]), Some([3_250, 7])));
+    for tier in [Tier::TenSeconds, Tier::Minute] {
+        let rows = stored(tier);
+        assert!(rows.len() > 1, "{tier:?}");
+        assert!(
+            rows.iter().all(|row| counts(*row) == (None, None)),
+            "{tier:?}"
+        );
+    }
+
+    // More counts in the open 10 minutes, then Zeal is killed: no flush, no close.
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 610, [9, 0, 0], (2.0, 9))));
+    let killed = tick(&mut first, &mut rows);
+    assert_eq!(counts(killed), (Some([11, 4, 6]), Some([5_000, 15])));
+    drop(first);
+
+    // Zeal starts again: the base is the larger of node.json's (run 1's) and the 10-minute
+    // row's, and the new runtime's run 1 counts on from it.
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 + 700;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, spawned + 5, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(spawned + 5, [1, 1, 1], (0.5, 1))));
+    for secs in [10, 20] {
+        recorder.tick_at(at(spawned + secs));
+    }
+    let after = node_row(&recorder).now;
+    assert_not_lower(&ten_minutes[0], &after);
+    assert_eq!(counts(after), (Some([4, 5, 7]), Some([3_750, 8])));
+
+    // Rows and a node.json from before `ht` and `hs` load, and count from 0.
+    let old = dir.path().join("old");
+    let files = SeriesFiles {
+        node_json: old.join("node.json"),
+        runs_jsonl: old.join("runs.jsonl"),
+        dir: old.join("history"),
+    };
+    fs::create_dir_all(&files.dir).expect("a folder");
+    let line = "{\"t\":1796817600,\"up\":true,\"c\":1.5,\"m\":9,\"mx\":9,\"r\":0,\"w\":0,\"us\":60,\"rq\":0,\"pc\":[1,2,3,4]}\n";
+    fs::write(files.dir.join(Tier::TenMinutes.file_name(T0)), line).expect("an old row");
+    let base = "{\"v\":1,\"base\":{\"c\":1.5,\"r\":0,\"w\":0,\"ni\":0,\"no\":0,\"us\":60,\"rq\":0,\"pc\":[1,2,3,4]},\"open_run\":null}";
+    fs::write(&files.node_json, base).expect("an old node.json");
+    let row = store::newest_row(&files.dir, Tier::TenMinutes).expect("it reads");
+    assert_eq!(row.map(counts), Some((None, None)));
+    let (store, _) = SeriesStore::open(files, T0 + 60).expect("it opens");
+    assert_eq!(
+        (store.base().turned_away, store.base().handshakes),
+        ([0; 3], [0; 2])
+    );
+    assert_eq!(store.base().churn, [1, 2, 3, 4]);
 }
 
 /// A node ready at every sample of a minute has `rd` on that minute's row, and the 10 s rows

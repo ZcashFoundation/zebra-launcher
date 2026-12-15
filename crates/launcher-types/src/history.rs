@@ -18,11 +18,11 @@ pub const GAP_STEPS: u64 = 3;
 
 /// One point of a node's history, of Zeal's or of the computer's, stored as one JSON line.
 ///
-/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`) are lifetime totals. The other
-/// fields are values as they stood when the row was taken. A field with no value is left out
-/// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
-/// have no height or peers, the computer's no network, and every row of a stored series is
-/// written, so each byte counts (docs/RESOURCES.md, "History on disk").
+/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`, `ht`, `hs`) are lifetime totals.
+/// The other fields are values as they stood when the row was taken. A field with no value is
+/// left out of the line, not written as `null`, and reads as `None`: Zeal's and the computer's
+/// rows have no height or peers, the computer's no network, and every row of a stored series
+/// is written, so each byte counts (docs/RESOURCES.md, "History on disk").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// When the row was taken, in seconds since the Unix epoch on the backend's clock. Rows
@@ -109,6 +109,13 @@ pub struct Row {
     /// 10-minute tiers store it, and rows stored without it read as not ready.
     #[serde(rename = "rd", default, skip_serializing_if = "std::ops::Not::not")]
     pub rd: bool,
+    /// The node's failed TCP handshakes, `[obsolete version, timeout, other]`
+    /// ([`crate::MetricsSnapshot::turned_away`]). Only the 10-minute tier stores it.
+    #[serde(rename = "ht", default, skip_serializing_if = "Option::is_none")]
+    pub turned_away: Option<[u32; 3]>,
+    /// The node's successful TCP handshakes, `[ms, count]`, as `ht`.
+    #[serde(rename = "hs", default, skip_serializing_if = "Option::is_none")]
+    pub handshakes: Option<[u64; 2]>,
 }
 
 /// What a node used in its ready time ([`ready_window`]), summed over pairs of rows.

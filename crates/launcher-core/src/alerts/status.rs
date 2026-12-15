@@ -151,6 +151,8 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
         let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
         let rose = |k: usize| day.and_then(|(now, day)| now[k].checked_sub(day[k]));
         let sum = |a, b| rose(a)?.checked_add(rose(b)?);
+        let ht = recent.and_then(|r| r.now.turned_away.zip(r.day?.turned_away));
+        let hs = recent.and_then(|r| r.now.handshakes.zip(r.day?.handshakes));
         PeerSetStatus {
             inbound: s.inbound,
             outbound: s.outbound,
@@ -158,6 +160,16 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
             left_24h: sum(2, 3),
             out_top_group: s.out_top_group,
             reachable: i.rules.reachable.get(id).copied(),
+            turned_away_24h: ht.and_then(|(now, day)| {
+                let [a, b, c] = [0, 1, 2].map(|k| now[k].checked_sub(day[k]));
+                Some([a?, b?, c?])
+            }),
+            handshake_ms_24h: hs.and_then(|([ms, n], [ms_before, n_before])| {
+                ms.checked_sub(ms_before)?
+                    .checked_div(n.checked_sub(n_before)?)
+            }),
+            rtt_ms: s.rtt_ms,
+            ping_stalled: s.ping_stalled,
         }
     });
     NodeStatus {
@@ -486,8 +498,8 @@ mod tests {
                 churn: [0; 4],
                 stale: false,
                 counts: Default::default(),
-                rtt_ms: None,
-                ping_stalled: 0,
+                rtt_ms: Some([85, 240]),
+                ping_stalled: 2,
             });
             let mut zakura = obs(
                 "zakura-b",
@@ -570,10 +582,18 @@ mod tests {
             latest.series.insert(
                 "zebrad-a".into(),
                 Recent {
-                    now: row(T, 3_651_198, 51_234.0, [210, 230, 105, 100]),
+                    now: Row {
+                        turned_away: Some([100, 500, 250]),
+                        handshakes: Some([9_000_000, 30_000]),
+                        ..row(T, 3_651_198, 51_234.0, [210, 230, 105, 100])
+                    },
                     min1: Some(row(T - 64, 3_651_197, 51_202.0, [0; 4])),
                     min10: Some(row(T - 640, 3_651_182, 51_000.0, [0; 4])),
-                    day: Some(row(T - 86_400, 3_650_000, 41_234.0, [10, 20, 5, 5])),
+                    day: Some(Row {
+                        turned_away: Some([4, 20, 10]),
+                        handshakes: Some([1_000_000, 10_000]),
+                        ..row(T - 86_400, 3_650_000, 41_234.0, [10, 20, 5, 5])
+                    }),
                     chain_since: 0,
                 },
             );
@@ -731,8 +751,8 @@ mod tests {
     }
 
     /// The field names of work/DESIGN-M3-M6.md §4.5, with DESIGN-PEERS §4.5's `peer_set` and
-    /// `book`, runziggurat §3.2's `out_top_group` and `reachable`, and DESIGN-PERF §7's `perf`
-    /// and `day`.
+    /// `book`, runziggurat §3.2's `out_top_group` and `reachable`, DESIGN-PERF §7's `perf`
+    /// and `day`, and DESIGN-M6 §2's peer-set figures.
     const SHAPE: &[&str] = &[
         "alerts",
         "alerts[].at",
@@ -869,12 +889,16 @@ mod tests {
         "nodes[].now.rss",
         "nodes[].now.write_bps",
         "nodes[].peer_set",
+        "nodes[].peer_set.handshake_ms_24h",
         "nodes[].peer_set.in",
         "nodes[].peer_set.joined_24h",
         "nodes[].peer_set.left_24h",
         "nodes[].peer_set.out",
         "nodes[].peer_set.out_top_group",
+        "nodes[].peer_set.ping_stalled",
         "nodes[].peer_set.reachable",
+        "nodes[].peer_set.rtt_ms",
+        "nodes[].peer_set.turned_away_24h",
         "nodes[].peers",
         "nodes[].program",
         "nodes[].program.commit",
@@ -983,6 +1007,13 @@ mod tests {
         );
         assert_eq!(mainnet["splits"][0]["first_divergent"]["b"], "00ee");
         assert_eq!(zebrad["peer_set"]["reachable"], false);
+        assert_eq!(
+            zebrad["peer_set"]["turned_away_24h"],
+            serde_json::json!([96, 480, 240])
+        );
+        assert_eq!(zebrad["peer_set"]["handshake_ms_24h"], 400);
+        assert_eq!(zebrad["peer_set"]["rtt_ms"], serde_json::json!([85, 240]));
+        assert_eq!(zebrad["peer_set"]["ping_stalled"], 2);
         assert_eq!(zebrad["book"]["new"], 2_900);
         // Rates over the last minute and 10 minutes, costs from the lifetime counters.
         assert_eq!(zebrad["now"]["cpu_cores"], 0.5);
@@ -1164,6 +1195,56 @@ mod tests {
             sample.stale = true;
         }
         assert_eq!(build(&world.inputs()).nodes[0].peer_set, None);
+    }
+
+    /// The failed handshakes are null without a row from a day before, without them in a row
+    /// (one stored before them), or when a counter fell; their mean ms also when no handshake
+    /// succeeded. The ping times are the sample's.
+    #[test]
+    fn turned_away_and_the_handshake_mean_are_null_under_their_rules() {
+        let mut world = World::new();
+        let peer_set = |world: &World| build(&world.inputs()).nodes[0].peer_set.expect("sampled");
+        let both = |world: &World| {
+            let set = peer_set(world);
+            (set.turned_away_24h, set.handshake_ms_24h)
+        };
+        assert_eq!(both(&world), (Some([96, 480, 240]), Some(400)));
+        assert_eq!(
+            (peer_set(&world).rtt_ms, peer_set(&world).ping_stalled),
+            (Some([85, 240]), 2)
+        );
+        fn day(world: &mut World) -> &mut Row {
+            let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+            recent.day.as_mut().expect("a day row")
+        }
+        // A counter fell: other, then the ms, then the count.
+        day(&mut world).turned_away = Some([4, 20, 251]);
+        day(&mut world).handshakes = Some([9_000_001, 10_000]);
+        assert_eq!(both(&world), (None, None));
+        day(&mut world).handshakes = Some([1_000_000, 30_001]);
+        assert_eq!(both(&world).1, None);
+        // No handshake succeeded in the day, whatever the ms.
+        day(&mut world).handshakes = Some([1_000_000, 30_000]);
+        assert_eq!(both(&world).1, None);
+        // A day row stored before them, then none.
+        day(&mut world).turned_away = None;
+        day(&mut world).handshakes = None;
+        assert_eq!(both(&world), (None, None));
+        world
+            .latest
+            .series
+            .get_mut("zebrad-a")
+            .expect("a series")
+            .day = None;
+        assert_eq!(both(&world), (None, None));
+        // The sample's ping times, as they are.
+        if let Some(sample) = &mut world.obs[0].peers {
+            (sample.rtt_ms, sample.ping_stalled) = (None, 0);
+        }
+        assert_eq!(
+            (peer_set(&world).rtt_ms, peer_set(&world).ping_stalled),
+            (None, 0)
+        );
     }
 
     #[test]

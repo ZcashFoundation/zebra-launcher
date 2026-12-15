@@ -409,6 +409,8 @@ impl HerdNode {
             at: clock::now(),
             families: Vec::new(),
             peers: Some(PeerGauges { v2, ..gauges }),
+            turned_away: None,
+            handshake: None,
         };
         nodes::queue(&self.id(), |tick| tick.metrics = Some(Some(metrics)));
         self.stats.set(Some(stats));

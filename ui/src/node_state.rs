@@ -537,6 +537,8 @@ mod tests {
             at: at(secs),
             families: Vec::new(),
             peers: None,
+            turned_away: None,
+            handshake: None,
         }
     }
 

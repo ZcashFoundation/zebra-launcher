@@ -82,8 +82,8 @@ pub fn node_addresses(params: Option<&Value>, zakura: bool) -> Result<Value, Ref
     }
 }
 
-/// `page` with the values of the file's `gauges` and `v2` in place of its own, its labels kept;
-/// as it is without the file or those keys.
+/// `page` with the values of the file's `gauges` and `v2` in place of its own, its labels kept,
+/// and the file's `metrics` text after it; as it is without the file or those keys.
 pub fn metrics(page: &'static str) -> Cow<'static, str> {
     let Some(Ok(file)) = read() else {
         return page.into();
@@ -102,5 +102,11 @@ pub fn metrics(page: &'static str) -> Cow<'static, str> {
             _ => format!("{line}\n"),
         }
     });
-    lines.collect::<String>().into()
+    let mut page = lines.collect::<String>();
+    page.push_str(
+        file.get("metrics")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    page.into()
 }

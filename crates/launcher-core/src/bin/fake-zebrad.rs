@@ -129,6 +129,7 @@
 //! | `verbose` | `"refuse"`: `verbose` gets `-8`, as from a zebrad whose RPC has no authentication; `"ignore"`: it gets the answer without `verbose`, as from a node whose method has bitcoind's two parameters only; `"absent"`: no `getnodeaddresses` (`-32601`), as zebrad 7.3.0 |
 //! | `gauges` | the values of `candidate_set_recently_live`, `_disconnected`, `_pending`, `_gossiped` and `_failed` on `/metrics`, their labels kept |
 //! | `v2` | the value of Zakura's `zakura_p2p_conn_active` on `/metrics` |
+//! | `metrics` | text added at the end of `/metrics`, as it is: more families, such as the handshakes' |
 //!
 //! Without a key, `getpeerinfo` and `getnodeaddresses` answer `[]` and the page keeps its
 //! values. As Zakura the fake has no `getnodeaddresses`, file or not.
