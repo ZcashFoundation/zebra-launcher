@@ -258,10 +258,11 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
-- **Counts for the rest of Zeal.** PeerWatch publishes numbers to the rest of Zeal: no IP,
-  group prefix, agent or book. The planned website shows the same interface as the desktop,
-  peer IPs included, to signed-in users only. The map's layer holds 1° cells, country codes
-  and counts only.
+- **Counts for the rest of Zeal.** PeerWatch's published samples are counts only: no IP,
+  group prefix, agent or book. The one thing it publishes with IPs is each network's own
+  nodes (`OwnNets`), which it hands in memory to the crawler alone (Memory only, above). The
+  planned website shows the same interface as the desktop, peer IPs included, to signed-in
+  users only. The map's layer holds 1° cells, country codes and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
