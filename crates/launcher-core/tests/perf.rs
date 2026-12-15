@@ -21,8 +21,8 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig},
     nodes::NodeSpec,
     perf::{
-        self, PerfLink, PerfPlan, PerfPlans, ProbeSet, ProbeTip, Prober, ProberConfig, RpcFail,
-        SIGHTINGS, Sighting,
+        self, PerfLink, PerfPlan, ProbeSet, ProbeTip, Prober, ProberConfig, RpcFail, SIGHTINGS,
+        Sighting,
     },
     rpc::{BestBlock, BlockSummary, RpcError},
 };
@@ -161,11 +161,8 @@ fn test_wall() -> u64 {
 }
 
 /// Plans that measure nothing: a prober does not read them.
-fn no_plans() -> PerfPlans {
-    PerfPlans {
-        mainnet: watch::channel(PerfPlan::off()).1,
-        testnet: watch::channel(PerfPlan::off()).1,
-    }
+fn no_plans() -> [watch::Receiver<PerfPlan>; 2] {
+    std::array::from_fn(|_| watch::channel(PerfPlan::off()).1)
 }
 
 /// A prober of `script` for `node` on the grid from `epoch`, sending to `sightings`, and its
@@ -454,10 +451,7 @@ fn probed_monitor(
 ) {
     let (sightings, received) = mpsc::channel(SIGHTINGS);
     let link = PerfLink {
-        plans: PerfPlans {
-            mainnet: plan,
-            testnet: watch::channel(PerfPlan::off()).1,
-        },
+        plans: [plan, watch::channel(PerfPlan::off()).1],
         sightings,
         dropped: Arc::default(),
         wall: perf::wall_ms,

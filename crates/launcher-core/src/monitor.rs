@@ -42,7 +42,7 @@ use tokio::sync::watch;
 use crate::{
     log_span::LogSpan,
     nodes::NodeSpec,
-    perf::{self, PerfLink, PerfPlan, ProbeTip, Prober, ProberConfig},
+    perf::{self, PerfLink, PerfPlan, ProbeTip, Prober, ProberConfig, tracker::index},
     rpc::{
         BlockchainInfo, DeprecationInfo, EndOfService, Info, MempoolInfo, RpcClient, RpcError,
         active_upgrade, zat_to_zec,
@@ -725,7 +725,7 @@ fn peer_count(info: &Info) -> u16 {
 async fn plan_changed(perf: &mut Option<(PerfLink, watch::Receiver<NodeSpec>)>) {
     if let Some((link, spec)) = perf {
         let network = spec.borrow().network;
-        if link.plans.of(network).changed().await.is_ok() {
+        if link.plans[index(network)].changed().await.is_ok() {
             return;
         }
     }
@@ -800,7 +800,7 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
             .filter(|_| !starting)
             .and_then(|(link, spec)| {
                 let spec = spec.borrow();
-                let plan = link.plans.of(spec.network).borrow_and_update().clone();
+                let plan = link.plans[index(spec.network)].borrow_and_update().clone();
                 plan.probes(&spec.id)
                     .then(|| (plan, spec.id.clone(), &*link))
             });

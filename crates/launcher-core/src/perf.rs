@@ -21,7 +21,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use launcher_types::{Network, NodeId, Phase, RpcProblemKind, at_tip};
+use launcher_types::{NodeId, Phase, RpcProblemKind, at_tip};
 use tokio::{
     sync::{Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
@@ -88,28 +88,12 @@ impl PerfPlan {
     }
 }
 
-/// Each network's plan, as every node's Monitor gets it.
-#[derive(Clone, Debug)]
-pub struct PerfPlans {
-    pub mainnet: watch::Receiver<PerfPlan>,
-    pub testnet: watch::Receiver<PerfPlan>,
-}
-
-impl PerfPlans {
-    /// The plan of `network`.
-    pub fn of(&mut self, network: Network) -> &mut watch::Receiver<PerfPlan> {
-        match network {
-            Network::Mainnet => &mut self.mainnet,
-            Network::Testnet => &mut self.testnet,
-        }
-    }
-}
-
-/// What every node's Monitor needs to probe it: the plans, the Alerts task's queue and its
-/// counter of sightings dropped for a full queue, and the wall clock in Unix ms.
+/// What every node's Monitor needs to probe it: each network's plan, Mainnet's then Testnet's
+/// ([`tracker::index`]), the Alerts task's queue and its counter of sightings dropped for a full
+/// queue, and the wall clock in Unix ms.
 #[derive(Clone, Debug)]
 pub struct PerfLink {
-    pub plans: PerfPlans,
+    pub plans: [watch::Receiver<PerfPlan>; 2],
     pub sightings: mpsc::Sender<Sighting>,
     pub dropped: Arc<AtomicU64>,
     pub wall: fn() -> u64,
@@ -133,10 +117,7 @@ pub fn link() -> (PerfLink, PerfEnds) {
     let (sightings, received) = mpsc::channel(SIGHTINGS);
     let dropped = Arc::<AtomicU64>::default();
     let link = PerfLink {
-        plans: PerfPlans {
-            mainnet: mainnet_rx,
-            testnet: testnet_rx,
-        },
+        plans: [mainnet_rx, testnet_rx],
         sightings,
         dropped: dropped.clone(),
         wall: wall_ms,

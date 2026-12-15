@@ -449,7 +449,7 @@ fn rtt(block: &Result<BlockFacts, RpcFail>) -> Rtt {
     }
 }
 
-/// `network`'s place in the tracker's networks and in [`crate::perf::PerfPlans`].
+/// `network`'s place in the tracker's networks and in [`crate::perf::PerfLink::plans`].
 pub fn index(network: Network) -> usize {
     match network {
         Network::Mainnet => 0,
