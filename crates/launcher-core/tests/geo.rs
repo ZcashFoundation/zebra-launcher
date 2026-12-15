@@ -2,10 +2,10 @@
 //! becomes the table in use and the older one goes; a 404 for this month falls back to the month
 //! before, or is "not yet published" while that one is installed; a second Fetch during the build
 //! is the first; a month the clock turns to while Zeal runs is offered; both missing; the
-//! download's caps, a stall and Cancel; a slow download that keeps arriving finishes, however
-//! long it takes; a file that does not decompress or passes the uncompressed cap; cleanup at
-//! start, until which the view is `Building`, not `Absent`; and the production client, which
-//! sends no `http:` request.
+//! download's caps, a stall of its answer or its body, and Cancel; a slow download that keeps
+//! arriving finishes, however long it takes; a file that does not decompress or passes the
+//! uncompressed cap; cleanup at start, until which the view is `Building`, not `Absent`; and
+//! the production client, which sends no `http:` request.
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -66,6 +66,8 @@ enum Answer {
     Endless,
     /// A length under the cap, ten bytes, then nothing.
     Stalls,
+    /// No answer at all.
+    Silent,
     /// The file, a byte every 30 s.
     Slow(Vec<u8>),
 }
@@ -122,6 +124,10 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, addr: SocketAddr, n: Arc
         Some(Answer::Stalls) => {
             let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789";
             let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            return;
+        }
+        Some(Answer::Silent) => {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             return;
         }
@@ -337,6 +343,7 @@ async fn a_download_over_the_cap_or_stalled_fails_and_leaves_nothing() {
         (Answer::Declares(MAX + 1), GeoFail::TooLarge),
         (Answer::Endless, GeoFail::TooLarge),
         (Answer::Stalls, GeoFail::Network),
+        (Answer::Silent, GeoFail::Network),
     ] {
         let (addr, _) = serve(Site::from([("2026-12", answer)])).await;
         let root = tempfile::tempdir().expect("tempdir");

@@ -142,8 +142,8 @@ async fn download(config: &GeoConfig, out: &Out) -> Result<Option<String>, GeoFa
     for month in months.iter().filter(|m| installed < Some(m.as_str())) {
         progress(0, None);
         let get = client.get(format!("{}/{TABLE}{month}.csv.gz", config.base));
-        let sent = tokio::time::timeout(config.stall, get.send()).await;
-        let response = sent.ok().and_then(Result::ok).ok_or(GeoFail::Network)?;
+        let sent = crate::fetch::unstalled(config.stall, get.send()).await;
+        let response = sent.map_err(|_| GeoFail::Network)?;
         if response.status() == reqwest_tls::StatusCode::NOT_FOUND {
             continue;
         }

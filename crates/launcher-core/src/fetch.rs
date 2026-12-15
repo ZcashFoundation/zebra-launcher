@@ -62,8 +62,7 @@ pub(crate) async fn save(
     }
     let mut out = tokio::fs::File::create(file).await?;
     let (mut hasher, mut done, mut told) = (Sha256::new(), 0u64, Instant::now());
-    let mut next = async || tokio::time::timeout(stall, response.chunk()).await;
-    while let Some(chunk) = next().await.map_err(|_| FetchError::Stalled(stall))?? {
+    while let Some(chunk) = unstalled(stall, response.chunk()).await? {
         done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if done > max {
             return Err(FetchError::TooLarge(max));
