@@ -10,6 +10,7 @@ pub(crate) mod resources;
 
 use std::time::{Duration, SystemTime};
 
+use launcher_herd::herd::spacing::target_spacing;
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeInfo, NodeStats, Phase,
     RecoveryAction, RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure,
@@ -45,8 +46,8 @@ pub const FEW_PEERS_FOR: Duration = Duration::from_secs(5 * 60);
 pub const STALL_ATTENTION: Duration = Duration::from_secs(2 * 60);
 pub const STALL_PROBLEM: Duration = Duration::from_secs(10 * 60);
 /// No new block at the tip this long wants a look. zebrad's tip estimate keeps creeping a
-/// block per 75 s meanwhile: a frozen height under a moving estimate is what a tip stall
-/// looks like.
+/// block per target spacing meanwhile (25 s from NU7, 75 s before): a frozen height under a
+/// moving estimate is what a tip stall looks like.
 pub const STALL_AT_TIP: Duration = Duration::from_secs(10 * 60);
 /// Errors in the log newer than this want a look.
 pub const RECENT_ERRORS: Duration = Duration::from_secs(10 * 60);
@@ -889,10 +890,16 @@ impl<'a> Facts<'a> {
         if quiet < STALL_AT_TIP && !stage_stalled {
             return None;
         }
+        // The target spacing of the block the node waits for: 25 s from NU7, 75 s before.
+        // Heights stay far below u32::MAX; a larger one counts as the newest era's.
+        let next = u32::try_from(latest.height.saturating_add(1)).unwrap_or(u32::MAX);
+        let spacing = target_spacing(self.input.resources.info.network, next).as_secs();
         let reason = match latest.remaining() {
-            0 | 1 => "Blocks usually arrive every 75 s · the tip estimate has not moved".to_owned(),
+            0 | 1 => {
+                format!("Blocks usually arrive every {spacing} s · the tip estimate has not moved")
+            }
             behind => format!(
-                "Blocks usually arrive every 75 s · the tip estimate is {} blocks ahead",
+                "Blocks usually arrive every {spacing} s · the tip estimate is {} blocks ahead",
                 thousands(behind)
             ),
         };
@@ -1678,7 +1685,7 @@ mod tests {
             }
         }
 
-        /// A node at the tip for `now` seconds, a block every 75 s.
+        /// A node at the tip for `now` seconds, a block every 75 s: Mainnet before NU7.
         fn at_tip(now: u64) -> Self {
             let mut scene = Scene::syncing(now);
             let mut history = StatsHistory::default();
@@ -2578,6 +2585,58 @@ mod tests {
         // Without peers the stall is rule 8's, not this one's.
         stalled.peers_from(0, 0);
         assert_eq!(stalled.verdict().rule, 8);
+    }
+
+    /// Sweep 3 U4: rule 10 said "Blocks usually arrive every 75 s" on every network at every
+    /// height, but from NU7 (Mainnet 3,543,405, Testnet 4,465,026) a block comes every 25 s,
+    /// so ten quiet minutes are 24 blocks, not 8, and the sentence contradicted its own count.
+    /// It names the target spacing at the node's height on its network.
+    #[test]
+    fn rule_10_names_the_block_spacing_at_the_nodes_height() {
+        // A node at the tip from `base` on `network`, a block every `spacing` s until 600 s,
+        // then none until 1200 s while zebrad's estimate creeps on a block per `spacing` s.
+        let quiet = |network, chain: &str, base: u64, spacing: u64| {
+            let sample = |secs: u64| {
+                let height = base + secs.min(600) / spacing;
+                let estimate = height + secs.saturating_sub(600) / spacing;
+                NodeStats {
+                    estimated_height: estimate,
+                    verification_progress: height as f64 / estimate as f64,
+                    chain: chain.into(),
+                    ..stats(secs, height, 12)
+                }
+            };
+            let mut scene = Scene::at_tip(1200);
+            scene.info.network = network;
+            scene.history = StatsHistory::default();
+            for secs in (5..=1200).step_by(5) {
+                scene.history.push(&sample(secs));
+            }
+            scene.stats = Some(sample(1200));
+            scene.verdict()
+        };
+        for (network, chain, base, spacing) in [
+            (launcher_types::Network::Mainnet, "main", 3_600_000, 25),
+            (launcher_types::Network::Testnet, "test", 4_700_000, 25),
+            // Before NU7, a block every 75 s: Testnet reaches NU7 later than Mainnet.
+            (launcher_types::Network::Mainnet, "main", 3_120_000, 75),
+            (launcher_types::Network::Testnet, "test", 3_600_000, 75),
+        ] {
+            let verdict = quiet(network, chain, base, spacing);
+            assert_eq!(
+                (verdict.rule, verdict.level, verdict.headline.as_str()),
+                (10, Level::Attention, "No new block for 10 min"),
+                "{verdict:?}"
+            );
+            assert_eq!(
+                verdict.reason,
+                format!(
+                    "Blocks usually arrive every {spacing} s · the tip estimate is {} blocks ahead",
+                    600 / spacing
+                ),
+                "{network:?} at {base}"
+            );
+        }
     }
 
     /// Sweep 3 U2: zebrad writes a progress line once a minute, so its "chain updates have

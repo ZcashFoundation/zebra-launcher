@@ -782,8 +782,9 @@ pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) ->
 /// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
 /// tip, as the stored history keeps them, with the progress zebrad reports for them: the height
 /// over the estimate (zebra-rpc's `getblockchaininfo`). zebrad adds a block to its estimate for
-/// every 75 s since its newest block, so a synced node reads a few blocks behind whenever that
-/// block is a few minutes old; the progress keeps it at the tip, as it does for [`at_tip`].
+/// every target spacing (25 s from NU7, 75 s before) since its newest block, so a synced node
+/// reads a few blocks behind whenever that block is a few minutes old; the progress keeps it at
+/// the tip, as it does for [`at_tip`].
 pub fn at_tip_behind(height: u64, behind: u64) -> bool {
     let estimated_height = height.saturating_add(behind);
     let progress = if estimated_height == 0 {
