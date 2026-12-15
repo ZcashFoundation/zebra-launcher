@@ -414,10 +414,9 @@ async fn a_program_that_cannot_run_here_is_unsupported_and_one_of_another_versio
 /// the program picker included.
 #[tokio::test(start_paused = true)]
 async fn a_failed_download_a_node_uses_is_tried_again_after_5_then_30_minutes_and_no_other() {
-    // A port nothing listens on any more, so each try fails at once.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port");
+    // Port 1, which no test can bind without root, so each try is refused at once. A port bound
+    // and freed again could go to another test's site server meanwhile, which answered a retry.
+    let addr = "127.0.0.1:1".parse().expect("an address");
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
     // The clock is paused: waiting an hour takes no time.
