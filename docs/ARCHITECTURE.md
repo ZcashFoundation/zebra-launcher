@@ -70,8 +70,8 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the Alerts task, the bridge's tick |
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the Alerts task, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the Alerts task, the bridge's tick |
-| Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd`, the Alerts task |
-| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder and the Alerts task (each tick); `get_node_peers` and `get_peers` ask it |
+| Herd, one per network | a task, started again by the task beside it after a panic, which counts the restart for ZEAL ERROR | its agreement engine | `watch<HerdView>` | the bridge, `get_herd`, the Alerts task |
+| PeerWatch, one | a task, which starts its actor again after a panic and counts the restart for ZEAL ERROR | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder and the Alerts task (each tick); `get_node_peers` and `get_peers` ask it |
 | Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series and peer-history answers | `get_series`, `get_peer_history`, the Alerts task |
 | Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook | the app's state (`AppState::status`), the Notifier |
 | Notifier, one | a task; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
@@ -1308,7 +1308,8 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   a new one), at most two in flight per node, each within 3 s, and reach the engine
   as they arrive. The view is published on a `watch` when more than its time changed. A task
   beside each actor holds that `watch`'s sender and starts a new actor, with a fresh engine,
-  when one panics, logging "herd checks restarted".
+  when one panics, logging "herd checks restarted" and adding to Zeal's restart count
+  (`HerdConfig::restarts`), which raises ZEAL ERROR.
 - **The app** starts the actors over the registry (`herd::spawn`), forwards each network's
   watch as the `herd` event and answers `get_herd` (`src-tauri/src/bridge.rs`,
   `commands.rs`).

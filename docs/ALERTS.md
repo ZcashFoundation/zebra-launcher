@@ -55,7 +55,7 @@ are about no one network.
 |---|---|---|
 | DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min. A volume that has held no node's folder for 5 min is forgotten: its DISK LOW closes with no alert, and a later one on it is raised again |
 | VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
-| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`), the Recorder's history writes have failed for 5 min (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch or the Alerts task), the Recorder's history writes have failed for 5 min (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
 
 ### Peer sets
 
@@ -135,8 +135,9 @@ PeerWatch's samples, the releases and the webhook's health.
   ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
   the next step does not bring it back, for a node that may get the same id.
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
-  same outputs, and adds the restart to Zeal's count of its tasks' restarts, so the next
-  evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
+  same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
+  which the herds and PeerWatch add their restarts to as well), so the next evaluation raises
+  ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
 
 ### Files
 

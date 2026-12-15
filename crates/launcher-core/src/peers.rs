@@ -11,7 +11,8 @@
 //! hash of its id, and each later one `every` after the last; at most one call per node is in
 //! flight. Peer addresses and agents stay in this task's memory and never reach a log: errors are
 //! logged by kind, and the task runs under [`panics::catch_expected`], so no panic message is
-//! logged either. After a panic a new actor starts, `every` later, as the herd's does.
+//! logged either. After a panic a new actor starts, `every` later, as the herd's does, and the
+//! restart is added to Zeal's restart counter, which raises ZEAL ERROR.
 //!
 //! A book report fetches each of its network's address books that is [`BOOK_EVERY`] old, one
 //! at a time, and answers at once ([`book`]). Books stay in this task's memory, never in a
@@ -23,7 +24,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     panic::AssertUnwindSafe,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -159,12 +163,17 @@ impl PeerWatchHandle {
 }
 
 /// Starts PeerWatch over the registry's nodes, asking each Running node every `every`
-/// (`PEERS_EVERY` in the app). Must be called inside a Tokio runtime.
-pub fn spawn(registry: &RegistryHandle, every: Duration) -> PeerWatchHandle {
+/// (`PEERS_EVERY` in the app); each restart after a panic is added to `restarts`, Zeal's
+/// count. Must be called inside a Tokio runtime.
+pub fn spawn(
+    registry: &RegistryHandle,
+    every: Duration,
+    restarts: Arc<AtomicU64>,
+) -> PeerWatchHandle {
     let (out, samples) = watch::channel(Samples::default());
     let (cmds, rx) = mpsc::channel(16);
     let (members, phases) = (members_of(registry), registry.watch_summaries());
-    tokio::spawn(supervise(members, phases, every, out, rx));
+    tokio::spawn(supervise(members, phases, every, out, rx, restarts));
     PeerWatchHandle { samples, cmds }
 }
 
@@ -175,6 +184,7 @@ async fn supervise(
     every: Duration,
     out: watch::Sender<Samples>,
     mut cmds: mpsc::Receiver<PeersCmd>,
+    restarts: Arc<AtomicU64>,
 ) {
     loop {
         let actor = Actor {
@@ -192,6 +202,7 @@ async fn supervise(
         if expected(actor.run()).await.is_some() {
             return;
         }
+        restarts.fetch_add(1, Ordering::Relaxed);
         tracing::error!("the peer watch panicked; it starts again");
         tokio::select! {
             () = tokio::time::sleep(every) => {}

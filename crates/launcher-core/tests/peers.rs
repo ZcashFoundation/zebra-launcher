@@ -198,7 +198,7 @@ async fn running(nodes: &[(&str, NodeKind, Option<Value>)]) -> Fixture {
     config.monitor_cadence = Cadence::uniform(fast);
     (config.metrics_interval, config.resource_interval) = (fast, fast);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    let peers = peers::spawn(&registry, EVERY);
+    let peers = peers::spawn(&registry, EVERY, Arc::default());
     let fx = Fixture {
         nodes: registry.nodes().to_vec(),
         dir,

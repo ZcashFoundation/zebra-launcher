@@ -131,6 +131,8 @@ struct Fixture<C = SimChain> {
     builds: Arc<AtomicUsize>,
     /// The runs started so far, each with a spawn time of its own.
     runs: AtomicU64,
+    /// The actors' restarts after a panic ([`HerdConfig::restarts`]).
+    restarts: Arc<AtomicU64>,
 }
 
 fn id(index: usize) -> NodeId {
@@ -239,6 +241,7 @@ impl<C: Chains> Fixture<C> {
         }
         let (members_tx, members_rx) = watch::channel(members);
         let builds = Arc::new(AtomicUsize::new(0));
+        let config = HerdConfig::default();
         let fixture = Fixture {
             chain: chain_tx,
             nodes,
@@ -246,10 +249,11 @@ impl<C: Chains> Fixture<C> {
             builds: builds.clone(),
             // A fixture has a few nodes, so their count fits in a u64.
             runs: AtomicU64::new(networks.len() as u64),
+            restarts: config.restarts.clone(),
         };
         fixture.publish();
         let panicked = AtomicBool::new(false);
-        let handle = spawn_with(members_rx, HerdConfig::default(), move |client| {
+        let handle = spawn_with(members_rx, config, move |client| {
             if panic_once && !panicked.swap(true, Ordering::SeqCst) {
                 panic!("a source that fails once");
             }
@@ -540,7 +544,7 @@ async fn each_network_has_its_own_herd_and_follows_the_node_list() {
 #[tokio::test(start_paused = true)]
 async fn an_actor_that_panics_is_started_again() {
     // The Mainnet actor panics in its first round, when it builds its first source.
-    let (_fixture, herd) = Fixture::start_with(&[Network::Mainnet; 3], None, true);
+    let (fixture, herd) = Fixture::start_with(&[Network::Mainnet; 3], None, true);
     let mut view = herd.watch(Network::Mainnet);
     let agreed = until(&mut view, "agreement after the restart", |view| {
         view.state == HerdState::Agreed
@@ -550,6 +554,8 @@ async fn an_actor_that_panics_is_started_again() {
         agreed.headline,
         "Your 3 Mainnet nodes agree on block 3,551,204"
     );
+    // The restart counts for ZEAL ERROR.
+    assert_eq!(fixture.restarts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

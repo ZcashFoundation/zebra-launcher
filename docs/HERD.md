@@ -116,7 +116,8 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   follow the registry's node list as a `watch<Vec<MemberInput>>`, not `MemberAdded`,
   `MemberChanged` and `MemberRemoved` on an mpsc. A panicked actor is started again with a
   fresh engine, and the launcher log line "herd checks restarted", by a task beside it that holds
-  the view's sender, not by the registry. The view is published when more than its time
+  the view's sender, not by the registry; the restart adds to Zeal's restart count, which raises
+  ZEAL ERROR. The view is published when more than its time
   changed; the `herd` event is throttled to once a second per network. Rounds run only while
   two or more of the network's nodes with a vote are Running, every 10 s (the monitor's tip
   poll) and when a tip or phase changes; with fewer the actor runs one last round,

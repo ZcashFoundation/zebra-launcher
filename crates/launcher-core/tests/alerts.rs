@@ -167,7 +167,9 @@ async fn start(fakes: &[Fake]) -> Zeal {
         };
         within(registry.add(draft)).await.expect("added");
     }
-    let (machine, peers) = (watch::channel(None).1, peers::spawn(&registry, PEERS_EVERY));
+    let restarts = Arc::new(AtomicU64::new(0));
+    let peers = peers::spawn(&registry, PEERS_EVERY, restarts.clone());
+    let machine = watch::channel(None).1;
     let recorder = recorder::spawn(
         RecorderConfig {
             every: Duration::from_millis(200),
@@ -181,6 +183,7 @@ async fn start(fakes: &[Fake]) -> Zeal {
         &registry,
         HerdConfig {
             every: Duration::from_millis(300),
+            restarts: restarts.clone(),
             ..HerdConfig::default()
         },
     );
@@ -193,7 +196,6 @@ async fn start(fakes: &[Fake]) -> Zeal {
         }),
         ..alerts::Sources::of(&registry, &herd, &recorder, machine, &peers)
     };
-    let restarts = Arc::new(AtomicU64::new(0));
     let config = AlertsConfig {
         every: Duration::from_millis(200),
         thresholds: Thresholds {

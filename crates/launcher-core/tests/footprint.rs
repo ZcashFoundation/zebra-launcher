@@ -273,7 +273,7 @@ async fn measure(reads: TreeReads) {
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src/zeal.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    let peers = peers::spawn(&registry, PEERS_EVERY);
+    let peers = peers::spawn(&registry, PEERS_EVERY, Arc::default());
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),

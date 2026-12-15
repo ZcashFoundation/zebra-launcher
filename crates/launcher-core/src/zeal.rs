@@ -1,7 +1,10 @@
 //! The startup sequence without Tauri, from the settings to every actor Zeal runs for its
 //! nodes: the app resolves its directories, opens its log and takes the instance lock first.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 use launcher_types::{
     MachineResources,
@@ -51,6 +54,9 @@ pub struct Zeal {
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
     pub status: watch::Receiver<Arc<StatusDoc>>,
+    /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's and the Alerts
+    /// task's), which raise ZEAL ERROR.
+    pub restarts: Arc<AtomicU64>,
     pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
@@ -106,8 +112,10 @@ pub async fn start(
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    // PeerWatch, the herds and the Alerts task count their restarts after a panic here.
+    let restarts = Arc::<AtomicU64>::default();
     // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PEERS_EVERY);
+    let peers = peers::spawn(&registry, PEERS_EVERY, restarts.clone());
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
     // peer counts from PeerWatch.
     let recorder = recorder::spawn(
@@ -117,7 +125,11 @@ pub async fn start(
     )
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
-    let herd = crate::herd::spawn(&registry, HerdConfig::default());
+    let config = HerdConfig {
+        restarts: restarts.clone(),
+        ..HerdConfig::default()
+    };
+    let herd = crate::herd::spawn(&registry, config);
     // The alerts and the status document, from what the others publish, with no node request.
     let (health, notifier) = watch::channel(NotifierHealth::default());
     let sources = alerts::Sources {
@@ -126,7 +138,7 @@ pub async fn start(
         notifier,
         ..alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers)
     };
-    let config = AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default());
+    let config = AlertsConfig::new(paths.clone(), Mode::Desktop, restarts.clone());
     let name = config.name.clone();
     let (status, raised) = alerts::spawn(config, sources, forget_rx);
     // The webhook, its heartbeat and the daily digest, as the settings ask.
@@ -144,6 +156,7 @@ pub async fn start(
         recorder,
         herd,
         status,
+        restarts,
         sizes,
         #[cfg(target_os = "linux")]
         releases,
