@@ -132,7 +132,7 @@ One task (`crates/launcher-core/src/alerts/actor.rs`), started by `launcher_core
 runs the rules and builds the status document. It asks no node anything: it reads what Zeal's
 other actors publish, the registry's nodes with their status, statistics, best header, RPC
 failure, metrics and log counts, the herds' views, the Recorder's newest rows, the volumes,
-PeerWatch's samples, the releases and the webhook's health.
+PeerWatch's samples, the releases, the webhook's health and the crawl's cost.
 
 - **Every 10 s** it builds the status document and publishes it (`watch<Arc<StatusDoc>>`,
   which the app's state holds).
@@ -258,7 +258,7 @@ Times are Unix seconds; a value not known is `null`.
 
 | Field | What it holds |
 |---|---|
-| `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes whose rate is known (`null` until one is, in its first 10 minutes); `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook) |
+| `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes whose rate is known (`null` until one is, in its first 10 minutes); `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook); `p2p`, what Network crawling has cost ([MAP.md](MAP.md#network-crawling)): `since`, `cpu_ms`, today's `bytes_in` and `bytes_out`, `dials`, `open`, `asked` and `paused`, counts only, `null` while crawling is off |
 | `updated_at` | When it was built |
 | `volumes` | Each volume with a node's data folder: `mount`, `free` and `total` bytes |
 | `networks` | Each network with a node: its `top` block (the herd's, or without a herd the highest fresh tip), `herd` (the herd's state: `agreed`, `split`, `off`, …), `chain_stalled` (CHAIN STALLED is open), `splits` (the herd's, each with its sides `a` and `b`, `last_common`, `first_divergent` with its `height` and both hashes, `past_rollback`, and `since`, when CHAIN SPLIT was raised for it, `null` before), `unreachable` (UNREACHABLE is open for its nodes), and `perf`, its perf figures over the 24 h up to its newest record (`null` before its first; [PERF.md](PERF.md#figures)) |

@@ -13,6 +13,7 @@ use crate::{
     alerts::Alert,
     herd::{BlockRef, HerdState},
     history::ReadyWindow,
+    map::P2pCost,
     perf::{Distribution, MeanDiff, Paired},
 };
 
@@ -52,6 +53,8 @@ pub struct ZealStatus {
     /// The sum of the nodes' `zeal_requests_per_min` that are known; `None` while none is.
     pub requests_per_min: Option<u64>,
     pub webhook: Option<WebhookStatus>,
+    /// What Network crawling has cost, counts only; `None` while it is off.
+    pub p2p: Option<P2pCost>,
 }
 
 /// The webhook's queue.

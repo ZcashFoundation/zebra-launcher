@@ -8,6 +8,7 @@ use launcher_types::{
     alerts::Alert,
     herd::{HerdState, HerdView},
     history::{ReadyWindow, Row, ZEAL},
+    map::P2pCost,
     status::{
         BookStatus, DayStatus, Divergent, Efficiency, EosStatus, LifetimeStatus, LogStatus,
         MAX_ALERTS, Mode, NetworkStatus, NodeStatus, NowStatus, PeerSetStatus, PerBlock,
@@ -41,6 +42,8 @@ pub struct Inputs<'a> {
     pub alerts: &'a [Alert],
     /// Each network's perf figures.
     pub perf: &'a PerfState,
+    /// The crawler's cost, while Network crawling is on.
+    pub p2p: Option<P2pCost>,
 }
 
 /// One node: what the rules see of it, and the rest the document shows.
@@ -81,6 +84,7 @@ pub fn build(i: &Inputs) -> StatusDoc {
                 url_hash: url_hash(url),
                 ..queue.clone()
             }),
+            p2p: i.p2p,
         },
         updated_at: i.now,
         volumes: i.volumes.iter().map(volume).collect(),
@@ -430,6 +434,7 @@ mod tests {
         latest: Latest,
         alerts: Vec<Alert>,
         perf: PerfState,
+        p2p: Option<P2pCost>,
     }
 
     impl World {
@@ -640,6 +645,17 @@ mod tests {
                 latest,
                 alerts: (0..60).map(alert).collect(),
                 perf,
+                // Crawling on for an hour: a few dials, two listener connections.
+                p2p: Some(P2pCost {
+                    since: T - 3_600,
+                    cpu_ms: 2_400,
+                    bytes_in: 6_000_000,
+                    bytes_out: 900_000,
+                    dials: 140,
+                    open: 2,
+                    asked: 35,
+                    paused: false,
+                }),
             }
         }
 
@@ -681,6 +697,7 @@ mod tests {
                 latest: &self.latest,
                 alerts: &self.alerts,
                 perf: &self.perf,
+                p2p: self.p2p,
             }
         }
     }
@@ -882,6 +899,15 @@ mod tests {
         "zeal.cpu_cores",
         "zeal.mode",
         "zeal.name",
+        "zeal.p2p",
+        "zeal.p2p.asked",
+        "zeal.p2p.bytes_in",
+        "zeal.p2p.bytes_out",
+        "zeal.p2p.cpu_ms",
+        "zeal.p2p.dials",
+        "zeal.p2p.open",
+        "zeal.p2p.paused",
+        "zeal.p2p.since",
         "zeal.requests_per_min",
         "zeal.rss",
         "zeal.started_at",
@@ -955,6 +981,8 @@ mod tests {
         assert_eq!(zebrad["now"]["blocks_per_min"], 1.5);
         assert_eq!(zebrad["zeal_requests_per_min"], 12);
         assert_eq!(json["zeal"]["requests_per_min"], 12);
+        assert_eq!(json["zeal"]["p2p"]["bytes_in"], 6_000_000);
+        assert_eq!(json["zeal"]["p2p"]["open"], 2);
         assert_eq!(
             (
                 json["zeal"]["cpu_cores"].clone(),

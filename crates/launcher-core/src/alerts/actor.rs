@@ -44,6 +44,7 @@ use super::{
 };
 use crate::{
     herd::HerdHandle,
+    p2p::CrawlView,
     paths::Paths,
     peers::{PeerWatchHandle, Samples},
     perf::{
@@ -130,6 +131,8 @@ pub struct Sources {
     pub settings: watch::Receiver<Settings>,
     /// The registry's resource hub, which feeds the Recorder's rows.
     pub hub: Option<HubHandle>,
+    /// The crawl's view, for its cost.
+    pub crawl: watch::Receiver<Arc<CrawlView>>,
 }
 
 impl Sources {
@@ -153,6 +156,7 @@ impl Sources {
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
             hub: Some(registry.hub().clone()),
+            crawl: watch::channel(Arc::new(None)).1,
         }
     }
 }
@@ -200,6 +204,7 @@ pub fn spawn(
         latest: &Latest::default(),
         alerts: &[],
         perf: &PerfState::default(),
+        p2p: None,
     });
     let (status, doc) = watch::channel(Arc::new(empty));
     let (alerts, raised) = mpsc::channel(QUEUE);
@@ -400,6 +405,12 @@ impl Actor<'_> {
             latest: &latest,
             alerts: &self.recent,
             perf: &self.figures,
+            p2p: sources
+                .crawl
+                .borrow()
+                .as_ref()
+                .as_ref()
+                .map(|crawl| crawl.cost),
         });
         self.out.status.send_replace(Arc::new(doc));
     }
@@ -722,6 +733,7 @@ mod tests {
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
             hub: None,
+            crawl: watch::channel(Arc::new(None)).1,
         };
         let (forget, forgets) = channel();
         let (mut doc, _raised) = spawn(config, sources, forgets, None);
@@ -769,6 +781,7 @@ mod tests {
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
             hub: None,
+            crawl: watch::channel(Arc::new(None)).1,
         };
         let (_forget, forgets) = channel();
         let (_doc, mut raised) = spawn(config, sources, forgets, None);
@@ -797,6 +810,7 @@ mod tests {
             notifier: watch::channel(NotifierHealth::default()).1,
             settings: watch::channel(Settings::default()).1,
             hub: None,
+            crawl: watch::channel(Arc::new(None)).1,
         };
         let (raise, raises) = channel();
         let (mut doc, mut raised) = spawn(config, sources, raises, None);

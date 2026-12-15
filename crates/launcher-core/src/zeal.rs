@@ -246,6 +246,7 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         releases: releases.watch(),
         notifier: notifier.clone(),
         settings: settings.watch(),
+        crawl: crawl.clone(),
         ..alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers)
     };
     let mut config = AlertsConfig::new(paths.clone(), mode, restarts.clone());

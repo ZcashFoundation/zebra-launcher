@@ -480,6 +480,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
             written_bps: None,
             requests_per_min: None,
             webhook: None,
+            p2p: None,
         },
         updated_at: now,
         volumes: Vec::new(),

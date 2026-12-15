@@ -249,6 +249,7 @@ fn doc(webhook: Option<(&str, WebhookStatus)>) -> StatusDoc {
         latest: &Latest::default(),
         alerts: &[],
         perf: &PerfState::default(),
+        p2p: None,
     })
 }
 

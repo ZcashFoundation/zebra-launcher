@@ -59,6 +59,7 @@ fn doc(at: u64, name: &str) -> Arc<StatusDoc> {
         latest: &Latest::default(),
         alerts: &[],
         perf: &PerfState::default(),
+        p2p: None,
     }))
 }
 
