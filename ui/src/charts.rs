@@ -18,7 +18,9 @@ use std::{
 use launcher_types::Phase;
 
 use crate::{
-    format::{bytes, cores, cores_number, day_month, mem_bytes, rough_duration, thousands},
+    format::{
+        bytes, cores, cores_number, day_month, mem_bytes, month_year, rough_duration, thousands,
+    },
     pages::dashboard::tiles::rate_text,
     stats_history::Sample,
 };
@@ -928,14 +930,20 @@ pub fn geometry(
     let (times, with_seconds) = time_ticks(first, last, align);
     // A chart across a midnight names its days: a tick on a midnight reads as its date. That
     // midnight is the aligning zone's, so a day tick keeps its date across a daylight-saving
-    // switch, where its own zone's clock reads 23:00 or 01:00.
+    // switch, where its own zone's clock reads 23:00 or 01:00. Over more than a year, where a
+    // date can come round again, the ticks are months apart and read as month and year.
     let days = local_day(first, tz_at(first)) != local_day(last, align);
+    let years = span > 365.0 * 86_400.0;
     let x_ticks = times
         .iter()
         .map(|time| {
             let tz = tz_at(*time);
             let label = if days && day_seconds(*time, align) == 0 {
-                day_month(*time, align)
+                if years {
+                    month_year(*time, align)
+                } else {
+                    day_month(*time, align)
+                }
             } else if with_seconds {
                 hhmmss(*time, tz)
             } else {
@@ -1795,6 +1803,8 @@ mod tests {
         let switch = 1_793_512_800;
         let us_eastern = |time: SystemTime| if time < at(switch) { 240 } else { 300 };
         let two_years = time_ticks(at(MONDAY - 730 * DAY), at(MONDAY), 0).0.len();
+        // Friday 22 Oct 2027, 10:00 UTC.
+        let friday = MONDAY + 312 * DAY + 10 * HOUR;
         assert_eq!(
             [
                 // Three days: a tick on each midnight, with its date, not "00:00" three times.
@@ -1820,6 +1830,14 @@ mod tests {
                     &peers_over(switch - DAY - 14 * HOUR, switch + DAY + 11 * HOUR),
                     &us_eastern
                 ),
+                // Over more than a year a tick carries its year: two years of 52-week ticks
+                // fall a day earlier each year, and without it read as three days backwards.
+                labels(&peers_over(friday - 730 * DAY, friday), &utc),
+                // A year and a half of 26-week ticks.
+                labels(
+                    &peers_over(MONDAY - 548 * DAY + 10 * HOUR, MONDAY + 10 * HOUR),
+                    &utc
+                ),
             ]
             .map(|labels| labels.join(" ")),
             [
@@ -1829,6 +1847,8 @@ mod tests {
                 "12:00 14 Dec 12:00",
                 "22:00 14 Dec 02:00",
                 "31 Oct 1 Nov 2 Nov",
+                "Oct 2025 Oct 2026 Oct 2027",
+                "Oct 2025 Apr 2026 Oct 2026",
             ]
         );
         // Two years, all the stored history keeps: still a few ticks.

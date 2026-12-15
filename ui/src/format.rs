@@ -371,6 +371,13 @@ pub fn day_month(time: SystemTime, tz_offset_min: i32) -> String {
     format!("{day} {}", MONTHS[(month - 1) as usize])
 }
 
+/// `Oct 2025`: the month of `time` in the zone `tz_offset_min` minutes behind UTC, for a tick
+/// of a chart over more than a year, where a day without its year is ambiguous.
+pub fn month_year(time: SystemTime, tz_offset_min: i32) -> String {
+    let (year, month, _, _, _) = local_parts(time, tz_offset_min);
+    format!("{} {year}", MONTHS[(month - 1) as usize])
+}
+
 /// `14:02` when `time` falls on the day of `now`, else `11 Dec, 14:02` ([`datetime_short`]):
 /// for an instant that is often days old ("full validation since …", a process's start), so
 /// it does not read as earlier today. Each instant is in the zone in force at it, `tz_at(it)`
