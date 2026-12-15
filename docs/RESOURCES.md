@@ -918,8 +918,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      A row whose sample has no CPU figure (a node's under Rosetta, the computer's on Windows
      with more than one processor group) is marked `cu`, and a node's row whose sample has no
      I/O counters (the OS refused them) `iu`. The counter stood still there, so the CPU rate,
-     or the read and write rates, to and from that row are gaps, not 0. Both marks are left
-     out when false.
+     or the read and write rates, to and from that row are gaps, not 0: in a chart, and in
+     the rates the status document, the digest and perf's busy cores take from `Recent`
+     (`Recent::cpu_cores`, `Recent::io_rate`), which also take none to or from a row that is
+     not up. Both marks are left out when false.
      A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
@@ -940,7 +942,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   250 KB), and keeps `history::ready_window` over them: the sums, over each pair of rows at most
   2 minutes apart that both have `rd`, of the CPU-seconds, seconds, bytes written, blocks (the
   heights it rose), peers times seconds and network bytes, with the highest `mx`. A counter
-  that fell adds nothing. The status document's `day` and `efficiency.tip_24h` come from it
+  that fell adds nothing. A pair with a row marked `cu` makes the CPU-seconds unknown
+  (`null`), and one with a row marked `iu` the bytes written. The status document's `day`
+  and `efficiency.tip_24h` come from it
   ([ALERTS.md](ALERTS.md#status-document)), so a restart and its catch-up stay out of the
   figures at the tip.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the

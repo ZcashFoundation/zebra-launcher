@@ -230,8 +230,9 @@ Mainnet perf: zebrad-a vs zakura-b: 240 ms sooner on average (95 % interval 211â
 ```
 
 A node's line, and Zeal's, leaves out what is not known. The CPU average and the bytes written come from
-its newest row less the one a day before; the restarts are its automatic restarts since the
-digest before. The digest goes only to the webhook.
+its newest row less the one a day before, when both rows measured them (a node's under
+Rosetta measures no CPU, and the OS can refuse its I/O counters); the restarts are its
+automatic restarts since the digest before. The digest goes only to the webhook.
 
 ## On the desktop
 
@@ -279,11 +280,11 @@ the `version` its RPC reports, its `network`, and:
 | `rpc_error` | The kind of Zeal's failing calls to its RPC (`refused`, `{"status":401}`, â€¦) |
 | `stalled` | STALLED is open |
 | `logs` | Its current run's `warn` and `error` lines |
-| `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10 |
+| `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10; a rate is `null` when either row did not measure it: one taken while the node was not running, one with no CPU figure (under Rosetta) for `cpu_cores`, one whose I/O counters the OS refused for `read_bps` and `write_bps` |
 | `lifetime`, `data_bytes` | Its lifetime counters (`cpu_secs`, `read`, `written`, `net_in`, `net_out`, `up_secs`), its current run's `peak_rss`, and its state folder's size |
-| `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written`. `null` for a node that synced before Zeal saw it |
-| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: CPU-seconds per 1,000 blocks and bytes written per block over `day`, once it spans 100 blocks; `data_per_block` |
-| `day` | Its ready time in the last 24 h ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Ready window", summed over pairs of minute rows it was ready at, so a restart and its catch-up stay out): `cpu_pct` (% of a core), `hours`, `rss_peak` (the most memory of those minutes), and the sums `cpu_secs`, `secs`, `written`, `blocks`, `peer_secs` and `net_bytes`; `null` without ready time |
+| `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written` (`null` when a row at either end has no CPU figure, or no I/O counters). `null` for a node that synced before Zeal saw it |
+| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: CPU-seconds per 1,000 blocks and bytes written per block over `day`, once it spans 100 blocks; each `null` while its CPU-seconds or bytes written are not known; `data_per_block` |
+| `day` | Its ready time in the last 24 h ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Ready window", summed over pairs of minute rows it was ready at, so a restart and its catch-up stay out): `cpu_pct` (% of a core), `hours`, `rss_peak` (the most memory of those minutes), and the sums `cpu_secs`, `secs`, `written`, `blocks`, `peer_secs` and `net_bytes`, of which `cpu_secs` (and `cpu_pct`) and `written` are `null` when a minute row had no CPU figure or no I/O counters; `null` without ready time |
 | `eos` | Its release's end of support: `block_height`, `estimated_time` |
 | `zeal_requests_per_min` | Zeal's requests to it, over the last 10 minutes |
 | `peer_set` | From a PeerWatch sample the peer-set rules may read: `in`, `out`, `out_top_group`, `joined_24h` and `left_24h` (peers that joined and left in the last day; `null` while a row from a day before is missing, or after its counter fell), and `reachable` (`null` until known) |

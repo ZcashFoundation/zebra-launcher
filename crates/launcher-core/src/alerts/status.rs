@@ -70,10 +70,10 @@ pub fn build(i: &Inputs) -> StatusDoc {
             mode: i.mode,
             name: i.name.to_owned(),
             started_at: i.started_at,
-            cpu_cores: zeal.and_then(|r| r.rate(r.min1, |r| Some(r.cpu_secs))),
+            cpu_cores: zeal.and_then(|r| r.cpu_cores(r.min1)),
             rss: zeal.map(|r| r.now.rss),
             written_bps: zeal
-                .and_then(|r| r.rate(r.min1, |r| Some(float(r.written))))
+                .and_then(|r| r.io_rate(r.min1, |r| r.written))
                 .map(whole),
             requests_per_min: nodes
                 .iter()
@@ -214,7 +214,7 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
                 failed,
             }),
         day: day.map(|w| DayStatus {
-            cpu_pct: 100.0 * w.cpu_secs / float(w.secs),
+            cpu_pct: w.cpu_secs.map(|cpu| 100.0 * cpu / float(w.secs)),
             hours: float(w.secs) / 3_600.0,
             window: *w,
         }),
@@ -233,12 +233,13 @@ fn state(phase: &Phase) -> String {
 
 fn now(r: &Recent) -> NowStatus {
     let bps = |f: fn(&Row) -> Option<u64>| r.rate(r.min1, |r| f(r).map(float)).map(whole);
+    let disk = |f: fn(&Row) -> u64| r.io_rate(r.min1, f).map(whole);
     let blocks = r.rate(r.min10, |r| r.height.map(f64::from));
     NowStatus {
-        cpu_cores: r.rate(r.min1, |r| Some(r.cpu_secs)),
+        cpu_cores: r.cpu_cores(r.min1),
         rss: r.now.rss,
-        read_bps: bps(|r| Some(r.read)),
-        write_bps: bps(|r| Some(r.written)),
+        read_bps: disk(|r| r.read),
+        write_bps: disk(|r| r.written),
         net_in_bps: bps(|r| r.net_in),
         net_out_bps: bps(|r| r.net_out),
         blocks_per_min: blocks.map(|b| b * 60.0),
@@ -266,15 +267,29 @@ fn sync(r: &SyncRecord) -> SyncStatus {
         wall_secs: r.synced_at.map(|at| at.saturating_sub(r.first_started_at)),
         run_secs: span.and_then(|(a, b)| b.up_secs.checked_sub(a.up_secs)),
         cpu_secs: span
+            .filter(|(a, b)| cpu_known(a, b))
             .map(|(a, b)| b.cpu_secs - a.cpu_secs)
             .filter(|c| *c >= 0.0),
-        written: span.and_then(|(a, b)| b.written.checked_sub(a.written)),
+        written: (span.filter(|(a, b)| io_known(a, b)))
+            .and_then(|(a, b)| b.written.checked_sub(a.written)),
     }
+}
+
+/// Whether `a` and `b`'s samples both had a CPU figure: the CPU-seconds between them are not
+/// known otherwise, as they stood still at a row without one ([`Row::cpu_unknown`]).
+fn cpu_known(a: &Row, b: &Row) -> bool {
+    !a.cpu_unknown && !b.cpu_unknown
+}
+
+/// Whether `a` and `b`'s samples both had I/O counters ([`Row::io_unknown`]).
+fn io_known(a: &Row, b: &Row) -> bool {
+    !a.io_unknown && !b.io_unknown
 }
 
 /// The sync's costs per block, from its first start to its sync or, while it syncs, to now, and
 /// at the tip over the ready window `day`, once it spans 100 blocks: never the newest row less
-/// the day-old one, which can hold a restart and its catch-up.
+/// the day-old one, which can hold a restart and its catch-up. Neither has a value while its
+/// CPU-seconds or its bytes written are not known.
 fn efficiency(r: &Recent, record: Option<&SyncRecord>, day: Option<&ReadyWindow>) -> Efficiency {
     let sync = record.and_then(|s| {
         // Synced without counters taken then: no end, as in its sync block.
@@ -285,10 +300,12 @@ fn efficiency(r: &Recent, record: Option<&SyncRecord>, day: Option<&ReadyWindow>
         per_block(&s.at_start?, &end, 1_000)
     });
     let data = r.now.data.zip(r.now.height);
-    let tip = day.filter(|w| w.blocks >= 100).map(|w| PerBlock {
-        cpu_secs_per_kblock: 1_000.0 * w.cpu_secs / float(w.blocks),
-        written_per_block: w.written / w.blocks,
-        net_in_per_block: None,
+    let tip = day.filter(|w| w.blocks >= 100).and_then(|w| {
+        Some(PerBlock {
+            cpu_secs_per_kblock: 1_000.0 * w.cpu_secs? / float(w.blocks),
+            written_per_block: w.written? / w.blocks,
+            net_in_per_block: None,
+        })
     });
     Efficiency {
         sync,
@@ -297,8 +314,12 @@ fn efficiency(r: &Recent, record: Option<&SyncRecord>, day: Option<&ReadyWindow>
     }
 }
 
-/// Costs per block from `a` to `b`, once they span `least` blocks.
+/// Costs per block from `a` to `b`, once they span `least` blocks and their CPU-seconds and
+/// bytes written are known.
 fn per_block(a: &Row, b: &Row, least: u32) -> Option<PerBlock> {
+    if !cpu_known(a, b) || !io_known(a, b) {
+        return None;
+    }
     let blocks = b.height?.checked_sub(a.height?).filter(|&n| n >= least)?;
     let each = |f: fn(&Row) -> Option<u64>| f(b)?.checked_sub(f(a)?)?.checked_div(blocks.into());
     let cpu = b.cpu_secs - a.cpu_secs;
@@ -559,6 +580,7 @@ mod tests {
                 Recent {
                     now: Row {
                         t: T,
+                        up: true,
                         cpu_secs: 2.0,
                         rss: 41_000_000,
                         written: 640_000,
@@ -566,6 +588,7 @@ mod tests {
                     },
                     min1: Some(Row {
                         t: T - 64,
+                        up: true,
                         cpu_secs: 1.75,
                         written: 628_480,
                         ..Row::default()
@@ -576,10 +599,10 @@ mod tests {
             );
             // A day of ready time: 1,152 blocks, 0.041 cores.
             let window = ReadyWindow {
-                cpu_secs: 3_542.4,
+                cpu_secs: Some(3_542.4),
                 secs: 86_400,
                 rss_peak: 3_400_000_000,
-                written: 12_000_000_000,
+                written: Some(12_000_000_000),
                 blocks: 1_152,
                 peer_secs: 38 * 86_400,
                 net_bytes: 9_000_000_000,
@@ -1026,6 +1049,61 @@ mod tests {
         record.synced_at = None;
         let sync = efficiency(&world).expect("it spans 1,000 blocks");
         assert_eq!(sync.cpu_secs_per_kblock, 1_000.0 * 51_234.0 / 3_651_198.0);
+    }
+
+    /// A node under Rosetta has no CPU figure, and one whose I/O counters the OS refused has no
+    /// bytes read or written: those counters stood still, so the rates, the day's CPU and the
+    /// costs per block read 0 cores, 0 B/s and 0 CPU-seconds where the charts show gaps (sweep
+    /// V15, 48a6af2f). They are null now, and the node's other figures stay. A row taken while
+    /// the node was not running measured nothing either.
+    #[test]
+    fn a_figure_from_a_row_that_did_not_measure_it_is_null() {
+        let mut world = World::new();
+        let id = id("zebrad-a");
+        let recent = world.latest.series.get_mut(id.as_str()).expect("a series");
+        let (min1, min10, day) = (&mut recent.min1, &mut recent.min10, &mut recent.day);
+        let rows = [
+            Some(&mut recent.now),
+            min1.as_mut(),
+            min10.as_mut(),
+            day.as_mut(),
+        ];
+        for row in rows.into_iter().flatten() {
+            (row.cpu_unknown, row.io_unknown) = (true, true);
+        }
+        let window = world.latest.ready.get_mut(id.as_str()).expect("a window");
+        (window.cpu_secs, window.written) = (None, None);
+        let record = world.rules.sync.get_mut(&id).expect("a record");
+        if let Some(synced) = &mut record.at_synced {
+            (synced.cpu_unknown, synced.io_unknown) = (true, true);
+        }
+        let node = build(&world.inputs()).nodes.swap_remove(0);
+        let now = node.now.expect("a row");
+        assert_eq!(
+            (now.cpu_cores, now.read_bps, now.write_bps),
+            (None, None, None)
+        );
+        assert_eq!(
+            (now.net_in_bps, now.blocks_per_min),
+            (Some(1_000), Some(1.5))
+        );
+        let day = node.day.expect("ready time");
+        assert_eq!((day.cpu_pct, day.hours), (None, 24.0));
+        let efficiency = node.efficiency.expect("a row");
+        assert_eq!((efficiency.tip_24h, efficiency.sync), (None, None));
+        let sync = node.sync.expect("a record");
+        assert_eq!((sync.cpu_secs, sync.written), (None, None));
+        assert_eq!(sync.run_secs, Some(52_200));
+
+        // Stopped: its newest row measured nothing.
+        let recent = world.latest.series.get_mut(id.as_str()).expect("a series");
+        recent.now.up = false;
+        let now = build(&world.inputs())
+            .nodes
+            .swap_remove(0)
+            .now
+            .expect("a row");
+        assert_eq!((now.net_in_bps, now.blocks_per_min), (None, None));
     }
 
     #[test]

@@ -467,7 +467,7 @@ impl Actor<'_> {
             // The computer's busy cores over the last minute, which f32 holds to far finer
             // than the 2 decimals shown.
             busy_cores: (latest.get(MACHINE))
-                .and_then(|r| r.rate(r.min1, |r| Some(r.cpu_secs)))
+                .and_then(|r| r.cpu_cores(r.min1))
                 .map(|busy| busy as f32),
             members,
             outside,

@@ -230,7 +230,8 @@ pub struct NodeStatus {
 /// A node's ready window over the last 24 h, with its CPU as % of a core and its hours.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DayStatus {
-    pub cpu_pct: f64,
+    /// `None` while its CPU-seconds are not known ([`ReadyWindow::cpu_secs`]).
+    pub cpu_pct: Option<f64>,
     pub hours: f64,
     #[serde(flatten)]
     pub window: ReadyWindow,

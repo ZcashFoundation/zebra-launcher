@@ -356,13 +356,31 @@ pub struct Recent {
 
 impl Recent {
     /// How fast `value` rose per second from `before` to the newest row; `None` without a row
-    /// before, or when it fell.
+    /// before, when either row measured nothing ([`history::live`]: a node's taken while it
+    /// was not running, the computer's with no sample), or when it fell.
     pub fn rate(&self, before: Option<Row>, value: impl Fn(&Row) -> Option<f64>) -> Option<f64> {
         let before = before?;
         let secs = self.now.t.checked_sub(before.t).filter(|&secs| secs > 0)?;
+        let value = |row: &Row| value(history::live(row)?);
         let rose = value(&self.now)? - value(&before)?;
         // Seconds between two rows, far below 2^52, so the cast is exact.
         (rose >= 0.0).then(|| rose / secs as f64)
+    }
+
+    /// The cores in use from `before` to the newest row, as [`Self::rate`]; also `None` when
+    /// either row's sample had no CPU figure ([`history::cpu`]: a node's under Rosetta, the
+    /// computer's on Windows with more than one processor group), whose CPU-seconds stood
+    /// still, which is not 0 cores.
+    pub fn cpu_cores(&self, before: Option<Row>) -> Option<f64> {
+        self.rate(before, |row| Some(history::cpu(row)?.cpu_secs))
+    }
+
+    /// The bytes a second of the disk counter `bytes` (`read` or `written`) from `before` to
+    /// the newest row, as [`Self::rate`]; also `None` when either row's sample had no I/O
+    /// counters ([`history::io`]), which then stood still.
+    pub fn io_rate(&self, before: Option<Row>, bytes: fn(&Row) -> u64) -> Option<f64> {
+        // A count of bytes, exact below 2^53, and a rate past that loses nothing shown.
+        self.rate(before, |row| Some(bytes(history::io(row)?) as f64))
     }
 }
 

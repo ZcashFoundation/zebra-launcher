@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use launcher_types::{
     NodeId,
     alerts::{Alert, AlertKind},
+    history::{self, Row},
     perf::MeanDiff,
     status::{NetworkStatus, NodeStatus, StatusDoc},
 };
@@ -104,10 +105,9 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
                 None => "syncing".into(),
             }),
     );
-    // The last 24 h: the newest row less the one a day before it.
-    let cores = recent.and_then(|r| r.rate(r.day, |r| Some(r.cpu_secs)));
+    // The last 24 h: the newest row less the one a day before it, when both measured it.
+    let cores = recent.and_then(|r| r.cpu_cores(r.day));
     parts.extend(cores.map(|cores| format!("CPU {cores:.2} cores over 24 h")));
-    let day = recent.and_then(|r| Some((r.now, r.day?)));
     let peak = n
         .lifetime
         .and_then(|l| l.peak_rss)
@@ -115,7 +115,10 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
     let peak = peak.unwrap_or_default();
     parts.extend(n.now.map(|now| format!("RSS {}{peak}", size(now.rss))));
     parts.extend(n.data_bytes.map(|d| format!("data {}", size(d))));
-    let written = day.and_then(|(now, day)| now.written.checked_sub(day.written));
+    let measured = |row: &Row| history::io(row).is_some();
+    let written = (recent.and_then(|r| Some((r.now, r.day?))))
+        .filter(|(now, day)| measured(now) && measured(day))
+        .and_then(|(now, day)| now.written.checked_sub(day.written));
     parts.extend(written.map(|w| format!("{} written in 24 h", size(w))));
     let restarts = count(restarts.try_into().unwrap_or(usize::MAX), "restart");
     parts.push(format!("{restarts} in 24 h"));
@@ -251,6 +254,7 @@ mod tests {
     fn the_digest_has_a_line_per_network_split_and_node_and_one_for_zeal() {
         let row = |t: u64, cpu: f64, written: u64| Row {
             t,
+            up: true,
             cpu_secs: cpu,
             written,
             ..Row::default()
@@ -280,6 +284,56 @@ mod tests {
              Zeal: 58 requests/min · CPU 0.004 cores · RSS 41 MB · webhook 1 pending, 2 dropped, \
              last sent 5m ago"
         );
+    }
+
+    /// A node under Rosetta, whose CPU-seconds never move, read "CPU 0.00 cores over 24 h", and
+    /// one whose I/O counters the OS refused "0 MB written in 24 h" (sweep V15, 48a6af2f): its
+    /// line now leaves out what its rows did not measure.
+    #[test]
+    fn a_nodes_line_leaves_out_what_its_rows_did_not_measure() {
+        let row = |t: u64, cpu_unknown: bool, io_unknown: bool| Row {
+            t,
+            up: true,
+            cpu_secs: 7.0,
+            cpu_unknown,
+            written: 888_000_000_000,
+            io_unknown,
+            ..Row::default()
+        };
+        let line = |cpu_unknown, io_unknown| {
+            let recent = Recent {
+                now: row(T, cpu_unknown, io_unknown),
+                min1: None,
+                min10: None,
+                day: Some(row(T - 86_400, cpu_unknown, io_unknown)),
+            };
+            let latest = Latest {
+                series: [("zebrad-a".into(), recent)].into(),
+                ..Latest::default()
+            };
+            let digest = build(&doc(), &latest, &BTreeMap::new()).detail;
+            let lines = digest.expect("the lines");
+            let node = lines.lines().find(|l| l.starts_with("zebrad-a: "));
+            node.expect("the node's line").to_owned()
+        };
+        let measured = line(false, false);
+        assert!(
+            measured.contains(" · CPU 0.00 cores over 24 h · "),
+            "{measured}"
+        );
+        assert!(
+            measured.contains(" · 0 MB written in 24 h · "),
+            "{measured}"
+        );
+        let rosetta = line(true, false);
+        assert!(!rosetta.contains("CPU"), "{rosetta}");
+        assert!(rosetta.contains(" · 0 MB written in 24 h · "), "{rosetta}");
+        let refused = line(false, true);
+        assert!(
+            refused.contains(" · CPU 0.00 cores over 24 h · "),
+            "{refused}"
+        );
+        assert!(!refused.contains("written"), "{refused}");
     }
 
     /// Zeal's requests are left out of its line while no node's rate is known.

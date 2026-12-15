@@ -115,7 +115,8 @@ network measured (the node, its run, the tick it entered, its build, whether it 
 peers' median ping time from [PeerWatch](PEERS.md#alerts), its peer count from its last
 `getinfo`), the nodes `Running` outside their
 probe set with their run, the networks whose herd reports a chain split, and the computer's
-busy cores over the last minute (the Recorder's rows of it). The tracker is pure, so each rule
+busy cores over the last minute (the Recorder's rows of it; none when a row has no CPU
+figure, as on Windows with more than one processor group). The tracker is pure, so each rule
 below is a test with fake ticks.
 
 | Step | Rule |

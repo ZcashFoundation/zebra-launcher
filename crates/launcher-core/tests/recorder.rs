@@ -764,7 +764,7 @@ fn minute_rows_say_whether_the_node_was_ready_and_latest_has_its_ready_window() 
     assert_eq!(window.rss_peak, 5 * GIB);
     assert_eq!(window.blocks, 6 * (2 + 5) + 2);
     assert_eq!(window.peer_secs, 8 * window.secs);
-    assert_eq!(window.cpu_secs, 2.0 * f64::from(6 * (2 + 5) + 2));
+    assert_eq!(window.cpu_secs, Some(2.0 * f64::from(6 * (2 + 5) + 2)));
     let stored = |tier| -> Vec<Row> {
         let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
         let read = files
@@ -861,11 +861,56 @@ fn the_ready_window_skips_pairs_without_rd_and_takes_the_peak_from_mx() {
     // T0 to T0 + 60, and T0 + 400 to T0 + 460, where the CPU and the height fell.
     assert_eq!(
         (window.secs, window.cpu_secs, window.blocks, window.written),
-        (120, 6.0, 6, 120)
+        (120, Some(6.0), 6, Some(120))
     );
     assert_eq!(window.rss_peak, 70 * GIB);
     // A span that starts after T0: only the last pair.
     assert_eq!(history::ready_window(&rows, 100).secs, 60);
+}
+
+/// A row whose sample had no CPU figure (a node under Rosetta) or no I/O counters (the OS
+/// refused them) left those counters standing still, so the ready window summed 0 CPU-seconds
+/// or 0 B written over them, and the status document showed a node busy at the tip as using
+/// 0 % of a core (sweep V15, 48a6af2f, which the charts already read). The sum a pair with such
+/// a row is in is unknown now; the window's other sums stay.
+#[test]
+fn the_ready_window_does_not_know_the_cpu_or_bytes_a_row_did_not_measure() {
+    let row = |t: u64, cpu: f64| Row {
+        rd: true,
+        height: Some(u32::try_from(t - T0).expect("a few minutes")),
+        written: 1_000 * t,
+        ..live_row(t, cpu)
+    };
+    let rows: Vec<Row> = (0..=3_u32)
+        .map(|m| row(T0 + 60 * u64::from(m), 0.5 * f64::from(m)))
+        .collect();
+    let known = history::ready_window(&rows, 1_000);
+    assert_eq!(
+        (known.secs, known.cpu_secs, known.written, known.blocks),
+        (180, Some(1.5), Some(180_000), 180)
+    );
+    // Rosetta's rows: the CPU-seconds never moved.
+    let rosetta: Vec<Row> = rows
+        .iter()
+        .map(|r| Row {
+            cpu_secs: 0.0,
+            cpu_unknown: true,
+            ..*r
+        })
+        .collect();
+    let window = history::ready_window(&rosetta, 1_000);
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.written, window.blocks),
+        (180, None, Some(180_000), 180)
+    );
+    // One row of the I/O counters refused is enough: the bytes around it are not known.
+    let mut refused = rows.clone();
+    refused[2].io_unknown = true;
+    let window = history::ready_window(&refused, 1_000);
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.written),
+        (180, Some(1.5), None)
+    );
 }
 
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
