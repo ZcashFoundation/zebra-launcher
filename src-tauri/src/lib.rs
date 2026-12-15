@@ -32,6 +32,7 @@ use launcher_core::{
     registry::{self, NodeHandle, StartError},
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
+    zeal::ZealConfig,
 };
 use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
@@ -301,17 +302,19 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
 
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
-    let started = launcher_core::zeal::start(
-        paths.clone(),
-        Arc::new(move |spec| {
+    let started = launcher_core::zeal::start(ZealConfig {
+        paths: paths.clone(),
+        resolver: Arc::new(move |spec| {
             registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
         }),
-        Some(Arc::new(move |_node, supervisor| {
+        customize: Some(Arc::new(move |_node, supervisor| {
             supervisor.command.shutdown_on_stdin_close = stdin_close;
         })),
-        LegacyLocations::current().zebra_cache_dir.as_deref(),
+        zebra_cache_dir: LegacyLocations::current().zebra_cache_dir,
         notes,
-    )
+        // The desktop waits for the user after a node gave up.
+        revive: None,
+    })
     .await?;
     Ok(AppState::new(paths, started, instance))
 }

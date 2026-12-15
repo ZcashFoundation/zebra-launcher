@@ -222,6 +222,7 @@ pub fn spawn(
     let (finals, final_requests) = FinalReadings::channel();
     supervisor_config.final_readings = Some(finals);
     supervisor_config.spawner = Some(spawner.clone());
+    supervisor_config.revive.clone_from(&config.revive);
     if let Some(customize) = &config.customize {
         customize(&current, &mut supervisor_config);
     }

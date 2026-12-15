@@ -115,6 +115,8 @@ pub struct NodeObs {
     /// The kind of Zeal's failing calls to its RPC, while they fail.
     pub rpc_problem: Option<RpcProblemKind>,
     pub last_exit: Option<ExitInfo>,
+    /// When it is started again after it gave up ([`launcher_types::Status::revive_at`]).
+    pub revive_at: Option<SystemTime>,
     /// The user asked it to stop.
     pub stop_requested: bool,
     /// Its latest PeerWatch sample.
@@ -362,7 +364,7 @@ impl Rules {
     }
 
     /// END OF SUPPORT, once per (node, height); RETIRED, once per (node, height); GAVE UP, once
-    /// per failure, which only a start ends.
+    /// per failure, which only a start ends, with the time of the revive that will start it.
     fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
         let id = &node.id;
         let once = &mut self.state.once;
@@ -397,7 +399,12 @@ impl Rules {
             && first(format!("gave_up/{id}"), exited)
         {
             let (class, restarts) = (wire(&class), node.restarts);
-            let text = format!("{id}: {class} after {restarts} automatic restarts");
+            let mut text = format!("{id}: {class} after {restarts} automatic restarts");
+            if let Some(at) = node.revive_at {
+                let secs = unix(at) % 86_400;
+                let (hour, minute) = (secs / 3_600, secs / 60 % 60);
+                text.push_str(&format!("; revive at {hour:02}:{minute:02} UTC"));
+            }
             let detail = exit.and_then(|e| e.detail.as_deref());
             out.push(Alert {
                 detail: detail.map(|d| d[..d.floor_char_boundary(MAX_DETAIL)].to_owned()),
@@ -1038,6 +1045,7 @@ mod tests {
             counters: None,
             rpc_problem: None,
             last_exit: None,
+            revive_at: None,
             stop_requested: false,
             peers: None,
             v2_peers: false,
@@ -1454,6 +1462,33 @@ mod tests {
         assert_eq!(gave_up(fake.run(HOUR, herd(T0))), []);
         // A start fails again: a new failure.
         assert_eq!(gave_up(fake.step(30, herd(T0 + 2 * HOUR))), [delta]);
+    }
+
+    /// D2 (headless): GAVE UP names the revive's time, in UTC.
+    #[test]
+    fn gave_up_names_the_next_revive() {
+        let mut fake = Fake::new();
+        let failed = |_| {
+            look(vec![NodeObs {
+                last_exit: Some(exit(ExitClass::Crash, false, T0, "")),
+                revive_at: Some(at(T0 + HOUR)),
+                restarts: 4,
+                ..node(
+                    "delta",
+                    Phase::Failed {
+                        class: ExitClass::Crash,
+                    },
+                )
+            }])
+        };
+        let alerts = fake.step(0, failed).into_iter();
+        let texts: Vec<_> = alerts
+            .filter(|a| a.kind == AlertKind::GaveUp)
+            .map(|a| a.text)
+            .collect();
+        // T0 + 1 h is 06:46:40 UTC.
+        let text = "GAVE UP delta: crash after 4 automatic restarts; revive at 06:46 UTC";
+        assert_eq!(texts, [text]);
     }
 
     #[test]

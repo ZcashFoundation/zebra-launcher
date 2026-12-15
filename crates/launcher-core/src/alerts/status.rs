@@ -391,6 +391,7 @@ mod tests {
             counters: None,
             rpc_problem: None,
             last_exit: None,
+            revive_at: None,
             stop_requested: false,
             peers: None,
             v2_peers: false,

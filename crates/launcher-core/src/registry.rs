@@ -56,6 +56,7 @@ use crate::{
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
     pidfile,
+    policy::RevivePolicy,
     process::Spawner,
     recorder::{self, RecorderSender, store::SeriesFiles},
     resources::{self, HubHandle, Reader},
@@ -101,6 +102,8 @@ pub struct RegistryConfig {
     resolver: ProgramResolver,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
+    /// When a node that gave up is started again ([`SupervisorConfig::revive`]): headless only.
+    pub revive: Option<RevivePolicy>,
     /// How often each node's RPC monitor polls each of its tiers.
     pub monitor_cadence: Cadence,
     /// How often each node's metrics page is read.
@@ -154,6 +157,7 @@ impl RegistryConfig {
             paths,
             resolver: Arc::new(resolver),
             customize: None,
+            revive: None,
             monitor_cadence: Cadence::default(),
             metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
             resource_interval: resources::INTERVAL,
@@ -1467,11 +1471,14 @@ impl RegistryHandle {
     }
 }
 
-/// Stops each node that is not settled or has an in-flight start, side by side.
+/// Stops each node that is not settled, waits for a revive or has an in-flight start, side by
+/// side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
     let mut stops = JoinSet::new();
     for node in nodes {
-        if !node.supervisor.status().phase.is_settled() || node.gates.start_in_flight() {
+        let status = node.supervisor.status();
+        if !status.phase.is_settled() || status.revive_at.is_some() || node.gates.start_in_flight()
+        {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }

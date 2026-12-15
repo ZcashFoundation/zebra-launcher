@@ -553,6 +553,9 @@ little). `ExitClass` has these variants:
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, a kill by the launcher after the grace period (`detail: "killed by the launcher"`), or a stop's `SIGTERM` that ended zebrad before it handles signals (it does from just after `Starting zebrad`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
 
+In headless a `Failed` node is revived an hour later, doubling to a day, unless it failed for
+its configuration or its end of support ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)).
+
 `ExitInfo.spawned` is false for the two starts refused before anything ran, so the UI
 reads them as "did not start": the class and the missing code alone would read like
 zebrad's own port panic, which aborts it ("killed by a signal"). `SpawnFailed` drops that

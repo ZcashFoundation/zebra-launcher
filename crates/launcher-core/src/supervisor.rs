@@ -54,7 +54,7 @@ use crate::{
     log_span::LogSpan,
     logfile::RotatingLogConfig,
     pidfile::StaleProcess,
-    policy::RestartPolicy,
+    policy::{RestartPolicy, RevivePolicy},
     process::{Spawner, TreeProbe, ZebradCommand},
     resources::FinalReadings,
 };
@@ -133,6 +133,10 @@ pub struct SupervisorConfig {
     pub broadcast_capacity: usize,
     /// When to restart after a crash.
     pub restart: RestartPolicy,
+    /// When to start zebrad again after it gave up ([`Phase::Failed`](launcher_types::Phase)),
+    /// unless a stop was asked for or the failure cannot change by itself
+    /// ([`crate::policy::revivable`]). `None` (the desktop) waits for the user.
+    pub revive: Option<RevivePolicy>,
     /// Where to record the running zebrad's pid, if anywhere.
     pub pidfile: Option<PathBuf>,
     /// Where to copy zebrad's output on disk, if anywhere.
@@ -264,7 +268,7 @@ fn tcp_in_use(addr: SocketAddr) -> Option<Refusal> {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default
-    /// restart policy, no pid file, no log file, nothing before a spawn and so no
+    /// restart policy, no revive, no pid file, no log file, nothing before a spawn and so no
     /// address to check, logs in the span current at [`spawn`], no final readings
     /// and a spawner thread of its own.
     pub fn new(command: ZebradCommand) -> Self {
@@ -278,6 +282,7 @@ impl SupervisorConfig {
             history_capacity: 2_000,
             broadcast_capacity: 1024,
             restart: RestartPolicy::default(),
+            revive: None,
             pidfile: None,
             log_file: None,
             log_span: LogSpan::Current,

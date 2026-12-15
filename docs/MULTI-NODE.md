@@ -171,6 +171,27 @@ so each kind's messages map to the classes (`ConfigError`, `DbLocked`, `PortInUs
 `EosHalt`). Each node keeps its own log ring, log file,
 pidfile and restart policy under `<app data>/nodes/<id>/`.
 
+### Revive after a give-up
+
+The supervisor restarts a crashed node after 1 s, doubling to 60 s, and gives up after 5
+crashes in 10 min; it gives up at once on a port or a database another program holds, or a
+program that cannot be started. On the desktop the node then waits for the user. In headless
+(decision D2, `ZealConfig::revive`, `SupervisorConfig::revive`) it is revived: a start is
+scheduled an hour after the give-up, then 2 h, 4 h and so on up to 24 h after each further one
+(`policy::RevivePolicy`, which reuses `RestartTracker`'s doubling).
+
+- Every class but a configuration error, an end-of-support halt and a clean exit is revived
+  (`policy::revivable`), Zakura's `DbOpenFailed` included, since Zakura reports a database
+  another program holds that way. A node the user stopped is never revived.
+- A user's Stop cancels the revive and leaves the node Stopped; a user's Start replaces it and
+  starts the count over. A run that is Running for an hour starts the count over too.
+- The phase stays `Failed` until the revive; `Status.revive_at` says when it comes. The status
+  strip shows it, offers Stop, and the GAVE UP alert names it ([ALERTS.md](ALERTS.md)). A data
+  change waits for the node to be stopped, as it does while the node runs.
+- Each revive counts in `Status.restarts`, and the run it spawns is a run of its own in
+  `runs.jsonl`, so the comparisons show it. A revive that cannot start anything fails at once
+  and doubles the wait as a failed run does.
+
 ### Picked programs
 
 A node of either kind may run a file the user picked (`NodeProgram::File`). Picked files are

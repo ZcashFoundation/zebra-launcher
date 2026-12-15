@@ -44,7 +44,7 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 | SYNC TIMEOUT | A node that started at height 0 is not synced 96 h, in wall time, after its first start | Once per node |
 | END OF SUPPORT | The release's estimated end of support is 14 days away or less | Once per node and end-of-support height |
 | RETIRED | The node halted at its end of support, or the network's top passed that height | Once per node and end-of-support height, or per halt, by its time, when the height is not known. Not per run: run ids start again at 1 with Zeal, and the saved state outlives them |
-| GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's | Once per failure: the next failed start raises it again |
+| GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's. In headless, where Zeal revives a node that gave up ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)), the text ends with the revive's time in UTC: `GAVE UP zebrad-b: crash after 4 automatic restarts; revive at 14:05 UTC` | Once per failure: the next failed start raises it again, a revive's included |
 
 ### Disk, releases and Zeal
 

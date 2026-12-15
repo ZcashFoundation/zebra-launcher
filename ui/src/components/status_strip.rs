@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Extra words for the badge: the release a start downloads, the restart countdown or the
-/// failure reason.
+/// failure reason, with the time of the revive that will start the node again.
 pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
     if let Some(tag) = &status.downloading {
         return Some(format!("downloading {tag}…"));
@@ -30,7 +30,13 @@ pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
                 Err(_) => "now".to_owned(),
             }
         )),
-        Phase::Failed { class } => Some(named(exit_class_text(*class), status.kind)),
+        Phase::Failed { class } => {
+            let why = named(exit_class_text(*class), status.kind);
+            Some(match status.revive_at {
+                Some(at) => format!("{why}; revive at {}", format::local_datetime_short(at)),
+                None => why,
+            })
+        }
         _ => None,
     }
 }
@@ -282,9 +288,29 @@ pub fn StatusStrip() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::Phase;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use launcher_types::{ExitClass, Phase};
 
     use super::*;
+
+    /// D2 (headless): a node that gave up names when it is revived, in the user's zone (UTC
+    /// natively).
+    #[test]
+    fn a_failed_node_names_its_revive() {
+        let mut status = Status {
+            phase: Phase::Failed {
+                class: ExitClass::PortInUse,
+            },
+            ..Status::default()
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let failed = "a port zebrad needs is already in use";
+        assert_eq!(phase_detail(&status, now).as_deref(), Some(failed));
+        status.revive_at = Some(now + Duration::from_secs(3_600));
+        let reviving = format!("{failed}; revive at 9 Sep, 02:46");
+        assert_eq!(phase_detail(&status, now), Some(reviving));
+    }
 
     /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
     /// 30 s, and Stop stayed greyed out meanwhile, while any command for the node was under

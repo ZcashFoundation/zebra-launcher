@@ -403,6 +403,7 @@ fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, S
         counters: latest.get(node.id.as_str()).map(|r| r.now),
         rpc_problem: node.rpc_error.borrow().as_ref().map(|p| p.kind),
         last_exit: status.last_exit.clone(),
+        revive_at: status.revive_at,
         // A stop under way; one that ended says it was asked for in `last_exit`.
         stop_requested: status.phase == Phase::Stopping,
         peers: samples

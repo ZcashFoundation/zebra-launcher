@@ -2,7 +2,7 @@
 //! nodes: the app resolves its directories, opens its log and takes the instance lock first.
 
 use std::{
-    path::Path,
+    path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
 };
 
@@ -26,6 +26,7 @@ use crate::{
     logging::{self, RoutedNote},
     paths::Paths,
     peers::{self, PeerWatchHandle},
+    policy::RevivePolicy,
     recorder::{self, RecorderConfig, RecorderHandle, Sources},
     registry::{self, Customize, ProgramResolver, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
@@ -63,16 +64,35 @@ pub struct Zeal {
     pub releases: ReleasesHandle,
 }
 
+/// What [`start`] starts Zeal with.
+pub struct ZealConfig {
+    /// Zeal's directories.
+    pub paths: Paths,
+    /// The binary each node runs, resolved at every start.
+    pub resolver: ProgramResolver,
+    /// Applied to every node's supervisor configuration.
+    pub customize: Option<Customize>,
+    /// zebrad's shared peer cache, which a node saved before Zeal gave each node its own starts
+    /// from.
+    pub zebra_cache_dir: Option<PathBuf>,
+    /// The [`logging`] queue, whose lines the nodes' logs show.
+    pub notes: Option<mpsc::Receiver<RoutedNote>>,
+    /// When a node that gave up is started again: `None` on the desktop, set in headless.
+    pub revive: Option<RevivePolicy>,
+}
+
 /// Rolls back an interrupted config change of the first node, loads the settings and starts the
-/// registry and every actor beside it (`notes`: the [`logging`] queue). Runs inside the Tokio
-/// runtime, which the registry, its nodes' actors and the settings actor need.
-pub async fn start(
-    paths: Paths,
-    resolver: ProgramResolver,
-    customize: Option<Customize>,
-    zebra_cache_dir: Option<&Path>,
-    notes: Option<mpsc::Receiver<RoutedNote>>,
-) -> Result<Zeal, StartupError> {
+/// registry and every actor beside it. Runs inside the Tokio runtime, which the registry, its
+/// nodes' actors and the settings actor need.
+pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
+    let ZealConfig {
+        paths,
+        resolver,
+        customize,
+        zebra_cache_dir,
+        notes,
+        revive,
+    } = config;
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
@@ -80,7 +100,7 @@ pub async fn start(
 
     // A node saved before Zeal gave each node its own peer cache starts from
     // a copy of zebrad's shared one.
-    let settings = SettingsStore::open_with(&paths, zebra_cache_dir);
+    let settings = SettingsStore::open_with(&paths, zebra_cache_dir.as_deref());
     // Logged about the node in those files, which the list names, so the
     // line reaches that node's log; logged even when the list is unreadable.
     let nodes = settings.as_ref().map(SettingsHandle::nodes);
@@ -90,6 +110,7 @@ pub async fn start(
     let sizes = Arc::new(SizeCache::default());
     let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| resolver(spec));
     config.customize = customize;
+    config.revive = revive;
     config.sizes = sizes.clone();
     // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
     #[cfg(target_os = "linux")]

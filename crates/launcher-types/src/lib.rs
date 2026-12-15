@@ -468,11 +468,16 @@ pub struct Status {
     #[serde(default = "default_true")]
     pub stop_is_graceful: bool,
     /// Automatic restarts after a crash since the launcher started: every
-    /// scheduled restart that was carried out. Starts the user asked for and
+    /// scheduled restart or revive that was carried out. Starts the user asked for and
     /// configuration changes do not count. A status from a backend without
     /// the field reads as zero.
     #[serde(default)]
     pub restarts: u32,
+    /// When a node that gave up ([`Phase::Failed`]) is started again, if a revive is scheduled
+    /// (headless only); a stop cancels it. A status from a backend without the field reads as
+    /// none.
+    #[serde(default)]
+    pub revive_at: Option<SystemTime>,
     /// How the last requested stop went, once one has finished: how long
     /// zebrad took to exit and whether the launcher had to kill it. A stop
     /// requested after zebrad had already exited is not one.
@@ -555,6 +560,7 @@ impl Default for Status {
             stale: None,
             stop_is_graceful: true,
             restarts: 0,
+            revive_at: None,
             last_stop: None,
             build: None,
             program: None,
