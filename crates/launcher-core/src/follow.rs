@@ -35,6 +35,9 @@ use crate::{
 pub const EVERY: Duration = Duration::from_secs(60);
 /// A release whose download or verification has failed this long, in seconds, is unavailable.
 pub const UNAVAILABLE_AFTER: u64 = 2 * 86_400;
+/// Every how many passes the followed nodes' folders are walked: every 10 minutes, as the
+/// Recorder sizes the chain states. A walk of a Mainnet archive takes about 0.2 s.
+const SIZE_PASSES: u64 = 10;
 /// A gigabyte, as `follow_min_free_gb` counts it.
 const GB: u64 = 1_000_000_000;
 
@@ -319,17 +322,28 @@ pub fn spawn(
         let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
         // A pass that waits for a node's stop delays the next one.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The followed nodes' sizes at the last walk. A chain grows, so between walks a size is
+        // low and holds back more; a node made since takes none.
+        let (mut sizes, mut passes) = (BTreeMap::new(), 0u64);
         while releases.has_changed().is_ok() {
             every.tick().await;
             let nodes: Vec<NodeSpec> = registry.nodes().iter().map(NodeHandle::spec).collect();
-            let (dir, seen) = (dir.clone(), nodes.clone());
+            let walk = passes % SIZE_PASSES == 0;
+            passes = passes.wrapping_add(1);
+            let (dir, seen) = (dir.clone(), if walk { nodes.clone() } else { Vec::new() });
             let disk = tokio::task::spawn_blocking(move || Disk::read(&dir, &seen)).await;
             // Without its folders, a pass might take one: it waits for the next minute.
-            let Ok(disk) = (disk.map_err(io::Error::other).flatten())
+            let Ok(mut disk) = (disk.map_err(io::Error::other).flatten())
                 .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read <data>/nodes"))
             else {
                 continue;
             };
+            if walk {
+                sizes.clone_from(&disk.sizes);
+            } else {
+                sizes.retain(|id, _| nodes.iter().any(|node| node.id == *id));
+                disk.sizes.clone_from(&sizes);
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
             let failing = state.failing.clone();
