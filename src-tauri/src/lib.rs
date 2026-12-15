@@ -320,7 +320,6 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         zebra_cache_dir: LegacyLocations::current().zebra_cache_dir,
         notes,
         // The desktop waits for the user after a node gave up.
-        revive: None,
         headless: None,
     })
     .await?;

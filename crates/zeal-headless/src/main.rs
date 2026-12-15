@@ -82,10 +82,9 @@ mod headless {
         logging::{NOTE_QUEUE, NoteLayer, RoutedNote, forwarded},
         panics,
         paths::Paths,
-        policy::RevivePolicy,
         registry,
         settings::{self, SettingsError},
-        zeal::{self, Headless, StartupError, Zeal, ZealConfig},
+        zeal::{self, StartupError, Zeal, ZealConfig},
     };
     use launcher_types::{Settings, alerts::AlertSettings, status::Mode};
     use nix::{
@@ -130,11 +129,7 @@ mod headless {
     /// nothing. The plan's last line, or the exit code once the mistake is printed. A file this
     /// user cannot read is only noted: the service's user may.
     pub fn check(config: &Config) -> Result<String, u8> {
-        let edit = |settings: &mut Settings, nodes: &mut Vec<_>| {
-            config.zeal.reconcile(settings, nodes)?;
-            config.zeal.check_baseline(nodes)
-        };
-        let err = match zeal::check_headless(&paths(&config.data_dir), edit) {
+        let err = match zeal::check_headless(&paths(&config.data_dir), &config.zeal) {
             Ok(()) => return Ok("launcher.json takes the config".into()),
             Err(StartupError::Settings(SettingsError::Io(err))) => {
                 return Ok(format!(
@@ -256,18 +251,7 @@ mod headless {
             data_dir = %data.display(),
             "zeal-headless starting"
         );
-        let revive = config.zeal.revive.then(RevivePolicy::default);
         let config = Arc::new(config);
-        let headless = Headless {
-            name: config.zeal.name.clone(),
-            keep: config.zeal.keep,
-            urls: config.zeal.urls.clone(),
-            follow: config.zeal.follow.clone(),
-            reconcile: Box::new({
-                let config = config.clone();
-                move |settings, nodes| config.zeal.reconcile(settings, nodes)
-            }),
-        };
         let started = zeal::start(ZealConfig {
             paths,
             // A bundled program never gets here: `start` refuses it in headless.
@@ -275,8 +259,7 @@ mod headless {
             customize: None,
             zebra_cache_dir: None,
             notes: Some(notes),
-            revive,
-            headless: Some(headless),
+            headless: Some(config.zeal.clone()),
         })
         .await;
         let zeal = match started {

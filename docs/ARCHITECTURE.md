@@ -202,7 +202,7 @@ files are brought up to date and its actors started in
   every node saved without the field (`herd::peers::adopt`): no key or `true` becomes the
   node's own folder, starting from a copy of the shared file in zebrad's default cache
   folder (made once, never over an existing file; the app passes that folder to
-  `SettingsStore::open_with`), and the decision is written back. A node with an
+  `SettingsStore::open_in`), and the decision is written back. A node with an
   interrupted apply waits for the next launch, since its file is the abandoned one until
   the runtime restores the backup. `reset_config` gives a `kept` node its own folder: the
   new file has no value of the user's, and the spec is saved as `own`.

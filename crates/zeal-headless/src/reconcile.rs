@@ -1,5 +1,5 @@
 //! SIGHUP (docs/HEADLESS.md, "Reloading"): the config is read again and applied to the running
-//! Zeal as a start applies it to `launcher.json` ([`Config::reconcile`]), through the registry:
+//! Zeal as a start applies it to `launcher.json` ([`Headless::reconcile`]), through the registry:
 //! a node the file drops is removed with its folder kept, one whose ports changed is stopped
 //! meanwhile and started on them, one whose program alone changed is restarted on it, a node
 //! follow mode made that the file names becomes the file's, and a new one is added and started.

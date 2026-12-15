@@ -231,24 +231,16 @@ impl SettingsStore {
     ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
-    /// ([`herd::peers::adopt`]); [`Self::open_with`] also copies zebrad's
+    /// ([`herd::peers::adopt`]); [`Self::open_in`] also copies zebrad's
     /// shared peer file into the node's own folder.
     pub fn open(paths: &Paths) -> Result<SettingsHandle, SettingsError> {
-        Self::open_with(paths, None)
+        Self::open_in(paths, None, Mode::Desktop)
     }
 
-    /// Like [`Self::open`], with zebrad's default cache folder
-    /// (`firstrun::LegacyLocations::zebra_cache_dir`), whose shared peer
-    /// file a node moving to a peer cache of its own starts from.
-    pub fn open_with(
-        paths: &Paths,
-        zebra_cache_dir: Option<&Path>,
-    ) -> Result<SettingsHandle, SettingsError> {
-        Self::open_in(paths, zebra_cache_dir, Mode::Desktop)
-    }
-
-    /// Like [`Self::open_with`], in `mode`. In headless a missing file gives no node, a list
-    /// may be empty, and the first run counts as done ([`fresh`]).
+    /// Like [`Self::open`], in `mode`, with zebrad's default cache folder
+    /// (`firstrun::LegacyLocations::zebra_cache_dir`), whose shared peer file a node moving to a
+    /// peer cache of its own starts from. In headless a missing file gives no node, a list may be
+    /// empty, and the first run counts as done ([`fresh`]).
     pub fn open_in(
         paths: &Paths,
         zebra_cache_dir: Option<&Path>,
@@ -989,7 +981,7 @@ mod tests {
             r#"{ "schema_version": 2, "first_run_done": true }"#,
             Some(off),
         );
-        let store = SettingsStore::open_with(&paths, Some(&shared)).expect("open");
+        let store = SettingsStore::open_in(&paths, Some(&shared), Mode::Desktop).expect("open");
         let [node] = store.nodes().try_into().expect("one node");
         assert_eq!(node.peer_cache, PeerCache::Kept);
         assert_eq!(node.managed_keys(&paths).peer_cache_dir, None);
@@ -1020,7 +1012,7 @@ mod tests {
         listed.as_object_mut().expect("object").remove("peer_cache");
         json["nodes"].as_array_mut().expect("nodes").push(listed);
         fs::write(paths.settings_file(), json.to_string()).expect("write");
-        let store = SettingsStore::open_with(&paths, Some(&shared)).expect("reopen");
+        let store = SettingsStore::open_in(&paths, Some(&shared), Mode::Desktop).expect("reopen");
         let nodes = store.nodes();
         assert_eq!(nodes[0].peer_cache, PeerCache::Kept);
         assert_eq!(nodes[1].peer_cache, PeerCache::Own);

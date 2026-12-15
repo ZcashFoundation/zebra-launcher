@@ -101,44 +101,24 @@ pub struct ZealConfig {
     pub zebra_cache_dir: Option<PathBuf>,
     /// The [`logging`] queue, whose lines the nodes' logs show.
     pub notes: Option<mpsc::Receiver<RoutedNote>>,
-    /// When a node that gave up is started again: `None` on the desktop, set in headless.
-    pub revive: Option<RevivePolicy>,
     /// `zeal-headless`'s part; `None` on the desktop.
     pub headless: Option<Headless>,
-}
-
-/// Edits `launcher.json`'s settings and nodes as `zeal-headless`'s config file says, or says
-/// why it cannot.
-pub type Reconcile =
-    Box<dyn FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String> + Send>;
-
-/// How `zeal-headless` starts Zeal ([`Mode::Headless`]): the node list may be empty and there is
-/// no first node, the first run counts as done, and a bundled program is refused.
-pub struct Headless {
-    /// The name the status document and the webhook's texts give this Zeal.
-    pub name: String,
-    /// How many of each kind's newest stable releases are offered (Linux only).
-    pub keep: usize,
-    /// Applied to `launcher.json` before the registry reads it.
-    pub reconcile: Reconcile,
-    /// The environment's webhook and heartbeat URLs, which the Notifier uses over the settings'
-    /// and which `launcher.json` never holds.
-    pub urls: UrlOverride,
-    /// Follow mode, off without a kind (Linux only).
-    pub follow: FollowConfig,
 }
 
 /// The networks with their keys in the file.
 pub const NETWORKS: [(Network, &str); 2] =
     [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet")];
 
-/// The part of the config Zeal itself takes.
+/// How `zeal-headless` starts Zeal ([`Mode::Headless`]): the part of its checked config Zeal
+/// takes, applied to `launcher.json` before the registry reads it. The node list may be empty
+/// and there is no first node, the first run counts as done, and a bundled program is refused.
 #[derive(Clone, Debug, Default)]
-pub struct Core {
+pub struct Headless {
     /// The name the status document and the webhook's texts give this Zeal.
     pub name: String,
     /// `None`: `launcher.json`'s; `Some(None)`: no status server.
     pub status_addr: Option<Option<SocketAddr>>,
+    /// A node that gave up is started again ([`RevivePolicy`]).
     pub revive: bool,
     /// `None`: `launcher.json`'s.
     pub alerts: Option<AlertSettings>,
@@ -149,13 +129,15 @@ pub struct Core {
     /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
     /// and never saved.
     pub urls: UrlOverride,
+    /// How many of each kind's newest stable releases are offered (Linux only).
     pub keep: usize,
+    /// Follow mode, off without a kind (Linux only).
     pub follow: FollowConfig,
     /// The file's nodes, each [`NodeSpec::from_file`].
     pub nodes: Vec<NodeSpec>,
 }
 
-impl Core {
+impl Headless {
     /// Puts the file's settings and nodes in `launcher.json`'s, without the environment's URLs
     /// ([`Self::urls`]). A node the file names takes its program and the ports it gives; one it
     /// named before and no longer names leaves the list, its data kept; one it never named stays
@@ -200,9 +182,7 @@ impl Core {
         }
         Ok(())
     }
-}
 
-impl Core {
     /// Refuses a `[perf]` baseline that names no node of its network in `nodes` (those of
     /// `launcher.json`, reconciled), where follow mode makes none: a typo would compare the
     /// network's nodes with its default baseline, and nothing would say so.
@@ -234,9 +214,11 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         customize,
         zebra_cache_dir,
         notes,
-        revive,
         headless,
     } = config;
+    let revive = headless
+        .as_ref()
+        .and_then(|h| h.revive.then(RevivePolicy::default));
     let mode = match headless {
         Some(_) => Mode::Headless,
         None => Mode::Desktop,
@@ -255,16 +237,9 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     recovered.log(nodes.as_deref().unwrap_or_default());
     let settings = settings?;
     let (name, keep, urls, follow, dropped) = match headless {
-        Some(headless) => {
-            let dropped = reconcile(&settings, headless.reconcile).await?;
-            let follow = headless.follow;
-            (
-                headless.name,
-                Some(headless.keep),
-                headless.urls,
-                follow,
-                dropped,
-            )
+        Some(h) => {
+            let dropped = reconcile(&settings, &h).await?;
+            (h.name, Some(h.keep), h.urls, h.follow, dropped)
         }
         None => Default::default(),
     };
@@ -394,39 +369,40 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
 /// bundled program, which only the desktop has. The ids of the nodes it dropped.
 async fn reconcile(
     settings: &SettingsHandle,
-    edit: Reconcile,
+    headless: &Headless,
 ) -> Result<Vec<NodeId>, StartupError> {
     let (mut current, mut nodes) = (settings.current(), settings.nodes());
     let mut dropped: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
-    edit_headless(edit, &mut current, &mut nodes)?;
+    apply(headless, &mut current, &mut nodes)?;
     dropped.retain(|id| !nodes.iter().any(|node| node.id == *id));
     settings.save_nodes(nodes).await?;
     settings.update(move |settings| *settings = current).await?;
     Ok(dropped)
 }
 
-/// Whether a headless start takes `edit` (`zeal-headless check`): applies it to what
-/// `launcher.json` holds ([`crate::settings::peek`]) as [`start`] does, and checks the node list
-/// and the settings as their save would, saving nothing.
-pub fn check_headless(
-    paths: &Paths,
-    edit: impl FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String>,
-) -> Result<(), StartupError> {
+/// Whether a headless start takes `headless` (`zeal-headless check`): applies it to what
+/// `launcher.json` holds ([`crate::settings::peek`]) as [`start`] does, checks its baseline,
+/// and checks the node list and the settings as their save would, saving nothing.
+pub fn check_headless(paths: &Paths, headless: &Headless) -> Result<(), StartupError> {
     let (mut current, mut nodes) = crate::settings::peek(paths, Mode::Headless)?;
-    edit_headless(edit, &mut current, &mut nodes)?;
+    apply(headless, &mut current, &mut nodes)?;
+    let baseline = headless.check_baseline(&nodes);
+    baseline.map_err(StartupError::Config)?;
     let checked = crate::settings::check(&nodes, Mode::Headless);
     checked.map_err(crate::settings::SettingsError::from)?;
     crate::settings::validate(&current)?;
     Ok(())
 }
 
-/// Applies `edit` to `settings` and `nodes`, refusing a bundled program.
-fn edit_headless(
-    edit: impl FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String>,
+/// Applies `headless` to `settings` and `nodes`, refusing a bundled program.
+fn apply(
+    headless: &Headless,
     settings: &mut Settings,
     nodes: &mut Vec<NodeSpec>,
 ) -> Result<(), StartupError> {
-    edit(settings, nodes).map_err(StartupError::Config)?;
+    headless
+        .reconcile(settings, nodes)
+        .map_err(StartupError::Config)?;
     if let Some(node) = nodes.iter().find(|node| node.program.channel().is_some()) {
         let why = format!("{}: {BUNDLED_REFUSED}", node.id);
         return Err(StartupError::Config(why));
@@ -446,12 +422,8 @@ mod tests {
         let headless = Headless {
             name: "bench".into(),
             keep: 2,
-            reconcile: Box::new(|_, nodes| {
-                nodes.push(NodeSpec::first(Network::Mainnet));
-                Ok(())
-            }),
-            urls: UrlOverride::default(),
-            follow: FollowConfig::default(),
+            nodes: vec![NodeSpec::first(Network::Mainnet)],
+            ..Headless::default()
         };
         let config = ZealConfig {
             paths: Paths::under(dir.path()),
@@ -459,7 +431,6 @@ mod tests {
             customize: None,
             zebra_cache_dir: None,
             notes: None,
-            revive: None,
             headless: Some(headless),
         };
         let err = start(config).await.expect_err("a bundled program");
@@ -482,12 +453,12 @@ mod tests {
         let saved = serde_json::to_vec(&saved).expect("json");
         std::fs::write(&file, &saved).expect("launcher.json can be written");
         // The desktop's bundled node is refused, as a start refuses it.
-        let err = check_headless(&paths, |_, _| Ok(())).expect_err("a bundled program");
+        let err = check_headless(&paths, &Headless::default()).expect_err("a bundled program");
         assert!(matches!(&err, StartupError::Config(said) if said.contains(BUNDLED_REFUSED)));
         assert_eq!(std::fs::read(&file).expect("still there"), saved);
         // A corrupt file is what a start replaces, and is left where it is.
         std::fs::write(&file, b"{").expect("launcher.json can be written");
-        check_headless(&paths, |_, _| Ok(())).expect("a start begins afresh");
+        check_headless(&paths, &Headless::default()).expect("a start begins afresh");
         assert_eq!(std::fs::read(&file).expect("not moved aside"), b"{");
     }
 }

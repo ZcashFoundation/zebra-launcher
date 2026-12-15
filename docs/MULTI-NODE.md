@@ -176,7 +176,7 @@ pidfile and restart policy under `<app data>/nodes/<id>/`.
 The supervisor restarts a crashed node after 1 s, doubling to 60 s, and gives up after 5
 crashes in 10 min; it gives up at once on a port or a database another program holds, or a
 program that cannot be started. On the desktop the node then waits for the user. In headless
-(decision D2, `ZealConfig::revive`, `SupervisorConfig::revive`) it is revived: a start is
+(decision D2, `Headless::revive`, `SupervisorConfig::revive`) it is revived: a start is
 scheduled an hour after the give-up, then 2 h, 4 h and so on up to 24 h after each further one
 (`policy::RevivePolicy`, which reuses `RestartTracker`'s doubling).
 

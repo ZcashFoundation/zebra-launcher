@@ -14,7 +14,7 @@ use launcher_core::{
     impls,
     nodes::{self, NodeLayout, NodeSpec, PeerCache},
     releases, settings, supervisor,
-    zeal::{BUNDLED_REFUSED, Core, NETWORKS},
+    zeal::{BUNDLED_REFUSED, Headless, NETWORKS},
 };
 use launcher_types::{
     Baselines, DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeId, NodeKind, NodePort,
@@ -137,7 +137,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Keep DB-IP's GeoIP table current: fetch it when absent and each month.
     pub geoip: bool,
-    pub zeal: Core,
+    pub zeal: Headless,
 }
 
 /// Reads and checks the config at `path`; the error names the file.
@@ -273,7 +273,7 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         path: path.to_path_buf(),
         data_dir,
         geoip,
-        zeal: Core {
+        zeal: Headless {
             name,
             status_addr: status_addr.transpose()?,
             revive: file.revive.unwrap_or(true),
