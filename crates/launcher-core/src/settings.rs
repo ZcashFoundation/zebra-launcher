@@ -392,6 +392,12 @@ async fn save(
     Ok(())
 }
 
+/// `bytes` without a leading UTF-8 byte order mark, which serde_json does not skip: a file
+/// hand-edited on Windows may start with one.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// The schema version a `launcher.json` was written with; files from before
 /// `schema_version` existed count as version 0. `Settings` cannot tell, as a
 /// missing field takes the current version.
@@ -467,11 +473,12 @@ pub fn peek(paths: &Paths, mode: Mode) -> Result<(Settings, Vec<NodeSpec>), Sett
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(fresh(mode)),
         Err(err) => return Err(err.into()),
     };
-    let found = stored_schema_version(&bytes);
+    let json = without_bom(&bytes);
+    let found = stored_schema_version(json);
     if found > u64::from(Settings::SCHEMA_VERSION) {
         return Err(SettingsError::Newer { path, found });
     }
-    let parsed = parse(&bytes, paths, None, mode).ok();
+    let parsed = parse(json, paths, None, mode).ok();
     Ok(parsed.map_or_else(|| fresh(mode), |(settings, nodes, _)| (settings, nodes)))
 }
 
@@ -490,9 +497,7 @@ fn load(
         }
         Err(err) => return Err(err.into()),
     };
-    // A file hand-edited on Windows may start with a UTF-8 byte order mark, which serde_json
-    // does not skip.
-    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let json = without_bom(&bytes);
     let found = stored_schema_version(json);
     if found > u64::from(Settings::SCHEMA_VERSION) {
         return Err(SettingsError::Newer { path, found });
@@ -1278,6 +1283,38 @@ mod tests {
             fs::read_to_string(paths.settings_file()).expect("kept"),
             newer
         );
+    }
+
+    /// `zeal-headless check` and `notify-test` read `launcher.json` with `peek`, which did not
+    /// skip the mark: such a file read as the defaults, with no node and no webhook, and a
+    /// newer one was not refused. They read it as a start does.
+    #[test]
+    fn peek_reads_a_launcher_json_with_a_byte_order_mark() {
+        let (_dir, paths) = paths();
+        let nodes = vec![NodeSpec::first(Network::Testnet)];
+        let settings = Settings {
+            first_run_done: true,
+            alerts: launcher_types::alerts::AlertSettings {
+                webhook_url: Some("https://hooks.example/T0/x".into()),
+                ..launcher_types::alerts::AlertSettings::for_mode(Mode::Headless)
+            },
+            ..Settings::default()
+        };
+        let mut edited = "\u{feff}".as_bytes().to_vec();
+        edited.extend(encode(&settings, &nodes).expect("json"));
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        fs::write(paths.settings_file(), &edited).expect("write");
+        let (read, read_nodes) = peek(&paths, Mode::Headless).expect("read");
+        assert_eq!(read_nodes, nodes);
+        assert_eq!(read.alerts, settings.alerts);
+
+        let newer = format!(
+            "\u{feff}{}",
+            serde_json::json!({ "schema_version": Settings::SCHEMA_VERSION + 1 })
+        );
+        fs::write(paths.settings_file(), newer).expect("write");
+        let err = peek(&paths, Mode::Headless).expect_err("a newer file");
+        assert!(matches!(err, SettingsError::Newer { .. }), "{err:?}");
     }
 
     #[tokio::test]
