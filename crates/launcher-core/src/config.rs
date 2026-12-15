@@ -1532,6 +1532,37 @@ tx_cost_limit = 1000
         assert_eq!(read(&paths).expect("read").text, lf);
     }
 
+    /// A `zebrad.toml` kept in a dotfiles folder and linked into place stays linked: a save
+    /// from Configure and an `ensure` that sets a managed key again write the linked file.
+    #[cfg(unix)]
+    #[test]
+    fn saves_write_through_a_linked_zebrad_toml() {
+        let (dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let target = dir.path().join("dotfiles-zebrad.toml");
+        fs::rename(paths.zebrad_config(), &target).expect("move the file");
+        std::os::unix::fs::symlink(&target, paths.zebrad_config()).expect("symlink");
+        let is_link = || {
+            fs::symlink_metadata(paths.zebrad_config())
+                .expect("lstat")
+                .is_symlink()
+        };
+
+        let current = read(&paths).expect("read");
+        let edited = format!("{}\n[mempool]\ntx_cost_limit = 1000\n", current.text);
+        begin_apply_with_managed(&paths, &edited, &current.token, &keys)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert!(is_link());
+        assert_eq!(fs::read_to_string(&target).expect("read"), edited);
+
+        fs::write(&target, edited.replace("127.0.0.1:9999", "127.0.0.1:1")).expect("write");
+        assert!(ensure(&paths, &keys).expect("ensure"));
+        assert!(is_link());
+        assert_eq!(fs::read_to_string(&target).expect("read"), edited);
+    }
+
     #[test]
     fn recover_rolls_back_an_interrupted_apply() {
         let (_dir, paths, keys) = setup();

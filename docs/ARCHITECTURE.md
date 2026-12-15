@@ -707,7 +707,8 @@ Applying an edit:
 2. `apply_config` checks TOML syntax and the token, so an external edit is never silently
    overwritten. It refuses non-loopback RPC (including the indexer and lightwalletd
    listeners), metrics or health addresses and cookie auth off. It writes atomically (temp file + rename, `.bak` kept) and sets a pending-apply
-   marker.
+   marker. A `zebrad.toml` that is a symbolic link (kept in a dotfiles folder, say) stays
+   one: this save, `ensure` and a rollback write the file it leads to.
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. While zebrad is stopping the save is refused
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
@@ -760,7 +761,8 @@ file of an older version as it was, as `launcher.json.v<version>` (replacing a c
 earlier upgrade from that version), for going back to a Zeal that cannot read the new one
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
 of a development build's file still loads and is dropped by the next save. A leading UTF-8 byte order mark, which
-Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and the next save leaves it out. `set_settings` saves everything the UI sends except
+Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and the next save leaves it out. A
+`launcher.json` that is a symbolic link stays one: saves write the file it leads to. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep
