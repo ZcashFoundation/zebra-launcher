@@ -1,12 +1,18 @@
 //! SIGHUP (docs/HEADLESS.md, "Reloading"): the config is read again and applied to the running
 //! Zeal as a start applies it to `launcher.json` ([`Config::reconcile`]), through the registry:
-//! a node the file drops is removed with its folder kept, a new one is added and started, and one
-//! whose program or ports changed is restarted on them. The settings go through the settings
-//! actor, whose watch the Notifier reads.
+//! a node the file drops is removed with its folder kept, one whose ports changed is stopped
+//! meanwhile and started on them, one whose program alone changed is restarted on it, and a new
+//! one is added and started. The settings go through the settings actor, whose watch the
+//! Notifier reads.
 
 use std::sync::Arc;
 
-use launcher_core::{nodes::NodeSpec, registry::NodeHandle, supervisor::StartOptions, zeal::Zeal};
+use launcher_core::{
+    nodes::{NodeError, NodeSpec},
+    registry::NodeHandle,
+    supervisor::StartOptions,
+    zeal::Zeal,
+};
 use launcher_types::{NodeUpdate, Settings};
 use tokio::{signal::unix::Signal, task::JoinSet};
 
@@ -34,7 +40,8 @@ pub async fn on_sighup(zeal: Zeal, mut config: Arc<Config>, mut hup: Signal) {
 }
 
 /// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
-/// the rest still applies.
+/// the rest still applies. The ports of the nodes removed or moved are free before any node
+/// is added or changed.
 async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
@@ -49,7 +56,8 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
     // No one else writes the settings in headless.
     let saved = zeal.settings.update(move |current| *current = settings);
     saved.await.map_err(|err| err.to_string())?;
-    // Removed first, side by side, so that a new node may take their ports.
+    // The nodes the file drops are removed, and those whose ports change stopped, side by side
+    // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();
     for gone in before
         .iter()
@@ -57,6 +65,36 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
     {
         let (registry, id) = (zeal.registry.clone(), gone.id.clone());
         removals.spawn(async move { (registry.remove(&id, false).await, id) });
+    }
+    let (mut changes, mut stops) = (Vec::new(), JoinSet::new());
+    for spec in nodes {
+        let Some(was) = before.iter().find(|old| old.id == spec.id) else {
+            changes.push(Change {
+                spec,
+                update: None,
+                stopped: false,
+            });
+            continue;
+        };
+        let program = (was.program != spec.program).then(|| spec.program.clone());
+        let ports = (!same_ports(was, &spec)).then(|| spec.ports.clone());
+        let stopped = ports.is_some();
+        if program.is_none() && !stopped {
+            continue;
+        }
+        if let (true, Ok(node)) = (stopped, zeal.registry.node(&spec.id)) {
+            stops.spawn(async move { (node.supervisor.stop().await, node.id) });
+        }
+        let update = NodeUpdate {
+            program,
+            ports,
+            ..NodeUpdate::default()
+        };
+        changes.push(Change {
+            spec,
+            update: Some(update),
+            stopped,
+        });
     }
     while let Some(Ok((removed, node))) = removals.join_next().await {
         match removed {
@@ -66,30 +104,64 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
             Err(err) => tracing::warn!(%node, %err, "the config no longer names it, but it stays"),
         }
     }
-    for spec in nodes {
-        let (id, was) = (spec.id.clone(), before.iter().find(|old| old.id == spec.id));
-        let restart = match was {
-            None => zeal.registry.add_spec(spec).await.map(|_| false),
-            Some(was) => {
-                let program = (was.program != spec.program).then(|| spec.program.clone());
-                let ports = (!same_ports(was, &spec)).then(|| spec.ports.clone());
-                if program.is_none() && ports.is_none() {
-                    continue;
-                }
-                let update = NodeUpdate {
-                    program,
-                    ports,
-                    ..NodeUpdate::default()
-                };
-                zeal.registry.update(&id, update).await.map(|_| true)
-            }
-        };
-        match restart.and_then(|restart| Ok((zeal.registry.node(&id)?, restart))) {
-            Ok((node, restart)) => start(node, zeal.settings.current(), restart),
-            Err(err) => tracing::warn!(node = %id, %err, "the config's change was not made"),
+    while let Some(Ok((stopped, node))) = stops.join_next().await {
+        if let Err(err) = stopped {
+            tracing::warn!(%node, %err, "the node did not stop for its new ports");
         }
     }
-    Ok(next)
+    // A change refused for a port that another one frees is tried again, while each round makes
+    // one: a node may take the ports of one that comes later in the list.
+    let mut pending = changes;
+    loop {
+        let (tried, mut refused) = (pending.len(), Vec::new());
+        for change in pending {
+            let made = match &change.update {
+                None => zeal.registry.add_spec(change.spec.clone()).await,
+                Some(update) => zeal.registry.update(&change.spec.id, update.clone()).await,
+            };
+            match made {
+                Err(err @ (NodeError::PortTaken { .. } | NodeError::PortInUse { .. })) => {
+                    refused.push((change, err))
+                }
+                made => finish(zeal, &change, made.map(drop)),
+            }
+        }
+        if refused.is_empty() || refused.len() == tried {
+            for (change, err) in refused {
+                finish(zeal, &change, Err(err));
+            }
+            return Ok(next);
+        }
+        pending = refused.into_iter().map(|(change, _)| change).collect();
+    }
+}
+
+/// A node of the file to add (no `update`) or change, and whether it was stopped for its new
+/// ports.
+struct Change {
+    spec: NodeSpec,
+    update: Option<NodeUpdate>,
+    stopped: bool,
+}
+
+/// Starts the node `change` added or changed: one with only a new program is restarted, and one
+/// stopped for its new ports starts, on its old ones if the change was refused.
+fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
+    let id = &change.spec.id;
+    if let Err(err) = &made {
+        tracing::warn!(node = %id, %err, "the config's change was not made");
+        if !change.stopped {
+            return;
+        }
+    }
+    match zeal.registry.node(id) {
+        Ok(node) => start(
+            node,
+            zeal.settings.current(),
+            change.update.is_some() && !change.stopped,
+        ),
+        Err(err) => tracing::warn!(node = %id, %err, "the node is gone"),
+    }
 }
 
 /// The same ports for each role, in any order.

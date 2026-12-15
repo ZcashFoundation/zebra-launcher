@@ -104,6 +104,11 @@ impl Setup {
     /// `run` with fake-zebrad's `mode`, its stderr in `stderr.log` and systemd's socket at
     /// `notify.sock`.
     fn run(&self, mode: &str) -> (Running, UnixDatagram) {
+        self.run_with(mode, &[])
+    }
+
+    /// [`Self::run`] with `env` in the environment too.
+    fn run_with(&self, mode: &str, env: &[(&str, &str)]) -> (Running, UnixDatagram) {
         let socket = self.dir.path().join("notify.sock");
         let notify = UnixDatagram::bind(&socket).expect("the socket can be bound");
         notify
@@ -112,6 +117,7 @@ impl Setup {
         let log = fs::File::create(self.dir.path().join("stderr.log")).expect("a log file");
         let child = (self.command("run").env("NOTIFY_SOCKET", &socket))
             .env("FAKE_ZEBRAD_MODE", mode)
+            .envs(env.iter().copied())
             .stderr(log)
             .spawn()
             .expect("zeal-headless starts");
@@ -590,6 +596,71 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
         );
     }
     drop(held);
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+#[test]
+fn sighup_moves_ports_between_nodes_in_one_reload() {
+    let setup = Setup::new(0, "");
+    let (a, b, c) = {
+        let ports = free_ports(12);
+        let mut chunks = ports.chunks(4).map(<[u16]>::to_vec);
+        let mut next = || chunks.next().expect("four ports each");
+        (next(), next(), next())
+    };
+    setup.write(&node(0, &a));
+    // Each fake holds its ports for 3 s once told to stop, as a zebrad shutting down does.
+    let (mut child, notify) = setup.run_with("ok", &[("FAKE_ZEBRAD_STOP_DELAY_MS", "3000")]);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let running = |id: &str| (id.to_string(), "running".to_string());
+    let both = [running("fake-0"), running("fake-1")];
+    setup.status_until(|doc| states(doc) == [running("fake-0")]);
+
+    // fake-0 moves to b, and the new fake-1 takes fake-0's a.
+    let before = setup.pid("fake-0").expect("fake-0 runs");
+    setup.write(&(node(0, &b) + &node(1, &a)));
+    sighup(&child);
+    setup.status_until(|doc| {
+        states(doc) == both && setup.pid("fake-0").is_some_and(|pid| pid != before)
+    });
+
+    // fake-0, first in the list, takes fake-1's a, which fake-1 leaves for c.
+    let before = [setup.pid("fake-0"), setup.pid("fake-1")];
+    setup.write(&(node(0, &a) + &node(1, &c)));
+    sighup(&child);
+    let new_pid =
+        |id: &str, old: &Option<String>| setup.pid(id).is_some_and(|pid| Some(pid) != *old);
+    setup.status_until(|doc| {
+        states(doc) == both && new_pid("fake-0", &before[0]) && new_pid("fake-1", &before[1])
+    });
+    let saved: Vec<Vec<u16>> = (setup.saved_nodes().iter())
+        .map(|node| {
+            let ports = node["ports"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let port = |port: &serde_json::Value| port["port"].as_u64().unwrap_or_default();
+            (ports.iter().map(port))
+                .filter_map(|port| u16::try_from(port).ok())
+                .collect()
+        })
+        .collect();
+    let sorted = |mut ports: Vec<u16>| {
+        ports.sort_unstable();
+        ports
+    };
+    assert_eq!(
+        saved.into_iter().map(sorted).collect::<Vec<_>>(),
+        [sorted(a), sorted(c)],
+        "{}",
+        setup.stderr()
+    );
     sigterm(&child);
     assert_eq!(
         wait(&mut child, Duration::from_secs(100)).code(),

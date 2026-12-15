@@ -120,10 +120,12 @@ On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied 
 nodes in the same way:
 
 - A node the file no longer names is stopped and removed, its folder kept, even the last one.
-  The removals come first, so a new node may take their ports.
+- A node whose ports changed is stopped, side by side with the removals and before any node is
+  added or changed, so that another node may take its old ports in the same reload; then it
+  starts on the new ones. A node whose program alone changed is restarted with it; any other
+  node runs on.
 - A new node is added and started. One the file names again finds its folder, with its chain,
   where it was left.
-- A node whose program or ports changed is restarted with them; any other node runs on.
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's.
@@ -133,9 +135,12 @@ nodes in the same way:
 A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
 `prune` changed are logged as an error, and change nothing: the running config stays. A node
 that cannot be added, changed or removed (one still starting cannot be removed) is logged, and
-the rest applies; a later SIGHUP tries it again. A restart that fails (a release that cannot be
-downloaded) leaves the node running as it was, with the new program or ports saved for its next
-start.
+the rest applies; a later SIGHUP tries it again. A change refused for a port another change of
+the reload frees is tried again once that one is made, but two nodes cannot swap ports in one
+reload (move one to a free port first): a node stopped for new ports it cannot have starts again
+on its old ones. A restart that fails (a release that cannot be downloaded) leaves a node whose
+program alone changed running as it was, with the new program saved for its next start; one
+stopped for new ports fails as a start does.
 
 ## Running
 

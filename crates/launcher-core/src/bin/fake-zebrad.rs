@@ -46,6 +46,8 @@
 //! prints anything or handles shutdown requests: zebrad handles signals only
 //! once its runtime runs, just after `Starting zebrad`, so a `SIGTERM` before
 //! that ends it with the signal's default action.
+//! `FAKE_ZEBRAD_STOP_DELAY_MS` makes a graceful shutdown take that long, its
+//! RPC, metrics and health ports still bound, as zebrad's does.
 //! `FAKE_ZEBRAD_LINGER_MS` makes the fake leave a grandchild behind when it
 //! exits (except by a panic) that inherits stdout and stderr and lives that
 //! long, the way a zebrad subprocess could keep the pipes open: the
@@ -894,7 +896,8 @@ type ShutdownFuture = std::pin::Pin<
 >;
 
 /// Sleeps for `duration` unless a shutdown request arrives first. On a request
-/// prints zebrad's shutdown lines and returns true, except in `hang-on-signal`
+/// prints zebrad's shutdown lines, waits `FAKE_ZEBRAD_STOP_DELAY_MS` with its listeners
+/// still bound, and returns true, except in `hang-on-signal`
 /// mode, which ignores requests and keeps sleeping.
 async fn sleep_unless_shutdown(
     duration: Duration,
@@ -912,6 +915,7 @@ async fn sleep_unless_shutdown(
                     continue;
                 }
                 log_shutdown(request.unwrap_or(Shutdown::StdinClosed));
+                tokio::time::sleep(env_millis("FAKE_ZEBRAD_STOP_DELAY_MS", 0)).await;
                 return true;
             }
             _ = &mut sleep => return false,
