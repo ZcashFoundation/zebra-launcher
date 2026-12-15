@@ -54,8 +54,8 @@ pub struct FollowConfig {
     pub min_free_gb: BTreeMap<NodeKind, u64>,
 }
 
-/// What follow mode remembers between passes, of releases named `<kind> <tag>`; `failing` is
-/// kept in `<data>/zeal/follow.json`.
+/// What follow mode remembers between passes, of releases named `<kind> <tag>`, kept in
+/// `<data>/zeal/follow.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowState {
     /// The window's releases whose download or verification fails: since when follow mode saw it
@@ -64,7 +64,7 @@ pub struct FollowState {
     pub failing: BTreeMap<String, (u64, bool)>,
     /// The releases told "not started" (low disk, or a folder in the way), told again only once
     /// one started.
-    #[serde(skip)]
+    #[serde(default)]
     pub not_started: BTreeSet<String>,
 }
 
@@ -346,9 +346,9 @@ pub fn spawn(
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
-            let failing = state.failing.clone();
+            let before = state.clone();
             let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
-            if state.failing != failing {
+            if state != before {
                 let json = serde_json::to_vec(&state).expect("plain data serializes");
                 let saved = (file.parent().map_or(Ok(()), fs::create_dir_all))
                     .and_then(|()| fsutil::write_atomic(&file, &json));

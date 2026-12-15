@@ -183,7 +183,8 @@ start:
   take about 600 GB. One still starting is removed at a later minute.
 - A release of the window whose download or verification has failed for 2 days is unavailable:
   VERSIONS says so, its node is removed as above, and none is made for it until a download of it
-  verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`).
+  verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`), and so
+  does which releases VERSIONS already said were not started.
 - Each change raises a VERSIONS alert ([ALERTS.md](ALERTS.md)).
 
 Follow mode touches only the nodes it made. A node the config file names, one with the id it

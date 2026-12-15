@@ -267,6 +267,18 @@ fn low_disk_starts_nothing_and_raises_versions_once() {
         NOW + 60,
     );
     assert_eq!(again, Plan::default(), "told once");
+    // Zeal starts again from follow.json, the disk still low: still told once.
+    let saved = serde_json::to_vec(&state).expect("the state serializes");
+    let mut state: FollowState = serde_json::from_slice(&saved).expect("follow.json reads");
+    let restarted = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &[],
+        &free(349 * GB),
+        NOW + 90,
+    );
+    assert_eq!(restarted, Plan::default(), "told once across a restart");
     // Room for one: the newest is made, and the other still waits, untold again.
     let one = follow::plan(
         &config,
