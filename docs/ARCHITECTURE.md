@@ -1142,6 +1142,9 @@ are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips m
 for every node whether selected or not, for the "stop requested N s ago" and "for N min" in
 the reason. A running node's wait for its first statistics (rules 7 and 17) counts from it
 too, not from the spawn: Running is the RPC's first answer, and a slow start is rule 6's.
+zebrad's own stall line ("chain updates have stalled") makes rule 9 a problem and fires
+rule 10 at once, until the height rises after it: zebrad writes a progress line once a
+minute, so an older one says nothing about the silence since the last block.
 After a sleep (`HealthInput.woke_at`), rule 7's silence and the stall times of rules 9 and 10
 count from the wake at the earliest, as the herd's timers do: nobody polled the node across
 it, the statistics stay from before it until the monitor's next poll, and zebrad's tip

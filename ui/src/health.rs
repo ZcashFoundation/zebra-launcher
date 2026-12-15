@@ -410,9 +410,14 @@ impl<'a> Facts<'a> {
 
     /// [`Facts::stage`] for the stall rules: a line whose silence began before the computer
     /// last woke says nothing, since zebrad times it on the wall clock too, so its first stall
-    /// lines after a sleep count the sleep.
+    /// lines after a sleep count the sleep. Nor does a line older than the last rise in the
+    /// height: zebrad writes one a minute, so its stall line stays the newest for up to a
+    /// minute after the node gets a block, as [`Facts::quiet_for`] knows.
     fn stage_since_wake(&self) -> Option<SyncStage> {
         let sync = self.sync_snapshot()?;
+        if self.last_block_at().is_some_and(|rise| rise > sync.at) {
+            return None;
+        }
         if let Some(woke) = self.input.woke_at {
             let said = sync
                 .since_last_block
@@ -2573,6 +2578,62 @@ mod tests {
         // Without peers the stall is rule 8's, not this one's.
         stalled.peers_from(0, 0);
         assert_eq!(stalled.verdict().rule, 8);
+    }
+
+    /// Sweep 3 U2: zebrad writes a progress line once a minute, so its "chain updates have
+    /// stalled" line stays the newest for up to a minute after the node gets a block. Behind
+    /// the tip that old line kept the verdict at "Problem · Sync stalled · No new block for
+    /// 5 s" with Restart, on a node that had just recovered; at the tip, at rule 10's "No new
+    /// block for 5 s". A stall line older than the last rise in the height says nothing.
+    #[test]
+    fn a_stall_line_says_nothing_once_a_block_follows_it() {
+        // The height stands still from 300 s on, zebrad's line at 550 s says so, and a block
+        // comes at 565 s.
+        let stall = |scene: Scene, percent: &str| {
+            let mut scene = scene;
+            scene.frozen_from(300);
+            scene.insights = insights(&[
+                tracing_started(0, 1),
+                progress(
+                    1,
+                    550,
+                    &format!(
+                        "chain updates have stalled, state height has not increased for 4 minutes. Hint: check your network connection sync_percent={percent}% current_height=Height(2950000) time_since_last_state_block=4m 10s"
+                    ),
+                ),
+            ]);
+            let stalled = scene.verdict();
+            let height = scene.stats.as_ref().unwrap().height + 1;
+            scene.history.push(&stats(565, height, 12));
+            scene.history.push(&stats(570, height, 12));
+            scene.stats = Some(stats(570, height, 12));
+            scene.now = t(570);
+            (stalled, scene.verdict())
+        };
+        // Behind the tip: the line makes it a problem until the block, then it is a sync again.
+        let (stalled, resumed) = stall(Scene::syncing(560), "94.567");
+        assert_eq!(
+            (stalled.rule, stalled.level, stalled.headline.as_str()),
+            (9, Level::Problem, "Sync stalled"),
+            "{stalled:?}"
+        );
+        assert_eq!(
+            (resumed.rule, resumed.level),
+            (17, Level::Neutral),
+            "{resumed:?}"
+        );
+        // At the tip: the line fires rule 10 before ten quiet minutes, and the block ends it.
+        let (stalled, resumed) = stall(Scene::at_tip(560), "99.999");
+        assert_eq!(
+            (stalled.rule, stalled.level, stalled.headline.as_str()),
+            (10, Level::Attention, "No new block for 4 min"),
+            "{stalled:?}"
+        );
+        assert_eq!(
+            (resumed.rule, resumed.level),
+            (18, Level::Healthy),
+            "{resumed:?}"
+        );
     }
 
     #[test]
