@@ -93,6 +93,16 @@ impl Disk {
     }
 }
 
+/// The bytes each followed node of `nodes` takes, as `latest` last sized it. Sized every 10
+/// minutes: a chain grows, so between sizes one is low and holds back more, and a node made
+/// since takes none.
+pub fn followed_sizes(nodes: &[NodeSpec], latest: &Latest) -> BTreeMap<NodeId, u64> {
+    let size = |n: &NodeSpec| Some((n.id.clone(), latest.get(n.id.as_str())?.now.data?));
+    (nodes.iter().filter(|n| n.followed))
+        .filter_map(size)
+        .collect()
+}
+
 /// What a pass changes.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
@@ -317,15 +327,7 @@ pub fn spawn(
             else {
                 continue;
             };
-            // Sized every 10 minutes: a chain grows, so between sizes one is low and holds back
-            // more, and a node made since takes none.
-            let latest = latest.borrow().clone();
-            let size = |n: &NodeSpec| Some((n.id.clone(), latest.get(n.id.as_str())?.now.data?));
-            disk.sizes = nodes
-                .iter()
-                .filter(|n| n.followed)
-                .filter_map(size)
-                .collect();
+            disk.sizes = followed_sizes(&nodes, &latest.borrow());
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
             let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
