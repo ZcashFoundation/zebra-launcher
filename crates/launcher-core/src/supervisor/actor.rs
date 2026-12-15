@@ -83,9 +83,6 @@ const STALE_PORT_WAIT: Duration = if cfg!(windows) {
 };
 /// How often [`first_taken`] probes a port in use again within its wait.
 const PORT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-/// While a revive is scheduled, the actor reads the wall clock at least this often, so a revive
-/// that came due while the computer slept comes soon after it wakes ([`clock::Due`]).
-const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// How often to check whether the stale zebrad the status shows is still alive.
 const STALE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// The `target` of the actor's own notes.
@@ -543,7 +540,7 @@ impl Actor {
             Some(Revive::At(due)) => {
                 let (now, wall) = (Instant::now(), (self.config.wall_clock)());
                 // Nothing tells the actor the computer woke: it reads the wall clock again.
-                let look = now.checked_add(WALL_CLOCK_LOOK);
+                let look = now.checked_add(clock::WALL_CLOCK_LOOK);
                 Some(look.map_or(due.instant(now, wall), |look| {
                     due.instant(now, wall).min(look)
                 }))

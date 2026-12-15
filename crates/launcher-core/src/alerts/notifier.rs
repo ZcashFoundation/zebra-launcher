@@ -36,7 +36,11 @@ use super::{
     status::url_hash,
     store,
 };
-use crate::{clock::Due, paths::Paths, recorder::Latest};
+use crate::{
+    clock::{Due, WALL_CLOCK_LOOK},
+    paths::Paths,
+    recorder::Latest,
+};
 
 /// The most alerts the outbox holds: a new one past it drops the oldest, which is counted.
 pub const MAX_QUEUE: usize = 200;
@@ -56,7 +60,8 @@ pub struct Timing {
     pub stuck: Duration,
     pub stale: Duration,
     /// How often the Notifier reads the wall clock at least, so a digest or a retry that came
-    /// due while the computer slept goes soon after it wakes.
+    /// due while the computer slept goes soon after it wakes: by default a minute, the
+    /// crate's `clock::WALL_CLOCK_LOOK`.
     pub wall_look: Duration,
 }
 
@@ -72,7 +77,7 @@ impl Default for Timing {
             digest_every: min(24 * 60),
             stuck: min(30),
             stale: Duration::from_secs(90),
-            wall_look: min(1),
+            wall_look: WALL_CLOCK_LOOK,
         }
     }
 }

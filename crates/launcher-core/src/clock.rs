@@ -68,8 +68,10 @@ pub fn thread_cpu_time() -> Option<Duration> {
     None
 }
 
-/// The task reads the wall clock at least this often, so a refresh or a retry that came due
-/// while the computer slept runs soon after it wakes ([`Due`]).
+/// How often a task waiting on a [`Due`] reads the wall clock at least. Nothing tells a task
+/// that the computer woke, so a refresh, a retry or a revive that came due while it slept
+/// comes within this much of the wake: the release task's, the Notifier's (its
+/// `Timing::wall_look` by default) and a headless node's revive.
 pub(crate) const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 
 /// When a refresh or a retry is due: once either the monotonic clock, which stops while the
