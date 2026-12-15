@@ -47,7 +47,7 @@ use launcher_core::{
     nodes::NodeSpec,
     origins::{self, OriginsHandle},
     p2p::{
-        self, OwnNet, OwnNets, P2pConfig, P2pCounters, P2pInputs,
+        self, OwnNet, P2pConfig, P2pCounters, P2pInputs,
         conn::{LIMITS, Limits},
     },
     paths::Paths,
@@ -459,7 +459,7 @@ async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
         outbound: peers.iter().map(|at| (peer(at), 1)).collect(),
     };
     let (crawling, on) = watch::channel(false);
-    let (_own, own) = watch::channel(Arc::new(OwnNets(vec![(Network::Mainnet, own)])));
+    let (_own, own) = watch::channel(Arc::new(own));
     let no_table = GeoView {
         state: GeoState::Absent,
         table: None,

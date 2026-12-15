@@ -148,7 +148,7 @@ The table, the sample, the sightings and the crawl's limits live in the `zeal-p2
 memory. None of them is written to disk, and turning crawling off, or quitting Zeal, drops them.
 
 - **Logs.** No log line holds a peer's IP or user agent, at any level. A peer's address prints
-  its family only, the types that hold addresses (the crawl, the own nodes' `OwnNets`, a
+  its family only, the types that hold addresses (the crawl, the own nodes' `OwnNet`, a
   connection, a probe's result) print counts, and errors are logged by their kind.
 - **Panics.** A message is parsed under `panics::catch_expected`: a body that breaks the parser
   counts as a malformed frame, and the panic's message, which could hold the peer's bytes, goes

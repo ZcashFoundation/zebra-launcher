@@ -27,7 +27,7 @@ use launcher_core::net::PeerAddr;
 use launcher_core::nodes::{NodeLayout, NodeSpec};
 use launcher_core::origins::{self, OriginsHandle};
 use launcher_core::p2p::conn::{LIMITS, Limits};
-use launcher_core::p2p::{self, OwnNet, OwnNets, P2pConfig, P2pInputs};
+use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pInputs};
 use launcher_core::paths::Paths;
 use launcher_core::registry::{self, RegistryConfig};
 use launcher_core::settings::SettingsStore;
@@ -183,7 +183,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
             .collect(),
     };
     let (crawling, on) = watch::channel(true);
-    let (_own, own) = watch::channel(Arc::new(OwnNets(vec![(Network::Mainnet, own)])));
+    let (_own, own) = watch::channel(Arc::new(own));
     let (_geo, geo) = watch::channel(table());
     let inputs = P2pInputs {
         on: on.clone(),

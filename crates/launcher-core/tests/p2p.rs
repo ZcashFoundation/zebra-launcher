@@ -406,7 +406,7 @@ mod crawler {
     use launcher_core::origins;
     use launcher_core::p2p::conn::Probe;
     use launcher_core::p2p::crawl::Crawl;
-    use launcher_core::p2p::{self, OwnNet, OwnNets, P2pConfig, P2pCounters, P2pHandle, P2pInputs};
+    use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pCounters, P2pHandle, P2pInputs};
     use launcher_core::paths::Paths;
     use launcher_core::peers;
     use launcher_core::recorder::{self, RecorderConfig, Sources};
@@ -478,19 +478,18 @@ mod crawler {
     }
 
     /// Own nodes on Mainnet at `tip`, connected to `peers` as outbound Zakuras.
-    fn mainnet(tip: u32, peers: &[SocketAddr]) -> OwnNets {
-        let net = OwnNet {
+    fn mainnet(tip: u32, peers: &[SocketAddr]) -> OwnNet {
+        OwnNet {
             version: Some(170_200),
             tip,
             connected: peers.iter().map(SocketAddr::ip).collect(),
             outbound: peers.iter().map(|at| (peer(*at), 1)).collect(),
-        };
-        OwnNets(vec![(Network::Mainnet, net)])
+        }
     }
 
     struct Crawler {
         on: watch::Sender<bool>,
-        own: watch::Sender<Arc<OwnNets>>,
+        own: watch::Sender<Arc<OwnNet>>,
         _geo: Option<watch::Sender<GeoView>>,
         counters: Arc<P2pCounters>,
         ahead: Arc<AtomicU64>,
@@ -499,7 +498,7 @@ mod crawler {
 
     /// Crawling, on, with `seeds` as the DNS seeders, short handshake and `addr` limits, and
     /// [`table`].
-    fn start(seeds: &[SocketAddr], port: u16, own: OwnNets) -> Crawler {
+    fn start(seeds: &[SocketAddr], port: u16, own: OwnNet) -> Crawler {
         let (geo, geo_rx) = watch::channel(table());
         let crawler = crawl(seeds, port, own, geo_rx);
         Crawler {
@@ -512,7 +511,7 @@ mod crawler {
     fn crawl(
         seeds: &[SocketAddr],
         port: u16,
-        own: OwnNets,
+        own: OwnNet,
         geo_rx: watch::Receiver<GeoView>,
     ) -> Crawler {
         let ((on, on_rx), (own, own_rx)) = (watch::channel(true), watch::channel(Arc::new(own)));
@@ -679,16 +678,7 @@ mod crawler {
     #[tokio::test]
     async fn mainnet_is_crawled_only_while_an_own_node_runs_there() {
         let a = fake::node(at(50, 0), zebra).await;
-        let testnet = OwnNet {
-            version: Some(170_200),
-            ..OwnNet::default()
-        };
-        let mainnet_off = OwnNet::default();
-        let own = OwnNets(vec![
-            (Network::Testnet, testnet),
-            (Network::Mainnet, mainnet_off),
-        ]);
-        let mut crawler = start(&[a.at], a.at.port(), own);
+        let mut crawler = start(&[a.at], a.at.port(), OwnNet::default());
         let layer = crawler.view(|_| true).await;
         assert_eq!(layer.known, 0, "not even the seeders are asked");
         sleep(ms(300)).await;
@@ -905,7 +895,7 @@ mod crawler {
     /// tags; and a forced panic on a `zeal-p2p` thread. Then:
     /// - no log line at any level (TRACE included: the capture has no filter), from any test of
     ///   this binary meanwhile, holds a fixture IP, the agent or a tag;
-    /// - no `Debug` of `PeerAddr`, the crawl table, `OwnNets`, `Probe`, `GeoTable` or the actors'
+    /// - no `Debug` of `PeerAddr`, the crawl table, `OwnNet`, `Probe`, `GeoTable` or the actors'
     ///   views prints an address;
     /// - the map's payloads hold no IP literal: `get_peers`' map with the crawl, as the app
     ///   attaches it, the crawl's layer and `get_origins`' answer;
@@ -1059,11 +1049,7 @@ mod crawler {
             rtt: ms(5),
         };
         let own = Arc::clone(&peers.own.borrow());
-        assert!(
-            own.0
-                .iter()
-                .any(|(_, net)| net.connected.len() == LISTED.len())
-        );
+        assert_eq!(own.connected.len(), LISTED.len());
         let printed = format!(
             "{addrs:?} {table:?} {own:?} {probe:?} {:?} {:?} {:?} {peers:?}",
             *geo.view.borrow(),

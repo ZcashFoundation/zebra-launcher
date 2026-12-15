@@ -252,7 +252,7 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
 - **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends
   or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
   after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
-  Network crawling, PeerWatch also hands the crawler, in memory, each network's own nodes: their
+  Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
   highest protocol version and tip, the IPs their lists hold, and their outbound peers
   ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.
 - **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
@@ -261,9 +261,9 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
 - **Counts for the rest of Zeal.** PeerWatch's published samples are counts only: no IP,
-  group prefix, agent or book. The one thing it publishes with IPs is each network's own
-  nodes (`OwnNets`), which it hands in memory to the crawler alone (Memory only, above), with no
-protocol version while a Running node of the network has no list, so the crawler waits. The
+  group prefix, agent or book. The one thing it publishes with IPs is Mainnet's own
+  nodes (`OwnNet`), which it hands in memory to the crawler alone (Memory only, above), with no
+  protocol version while a Running Mainnet node has no list, so the crawler waits. The
   planned website shows the same interface as the desktop, peer IPs included, to signed-in
   users only. The map's layer holds 1° cells, country codes and counts only.
 

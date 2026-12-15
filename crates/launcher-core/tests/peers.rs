@@ -20,7 +20,7 @@ use launcher_core::{
     monitor::Cadence,
     net::PeerAddr,
     nodes::{NodeLayout, NodeSpec},
-    p2p::OwnNets,
+    p2p::OwnNet,
     paths::Paths,
     peers::{self, PeerWatchHandle, Samples},
     recorder::{self, Latest, RecorderConfig, RecorderHandle, Sources, store::SeriesFiles},
@@ -547,12 +547,12 @@ async fn five_nodes_churn_compare_and_list_their_books_as_their_rpc_allows() {
     // The own nodes: every IP of the lists, the Zebra peers they dialled, and the fake's
     // protocol version. An IP several nodes list comes once from each.
     let mut own = fx.peers.own.clone();
-    let versioned = |own: &Arc<OwnNets>| own.0[0].1.version.is_some();
+    let versioned = |own: &Arc<OwnNet>| own.version.is_some();
     let own = within(own.wait_for(versioned))
         .await
         .expect("PeerWatch runs")
         .clone();
-    let mainnet = &own.0[0].1;
+    let mainnet = &own;
     let ips: BTreeSet<IpAddr> = sets.iter().flatten().copied().collect();
     let connected: BTreeSet<IpAddr> = mainnet.connected.iter().copied().collect();
     assert_eq!(

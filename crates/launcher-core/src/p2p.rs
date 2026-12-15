@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 
 use launcher_types::map::{CrawlLayer, P2pCost};
-use launcher_types::{Network, Settings, peers::PEERS_EVERY};
+use launcher_types::{Settings, peers::PEERS_EVERY};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
@@ -57,13 +57,10 @@ pub struct P2pCounters {
 /// The crawl as the map shows it: `None` while crawling is off.
 pub type CrawlView = Option<CrawlLayer>;
 
-/// The own nodes as the crawler needs them, per network; PeerWatch publishes it after each poll.
-#[derive(Debug, Default, PartialEq)]
-pub struct OwnNets(pub Vec<(Network, OwnNet)>);
-
-/// A network's Running own nodes: their highest protocol version (`None`: the network is not
-/// crawled, as while one has no peer list) and tip, the IPs they are connected to, and their
-/// outbound peers with each one's implementation. Its `Debug` prints counts only.
+/// The Running Mainnet own nodes as the crawler needs them, which PeerWatch publishes after each
+/// poll: their highest protocol version (`None`: Mainnet is not crawled, as while one has no peer
+/// list) and tip, the IPs they are connected to, and their outbound peers with each one's
+/// implementation. Its `Debug` prints counts only.
 #[derive(Default, PartialEq)]
 pub struct OwnNet {
     pub version: Option<u32>,
@@ -86,7 +83,7 @@ impl fmt::Debug for OwnNet {
 #[derive(Clone)]
 pub struct P2pInputs {
     pub on: watch::Receiver<bool>,
-    pub own: watch::Receiver<Arc<OwnNets>>,
+    pub own: watch::Receiver<Arc<OwnNet>>,
     pub geo: watch::Receiver<GeoView>,
     pub counters: Arc<P2pCounters>,
 }
@@ -294,12 +291,10 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 crawl.wall = Some(wall);
                 if io.own.has_changed().unwrap_or(false) {
                     let own = Arc::clone(&io.own.borrow_and_update());
-                    let mut nets = own.0.iter().filter(|(network, _)| *network == Network::Mainnet);
-                    let net = nets.find_map(|(_, net)| Some((net.version?, net)));
-                    mainnet = net.map(|(version, net)| (version, net.tip));
-                    if let Some((_, net)) = net {
-                        let (connected, outbound) = (net.connected.iter(), net.outbound.iter());
-                        crawl.own(net.tip, connected.copied(), outbound.copied(), now);
+                    mainnet = own.version.map(|version| (version, own.tip));
+                    if mainnet.is_some() {
+                        let (connected, outbound) = (own.connected.iter(), own.outbound.iter());
+                        crawl.own(own.tip, connected.copied(), outbound.copied(), now);
                     }
                 }
                 let total = totals(&io.counters);

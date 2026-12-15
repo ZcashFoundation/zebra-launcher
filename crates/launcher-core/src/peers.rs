@@ -17,7 +17,8 @@
 //! at a time, and answers at once ([`book`]). Books stay in this task's memory, never in a
 //! sample, and go [`BOOK_KEEP`] after a view last asked for them.
 //! With a GeoIP table, a blocking job places each new list and book, and all again when the table
-//! changes: 2 bytes per entry, which a report's [`map`] counts. [`OwnNets`] go to the crawler.
+//! changes: 2 bytes per entry, which a report's [`map`] counts. Mainnet's [`OwnNet`] goes to the
+//! crawler.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,7 +48,7 @@ use crate::{
     geo::{GeoTable, GeoView},
     herd::{MemberInput, members_of},
     net::PeerAddr,
-    p2p::{OwnNet, OwnNets},
+    p2p::OwnNet,
     panics,
     registry::{NodeSummary, RegistryHandle},
     rpc::{Bounded, NodeAddress, Peer, RpcClient},
@@ -129,8 +130,8 @@ pub enum PeersError {
 pub struct PeerWatchHandle {
     /// Every Running node's sample, following its changes.
     pub samples: watch::Receiver<Samples>,
-    /// Each network's Running nodes, as the crawler follows them.
-    pub own: watch::Receiver<Arc<OwnNets>>,
+    /// The Running Mainnet nodes, as the crawler follows them.
+    pub own: watch::Receiver<Arc<OwnNet>>,
     cmds: mpsc::Sender<PeersCmd>,
 }
 
@@ -186,7 +187,7 @@ async fn supervise(
     geo: watch::Receiver<GeoView>,
     every: Duration,
     out: watch::Sender<Samples>,
-    own: watch::Sender<Arc<OwnNets>>,
+    own: watch::Sender<Arc<OwnNet>>,
     mut cmds: mpsc::Receiver<PeersCmd>,
 ) {
     loop {
@@ -238,7 +239,7 @@ struct Actor<'a> {
     /// How often each Running node is asked for its peers.
     every: Duration,
     out: &'a watch::Sender<Samples>,
-    own: &'a watch::Sender<Arc<OwnNets>>,
+    own: &'a watch::Sender<Arc<OwnNet>>,
     cmds: &'a mut mpsc::Receiver<PeersCmd>,
     /// Each Running node's client, when its next poll is due, and its run's peers.
     nodes: BTreeMap<NodeId, (RpcClient, Instant, RunPeers)>,
@@ -458,7 +459,7 @@ impl Actor<'_> {
         }
     }
 
-    /// Publishes the watched nodes' samples and each network's own nodes, when either changed.
+    /// Publishes the watched nodes' samples and Mainnet's own nodes, when either changed.
     fn publish(&self) {
         let samples: BTreeMap<NodeId, PeerSample> = self
             .nodes
@@ -466,36 +467,34 @@ impl Actor<'_> {
             .filter_map(|(id, (_, _, peers))| Some((id.clone(), peers.sample()?)))
             .collect();
         send_new(self.out, samples);
-        send_new(self.own, self.own_nets());
+        send_new(self.own, self.own_net());
     }
 
-    /// Each network's Running nodes as the crawler follows them: their highest protocol version,
-    /// `None` until each of them has a list (the crawler waits, as it knows no peer of the others),
-    /// and tip, the IPs their lists hold, and their outbound peers with each one's implementation.
-    fn own_nets(&self) -> OwnNets {
-        let members = self.members.borrow();
-        let net = |network| {
-            let (mut net, mut listed) = (OwnNet::default(), true);
-            for member in (members.iter()).filter(|m| m.runs() && m.network() == network) {
-                let (details, stats) = (member.details.borrow(), member.stats.borrow());
-                let version = details.as_ref().and_then(|d| d.protocol_version);
-                let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
-                net.version = net.version.max(version);
-                net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
-                listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
+    /// The Running Mainnet nodes, the one network crawled, as the crawler follows them: their
+    /// highest protocol version, `None` until each of them has a list (the crawler waits, as it
+    /// knows no peer of the others), and tip, the IPs their lists hold, and their outbound peers
+    /// with each one's implementation.
+    fn own_net(&self) -> OwnNet {
+        let (members, mainnet) = (self.members.borrow(), Network::Mainnet);
+        let (mut net, mut listed) = (OwnNet::default(), true);
+        for member in (members.iter()).filter(|m| m.runs() && m.network() == mainnet) {
+            let (details, stats) = (member.details.borrow(), member.stats.borrow());
+            let version = details.as_ref().and_then(|d| d.protocol_version);
+            let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
+            net.version = net.version.max(version);
+            net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
+            listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
+        }
+        net.version = net.version.filter(|_| listed);
+        for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == mainnet) {
+            for (addr, peer) in run.list.iter().flatten() {
+                net.connected.push(addr.ip());
+                let kind = report::implementation(peer.user_agent.as_deref().unwrap_or(""));
+                let out = PeerAddr::new(addr.ip(), addr.port()).filter(|_| !peer.inbound);
+                net.outbound.extend(out.map(|out| (out, kind)));
             }
-            net.version = net.version.filter(|_| listed);
-            for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == network) {
-                for (addr, peer) in run.list.iter().flatten() {
-                    net.connected.push(addr.ip());
-                    let kind = report::implementation(peer.user_agent.as_deref().unwrap_or(""));
-                    let out = PeerAddr::new(addr.ip(), addr.port()).filter(|_| !peer.inbound);
-                    net.outbound.extend(out.map(|out| (out, kind)));
-                }
-            }
-            (network, net)
-        };
-        OwnNets(vec![net(Network::Mainnet), net(Network::Testnet)])
+        }
+        net
     }
 
     /// Starts a job on a blocking thread, one at a time, that places each list and book whose
@@ -895,7 +894,7 @@ mod tests {
     }
 
     /// The samples and the own nodes an actor publishes.
-    type Outs = (watch::Sender<Samples>, watch::Sender<Arc<OwnNets>>);
+    type Outs = (watch::Sender<Samples>, watch::Sender<Arc<OwnNet>>);
 
     fn outs() -> Outs {
         (
@@ -1295,10 +1294,9 @@ mod tests {
 
         // Mainnet has no version while `a` has no list yet, so the crawler, which knows none of
         // `a`'s peers, dials none of them. Once `a` has one (empty), the version is `c`'s, its
-        // IPs both of `c`'s peers, and its outbound one the Zebra; Testnet's node has no version
-        // or list yet.
+        // IPs both of `c`'s peers, and its outbound one the Zebra; Testnet's node `t` is left out.
         actor.publish();
-        assert_eq!(own.borrow().0[0].1.version, None, "{:?}", own.borrow());
+        assert_eq!(own.borrow().version, None, "{:?}", own.borrow());
         let empty = Bounded {
             items: Vec::new(),
             truncated: false,
@@ -1310,10 +1308,7 @@ mod tests {
             answer: Some(Ok(empty)),
         });
         actor.publish();
-        let own = own.borrow().clone();
-        let [(Network::Mainnet, main), (Network::Testnet, test)] = &own.0[..] else {
-            panic!("both networks: {own:?}");
-        };
+        let main = own.borrow().clone();
         let ip = |ip: &str| ip.parse::<IpAddr>().expect("an IP");
         assert_eq!(main.connected, [ip("192.0.2.1"), ip("192.0.2.2")]);
         let zebra = PeerAddr::new(ip("192.0.2.1"), 8233).expect("usable");
@@ -1321,8 +1316,7 @@ mod tests {
             (main.version, &main.outbound[..]),
             (Some(170_140), &[(zebra, 0)][..])
         );
-        assert_eq!((test.version, test.connected.len()), (None, 0));
-        let printed = format!("{own:?} {own:#?}");
+        let printed = format!("{main:?} {main:#?}");
         assert!(!printed.contains("192.0.") && printed.contains("connected: 2, outbound: 1"));
 
         // Mainnet's Running nodes in the list's order.
