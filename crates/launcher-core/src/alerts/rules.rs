@@ -271,8 +271,10 @@ struct Timer {
     /// The highest values seen: a value that falls is no new baseline.
     last: Option<(u64, u64)>,
     secs: u64,
-    /// The node's run the heights are from: a new run's first answer starts the count again.
+    /// The node's run the heights are from.
     run: u64,
+    /// A new run started: its first answer is the new baseline, above the last run's or not.
+    rebase: bool,
 }
 
 impl Timer {
@@ -286,9 +288,10 @@ impl Timer {
             false => self.secs.saturating_add(elapsed),
         };
         self.last = match (self.last, now) {
-            (Some((h, d)), Some((nh, nd))) => Some((h.max(nh), d.max(nd))),
+            (Some((h, d)), Some((nh, nd))) if !self.rebase => Some((h.max(nh), d.max(nd))),
             (last, now) => now.or(last),
         };
+        self.rebase &= now.is_none();
         rose
     }
 }
@@ -380,7 +383,9 @@ impl Rules {
     /// per failure, which only a start ends, with the time of the revive that will start it.
     fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
         let id = &node.id;
-        let RuleState { once, eos: heights, .. } = &mut self.state;
+        let RuleState {
+            once, eos: heights, ..
+        } = &mut self.state;
         let mut first = |key: String, value: u64| once.insert(key, value) != Some(value);
         let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
         if let Some(eos) = eos {
@@ -430,9 +435,9 @@ impl Rules {
     }
 
     /// STALLED and RECOVERED: a node that should run (Starting, Running or Backoff) whose
-    /// height and headers have not risen for 30 min, or 2 h while Starting, and that is stale,
-    /// more than 3 blocks below the network's top, not at the tip by its own statistics, or
-    /// still Starting.
+    /// height and headers have not risen for 30 min, or 2 h while Starting, every step of which
+    /// it was stale, more than 3 blocks below the network's top, not at the tip by its own
+    /// statistics, or still Starting. Its restarts do not end the count.
     fn stall(&mut self, node: &NodeObs, top: Option<u64>, now: Clock) -> Option<Alert> {
         let (id, key) = (&node.id, format!("stalled/{}", node.id));
         let RuleState { open, timers, .. } = &mut self.state;
@@ -441,12 +446,24 @@ impl Rules {
             return None;
         }
         let stats = fresh(node, now.wall);
+        let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
+        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is.
+        let behind = stats.is_none_or(|s| {
+            let below = top.is_some_and(|top| top.saturating_sub(s.height) > 3);
+            below || !at_tip(s.height, s.estimated_height, s.verification_progress)
+        });
         let timer = timers.entry(key.clone()).or_default();
+        // A restart is no progress: the count goes on, and the new run's first answer is its
+        // baseline, so a run that comes back lower clears it at its first rise.
         if timer.run != node.run {
-            (timer.run, timer.last) = (node.run, None);
+            (timer.run, timer.rebase) = (node.run, true);
         }
         let heights = stats.map(|s| (s.height, node.headers.unwrap_or(0)));
         let rose = timer.advance(heights, now.elapsed);
+        // Only a step that stalls counts: a node at its tip in a lull has no progress to make.
+        if !(starting || behind) {
+            timer.secs = 0;
+        }
         let block = match timer.last {
             Some((height, _)) => format!("block {}", thousands(height)),
             None => "no block yet".to_owned(),
@@ -463,14 +480,8 @@ impl Rules {
                 format!("{id} ({block})"),
             ));
         }
-        let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
         let limit = if starting { t.stall_starting } else { t.stall };
-        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is.
-        let behind = stats.is_none_or(|s| {
-            let below = top.is_some_and(|top| top.saturating_sub(s.height) > 3);
-            below || !at_tip(s.height, s.estimated_height, s.verification_progress)
-        });
-        if timer.secs < limit || !(starting || behind) {
+        if timer.secs < limit {
             return None;
         }
         open.insert(key);
@@ -2032,14 +2043,14 @@ mod tests {
         let held = herd(up.clone(), (Phase::Running, 1, 3));
         assert_eq!(fake.step(0, &held), []);
         assert_eq!(fake.run(7 * HOUR, &held), []);
-        // bravo restarts into a 2 h migration, crashes into Backoff for 1 h, then runs with no
-        // inbound peer yet. alpha alone runs for 3 h of that, quiet for 10 h.
+        // bravo restarts into a migration of nearly 2 h, crashes into Backoff for 1 h, then
+        // runs with no inbound peer yet. alpha alone runs for 3 h of that, quiet for 10 h.
         let backoff = Phase::Backoff {
             until: at(T0),
             crashes: 1,
         };
         let starting = (Phase::Starting, 2, 0);
-        assert_eq!(fake.run(2 * HOUR, herd(up.clone(), starting)), []);
+        assert_eq!(fake.run(2 * HOUR - MIN, herd(up.clone(), starting)), []);
         assert_eq!(fake.run(HOUR, herd(up.clone(), (backoff, 2, 0))), []);
         // 6 h after bravo's last inbound peer, bravo has run only 3 h of them without one.
         let quiet = herd(up.clone(), (Phase::Running, 3, 0));
@@ -2311,6 +2322,73 @@ mod tests {
         };
         let alerts = fake.run(2 * HOUR, lull);
         assert!(!kinds(&alerts).contains(&AlertKind::Stalled), "{alerts:?}");
+        // Its RPC is slow once, then it crashes into Backoff: the lull was no stall.
+        let slow = |wall: u64| {
+            let mut obs = lull(wall);
+            obs.nodes[0]
+                .stats
+                .as_mut()
+                .expect("lull has statistics")
+                .updated_at = at(wall - MIN);
+            obs
+        };
+        assert_eq!(fake.step(30, slow), []);
+        let backoff = Phase::Backoff {
+            until: at(T0),
+            crashes: 1,
+        };
+        let crashed = |_| look(vec![node("alpha", backoff.clone())]);
+        assert_eq!(fake.run(10 * MIN, crashed), []);
+    }
+
+    #[test]
+    fn a_node_that_crashes_at_one_block_stalls_across_its_restarts() {
+        let mut fake = Fake::new();
+        // alpha panics at the same block 3 minutes after each start: 30 s in Backoff, 30 s
+        // Starting, then 2 minutes Running at that block, a new run each time.
+        let cycle = |fake: &mut Fake, run: u64| {
+            let phases = [
+                Phase::Backoff {
+                    crashes: 1,
+                    until: at(T0),
+                },
+                Phase::Starting,
+            ];
+            let mut alerts: Vec<Alert> = (phases.into_iter())
+                .flat_map(|phase| {
+                    fake.step(30, |_| {
+                        look(vec![NodeObs {
+                            run,
+                            ..node("alpha", phase.clone())
+                        }])
+                    })
+                })
+                .collect();
+            let up = |wall| {
+                look(vec![NodeObs {
+                    run,
+                    ..running("alpha", 2_100_000, 3_700_000, wall)
+                }])
+            };
+            alerts.extend(fake.run(2 * MIN, up));
+            alerts
+        };
+        let alerts: Vec<Alert> = (1..=11).flat_map(|run| cycle(&mut fake, run)).collect();
+        assert_eq!(kinds(&alerts), [AlertKind::Stalled], "{alerts:?}");
+        // A restart that comes back lower and climbs is progress.
+        let back = |height| {
+            move |wall| {
+                look(vec![NodeObs {
+                    run: 12,
+                    ..running("alpha", height, 3_700_000, wall)
+                }])
+            }
+        };
+        assert_eq!(fake.step(30, back(2_099_950)), []);
+        assert_eq!(
+            kinds(&fake.step(30, back(2_099_960))),
+            [AlertKind::Recovered]
+        );
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
