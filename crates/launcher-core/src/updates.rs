@@ -517,7 +517,8 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 ///
 /// This compatibility entry point does not check zebrad's version. The gates
 /// created by [`run_health_gate`] also check RPC stats when the node provides
-/// them.
+/// them: they wait, within the same time limit, for stats that carry zebrad's
+/// version, since stats published after a failed first `getinfo` carry none.
 pub async fn health_gate(
     pending: &PendingUpdate,
     current_version: &str,
@@ -641,8 +642,14 @@ async fn health_gate_inner(
             let Some((channel, stats)) = zebrad.as_mut() else {
                 return Ok(());
             };
-            if let Some(reported) = stats.borrow_and_update().clone() {
-                let actual = reported.zebrad_version;
+            // The monitor publishes its first stats once getinfo was asked, also when that
+            // failed: an empty version is one zebrad has not reported yet, asked again later.
+            let reported = stats
+                .borrow_and_update()
+                .as_ref()
+                .map(|stats| stats.zebrad_version.clone())
+                .filter(|version| !version.is_empty());
+            if let Some(actual) = reported {
                 return if channel.version_matches(&actual) {
                     Ok(())
                 } else {
@@ -1223,6 +1230,54 @@ mod tests {
     #[tokio::test]
     async fn nightly_gate_checks_its_own_zebrad_version() {
         check_channel_version_gate(ZebradChannel::Nightly).await;
+    }
+
+    /// Sweep 2 T11: zebrad's first getinfo fails (it times out while zebrad upgrades its
+    /// state), so the monitor publishes its first stats with no version. The gate waits for
+    /// the next getinfo, a minute later, instead of calling the right version a mismatch; a
+    /// version that never comes fails at the time limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_getinfo_that_failed_is_not_a_version_mismatch() {
+        let channel = ZebradChannel::Stable;
+        let gate = |stats| {
+            let (status_tx, status) = watch::channel(running());
+            tokio::spawn(async move {
+                let result = health_gate_inner(
+                    &pending("0.2.0", true),
+                    "0.2.0",
+                    status,
+                    Some((channel, stats)),
+                    HEALTH_GATE_TIMEOUT,
+                    "u",
+                )
+                .await;
+                drop(status_tx);
+                result
+            })
+        };
+
+        let (stats_tx, stats) = watch::channel(Some(rpc_stats("")));
+        let checked = gate(stats);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!checked.is_finished(), "{:?}", checked.await);
+        stats_tx.send_replace(Some(rpc_stats(channel.version())));
+        let result = tokio::time::timeout(T, checked)
+            .await
+            .expect("in time")
+            .expect("gate task");
+        assert_eq!(result, Ok(()));
+
+        let (_stats_tx, stats) = watch::channel(Some(rpc_stats("")));
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate(stats))
+            .await
+            .expect("in time")
+            .expect("gate task")
+            .expect_err("no version within the time limit");
+        assert!(
+            failure.message.contains("did not report its version"),
+            "{}",
+            failure.message
+        );
     }
 
     #[tokio::test(start_paused = true)]

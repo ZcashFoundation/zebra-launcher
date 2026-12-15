@@ -1462,8 +1462,11 @@ count only the time the computer is awake: the gate counts them in steps of at m
 and a step of a minute or more spans a sleep, which the monotonic clock counts on Windows,
 so it counts nothing.
 
-Once a node's RPC stats answer, the gate checks the reported zebrad version with that
-node's own `ZebradChannel::version_matches`. The base version must equal the channel pin.
+Once a node's RPC stats carry a zebrad version, the gate checks it with that node's own
+`ZebradChannel::version_matches`. Stats published after zebrad's first `getinfo` failed
+carry none: the gate waits for the next `getinfo` (a minute later) within the 5 minutes,
+and a node that reports no version by then fails as not healthy. The base version must
+equal the channel pin.
 Build metadata does not relax that check: when it reports a commit hash, such as
 `7.1.0-alpha.0+git.<commit>`, the hash must also match the pinned commit. A base-version
 or reported-commit mismatch fails the gate promptly instead of waiting for the 5-minute
@@ -1477,7 +1480,7 @@ when the update did not complete), and recovery hints:
 | still the old launcher version: the update did not complete | open logs, releases page |
 | a running node's RPC stats report another base version than its channel pin | reinstall the intended bundle, open logs, releases page |
 | zebrad `Failed { EosHalt }`: past its end of support, update required | releases page |
-| zebrad failed otherwise, stopped by itself (exit code 0 with no stop asked for, which is not restarted), or not `Running` with RPC in 5 minutes | open logs, reset config, releases page |
+| zebrad failed otherwise, stopped by itself (exit code 0 with no stop asked for, which is not restarted), or not `Running` with RPC (and a reported version) in 5 minutes | open logs, reset config, releases page |
 | a stale zebrad (`Status.stale`) still blocks the start at the limit, or blocked it and exited while the node stayed stopped; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
