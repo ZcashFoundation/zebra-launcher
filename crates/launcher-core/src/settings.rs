@@ -230,6 +230,10 @@ impl SettingsStore {
     /// older schema version is first kept as it was, as `launcher.json.v<version>`,
     /// for going back to the Zeal that wrote it.
     ///
+    /// The file holds the webhook and heartbeat URLs, so on Unix it, its temporary
+    /// file and these copies are owner-only ([`fsutil::write_private`]): a save of
+    /// a `launcher.json` that gives others access makes it 0600, and says so once.
+    ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
     /// ([`herd::peers::adopt`]); [`Self::open_in`] also copies zebrad's
@@ -251,7 +255,7 @@ impl SettingsStore {
         let (settings, nodes, migrated) = load(paths, zebra_cache_dir, mode)?;
         if migrated {
             match encode(&settings, &nodes) {
-                Ok(json) => match fsutil::write_atomic(&path, &json) {
+                Ok(json) => match fsutil::write_private(&path, &json) {
                     Ok(()) => tracing::info!(
                         schema_version = settings.schema_version,
                         "migrated launcher.json"
@@ -385,7 +389,7 @@ async fn save(
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fsutil::write_atomic(&path, &json)
+        fsutil::write_private(&path, &json)
     })
     .await
     .map_err(io::Error::other)??;
@@ -519,15 +523,23 @@ fn load(
             // A backup from an earlier corruption is replaced; renaming over
             // an existing file fails on Windows. If the file cannot be moved
             // aside, the defaults are still used and the next update
-            // overwrites it.
-            if let Err(err) =
-                fsutil::remove_if_exists(&backup).and_then(|()| fs::rename(&path, &backup))
-            {
-                tracing::warn!(
+            // overwrites it. The backup may still hold a webhook URL: it is
+            // made owner-only, as a save makes `launcher.json`.
+            match fsutil::remove_if_exists(&backup).and_then(|()| fs::rename(&path, &backup)) {
+                Ok(()) => {
+                    if let Err(err) = fsutil::make_private(&backup) {
+                        tracing::warn!(
+                            %err,
+                            backup = %backup.display(),
+                            "could not make the corrupt launcher.json owner-only"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(
                     %err,
                     backup = %backup.display(),
                     "could not move the corrupt launcher.json aside"
-                );
+                ),
             }
             let (settings, nodes) = fresh(mode);
             Ok((settings, nodes, false))
@@ -623,7 +635,7 @@ fn keep_older(path: &Path, found: u64, bytes: &[u8]) {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".v{found}"));
     let copy = PathBuf::from(name);
-    match fsutil::write_atomic(&copy, bytes) {
+    match fsutil::write_private(&copy, bytes) {
         Ok(()) => tracing::info!(copy = %copy.display(), "kept the older launcher.json"),
         Err(err) => tracing::warn!(
             %err,
@@ -1519,5 +1531,112 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("launcher.json")]);
+    }
+
+    /// The mode bits of the file at `path`.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    /// Sets the mode bits of the file at `path`.
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// `launcher.json` holds the webhook and heartbeat URLs, which often carry a token: a new
+    /// one is owner-only, whatever the umask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_launcher_json_is_owner_only() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let url = "https://hooks.example/T0/s3cret";
+        timeout(T, store.update(|s| s.alerts.webhook_url = Some(url.into())))
+            .await
+            .expect("in time")
+            .expect("saved");
+        assert_eq!(mode(&paths.settings_file()), 0o600);
+    }
+
+    /// A `launcher.json` that others can read, as Zeal created it before, is made owner-only by
+    /// the next save; a mode that gives others nothing, such as the user's read-only 0400, is
+    /// kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_makes_launcher_json_owner_only_and_keeps_a_stricter_mode() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let file = paths.settings_file();
+        let save = || async {
+            timeout(T, store.update(|s| s.close_to_tray = !s.close_to_tray))
+                .await
+                .expect("in time")
+                .expect("saved");
+        };
+        save().await;
+        let cases = [
+            (0o644, 0o600),
+            (0o664, 0o600),
+            (0o640, 0o600),
+            (0o604, 0o600),
+            (0o600, 0o600),
+            (0o400, 0o400),
+        ];
+        for (was, now) in cases {
+            chmod(&file, was);
+            save().await;
+            assert_eq!(mode(&file), now, "{was:o}");
+        }
+    }
+
+    /// The first save of an older `launcher.json` that others can read, the migration's, makes it
+    /// owner-only and says so once, naming the file and not the URL it holds; the copy kept for
+    /// the older Zeal is owner-only too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_migration_makes_a_launcher_json_others_can_read_owner_only() {
+        let (_dir, paths) = paths();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let file = paths.settings_file();
+        let url = "https://hooks.example/T0/s3cret";
+        let old = serde_json::json!({
+            "schema_version": 1,
+            "network": "testnet",
+            "alerts": { "webhook_url": url },
+        });
+        fs::write(&file, old.to_string()).expect("write");
+        chmod(&file, 0o644);
+        let mut store = None;
+        let lines = logged(|| store = Some(SettingsStore::open(&paths).expect("open")));
+        let store = store.expect("opened");
+        assert_eq!(store.current().alerts.webhook_url.as_deref(), Some(url));
+        assert_eq!(mode(&file), 0o600, "the migration's save");
+        let copy = PathBuf::from(format!("{}.v1", file.display()));
+        assert_eq!(mode(&copy), 0o600, "the copy for the older Zeal");
+        let said: Vec<_> = lines.iter().filter(|l| l.contains("owner-only")).collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(said[0].contains("launcher.json"), "{said:?}");
+        assert!(!lines.iter().any(|l| l.contains("s3cret")), "{lines:?}");
+    }
+
+    /// A corrupt `launcher.json` that others can read, which may still hold a URL, is moved
+    /// aside owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_corrupt_launcher_json_is_moved_aside_owner_only() {
+        let (_dir, paths) = paths();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let file = paths.settings_file();
+        let corrupt = br#"{ "alerts": { "webhook_url": "https://hooks.example/T0/s3cret" "#;
+        fs::write(&file, corrupt).expect("write");
+        chmod(&file, 0o644);
+        let _store = SettingsStore::open(&paths).expect("open");
+        let backup = corrupt_path(&file);
+        assert_eq!(fs::read(&backup).expect("moved aside"), corrupt);
+        assert_eq!(mode(&backup), 0o600);
     }
 }

@@ -186,7 +186,10 @@ sends the alerts to a webhook. Its settings are `launcher.json`'s `alerts` secti
 
 Both URLs must be `http://` or `https://` URLs with a host, at most 2 KiB, with no whitespace: a setting that
 breaks this is refused without naming the URL, and a hand-edited `launcher.json` that holds one
-loads without it, with a warning that does not name it either.
+loads without it, with a warning that does not name it either. As the URLs often carry a token,
+`launcher.json` is owner-only (mode 0600) on Linux and macOS, with its copies: a save makes one
+that gives other users access 0600 and logs that once, with its path, not the URL
+([SECURITY.md](SECURITY.md#threat-model-summary)).
 
 - **Outbox.** At most 200 alerts wait in `outbox.json`, which outlives a restart; a new one past
   that drops the oldest, and the drop is counted.

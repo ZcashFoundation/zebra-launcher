@@ -32,6 +32,70 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     replace(path, contents, permissions)
 }
 
+/// The mode of a file that holds a secret on Unix: owner-only.
+#[cfg(unix)]
+const PRIVATE_MODE: u32 = 0o600;
+
+/// [`write_atomic`] for a file that holds a secret, `launcher.json` and its copies with the
+/// webhook and heartbeat URLs. On Unix a new file is owner-only (0600) whatever the umask, and
+/// so is the temporary file from its creation; a file that gives its group or others any access
+/// (0644, as Zeal created `launcher.json` before) becomes 0600, logged once with its path and
+/// mode; a mode that gives them nothing, such as the user's read-only 0400, is kept. Outside
+/// Unix it is [`write_atomic`]: the file takes its folder's access rules (the user's profile).
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = &follow_links(path)?;
+    let (permissions, loose) = private_permissions(path)?;
+    replace(path, contents, permissions)?;
+    if let Some(mode) = loose {
+        said_private(path, mode);
+    }
+    Ok(())
+}
+
+/// Makes the file at `path` owner-only (0600) on Unix when it gives its group or others any
+/// access, logged as [`write_private`] logs it: for a copy of a secret Zeal makes some other
+/// way, as by a rename. Outside Unix it does nothing.
+pub(crate) fn make_private(path: &Path) -> io::Result<()> {
+    let (permissions, loose) = private_permissions(path)?;
+    if let (Some(permissions), Some(mode)) = (permissions, loose) {
+        fs::set_permissions(path, permissions)?;
+        said_private(path, mode);
+    }
+    Ok(())
+}
+
+/// The permissions [`write_private`] gives the file at `path`, with the file's mode when that
+/// gave its group or others access.
+#[cfg(unix)]
+fn private_permissions(path: &Path) -> io::Result<(Option<fs::Permissions>, Option<u32>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o7777,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PRIVATE_MODE,
+        Err(err) => return Err(err),
+    };
+    let loose = (mode & 0o077 != 0).then_some(mode);
+    let mode = if loose.is_some() { PRIVATE_MODE } else { mode };
+    Ok((Some(fs::Permissions::from_mode(mode)), loose))
+}
+
+/// Outside Unix a file's access is its folder's (Windows ACLs), which [`write_private`] keeps.
+#[cfg(not(unix))]
+fn private_permissions(_path: &Path) -> io::Result<(Option<fs::Permissions>, Option<u32>)> {
+    Ok((None, None))
+}
+
+/// Logs that the file at `path`, of mode `was`, is now owner-only: its path and mode, never
+/// what it holds.
+fn said_private(path: &Path, was: u32) {
+    tracing::warn!(
+        path = %path.display(),
+        was = format!("{was:o}"),
+        "this file, which may hold a secret (a webhook or heartbeat URL), gave other users of \
+         this computer access; it is now owner-only (600)"
+    );
+}
+
 /// [`write_atomic`] for `contents` read from the file at `source`: on Unix the copy gets
 /// `source`'s mode, whatever an earlier copy at `path` had, so the backup of an owner-only
 /// file is owner-only too.
@@ -239,6 +303,36 @@ mod tests {
         copy_atomic(&from, &to).expect("a copy over an older one");
         assert_eq!(mode(&to), 0o600);
         assert_eq!(fs::read(&to).expect("read"), b"secret");
+    }
+
+    /// A file that holds a secret is created owner-only, whatever the umask; one that gives its
+    /// group or others any access becomes so; a stricter mode is kept. The same holds for a
+    /// file made some other way, through [`make_private`].
+    #[cfg(unix)]
+    #[test]
+    fn write_private_makes_the_file_owner_only_and_keeps_a_stricter_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("launcher.json");
+        write_private(&path, b"one").expect("a new file");
+        assert_eq!(mode(&path), 0o600);
+        let made = dir.path().join("launcher.json.corrupt");
+        fs::write(&made, b"x").expect("write");
+        let cases = [
+            (0o644, 0o600),
+            (0o620, 0o600),
+            (0o400, 0o400),
+            (0o700, 0o700),
+        ];
+        for (was, now) in cases {
+            fs::set_permissions(&path, fs::Permissions::from_mode(was)).expect("chmod");
+            write_private(&path, b"two").expect("rewrite");
+            assert_eq!(mode(&path), now, "{was:o}");
+            fs::set_permissions(&made, fs::Permissions::from_mode(was)).expect("chmod");
+            make_private(&made).expect("make private");
+            assert_eq!(mode(&made), now, "{was:o}");
+        }
+        assert_eq!(fs::read(&path).expect("read"), b"two");
     }
 
     /// Links that lead back to themselves fail the write, rather than looping, and leave
