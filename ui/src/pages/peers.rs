@@ -4,8 +4,9 @@
 //! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
 //! backend answers without asking a node; a chip change only projects the report
 //! ([`launcher_types::peers::project`]).
-//! The cards are in `peers/`: the map, Makeup, Churn, Overlap and Diversity.
+//! The cards are in `peers/`: the map with its block list, Makeup, Churn, Overlap and Diversity.
 
+mod blocks;
 mod churn;
 mod diversity;
 mod makeup;

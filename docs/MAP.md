@@ -255,7 +255,8 @@ again, Origins starts empty.
   space; spaces collapse, the ": " after a mark goes, and the first 32 characters stay. Nothing
   left is "untagged". A tag is shown as text, never as markup, and never logged.
 
-**Accuracy.** The map and the block list say:
+**Accuracy.** The block list under the map ([PEERS.md](PEERS.md#the-block-list)) shows these
+captions, the one for a block as its row's title:
 
 - "Where blocks entered the network as seen from this computer, not where they were mined. Pools
   publish through gateways, often in data centres, and may run several."

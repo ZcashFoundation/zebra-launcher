@@ -43,7 +43,7 @@
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
 //! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). |
 //! | `?map` | The map's GeoIP table is installed from the start; without it the map offers its download, which the mock runs in 10 s ([`peers`]). |
-//! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost. |
+//! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, and Block origins a Mainnet block every 25 s ([`peers`]). |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
 //! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
 //! | `?tip=<h>` | Like `?attip`, at height `h`, a block per the era's target spacing. |

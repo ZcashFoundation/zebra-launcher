@@ -100,8 +100,13 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
 
 - **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
   and older ones, or with no time, fainter outlined dots. While Network crawling is on and its
-  toggle is (on at first), reachable nodes are rings. The chips narrow each count's nodes as
-  they narrow Overlap's rows.
+  toggle is (on at first), reachable nodes are rings, and while Block origins is on too, the
+  blocks of the page's range are hatched bubbles at the place of the node that announced each
+  first, sized by the blocks there. The chips narrow each count's nodes as they narrow Overlap's
+  rows.
+- **The newest block.** The newest placed block gets a circle that grows and fades once in
+  1.2 s, then a ring that stays until the next one. When the system asks for reduced motion,
+  only the ring is drawn.
 - **Legend.** Each layer's entries, and those not placed, of every compared node whatever the
   chips: before a table, at an address that is not public, or with no row in the table.
   Clicking an age bucket hides it until clicked again.
@@ -109,7 +114,7 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   disabled, and the card says "Turn on Network crawling in Settings"; on Testnet, which is
   never crawled, it says "Network crawling covers Mainnet only".
 - **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names its countries
-  and its entries in each layer shown.
+  and its entries in each layer shown, a bubble's blocks among them.
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
   "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
   and are never sent anywhere." That click is the only way the download starts. While it runs,
@@ -125,7 +130,31 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   the requests nodes sent it.
 
 While the tab is shown, every report it asks for carries the map; the nodes are asked nothing
-more.
+more. While Block origins is on, the card also asks `get_origins` every 10 s for the blocks
+added since its last answer, which Origins answers from memory ([MAP.md](MAP.md#block-origins));
+it holds at most 1,000, and asks for all of them again when it is turned on or the page is shown
+again.
+
+### The block list
+
+Under the map, while Block origins is on, the page's range (15 min, 1 h, 4 h, or All: every
+block held) sets which blocks show, the last 10 of them by first announcement, newest first:
+
+| Column | What |
+|---|---|
+| Height | The block's height; blank for a block too large to read |
+| Age | Since its first announcement |
+| Tag | The pool tag from its coinbase, shown as text, never as markup: "untagged" when there is none, "too large to read", or blank when no coinbase text could be read |
+| Template | Zebra or Zakura, from the mark in its coinbase |
+| First announced in | The country of the node that announced it first; blank when it has no place |
+| Lead | How long before the next connection announced it; blank when only one did |
+| Heard from | k of n: how many of the listener's open connections announced it |
+
+A row's title is its caption: "First announced by a node in {country}. Lead {ms}; heard from {k}
+of {n} sampled nodes. One vantage point." With no block in the range the list says "Waiting for
+the next block". Its footer gives the first sightings by the announcer's implementation since
+crawling started ("First heard from: Zakura 69 %, Zebra 31 %"), so the lean towards nearby nodes
+can be read, then the captions of [MAP.md](MAP.md#block-origins).
 
 ## The map
 

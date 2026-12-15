@@ -1,23 +1,26 @@
 //! The map card (docs/PEERS.md#the-map-card): the compared sets by place, at the 1° cells and
-//! countries the backend found in its GeoIP table, and the reachable nodes while Network
-//! crawling is on. The land is Natural Earth's, drawn by `scripts/land-path.py` in the Equal
-//! Earth view of [`xy`]; the colours are the theme's.
+//! countries the backend found in its GeoIP table, and the reachable nodes and the block origins
+//! while Network crawling is on, with the block list ([`super::blocks`]). The land is Natural
+//! Earth's, drawn by `scripts/land-path.py` in the Equal Earth view of [`xy`]; the colours are
+//! the theme's.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, time::Duration, time::UNIX_EPOCH};
 
 use launcher_types::{
     Network, OpenTarget,
-    map::{Country, CrawlLayer, GeoCmd, GeoFail, GeoState, MapLayer, Seen, xy},
+    map::{Country, CrawlLayer, GeoCmd, GeoFail, GeoState, MapLayer, Origin, Origins, Seen, xy},
     peers::PeerSetKind,
 };
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
 
-use super::{PeersPage, chosen};
+use super::{PeersPage, blocks::BlockList, chosen};
 use crate::{
     api,
     app::AppState,
+    charts::Range,
     format::{bytes, thousands},
+    pages::dashboard::ask_while,
 };
 
 /// Natural Earth's 110 m land as one path of the 1000 × 487 view.
@@ -25,13 +28,17 @@ const LAND: &str = include_str!("land.path");
 /// How near the pointer a dot is found, in pixels on screen.
 const NEAR: f64 = 10.0;
 /// The layers, a path each: connected peers, book entries seen within 24 h and older, reachable
-/// nodes; with the legend's label and the class that draws them.
-const LAYERS: [(&str, &str); 4] = [
+/// nodes, block origins; with the legend's label and the class that draws them.
+const LAYERS: [(&str, &str); 5] = [
     ("connected peers", "map-now"),
     ("seen within 24 h", "map-day"),
     ("older or no time", "map-older"),
     ("reachable nodes", "map-reachable"),
+    ("block origins", "map-origins"),
 ];
+/// The blocks the page holds, as Origins does; it asks for those added since every 10 s.
+const KEEP: usize = 1_000;
+const ORIGINS_EVERY: Duration = Duration::from_secs(10);
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer and are never sent anywhere.";
 const NO_CRAWL: &str = "Turn on Network crawling in Settings";
 const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
@@ -44,12 +51,12 @@ const FIRST_PASS: u64 = 6 * 3_600;
 struct Spot {
     cell: u16,
     countries: Vec<Country>,
-    counts: [u32; 4],
+    counts: [u32; 5],
 }
 
 /// The map's entries by cell: those in the sets of the `chosen` nodes (a count whose mask has
-/// one of them, as `project` narrows a mask), and the crawl's reachable nodes.
-fn spots(layer: &MapLayer, chosen: u8) -> Vec<Spot> {
+/// one of them, as `project` narrows a mask), the crawl's reachable nodes, and the `blocks`.
+fn spots(layer: &MapLayer, chosen: u8, blocks: &[Origin]) -> Vec<Spot> {
     let at = |seen| match seen {
         Seen::Now => 0,
         Seen::Day => 1,
@@ -58,8 +65,10 @@ fn spots(layer: &MapLayer, chosen: u8) -> Vec<Spot> {
     let peers = layer.peers.iter().filter(|count| count.mask & chosen != 0);
     let peers = peers.map(|count| (count.place, at(count.seen), count.count));
     let reachable = layer.crawl.iter().flat_map(|crawl| &crawl.reachable);
+    let reachable = reachable.map(|&(place, count)| (place, 3, count));
+    let blocks = blocks.iter().filter_map(|block| Some((block.place?, 4, 1)));
     let mut cells = BTreeMap::<u16, Spot>::new();
-    for (place, at, count) in peers.chain(reachable.map(|&(place, count)| (place, 3, count))) {
+    for (place, at, count) in peers.chain(reachable).chain(blocks) {
         let spot = cells.entry(place.cell).or_default();
         spot.cell = place.cell;
         spot.counts[at] = spot.counts[at].saturating_add(count);
@@ -70,11 +79,11 @@ fn spots(layer: &MapLayer, chosen: u8) -> Vec<Spot> {
     cells.into_values().collect()
 }
 
-/// The layers shown: the age buckets the legend has not `hidden`, and the reachable nodes while
-/// their toggle is on and crawling is.
-fn shown(hidden: [bool; 3], reachable: bool, crawling: bool) -> [bool; 4] {
+/// The layers shown: the age buckets the legend has not `hidden`, and the reachable nodes and the
+/// block origins while their toggle is on and crawling is.
+fn shown(hidden: [bool; 3], [reachable, origins]: [bool; 2], crawling: bool) -> [bool; 5] {
     let [now, day, older] = hidden.map(|hidden| !hidden);
-    [now, day, older, reachable && crawling]
+    [now, day, older, reachable && crawling, origins && crawling]
 }
 
 /// A dot's radius for `count` entries.
@@ -84,8 +93,8 @@ fn radius(count: u32) -> f64 {
 
 /// One path per layer, empty when it is not `shown`: a circle of two arcs at each spot with
 /// entries in it.
-fn paths(spots: &[Spot], shown: [bool; 4]) -> [String; 4] {
-    let mut paths = <[String; 4]>::default();
+fn paths(spots: &[Spot], shown: [bool; 5]) -> [String; 5] {
+    let mut paths = <[String; 5]>::default();
     for spot in spots {
         let (x, y) = xy(spot.cell);
         let layers = paths.iter_mut().zip(spot.counts).zip(shown);
@@ -103,7 +112,7 @@ fn paths(spots: &[Spot], shown: [bool; 4]) -> [String; 4] {
 
 /// The cell of the spot nearest `(x, y)` of the view with an entry in a `shown` layer, if it is
 /// within `reach`.
-fn nearest(spots: &[Spot], shown: [bool; 4], (x, y): (f64, f64), reach: f64) -> Option<u16> {
+fn nearest(spots: &[Spot], shown: [bool; 5], (x, y): (f64, f64), reach: f64) -> Option<u16> {
     let visible = |spot: &&Spot| (spot.counts.iter().zip(shown)).any(|(&n, shown)| n > 0 && shown);
     let far = |spot: &Spot| {
         let (spot_x, spot_y) = xy(spot.cell);
@@ -117,13 +126,42 @@ fn nearest(spots: &[Spot], shown: [bool; 4], (x, y): (f64, f64), reach: f64) -> 
 
 /// A spot's tooltip: its countries, then its entries in each `shown` layer; none when it has none
 /// there, as a dot the legend or a chip hid under the resting pointer.
-fn tip(spot: &Spot, shown: [bool; 4]) -> Option<(String, Vec<String>)> {
+fn tip(spot: &Spot, shown: [bool; 5]) -> Option<(String, Vec<String>)> {
     let countries: Vec<String> = spot.countries.iter().map(|&code| code.into()).collect();
     let rows = (LAYERS.iter().zip(spot.counts).zip(shown))
         .filter(|((_, count), shown)| *count > 0 && *shown)
         .map(|(((label, _), count), _)| format!("{} {label}", thousands(count.into())));
     let rows: Vec<String> = rows.collect();
     (!rows.is_empty()).then(|| (countries.join(", "), rows))
+}
+
+/// `held` with `new`, the answer to `since`, laid over it when `since` is `held`'s `at` (0 for
+/// none): its blocks first, [`KEEP`] at most, and its counts. An answer to an older ask is dropped.
+fn merge(held: &mut Origins, since: u64, mut new: Origins) {
+    if held.at == since {
+        new.blocks.append(&mut held.blocks);
+        new.blocks.truncate(KEEP);
+        *held = new;
+    }
+}
+
+/// The `held` blocks first announced within `range` of `now` (since the epoch), newest first.
+fn in_range(held: &[Origin], range: Range, now: Duration) -> Vec<Origin> {
+    let span = range.span().unwrap_or(Duration::MAX);
+    let fresh = |block: &&Origin| now.saturating_sub(Duration::from_millis(block.at)) <= span;
+    let mut blocks: Vec<Origin> = held.iter().filter(fresh).cloned().collect();
+    blocks.sort_by_key(|block| Reverse(block.at));
+    blocks
+}
+
+/// The newest placed block's marks, keyed by its time so a new block draws new ones: a pulse
+/// that grows and fades once in 1.2 s (styles), unless motion is `reduced`, then a static ring.
+fn marks(blocks: &[Origin], reduced: bool) -> Vec<(&'static str, u64, u16)> {
+    let Some((at, cell)) = blocks.iter().find_map(|b| Some((b.at, b.place?.cell))) else {
+        return Vec::new();
+    };
+    let pulse = (!reduced).then_some(("map-pulse", at, cell));
+    pulse.into_iter().chain([("map-ring", at, cell)]).collect()
 }
 
 /// What the GeoIP job says above the map, with its button's label and command.
@@ -212,18 +250,47 @@ pub(super) fn MapCard(
         let (set, report) = report.as_ref()?;
         Some((*set, report.map.clone()?, chosen(report, &page.off.read())))
     });
-    let all = Memo::new(move |_| {
-        let held = layer.read();
-        held.as_ref()
-            .map_or_else(Vec::new, |(_, layer, chosen)| spots(layer, *chosen))
-    });
     let (hidden, reachable) = (RwSignal::new([false; 3]), RwSignal::new(true));
     let origins = RwSignal::new(false);
     let crawl = move || layer.with(|held| Some(held.as_ref()?.1.crawl.as_ref()?.clone()));
     let crawling = move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.crawl.is_some()));
-    let shown = Memo::new(move |_| shown(hidden.get(), reachable.get(), crawling()));
+    let (settings, now) = (AppState::get().settings, AppState::get().now);
+    let on = move || settings.with(|s| s.as_ref().is_some_and(|s| s.crawl_network));
+    // The network whose block origins the page shows and asks for every 10 s: each ask is for
+    // those added since the last answer.
+    let wanted = Memo::new(move |_| {
+        let asked = page.wanted.with(Option::is_some) && origins.get() && crawling() && on();
+        asked.then(|| network.get())
+    });
+    let held = RwSignal::new(Origins::default());
+    let ask = move |&network: &Network| {
+        let since = held.with_untracked(|held| held.at);
+        spawn_local(async move {
+            match api::get_origins(network, since).await {
+                Ok(new) if wanted.try_get_untracked().flatten() == Some(network) => {
+                    _ = held.try_update(|held| merge(held, since, new));
+                }
+                Ok(_) => {}
+                Err(error) => banner.set(Some(format!("Reading the block origins: {error}"))),
+            }
+        })
+    };
+    // A new network or a new start asks for all of them again.
+    let first = move |network: &Network| _ = (held.set(Origins::default()), ask(network));
+    ask_while(wanted, ORIGINS_EVERY, first, ask);
+    let blocks = Memo::new(move |_| {
+        let now = now.get().duration_since(UNIX_EPOCH).unwrap_or_default();
+        held.with(|held| in_range(&held.blocks, page.range.get(), now))
+    });
+    let first_by = Signal::derive(move || held.with(|held| held.first_by));
+    let all = Memo::new(move |_| {
+        let held = layer.read();
+        let spots = |(_, layer, chosen): &(_, _, u8)| blocks.with(|b| spots(layer, *chosen, b));
+        held.as_ref().map_or_else(Vec::new, spots)
+    });
+    let shown =
+        Memo::new(move |_| shown(hidden.get(), [reachable.get(), origins.get()], crawling()));
     let hover = RwSignal::new(None::<u16>);
-    let settings = AppState::get().settings;
     let send = move |cmd| {
         spawn_local(async move {
             match api::geoip(cmd).await {
@@ -282,12 +349,22 @@ pub(super) fn MapCard(
             .filter_map(path)
             .collect_view()
     };
+    let marks = move || {
+        let query = window().match_media("(prefers-reduced-motion: reduce)");
+        let reduced = query.ok().flatten().is_some_and(|query| query.matches());
+        let marks = shown.get()[4].then(|| blocks.with(|blocks| marks(blocks, reduced)));
+        marks.unwrap_or_default()
+    };
+    let mark = |(class, _, cell)| {
+        let (x, y) = xy(cell);
+        view! { <circle class=class cx=x cy=y r="12" /> }
+    };
     let swatch = |class| view! { <svg class="map-swatch" viewBox="0 0 12 12"><circle class=class cx="6" cy="6" r="4" /></svg> };
     let legend = move || {
         let held = layer.with(|held| held.as_ref().map(|l| (l.0, l.1.unplaced, l.1.trimmed)));
         let (set, unplaced, trimmed) = held?;
         let totals = all.with(|all| {
-            all.iter().fold([0u64; 4], |mut sums, spot| {
+            all.iter().fold([0u64; 5], |mut sums, spot| {
                 let add = |(sum, n): (&mut u64, u32)| *sum = sum.saturating_add(n.into());
                 sums.iter_mut().zip(spot.counts).for_each(add);
                 sums
@@ -303,8 +380,11 @@ pub(super) fn MapCard(
                     on:click=toggle>{swatch(class)}{label}" "{thousands(totals[at])}</button>
             }
         };
-        let crawl = shown.get()[3].then(|| {
-            view! { <span>{swatch(LAYERS[3].1)}{LAYERS[3].0}" "{thousands(totals[3])}</span> }
+        let shown = shown.get();
+        let crawl = [3, 4].map(|at| {
+            let (label, class) = LAYERS[at];
+            let key = view! { <span>{swatch(class)}{label}" "{thousands(totals[at])}</span> };
+            shown[at].then_some(key)
         });
         let unplaced = format!("not placed: {}", thousands(unplaced.into()));
         let trimmed =
@@ -369,8 +449,14 @@ pub(super) fn MapCard(
             <div class="map-plot" on:pointerleave=move |_| hover.set(None)>
                 <svg viewBox="0 0 1000 487" role="img" on:pointermove=locate
                     aria-label="World map of the peers by place; the legend below counts them">
+                    <defs>
+                        <pattern id="map-hatch" width="4" height="4" patternUnits="userSpaceOnUse">
+                            <path class="map-hatch" d="M-1,1l2,-2M0,4l4,-4M3,5l2,-2" />
+                        </pattern>
+                    </defs>
                     <path class="map-land" d=LAND />
                     {drawn}
+                    <For each=marks key=|&(class, at, _)| (class, at) children=mark />
                 </svg>
                 <div class="chart-tooltip-layer" role="status">{tooltip}</div>
             </div>
@@ -382,13 +468,17 @@ pub(super) fn MapCard(
                 "), reduced to 1° cells by Zeal · Land: Natural Earth" {month}
             </p>
             {move || crawl().map(|crawl| view! { <p class="map-foot muted">{cost_line(&crawl)}</p> })}
+            {move || shown.get()[4].then(|| view! { <BlockList blocks first_by /> })}
         </section>
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::map::{MapCount, P2pCost, Place, cell};
+    use launcher_types::{
+        NodeKind,
+        map::{MapCount, P2pCost, Place, cell},
+    };
 
     use super::*;
 
@@ -489,33 +579,33 @@ mod tests {
     #[test]
     fn the_chips_project_the_masks() {
         let layer = layer(false);
-        let both = spots(&layer, 0b11);
+        let both = spots(&layer, 0b11, &[]);
         assert_eq!(both.len(), 3);
         let paris = both.iter().find(|spot| spot.cell == cell(48.9, 2.4));
         let paris = paris.expect("Paris's cell");
-        assert_eq!(paris.counts, [0, 1, 2, 0]);
+        assert_eq!(paris.counts, [0, 1, 2, 0, 0]);
         assert_eq!(paris.countries, [Country(*b"FR"), Country(*b"BE")]);
-        let node_1 = spots(&layer, 0b10);
+        let node_1 = spots(&layer, 0b10, &[]);
         let counts: Vec<_> = node_1.iter().map(|spot| (spot.cell, spot.counts)).collect();
         assert_eq!(
             counts,
             [
-                (cell(48.9, 2.4), [0, 1, 0, 0]),
-                (cell(52.5, 13.4), [0, 0, 9, 0])
+                (cell(48.9, 2.4), [0, 1, 0, 0, 0]),
+                (cell(52.5, 13.4), [0, 0, 9, 0, 0])
             ]
         );
-        assert!(spots(&layer, 0).is_empty(), "no chip on");
+        assert!(spots(&layer, 0, &[]).is_empty(), "no chip on");
     }
 
     /// Each layer is one path, of a circle per cell with entries, at its centre and with its
     /// radius; the reachable nodes are drawn only while shown.
     #[test]
     fn each_layer_is_one_path_of_circles() {
-        let all_spots = spots(&layer(true), 0b11);
-        let all = shown([false; 3], true, true);
+        let all_spots = spots(&layer(true), 0b11, &[]);
+        let all = shown([false; 3], [true, false], true);
         let drawn = paths(&all_spots, all);
         let circles = drawn.each_ref().map(|path| path.matches('M').count());
-        assert_eq!(circles, [0, 2, 2, 1]);
+        assert_eq!(circles, [0, 2, 2, 1, 0]);
         let (x, y) = xy(cell(52.4, 4.9));
         let amsterdam = format!(
             "M{:.1} {y:.1}a4.4 4.4 0 1 0 8.8 0a4.4 4.4 0 1 0 -8.8 0",
@@ -527,7 +617,7 @@ mod tests {
             (radius(1), radius(100), radius(u32::MAX)),
             (3.2, 10.0, 10.0)
         );
-        let quiet = paths(&all_spots, shown([false; 3], true, false));
+        let quiet = paths(&all_spots, shown([false; 3], [true, false], false));
         assert!(quiet[3].is_empty(), "crawling is off");
     }
 
@@ -535,15 +625,15 @@ mod tests {
     /// nodes follow their toggle while crawling is on.
     #[test]
     fn the_legend_hides_an_age_bucket() {
-        let spots = spots(&layer(true), 0b11);
-        let older_hidden = shown([false, false, true], false, true);
-        assert_eq!(older_hidden, [true, true, false, false]);
+        let spots = spots(&layer(true), 0b11, &[]);
+        let older_hidden = shown([false, false, true], [false; 2], true);
+        assert_eq!(older_hidden, [true, true, false, false, false]);
         let paths = paths(&spots, older_hidden);
         assert!(paths[2].is_empty() && paths[3].is_empty() && !paths[1].is_empty());
         let (x, y) = xy(cell(52.5, 13.4));
         let berlin = (f64::from(x), f64::from(y));
         assert_eq!(nearest(&spots, older_hidden, berlin, 10.0), None, "older");
-        let all = shown([false; 3], true, true);
+        let all = shown([false; 3], [true, false], true);
         assert_eq!(nearest(&spots, all, berlin, 10.0), Some(cell(52.5, 13.4)));
         let paris = spots.iter().find(|spot| spot.cell == cell(48.9, 2.4));
         let paris = paris.expect("Paris's cell");
@@ -559,8 +649,8 @@ mod tests {
     /// The pointer finds the nearest cell within 10 px, and nothing farther.
     #[test]
     fn the_pointer_finds_the_nearest_cell_within_10_px() {
-        let spots = spots(&layer(false), 0b11);
-        let all = shown([false; 3], false, false);
+        let spots = spots(&layer(false), 0b11, &[]);
+        let all = shown([false; 3], [false; 2], false);
         let (x, y) = xy(cell(52.4, 4.9));
         let (x, y) = (f64::from(x), f64::from(y));
         assert_eq!(
@@ -657,5 +747,125 @@ mod tests {
             "P2P thread: 0.072 % CPU · 2.5 MB in, 600.0 kB out (100 MB a day at most) · 3 + 6 \
              connections · 1,800 dials/h · 14 requests from nodes, since crawling started"
         );
+    }
+
+    /// A block first announced at `at` (Unix ms) from `place`.
+    fn block(at: u64, place: Option<Place>) -> Origin {
+        Origin {
+            height: 3_700_000,
+            at,
+            place,
+            lead_ms: Some(40),
+            heard: 2,
+            sampled: 6,
+            tag: None,
+            template: Some(NodeKind::Zakura),
+        }
+    }
+
+    /// The origins layer: a hatched bubble per place, sized by its blocks, an unplaced block in
+    /// none; drawn while its toggle and crawling are on, and counted in the tooltip.
+    #[test]
+    fn block_origins_are_bubbles_by_place() {
+        let (amsterdam, berlin) = (place(52.4, 4.9, b"NL"), place(52.5, 13.4, b"DE"));
+        let blocks = [
+            block(3_000, Some(amsterdam)),
+            block(2_000, None),
+            block(1_000, Some(amsterdam)),
+            block(500, Some(berlin)),
+        ];
+        let spots = spots(&layer(true), 0b11, &blocks);
+        let counts = |cell| {
+            spots
+                .iter()
+                .find(|spot| spot.cell == cell)
+                .map(|s| s.counts)
+        };
+        assert_eq!(counts(amsterdam.cell), Some([0, 4, 0, 7, 2]));
+        assert_eq!(counts(berlin.cell), Some([0, 0, 9, 0, 1]));
+        let on = shown([false; 3], [false, true], true);
+        assert_eq!(on, [true, true, true, false, true]);
+        let drawn = paths(&spots, on);
+        assert_eq!(drawn[4].matches('M').count(), 2);
+        assert!(drawn[4].contains("a3.7 3.7"), "2 blocks: 2 + 1.2·√2");
+        assert!(paths(&spots, shown([false; 3], [false, true], false))[4].is_empty());
+        let amsterdam_spot = spots.iter().find(|spot| spot.cell == amsterdam.cell);
+        let rows = tip(amsterdam_spot.expect("Amsterdam's cell"), on)
+            .expect("rows")
+            .1;
+        assert_eq!(rows.last().map(String::as_str), Some("2 block origins"));
+        assert_eq!(LAYERS[4], ("block origins", "map-origins"));
+    }
+
+    /// The page's range sets the window: blocks first announced within it, newest first; All
+    /// keeps every block held.
+    #[test]
+    fn the_range_sets_the_window_of_origins() {
+        let now = 10_000_000;
+        let held = [
+            block(now - 20 * 60_000, None),
+            block(now - 60_000, None),
+            block(now - 2 * 3_600_000, None),
+            block(now - 5 * 60_000, None),
+        ];
+        let ats = |range| {
+            in_range(&held, range, Duration::from_millis(now))
+                .iter()
+                .map(|b| now - b.at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ats(Range::Min15), [60_000, 300_000]);
+        assert_eq!(ats(Range::Hour1), [60_000, 300_000, 1_200_000]);
+        assert_eq!(ats(Range::Hour4), [60_000, 300_000, 1_200_000, 7_200_000]);
+        assert_eq!(ats(Range::All), ats(Range::Hour4));
+        assert!(in_range(&[], Range::All, Duration::from_millis(now)).is_empty());
+    }
+
+    /// Each answer extends the blocks held when it answers their `at`, newest first and 1,000 at
+    /// most, with its counts; an answer to an older ask is dropped.
+    #[test]
+    fn an_answer_extends_the_blocks_held() {
+        let answer = |at, blocks: Vec<Origin>, skipped| Origins {
+            at,
+            blocks,
+            skipped,
+            ..Origins::default()
+        };
+        let mut held = Origins::default();
+        merge(
+            &mut held,
+            0,
+            answer(100, vec![block(90, None), block(80, None)], 1),
+        );
+        merge(&mut held, 100, answer(200, vec![block(150, None)], 2));
+        merge(&mut held, 100, answer(210, vec![block(150, None)], 2));
+        let held_now = held.clone();
+        let ats: Vec<u64> = held_now.blocks.iter().map(|b| b.at).collect();
+        assert_eq!(
+            (held_now.at, ats, held_now.skipped),
+            (200, vec![150, 90, 80], 2)
+        );
+        let many = (0..1_200).rev().map(|at| block(1_000 + at, None)).collect();
+        merge(&mut held, 200, answer(300, many, 2));
+        let held_now = held;
+        assert_eq!(held_now.blocks.len(), KEEP);
+        assert_eq!(held_now.blocks.first().map(|b| b.at), Some(2_199));
+    }
+
+    /// The newest placed block pulses once, then keeps a ring; under reduced motion only the
+    /// static ring is drawn. A new block gives new keys, so its pulse is a new element.
+    #[test]
+    fn the_pulse_is_static_under_reduced_motion() {
+        let (paris, berlin) = (place(48.9, 2.4, b"FR"), place(52.5, 13.4, b"DE"));
+        let blocks = [
+            block(30, None),
+            block(20, Some(paris)),
+            block(10, Some(berlin)),
+        ];
+        let moving = vec![("map-pulse", 20, paris.cell), ("map-ring", 20, paris.cell)];
+        assert_eq!(marks(&blocks, false), moving);
+        assert_eq!(marks(&blocks, true), [("map-ring", 20, paris.cell)]);
+        assert!(marks(&blocks[..1], false).is_empty(), "no block placed");
+        assert!(marks(&[], true).is_empty());
     }
 }

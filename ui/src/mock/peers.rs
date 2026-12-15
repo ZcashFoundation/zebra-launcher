@@ -15,7 +15,8 @@
 //!
 //! With the map, an entry gets one of [`PLACES`] as a GeoIP table would place it, or none, once
 //! the table is "installed": with `?map` from the start, else 10 s after the map asks for it
-//! ([`geoip`]). With `?crawl`, Mainnet's map has the crawl's reachable nodes and cost too.
+//! ([`geoip`]). With `?crawl`, Mainnet's map has the crawl's reachable nodes and cost too, and
+//! [`get_origins`] a block every 25 s, one of them tagged with markup the list must show as text.
 
 use std::{
     cell::Cell,
@@ -26,7 +27,10 @@ use std::{
 
 use launcher_types::{
     Network, NodeInfo, NodeKind, Phase, RpcProblemKind, Status,
-    map::{Country, CrawlLayer, GeoCmd, GeoState, MapCount, MapLayer, P2pCost, Place, Seen, cell},
+    map::{
+        Country, CrawlLayer, GeoCmd, GeoState, MapCount, MapLayer, Origin, Origins, P2pCost, Place,
+        Seen, cell,
+    },
     peers::{
         BookCounts, BookState, Groups, MAX_COMPARED, NodePeers, PeerColumn, PeerCounts, PeerGauges,
         PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource, project,
@@ -196,6 +200,68 @@ fn crawl_layer(at: u64, placed: bool) -> CrawlLayer {
             asked: 12,
             paused: false,
         },
+    }
+}
+
+/// A block every 25 s, as on Mainnet since NU7; each is added 10 s after its announcement.
+const BLOCK_EVERY: u64 = 25_000;
+const SETTLE: u64 = 10_000;
+/// The blocks' pool tags: one is markup, which the block list shows as text.
+const TAGS: [&str; 5] = [
+    "Foundry USA Pool",
+    "Mined by 2Miners",
+    "Luxor",
+    "untagged",
+    "<b>Sluicey</b><script>alert(1)</script>",
+];
+
+/// `get_origins`: with `?crawl`, Mainnet's blocks of the last 2 h, else none.
+pub async fn get_origins(network: Network, since: u64) -> Origins {
+    sleep(50).await;
+    let now = clock::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
+    let crawling = mock().settings.with_untracked(|s| s.crawl_network);
+    match crawling && network == Network::Mainnet {
+        true => origins(now, since),
+        false => Origins {
+            at: now,
+            ..Origins::default()
+        },
+    }
+}
+
+/// The blocks of the 2 h before `now` (Unix ms) added after `since`, newest first.
+fn origins(now: u64, since: u64) -> Origins {
+    let (first, last) = (now.saturating_sub(7_200_000), now.saturating_sub(SETTLE));
+    let added = |k: u64| k * BLOCK_EVERY + SETTLE;
+    let blocks = (first / BLOCK_EVERY..=last / BLOCK_EVERY).rev();
+    Origins {
+        at: now,
+        blocks: blocks.filter(|&k| added(k) > since).map(block).collect(),
+        skipped: 3,
+        stale: 0,
+        first_by: [31, 70, 2, 0],
+    }
+}
+
+/// The `k`th block since the epoch: every 9th not placed, every 5th heard by one node only.
+fn block(k: u64) -> Origin {
+    let n = usize::try_from(k % 900).expect("below 900");
+    let lone = n.is_multiple_of(5);
+    let small = |n: usize| u32::try_from(n).expect("below 900");
+    Origin {
+        height: 3_700_000 + small(n),
+        at: k * BLOCK_EVERY + u64::from(small(n)),
+        place: (n % 9 != 4).then(|| city(n)),
+        lead_ms: (!lone).then(|| small(n * 7 % 900)),
+        heard: if lone {
+            1
+        } else {
+            2 + u8::try_from(n % 5).expect("below 5")
+        },
+        sampled: 6,
+        tag: Some(TAGS[n % 5].to_owned()),
+        template: [Some(NodeKind::Zakura), Some(NodeKind::Zebrad), None][n % 3],
     }
 }
 
@@ -546,5 +612,25 @@ mod tests {
                 .crawl
                 .is_some_and(|crawl| crawl.reachable.is_empty())
         );
+    }
+
+    /// The origin fixtures: a block every 25 s over 2 h, newest first, each once across asks
+    /// that follow `since`.
+    #[test]
+    fn the_origin_fixtures_follow_since() {
+        let now = 1_800_000_000_000;
+        let all = origins(now, 0);
+        assert_eq!(all.blocks.len(), 288);
+        assert!(all.blocks.windows(2).all(|pair| pair[0].at > pair[1].at));
+        assert!(all.blocks.iter().any(|block| block.place.is_none()));
+        assert!(all.blocks.iter().any(|block| block.heard == 1));
+        assert!(all.blocks.iter().any(|b| b.tag.as_deref() == Some(TAGS[4])));
+        let later = origins(now + 60_000, all.at);
+        assert_eq!(
+            later.blocks.len(),
+            3,
+            "added 10, 35 and 60 s after the first answer"
+        );
+        assert!(later.blocks[1].at > all.blocks[0].at);
     }
 }

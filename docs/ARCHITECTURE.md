@@ -1196,7 +1196,12 @@ card, asks for every report with `map` and draws its counts and the crawl's reac
 ([MAP.md](MAP.md)): their cells gathered with the chips' mask as `project` narrows
 one, one `<path>` of arcs per layer over the land path, the dot nearest the pointer within
 10 px found in Rust, and the GeoIP job's state with its button, which sends `geoip`; while the
-job downloads or builds, the page asks for the report every 5 s.
+job downloads or builds, the page asks for the report every 5 s. While Block origins is on it
+asks `get_origins` every 10 s with `since`, keeps at most 1,000 blocks, draws those of the
+page's range as a hatched layer, and keys the newest block's pulse and ring by its time (a
+`<For>`), so a new block gets new elements and the CSS animation runs once; under reduced motion
+it draws the ring alone. `blocks.rs` lists the last 10 with the captions; a tag is a text child,
+never inner HTML.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near
