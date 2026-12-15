@@ -149,12 +149,12 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
     });
     let day = i.latest.ready.get(id.as_str()).filter(|w| w.secs > 0);
     let peers = sample(obs, i.now).map(|s| {
+        // Peers and handshakes are the network's: none from a day row of the network before.
+        let day_row = recent.and_then(|r| r.of_chain(r.day));
         // Joined and left, each direction's lifetime counter's rise over the last day.
-        let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
+        let day = recent.and_then(|r| r.now.churn.zip(day_row?.churn));
         let rose = |k: usize| day.and_then(|(now, day)| now[k].checked_sub(day[k]));
         let sum = |a, b| rose(a)?.checked_add(rose(b)?);
-        // Handshakes are the network's: none from a day row of the network before.
-        let day_row = recent.and_then(|r| r.of_chain(r.day));
         let ht = recent.and_then(|r| r.now.turned_away.zip(day_row?.turned_away));
         let hs = recent.and_then(|r| r.now.handshakes.zip(day_row?.handshakes));
         PeerSetStatus {
@@ -1311,6 +1311,10 @@ mod tests {
         fn recent(world: &mut World) -> &mut Recent {
             world.latest.series.get_mut("zebrad-a").expect("a series")
         }
+        // Moved to Testnet 5 minutes ago: the day row counted Mainnet's peers.
+        recent(&mut world).chain_since = T - 300;
+        assert_eq!(counts(&world), (None, None));
+        recent(&mut world).chain_since = 0;
         // The counter fell: a day ago it stood higher than now in one direction.
         if let Some(day) = &mut recent(&mut world).day {
             day.churn = Some([10, 20, 500, 5]);

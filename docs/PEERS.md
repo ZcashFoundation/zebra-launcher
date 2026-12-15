@@ -291,7 +291,8 @@ peers whose `pingwait` is over 10 s, since a ping nobody answers never enters th
 The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
 `peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
 the last 24 h, whether it is reachable, its handshakes (above) and the sample's `rtt_ms` and
-`ping_stalled`) and `book` (its address book's gauges by state).
+`ping_stalled`) and `book` (its address book's gauges by state). The joins and departures, like
+the handshakes, are `null` for a day after the node's network changes.
 Never an address, a user agent or a book. The Peers page asks for the document without its
 alerts (`get_status_doc`) with the history, once a minute while it is shown, for Churn's
 caption.
