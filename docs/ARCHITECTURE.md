@@ -1201,7 +1201,11 @@ adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere
 only while the page is shown) and the peer set's ready and unready counts from the metrics. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
-value is a gap in its line. `resources.rs` is the Resources card under the charts (see
+value is a gap in its line. The x axis has at most four times on a clean step, from 15 s up to
+52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
+across a midnight a tick on a midnight reads as its date (`15 Dec`), and the tooltip, the
+table and the summary date a sample from an earlier day than today (`9 Dec, 03:10:00`,
+`charts::sample_time`). `resources.rs` is the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
 over the last minute and sparklines and three charts of the stored history on the range
 control (CPU and memory beside the computer's, and disk I/O read and written), the table of

@@ -364,6 +364,13 @@ pub fn datetime_short(time: SystemTime, tz_offset_min: i32) -> String {
     )
 }
 
+/// `9 Dec`: the day of `time` in the zone `tz_offset_min` minutes behind UTC, for a chart's
+/// tick on a midnight and a chart sample from an earlier day.
+pub fn day_month(time: SystemTime, tz_offset_min: i32) -> String {
+    let (_, month, day, _, _) = local_parts(time, tz_offset_min);
+    format!("{day} {}", MONTHS[(month - 1) as usize])
+}
+
 /// `14:02` when `time` falls on the day of `now`, else `11 Dec, 14:02` ([`datetime_short`]):
 /// for an instant that is often days old ("full validation since …", a process's start), so
 /// it does not read as earlier today. Each instant is in the zone in force at it, `tz_at(it)`

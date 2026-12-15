@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 
 use crate::charts::{
     ChartData, Geometry, MAX_POINTS, PAD_B, PAD_L, PAD_R, PAD_T, Unit, VIEW_H, VIEW_W,
-    downsample_indices, geometry, hhmmss, nearest_index, summary, tz_offset_min_at,
+    downsample_indices, geometry, local_day, nearest_index, sample_time, summary, tz_offset_min_at,
 };
 
 /// A coordinate in `viewBox` units, as an attribute value.
@@ -74,7 +74,17 @@ pub fn LineChart(
     let layout = Memo::new(move |_| {
         data.with(|d| geometry(d, from_zero, unit, tz_offset_min_at, width.get()))
     });
-    let label = Memo::new(move |_| data.with(|d| summary(title, d, unit, tz_offset_min_at)));
+    // Today, from the page clock, so a sample from an earlier day is dated. It changes only at
+    // midnight, so the summary and the table are not built again every second.
+    let state = crate::app::AppState::get();
+    let today = Memo::new(move |_| {
+        let now = state.now.get();
+        local_day(now, tz_offset_min_at(now))
+    });
+    let label = Memo::new(move |_| {
+        let today = today.get();
+        data.with(|d| summary(title, d, unit, today, tz_offset_min_at))
+    });
     let legend = move || data.with(|d| shows_legend(d.series.len(), separate));
 
     view! {
@@ -131,12 +141,12 @@ pub fn LineChart(
                                     }
                                 }
                             >
-                                <Plot layout data label hover width area unit sums />
+                                <Plot layout data label today hover width area unit sums />
                             </Show>
                         }
                     }
                 >
-                    <DataTable title data=table_data unit />
+                    <DataTable title data=table_data today unit />
                 </Show>
             </Show>
         </div>
@@ -149,6 +159,7 @@ fn Plot(
     layout: Memo<Option<Geometry>>,
     data: Signal<ChartData>,
     label: Memo<String>,
+    today: Memo<i64>,
     hover: RwSignal<Option<usize>>,
     width: RwSignal<f64>,
     area: bool,
@@ -357,7 +368,9 @@ fn Plot(
         };
         Some(view! {
             <div class=class style:left=format!("{:.2}%", x / width * 100.0)>
-                <div class="chart-tooltip-time">{hhmmss(time, tz_offset_min_at(time))}</div>
+                <div class="chart-tooltip-time">
+                    {sample_time(time, today.get(), tz_offset_min_at(time))}
+                </div>
                 {rows
                     .into_iter()
                     .map(|(class, name, value)| {
@@ -406,7 +419,12 @@ fn Plot(
 
 /// The chart's values as a table: at most [`MAX_POINTS`] rows, picked evenly.
 #[component]
-fn DataTable(title: &'static str, data: Signal<ChartData>, unit: Unit) -> impl IntoView {
+fn DataTable(
+    title: &'static str,
+    data: Signal<ChartData>,
+    today: Memo<i64>,
+    unit: Unit,
+) -> impl IntoView {
     view! {
         <div class="chart-table-wrap">
             <table class="chart-table" aria-label=format!("{title} samples")>
@@ -425,13 +443,14 @@ fn DataTable(title: &'static str, data: Signal<ChartData>, unit: Unit) -> impl I
                 </thead>
                 <tbody>
                     {move || {
+                        let today = today.get();
                         data.with(|d| {
                             downsample_indices(d.len(), MAX_POINTS)
                                 .into_iter()
                                 .map(|index| {
                                     view! {
                                         <tr>
-                                            <td>{hhmmss(d.times[index], tz_offset_min_at(d.times[index]))}</td>
+                                            <td>{sample_time(d.times[index], today, tz_offset_min_at(d.times[index]))}</td>
                                             {d
                                                 .series
                                                 .iter()
