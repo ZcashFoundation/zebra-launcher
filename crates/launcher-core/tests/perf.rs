@@ -315,7 +315,7 @@ async fn a_slow_getblock_never_delays_a_tick_and_a_third_is_skipped() {
     let epoch = Instant::now();
     let (script, mut sent) = Script::new(epoch, quick, Duration::from_secs(4));
     let (tx, mut rx) = mpsc::channel(SIGHTINGS);
-    let (_prober, probe) = prober(&script, "a", &tx);
+    let (_prober, _probe) = prober(&script, "a", &tx);
     let seen = sightings_within(&mut rx, 6).await;
     let sent = sends(&mut sent);
     assert_eq!(sent[..5], [0, 1, 2, 3, 4].map(Duration::from_secs));
@@ -335,7 +335,6 @@ async fn a_slow_getblock_never_delays_a_tick_and_a_third_is_skipped() {
     assert_eq!(block(2), Err(RpcFail::Skipped));
     assert_eq!(block(3), Err(RpcFail::Skipped));
     assert_eq!(seen[0].tick, 2, "the skipped one is sent at once");
-    assert!(probe.borrow().counts.getblock_skipped >= 2);
 }
 
 /// A round trip over 100 ms, a send over 50 ms after its tick, or a wall-clock jump makes a

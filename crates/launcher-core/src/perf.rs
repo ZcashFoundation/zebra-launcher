@@ -213,9 +213,7 @@ pub fn wall_ms() -> u64 {
 /// [`WAKE_EVERY`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbeTip {
-    /// The tick of the last answer: ticks since the plan's epoch.
-    pub tick: u64,
-    pub height: u32,
+    /// The last answer's.
     pub hash: [u8; 32],
     /// The `getblock` of `hash` ended, or was skipped.
     pub block_done: bool,
@@ -233,7 +231,7 @@ pub struct ProbeFailure {
     pub message: String,
 }
 
-/// A node's probes and `getblock` calls since Zeal started.
+/// A node's probes since Zeal started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProbeCounts {
     pub ok: u64,
@@ -241,9 +239,6 @@ pub struct ProbeCounts {
     pub timeouts: u64,
     /// The round trips of the `ok` probes, summed, in µs.
     pub rtt_us: u64,
-    pub getblock_errors: u64,
-    pub getblock_timeouts: u64,
-    pub getblock_skipped: u64,
 }
 
 /// A new block a node showed, sent to Alerts once its `getblock` ends.
@@ -409,7 +404,7 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
             tip.counts.ok += 1;
             let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
             tip.counts.rtt_us = tip.counts.rtt_us.saturating_add(rtt_us);
-            (tip.tick, tip.height, tip.hash) = (k, best.height, best.hash);
+            tip.hash = best.hash;
             tip.block_done &= !new;
             new || failed || due
         });
@@ -465,18 +460,11 @@ async fn fetch<P: Probe>(rpc: &P, mut sighting: Sighting) -> Sighting {
     sighting
 }
 
-/// Counts how `sighting`'s `getblock` ended, marks its block done while it is still the tip,
-/// and sends it to Alerts, or counts it dropped when the queue is full or gone.
+/// Marks `sighting`'s block done while it is still the tip, and sends it to Alerts, or counts
+/// it dropped when the queue is full or gone.
 fn finish(sighting: Sighting, tip: &watch::Sender<ProbeTip>, link: &PerfLink) {
-    let (hash, failed) = (sighting.hash, sighting.block.err());
+    let hash = sighting.hash;
     tip.send_if_modified(|tip| {
-        let counts = &mut tip.counts;
-        match failed {
-            Some(RpcFail::Error) => counts.getblock_errors += 1,
-            Some(RpcFail::Timeout) => counts.getblock_timeouts += 1,
-            Some(RpcFail::Skipped) => counts.getblock_skipped += 1,
-            None => {}
-        }
         let done = tip.hash == hash && !tip.block_done;
         tip.block_done |= done;
         done

@@ -296,7 +296,6 @@ impl Health {
             errors: now.errors.saturating_sub(before.errors),
             timeouts: now.timeouts.saturating_sub(before.timeouts),
             rtt_us: now.rtt_us.saturating_sub(before.rtt_us),
-            ..ProbeCounts::default()
         }
     }
 }
