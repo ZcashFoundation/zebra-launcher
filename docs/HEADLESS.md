@@ -207,13 +207,16 @@ sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
 sudo install -d -m 755 /etc/zeal
 sudo install -m 644 headless.toml /etc/zeal/
 printf 'ZEAL_WEBHOOK_URL=https://hooks.example.com/...\n' | sudo install -m 600 /dev/stdin /etc/zeal/secrets.env
-sudo -u zeal zeal-headless check --config /etc/zeal/headless.toml
+sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal zeal-headless check --config /etc/zeal/headless.toml
 sudo systemctl enable --now zeal-headless
 ```
 
 - **Notify.** `Type=notify`: `READY=1` once the nodes were started, `WATCHDOG=1` at each tick
   of the alerts (every 10 s) against `WatchdogSec=180`, and `STOPPING=1` when the stop begins,
   each a datagram to `$NOTIFY_SOCKET` (a path, or an abstract name after `@`).
+- **Check.** Outside the unit `$STATE_DIRECTORY` is not set, so a `check` run by hand reads
+  the `launcher.json` of the file's `data_dir`, else of `~/.local/share/zeal-headless`: give it
+  the unit's folder, as above, unless the file sets `data_dir`.
 - **Reload.** `ExecReload` runs `check` first, so `systemctl reload` fails on a broken file,
   then sends SIGHUP.
 - **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
