@@ -109,7 +109,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   only the ring is drawn.
 - **Legend.** Each layer's entries, and those not placed, of every compared node whatever the
   chips: before a table, at an address that is not public, or with no row in the table.
-  Clicking an age bucket hides it until clicked again.
+  Clicking an age bucket hides it until clicked again. The reachable nodes count every one the
+  crawl found, and the block origins every block of the range, each with those not placed in
+  brackets: "reachable nodes 114 (114 not placed)" before a table.
 - **Toggles.** Reachable nodes and Block origins. While Network crawling is off both are
   disabled, and the card says "Turn on Network crawling in Settings"; on Testnet, which is
   never crawled, it says "Network crawling covers Mainnet only".

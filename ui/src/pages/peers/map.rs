@@ -220,6 +220,21 @@ fn crawl_lines(crawl: &CrawlLayer) -> Vec<String> {
     state.into_iter().chain([listening]).collect()
 }
 
+/// The legend's counts of the reachable nodes and the range's blocks: every one, with those that
+/// have no place (before a GeoIP table, or with no row in it), which no dot shows.
+fn crawl_counts(crawl: &CrawlLayer, blocks: &[Origin]) -> [String; 2] {
+    let reachable = u64::from(crawl.current) + u64::from(crawl.behind);
+    // One u32 count per place, and far fewer than 2^32 places: the sum fits.
+    let placed: u64 = crawl.reachable.iter().map(|&(_, n)| u64::from(n)).sum();
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let unplaced = count(blocks.iter().filter(|block| block.place.is_none()).count());
+    let reachable = (reachable, reachable.saturating_sub(placed));
+    [reachable, (count(blocks.len()), unplaced)].map(|(all, unplaced)| {
+        let unplaced = (unplaced > 0).then(|| format!(" ({} not placed)", thousands(unplaced)));
+        format!("{}{}", thousands(all), unplaced.unwrap_or_default())
+    })
+}
+
 /// The crawler's cost since crawling started (docs/MAP.md, "What it costs").
 pub(crate) fn cost_line(crawl: &CrawlLayer) -> String {
     let cost = crawl.cost;
@@ -381,10 +396,10 @@ pub(super) fn MapCard(
             }
         };
         let shown = shown.get();
+        let counts = crawl().map(|crawl| blocks.with(|blocks| crawl_counts(&crawl, blocks)));
         let crawl = [3, 4].map(|at| {
-            let (label, class) = LAYERS[at];
-            let key = view! { <span>{swatch(class)}{label}" "{thousands(totals[at])}</span> };
-            shown[at].then_some(key)
+            let ((label, class), count) = (LAYERS[at], counts.as_ref()?[at - 3].clone());
+            shown[at].then(|| view! { <span>{swatch(class)}{label}" "{count}</span> })
         });
         let unplaced = format!("not placed: {}", thousands(unplaced.into()));
         let trimmed =
@@ -644,6 +659,24 @@ mod tests {
         let berlin = spots.iter().find(|spot| spot.cell == cell(52.5, 13.4));
         let berlin = berlin.expect("Berlin's cell");
         assert_eq!(tip(berlin, older_hidden), None, "a hidden dot has no tip");
+    }
+
+    /// The legend counts every reachable node and every block of the range, with those no dot
+    /// shows: before a GeoIP table the crawl places none of the nodes it found, and they still
+    /// count (DESIGN-MAP §3.6).
+    #[test]
+    fn the_legend_counts_the_crawl_placed_or_not() {
+        let mut before_a_table = crawl(10_000, 9_000, false);
+        before_a_table.reachable.clear();
+        let counts = crawl_counts(&before_a_table, &[block(1, None)]);
+        assert_eq!(counts, ["102 (102 not placed)", "1 (1 not placed)"]);
+        let paris = Some(place(48.9, 2.4, b"FR"));
+        let blocks = [block(3, paris), block(2, None), block(1, paris)];
+        let counts = crawl_counts(&crawl(10_000, 9_000, false), &blocks);
+        assert_eq!(counts, ["102 (95 not placed)", "3 (1 not placed)"]);
+        let mut all_placed = crawl(10_000, 9_000, false);
+        (all_placed.current, all_placed.behind) = (5, 2);
+        assert_eq!(crawl_counts(&all_placed, &blocks[..1]), ["7", "1"]);
     }
 
     /// The pointer finds the nearest cell within 10 px, and nothing farther.
