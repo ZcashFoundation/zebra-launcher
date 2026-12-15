@@ -604,9 +604,10 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// `lost+found`, and stays mounted. A missing directory frees 0 bytes: zebrad
 /// has not made its state yet. A missing data folder, the one `state_dir` is
 /// in (or a link to it that leads nowhere), is an error instead, and nothing
-/// is deleted: its disk is unplugged, or its mount point or share not
-/// mounted, and the chain on it stays. The caller makes sure zebrad is
-/// stopped.
+/// is deleted: its disk is unplugged, or the mount or share it is in not
+/// mounted, and the chain on it stays. A data folder that is itself a mount
+/// point is an empty folder while unmounted, so it is not caught. The caller
+/// makes sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],

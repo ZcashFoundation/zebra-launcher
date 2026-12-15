@@ -2309,10 +2309,10 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
 }
 
 /// Delete node data on a node whose data folder is missing (its disk
-/// unplugged, its mount point not mounted) deletes nothing and says so: the
-/// chain on that disk and the node's history stay. A removal with the data
-/// takes the node off the list and names the chain state it could not
-/// delete, and stops there: the node's own folder stays too.
+/// unplugged, or the mount it is in not mounted) deletes nothing and says
+/// so: the chain on that disk and the node's history stay. A removal with
+/// the data takes the node off the list and names the chain state it could
+/// not delete, and stops there: the node's own folder stays too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_data_of_a_node_whose_data_folder_is_missing_deletes_nothing() {
     let fx = fixture().await;
