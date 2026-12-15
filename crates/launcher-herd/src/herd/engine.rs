@@ -96,6 +96,8 @@ struct Memory {
     moved_at: Option<Duration>,
     /// Since when it has been more than the tolerance behind.
     behind_since: Option<Duration>,
+    /// Since when it has been more than [`Thresholds::lag_problem_blocks`] behind.
+    far_behind_since: Option<Duration>,
     /// Probation: when this run was first seen, whether it was already within tolerance
     /// then, since when it has been within tolerance, and whether it is through.
     seen_at: Option<Duration>,
@@ -148,6 +150,7 @@ impl Memory {
         self.near_since = None;
         self.through = false;
         self.behind_since = None;
+        self.far_behind_since = None;
         self.unknown_since = None;
         self.shown = None;
         self.pending = None;
@@ -329,6 +332,7 @@ impl Engine {
                         memory.near_since = None;
                         memory.through = false;
                         memory.behind_since = None;
+                        memory.far_behind_since = None;
                     }
                     Lane::Genesis | Lane::Aside => {}
                 }
@@ -1203,6 +1207,7 @@ impl Engine {
             for memory in self.memory.values_mut() {
                 memory.tip_since = now.mono;
                 memory.behind_since = None;
+                memory.far_behind_since = None;
             }
         }
     }
@@ -1331,7 +1336,8 @@ fn lane_of(fact: &MemberFacts, memory: &Memory, network: Network, now: Now) -> L
 /// The state of a node on the main branch at `height` below its top `main_top`: agreeing
 /// within the tolerance, stalled when its tip has not moved for the stall time while the top
 /// gained 3 blocks, lagging when more than the tolerance behind for the lag time, and
-/// otherwise still agreeing while its word shows how far behind it is.
+/// otherwise still agreeing while its word shows how far behind it is. It also times how long
+/// the node has been more than [`Thresholds::lag_problem_blocks`] behind, for its level.
 fn behind(
     memory: &mut Memory,
     height: u32,
@@ -1341,6 +1347,11 @@ fn behind(
     now: Now,
 ) -> Option<Relation> {
     let blocks = main_top.saturating_sub(height);
+    if blocks > rules.lag_problem_blocks {
+        memory.far_behind_since.get_or_insert(now.mono);
+    } else {
+        memory.far_behind_since = None;
+    }
     if blocks <= rules.tolerance && !replaced_block {
         memory.behind_since = None;
         return Some(Relation::InAgreement { behind: blocks });
@@ -1424,7 +1435,7 @@ fn node_level(relation: &Relation, memory: &Memory, rules: &Thresholds, now: Dur
         Relation::CatchingUp { .. } => Level::Neutral,
         Relation::Lagging { blocks } => {
             let long = memory
-                .behind_since
+                .far_behind_since
                 .is_some_and(|since| now.saturating_sub(since) >= rules.lag_problem);
             if *blocks > rules.lag_problem_blocks && long {
                 Level::Problem

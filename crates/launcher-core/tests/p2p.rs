@@ -101,7 +101,7 @@ async fn connect(
     let (at, fake) = fake::spawn(script).await;
     let (counters, (events, mut heard)) = (P2pCounters::default(), mpsc::channel(256));
     let params = params(limits);
-    let run = conn::run(peer(at), mode, &params, &counters, &events);
+    let run = conn::run(peer(at), mode, &params, &counters, &events, None);
     let end = timeout(LIMIT, run)
         .await
         .expect("a connection ends within its limits");
@@ -210,6 +210,24 @@ async fn a_probe_keeps_its_handshake_when_the_remote_closes_at_getaddr() {
     assert_eq!(commands(&log), ["version", "verack", "getaddr"]);
 }
 
+/// A remote that resets or closes the connection before its first byte turned this IP away at
+/// accept, as a Zebra or Zakura with its inbound slots full, or that heard from this IP within
+/// 119 s, does: `Busy`. One that closes it after its `version` refused Zeal's handshake.
+#[tokio::test]
+async fn a_close_before_the_remotes_first_byte_is_busy_and_after_it_a_refused_handshake() {
+    let cases = [
+        (Fault::Reset, Close::Busy),
+        (Fault::Refuse, Close::Busy),
+        (Fault::Hangup, Close::Handshake),
+    ];
+    for (fault, want) in cases {
+        let script = Script { fault, ..sends([]) };
+        let (end, log, ..) = connect(script, PROBE, LIMITS).await;
+        assert_eq!(end.err(), Some(want), "{fault:?}");
+        assert!(commands(&log).len() <= 1, "{fault:?}: only Zeal's version");
+    }
+}
+
 #[tokio::test]
 async fn each_misbehaviour_closes_with_its_own_kind() {
     let short = Limits {
@@ -290,7 +308,7 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
     let at = gone.local_addr().expect("a bound address");
     drop(gone);
     let (counters, (events, _)) = (P2pCounters::default(), mpsc::channel(1));
-    let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events).await;
+    let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events, None).await;
     assert_eq!(end.err(), Some(Close::Connect));
     assert_eq!(counters.dials.load(Relaxed), 1);
 }
@@ -359,6 +377,43 @@ async fn each_block_announcement_goes_out_with_its_connection() {
     assert!(start <= at[0] && at[0] <= at[1] && at[1] <= at[2]);
 }
 
+/// A probe that got in goes to the crawl, and stays open on the same connection as the listener
+/// connection the crawl makes it, timing the remote's announcements until its age; one the crawl
+/// does not keep closes with `Age`.
+#[tokio::test]
+async fn a_probe_that_got_in_listens_on_when_the_crawl_keeps_it() {
+    let inv = fake::msg("inv", &fake::inventory(&[(2, [1; 32])]));
+    for (kept, heard) in [(Some((9, ms(500))), vec![(9, [1; 32])]), (None, vec![])] {
+        let cues = vec![(ms(100), inv.clone())];
+        let (at, fake) = fake::spawn(Script { cues, ..sends([]) }).await;
+        let (counters, (events, mut announced)) = (P2pCounters::default(), mpsc::channel(256));
+        let (keep, mut handed): (conn::Keep, _) = mpsc::channel(1);
+        let crawl = async {
+            let (addr, probe, answer) = handed.recv().await.expect("the probe got in");
+            assert_eq!((addr, probe.start_height), (peer(at), fake::HEIGHT));
+            answer.send(kept).expect("the probe waits for its answer");
+        };
+        let params = params(LIMITS);
+        let probe = Mode::Probe { getaddr: false };
+        let run = conn::run(peer(at), probe, &params, &counters, &events, Some(&keep));
+        let (end, ()) = timeout(LIMIT, async { tokio::join!(run, crawl) })
+            .await
+            .expect("a connection ends within its limits");
+        assert_eq!(end.err(), Some(Close::Age));
+        let log = timeout(LIMIT, fake).await.expect("the fake ends");
+        let log = log.expect("the fake does not panic");
+        polite(&log);
+        assert_eq!(commands(&log), ["version", "verack"]);
+        let mut got = Vec::new();
+        while let Ok((id, hash, _)) = announced.try_recv() {
+            got.push((id, hash));
+        }
+        assert_eq!(got, heard, "kept: {kept:?}");
+        let [dials, open] = [&counters.dials, &counters.open].map(|n| n.load(Relaxed));
+        assert_eq!((dials, open), (1, 0), "one dial, closed");
+    }
+}
+
 #[tokio::test]
 async fn a_listener_connection_closes_at_its_age_and_answers_until_then() {
     let script = Script {
@@ -382,7 +437,7 @@ mod crawler {
     use std::fmt::{self, Write as _};
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use std::hash::RandomState;
@@ -398,7 +453,7 @@ mod crawler {
     use launcher_core::nodes::{NodeLayout, NodeSpec};
     use launcher_core::origins;
     use launcher_core::p2p::conn::Probe;
-    use launcher_core::p2p::crawl::Crawl;
+    use launcher_core::p2p::crawl::{BUILT, Crawl};
     use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pCounters, P2pHandle, P2pInputs};
     use launcher_core::paths::Paths;
     use launcher_core::peers;
@@ -470,13 +525,15 @@ mod crawler {
         }
     }
 
-    /// Own nodes on Mainnet at `tip`, connected to `peers` as outbound Zakuras.
+    /// Own nodes on Mainnet at `tip`, connected to `peers` as outbound Zakuras, whose peer sets
+    /// are built, so that the first pass does not wait.
     fn mainnet(tip: u32, peers: &[SocketAddr]) -> OwnNet {
         OwnNet {
             version: Some(170_200),
             tip,
             connected: peers.iter().map(SocketAddr::ip).collect(),
             outbound: peers.iter().map(|at| (peer(*at), 1)).collect(),
+            fewest: BUILT,
         }
     }
 
@@ -609,7 +666,7 @@ mod crawler {
             "the DNS seed is probed, with no getaddr yet"
         );
 
-        // 120 s after the probe, a getaddr: C and D join and are probed; D's checksum is wrong.
+        // 150 s after the probe, a getaddr: C and D join and are probed; D's checksum is wrong.
         let layer = crawler
             .view(|layer| layer.known == 4 && layer.behind == 2)
             .await;
@@ -644,12 +701,18 @@ mod crawler {
         .await;
         let port = a.at.port();
         let b = fake::node(at(31, port), zebra).await;
-        // With 7 own nodes' peers, 9 nodes are reachable: the listener's target is 2.
+        // With 7 own nodes' peers, 9 nodes are reachable: the listener's target is 2. Each seed's
+        // probe gets in while the sample is short, so it stays open as a listener connection,
+        // with no second dial.
         let peers: Vec<SocketAddr> = (40..47).map(|x| at(x, port)).collect();
         let mut crawler = start(&[a.at, b.at], port, mainnet(fake::HEIGHT, &peers));
         crawler.view(|layer| layer.sample[0] == 2).await;
-        let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
-        until("a listener connection to A and one to B", listening).await;
+        let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
+        until(
+            "the probes to A and B kept as listener connections",
+            listening,
+        )
+        .await;
         sleep(ms(200)).await;
 
         let inv = fake::msg("inv", &fake::inventory(&[(2, [9; 32])]));
@@ -702,6 +765,54 @@ mod crawler {
         sleep(ms(300)).await;
         crawler.ahead.fetch_add(HOUR + 2 * 60_000, Relaxed);
         until("it is probed again", || a.accepted() == 2).await;
+        crawler.off().await;
+    }
+
+    /// A remote that turns Zeal away before its first byte, as a node with its inbound slots full
+    /// or that heard from this IP within 119 s does, is tried again 10 minutes later, not rested
+    /// a day as one that refused Zeal's handshake.
+    #[tokio::test]
+    async fn a_remote_that_turns_zeal_away_is_tried_again_10_minutes_later() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let a = fake::node(at(74, 0), move || Script {
+            fault: if busy.swap(false, SeqCst) {
+                Fault::Reset
+            } else {
+                Fault::None
+            },
+            ..zebra()
+        })
+        .await;
+        let mut crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
+        until("the seed is probed", || a.accepted() == 1).await;
+        until("its probe ends", || a.open() == 0).await;
+        sleep(ms(300)).await;
+        crawler.ahead.fetch_add(9 * 60_000, Relaxed);
+        sleep(ms(300)).await;
+        assert_eq!(a.accepted(), 1, "not within 10 minutes");
+        crawler.ahead.fetch_add(60_000, Relaxed);
+        until("it is probed again", || a.accepted() == 2).await;
+        crawler.view(|layer| layer.current == 1).await;
+        crawler.off().await;
+    }
+
+    /// The first pass waits while an own node builds its peer set, since its dials and Zeal's from
+    /// this IP would turn each other away from remotes: until each lists 25 outbound peers (or
+    /// for 30 minutes, which the crawl's unit tests check).
+    #[tokio::test]
+    async fn the_first_pass_waits_for_the_own_nodes_peer_sets() {
+        let a = fake::node(at(75, 0), zebra).await;
+        let building = OwnNet {
+            fewest: BUILT - 1,
+            ..mainnet(fake::HEIGHT, &[])
+        };
+        let crawler = start(&[a.at], a.at.port(), building);
+        sleep(ms(500)).await;
+        assert_eq!(a.accepted(), 0, "the seed waits");
+        crawler
+            .own
+            .send_replace(Arc::new(mainnet(fake::HEIGHT, &[])));
+        until("each own node's set is built", || a.accepted() == 1).await;
         crawler.off().await;
     }
 
@@ -960,7 +1071,8 @@ mod crawler {
                 sleep(ms(100)).await;
             }
         };
-        let listened = || nodes[0].accepted() == 2 && nodes[0].open() == 1;
+        // Its probe stays open as the listener connection.
+        let listened = || nodes[0].accepted() == 1 && nodes[0].open() == 1;
         within(moving(&listened)).await;
         sleep(ms(200)).await;
         let block = |first: u8| {
@@ -1032,7 +1144,8 @@ mod crawler {
         let mut table = Crawl::<RandomState>::default();
         table.loopback = true;
         table.add(addrs.iter().map(|addr| (now, Some(*addr))), true, now);
-        table.own(fake::HEIGHT, fixtures.iter().copied(), [(addrs[0], 1)], now);
+        let ips = fixtures.iter().copied();
+        table.own(fake::HEIGHT, ips, [(addrs[0], 1)], BUILT, now);
         let probe = Probe {
             implementation: 3,
             start_height: fake::HEIGHT,

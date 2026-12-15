@@ -53,6 +53,7 @@ pub struct NodeState {
     /// and while its next run has published none), so the Dashboard's Chain card keeps its last
     /// values, as the hero keeps the history's last sample. The node keeps them, not the page:
     /// the Dashboard is mounted only while it is shown, and they outlive a switch of tabs.
+    /// Delete node data forgets them ([`NodeState::forget_chain`]).
     pub last_details: RwSignal<Option<NodeDetails>>,
     /// The node's newest peer list, which the Dashboard asks for while it shows the node
     /// ([`NodeState::record_peers`]); `None` before the first answer and while the node is not
@@ -76,11 +77,12 @@ pub struct NodeState {
     /// [`NodeState::log_counts`] as they were when the node's Logs page was last looked at
     /// ([`NodeState::mark_problems_seen`]).
     pub log_counts_seen: RwSignal<LogCounts>,
-    /// The node statistics published since the launcher opened, for charts and rates.
+    /// The node statistics published since the launcher opened or its data was deleted
+    /// ([`NodeState::forget_chain`]), for charts and rates.
     pub history: RwSignal<StatsHistory>,
     /// The newest reading of the node's metrics page, `None` while it does not run.
     pub metrics: RwSignal<Option<MetricsSnapshot>>,
-    /// The metrics snapshots since the launcher opened.
+    /// The metrics snapshots since the launcher opened or the node's data was deleted.
     pub metrics_history: RwSignal<MetricsHistory>,
     /// The newest sample of the node's process tree, `None` while it has no run.
     pub resources: RwSignal<Option<NodeResources>>,
@@ -94,6 +96,10 @@ pub struct NodeState {
     /// save (a `reset_config` from any page), so the Configure page (always mounted) re-reads
     /// it.
     pub config_changed: RwSignal<u64>,
+    /// Bumped by [`NodeState::forget_chain`], so a Dashboard on screen when Delete node data
+    /// ends starts its series of the stored history over: the backend forgot them, and a
+    /// refresh, which asks only for the rows after those the page has, would keep its points.
+    pub chain_forgotten: RwSignal<u64>,
     /// The reactive owner of the signals above, and of what the shell makes for the node under
     /// it ([`NodeState::within`]: its effect and its status read), which go with the node
     /// when it leaves the list ([`NodeState::dispose`]). Kept here, inside it: an owner that is
@@ -138,6 +144,7 @@ impl NodeState {
             resource_history: RwSignal::new(ResourceHistory::default()),
             phase_since: RwSignal::new(now),
             config_changed: RwSignal::new(0),
+            chain_forgotten: RwSignal::new(0),
         })
     }
 
@@ -282,6 +289,20 @@ impl NodeState {
             self.last_details.set(Some(details.clone()));
         }
         self.details.set(details);
+    }
+
+    /// Forgets what the node kept of its chain once Delete node data deleted it, as the backend
+    /// forgot its stored series: the statistics and metrics histories and the last details,
+    /// which the Dashboard's hero, tiles and Chain card would otherwise show until the next run
+    /// answers, and, by bumping [`NodeState::chain_forgotten`], the series a Dashboard on
+    /// screen drew. A stopped node publishes no statistics, details or metrics. Its logs, their
+    /// insights and its resource samples stay: they are of its runs, and the logs stay on disk.
+    pub fn forget_chain(&self) {
+        self.history.set(StatsHistory::default());
+        self.metrics_history.set(MetricsHistory::default());
+        self.last_details.set(None);
+        self.chain_forgotten
+            .update(|forgotten| *forgotten = forgotten.wrapping_add(1));
     }
 
     /// Publishes the peer list asked for at `at` (`None`: the node does not run) and keeps its

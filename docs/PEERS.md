@@ -36,7 +36,8 @@ nodes, for a report and for the history once a minute.
   bar; the agents' "other" is the bare track.
 
 Overlap and Diversity follow the toggle and, for a book, the state row. The history cards
-outline a column after a gap or a fallen counter rather than draw it as zero.
+outline a column after a gap or a fallen counter rather than draw it as zero, and say "No
+entries" or that no peer came or went only when every column was recorded.
 
 ## Where the data comes from
 
@@ -73,7 +74,9 @@ never reads one, and the planned website will not either.
   another network fetches nothing for the one closed before it. A failed fetch (a timeout, an
   answer over 4 MiB, a bad body) also waits 5 minutes, and the last good book is shown with
   the failure until it is 10 minutes old; a book dropped 10 minutes after the last book view
-  takes its failure with it.
+  takes its failure with it. A book's age and the wait for its next fetch run on one clock, the
+  monotonic one, which stops while Linux and macOS sleep: a wake does not hide a book before
+  its next fetch is due, and the book shows the time it was fetched.
 - **What.** `getnodeaddresses [0, null, true]`, every entry with `verbose`. Zeal learns what
   the node does from its answers, once per run:
   - every entry has a `connection_state`: the full book;
@@ -94,9 +97,10 @@ A report comes from PeerWatch's memory and asks no node. Overlap is keyed by IP,
 inbound peer connects from an ephemeral port; a chip change narrows the report's membership
 patterns to the chosen nodes exactly, with no new report. With a state picked, an IP is in a
 node's set when any of its entries is in that state. Implementations and agents count each IP
-once, from its entry with the newest `last_response` that has an agent, so a peer with thousands
-of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
-groups' prefixes and each node's 5 most common agents; never an IP.
+once, from its entry with the newest `last_response` that has an agent, whatever that entry's
+state, so both name the same agent for an IP and a peer with thousands of inbound book entries
+counts once. A report carries numbers, plus for the desktop the largest groups' prefixes and
+each node's 5 most common agents; never an IP.
 
 ## The map card
 
@@ -285,8 +289,9 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
   after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
   Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
-  highest protocol version and tip, the IPs their lists hold, and their outbound peers
-  ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.
+  highest protocol version and tip, the IPs their lists hold, their outbound peers, and the
+  fewest outbound peers one of them lists ([MAP.md](MAP.md#network-crawling)); their `Debug`
+  prints counts only.
 - **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
   joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).

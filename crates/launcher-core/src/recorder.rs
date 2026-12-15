@@ -146,8 +146,9 @@ pub enum RecMsg {
     /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
     /// the last flush interval, answer, and stop.
     Flush(oneshot::Sender<()>),
-    /// A self-update installer is about to run: take a row, write and sync buffered files, and
-    /// answer while keeping the Recorder alive if the install does not exit.
+    /// A self-update installer is about to run: take a row, close the runs whose probe moved on
+    /// (as at an exit), write and sync buffered files, and answer while keeping the Recorder
+    /// alive if the install does not exit.
     Checkpoint(oneshot::Sender<()>),
     /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
     Series(SeriesQuery),
@@ -205,6 +206,11 @@ pub async fn forget(
         .ok()
 }
 
+/// Whether `kind` reads a node's chain: its heights, or what is counted against them.
+fn reads_the_chain(kind: SeriesKind) -> bool {
+    matches!(kind, SeriesKind::Height | SeriesKind::Behind) || kind.x_is_height()
+}
+
 /// What the Recorder borrows of a node every tick.
 #[derive(Clone, Debug)]
 pub struct NodeFeed {
@@ -214,6 +220,9 @@ pub struct NodeFeed {
     pub serial: u64,
     /// The name people see, which its chart series carries for a legend.
     pub name: String,
+    /// Its network, as its spec has it now. Rows taken on another network are of another
+    /// chain ([`store::OnNetwork`]).
+    pub network: Network,
     /// Its history's files, in its data folder: what tells one series from another.
     pub files: SeriesFiles,
     /// Its chain state folder, which the Recorder sizes.
@@ -239,10 +248,16 @@ pub struct NodeFeed {
 impl NodeFeed {
     /// The feed of a registry's node.
     pub fn of(node: &NodeHandle) -> Self {
+        let (name, network) = {
+            let spec = node.watch_spec();
+            let spec = spec.borrow();
+            (spec.name.clone(), spec.network)
+        };
         Self {
             id: node.id.clone(),
             serial: node.serial,
-            name: node.watch_spec().borrow().name.clone(),
+            name,
+            network,
             files: SeriesFiles::node(&node.paths),
             state: node.state_dir(),
             probe: node.supervisor.watch_probe(),
@@ -407,8 +422,9 @@ impl RecorderHandle {
         self.flushed.load(Ordering::Acquire)
     }
 
-    /// Writes and syncs buffered rows and closed runs without stopping the Recorder thread
-    /// (for self-update installers that may exit the process immediately on Windows).
+    /// Closes the runs that stopped, then writes and syncs buffered rows and closed runs,
+    /// without stopping the Recorder thread (for self-update installers that may exit the
+    /// process immediately on Windows), as [`Recorder::checkpoint`] does.
     pub async fn checkpoint(&self) -> bool {
         let (done, answered) = oneshot::channel();
         if self.tx.send(RecMsg::Checkpoint(done)).is_ok()
@@ -724,10 +740,15 @@ impl Recorder {
         self.latest.send_replace(Arc::new(latest));
     }
 
-    /// Writes and syncs all buffered history without closing the Recorder.
+    /// Writes and syncs all buffered history without closing the Recorder: a last tick, then
+    /// the runs whose probe moved on are closed, as at a clean exit, since the installer may
+    /// end Zeal before the hub's close of them comes. Zeal's own run stays open.
     pub fn checkpoint(&mut self, now: SystemTime) {
         self.tick_at(now);
         let t = unix(now);
+        for node in &mut self.nodes {
+            node.finish_at_exit(t);
+        }
         self.for_each_series(|series| series.flush_and_sync(t));
         self.flush_perf(t);
         for done in self.checkpoints.drain(..) {
@@ -869,7 +890,10 @@ impl Recorder {
     /// that is the tick before, whose rows are the newest stored. With `since`, only the
     /// points of rows taken after it, the first rate counted from the row before them; a
     /// `since` later than the last tick's time, from before a backward step of the clock,
-    /// gets the whole span, and the answer says so ([`SeriesReply::since`]).
+    /// gets the whole span, and the answer says so ([`SeriesReply::since`]). A node's series
+    /// of a kind that reads its chain has only the rows taken since its network last
+    /// changed ([`store::OnNetwork`]), as those before are another chain's, and a `since`
+    /// from before that change gets the whole span too.
     pub fn series(
         &self,
         names: &[String],
@@ -883,7 +907,16 @@ impl Recorder {
             0 => unix(SystemTime::now()),
             at => at,
         };
-        let since = SeriesReply::follows(since, at);
+        // When the rows of `name` that `kind` reads start.
+        let start = |name: &str| {
+            (self.nodes.iter())
+                .filter(|_| reads_the_chain(kind))
+                .find(|node| node.feed.id.as_str() == name)
+                .and_then(|node| node.series.store.as_ref()?.network())
+                .map_or(0, |network| network.since)
+        };
+        let since = SeriesReply::follows(since, at)
+            .filter(|since| names.iter().all(|name| start(name) <= *since));
         let step = span.step_secs();
         let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
         // From the row before the first point, as far back as it can still be joined to it.
@@ -902,11 +935,14 @@ impl Recorder {
                         .find(|node| node.feed.id.as_str() == id)
                         .map(|node| (&node.series, node.feed.name.clone()))?,
                 };
+                let mut rows = series.rows(span, from, now);
+                let start = start(name);
+                rows.retain(|row| row.t >= start);
                 Some(history::Series {
                     node: name.clone(),
                     name: label,
                     x_is_height: kind.x_is_height(),
-                    points: series_from_rows(&series.rows(span, from, now), kind, step, after),
+                    points: series_from_rows(&rows, kind, step, after),
                 })
             })
             .collect();

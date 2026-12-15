@@ -303,10 +303,11 @@ fn chosen(report: &PeersReport, off: &[NodeId]) -> u8 {
 }
 
 /// Book's tooltip while it cannot be picked: a book report found every chosen run without
-/// `getnodeaddresses`. A run not asked about yet may have it.
+/// `getnodeaddresses`, and at least one run is chosen. A run not asked about yet may have it.
 fn book_refused(running: &[Run], off: &[NodeId], no_book: &[Run]) -> Option<&'static str> {
-    let mut chosen = (running.iter().take(MAX_COMPARED)).filter(|(id, _)| !off.contains(id));
-    let none = chosen.all(|run| no_book.contains(run));
+    let chosen = (running.iter().take(MAX_COMPARED)).filter(|(id, _)| !off.contains(id));
+    let mut chosen = chosen.peekable();
+    let none = chosen.peek().is_some() && chosen.all(|run| no_book.contains(run));
     none.then_some("No chosen node has getnodeaddresses, so no address book can be listed")
 }
 
@@ -935,6 +936,17 @@ mod tests {
                 None
             );
         });
+    }
+
+    /// With every chip off no chosen run was found without `getnodeaddresses`, so Book is not
+    /// refused, whatever the book reports found.
+    #[test]
+    fn book_is_not_refused_while_no_chip_is_on() {
+        let runs = [(id("zebra-a"), 1), (id("zakura-b"), 4)];
+        let off = [id("zebra-a"), id("zakura-b")];
+        assert_eq!(book_refused(&runs, &off, &[]), None, "not asked yet");
+        assert_eq!(book_refused(&runs, &off, &[(id("zakura-b"), 4)]), None);
+        assert_eq!(book_refused(&runs, &off, &runs), None);
     }
 
     /// §4.3: the history is asked for whole at first, then once a minute only since the newest

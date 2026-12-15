@@ -71,6 +71,7 @@ mod tests {
         peers::{BookState, PeersQuery},
     };
     use serde_json::json;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::geo::GeoTable;
@@ -126,7 +127,7 @@ mod tests {
                 items,
                 truncated: false,
             };
-            run.took_book(Ok(answer), AT);
+            run.took_book(Ok(answer), AT, Instant::now());
         } else {
             let peer = |&(ip, port, ..): &Entry| {
                 let addr = std::net::SocketAddr::new(ip, port).to_string();
@@ -238,7 +239,7 @@ mod tests {
                 set,
                 map: true,
             };
-            let built = report(AT, query, &ids, &geo);
+            let built = report(AT, Instant::now(), query, &ids, &geo);
             let map = built.map.as_ref().expect("asked for");
             let found: BTreeMap<_, u32> = (map.peers.iter())
                 .map(|count| ((count.place, count.mask, count.seen), count.count))
@@ -255,7 +256,7 @@ mod tests {
                 map: false,
                 ..query
             };
-            let without = report(AT, plain, &ids, &geo);
+            let without = report(AT, Instant::now(), plain, &ids, &geo);
             assert_eq!((without.masks, without.map), (built.masks.clone(), None));
         }
     }

@@ -10,6 +10,7 @@ pub(crate) mod resources;
 
 use std::time::{Duration, SystemTime};
 
+use launcher_herd::herd::spacing::target_spacing;
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeInfo, NodeStats, Phase,
     RecoveryAction, RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure,
@@ -23,14 +24,16 @@ use crate::{
     charts::{eta_text, percent_1},
     format::{
         bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
-        relative, rough_duration, thousands,
+        relative, rough_duration, start_download, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
+    pages::dashboard::tiles::rate_text,
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 
-/// A running zebrad gets this long to answer its first RPC poll.
+/// A running zebrad gets this long to bring its first statistics. It is Running from its RPC's
+/// first answer, so this counts from then, not from the spawn: a slow start is rule 6's.
 pub const RPC_FIRST_ANSWER: Duration = Duration::from_secs(60);
 /// A silent RPC this long is a problem, not a warning.
 pub const RPC_SILENT_PROBLEM: Duration = Duration::from_secs(5 * 60);
@@ -44,8 +47,8 @@ pub const FEW_PEERS_FOR: Duration = Duration::from_secs(5 * 60);
 pub const STALL_ATTENTION: Duration = Duration::from_secs(2 * 60);
 pub const STALL_PROBLEM: Duration = Duration::from_secs(10 * 60);
 /// No new block at the tip this long wants a look. zebrad's tip estimate keeps creeping a
-/// block per 75 s meanwhile: a frozen height under a moving estimate is what a tip stall
-/// looks like.
+/// block per target spacing meanwhile (25 s from NU7, 75 s before): a frozen height under a
+/// moving estimate is what a tip stall looks like.
 pub const STALL_AT_TIP: Duration = Duration::from_secs(10 * 60);
 /// Errors in the log newer than this want a look.
 pub const RECENT_ERRORS: Duration = Duration::from_secs(10 * 60);
@@ -207,6 +210,9 @@ pub struct HealthInput<'a> {
     pub now: SystemTime,
     /// When the current phase began, for "for N min" and "stop requested N s ago".
     pub phase_since: SystemTime,
+    /// When the computer last woke from a sleep, as the page noticed it (`AppState::woke_at`).
+    /// A silent RPC and a stalled sync count from it at the earliest, as the herd's timers do.
+    pub woke_at: Option<SystemTime>,
 }
 
 /// What a node's end of support asks of the user: its program's name, the advice and the
@@ -285,7 +291,11 @@ fn first_rule(input: &HealthInput<'_>) -> Verdict {
             actions,
         );
     }
-    // 2 to 6: every phase but running has its own row.
+    // 2 to 6: every phase but running has its own row. A start that downloads its release
+    // first is starting (6), in the stopped or failed phase it waits in.
+    if let Some(tag) = start_download(input.status) {
+        return Facts::downloading(tag);
+    }
     match &input.status.phase {
         Phase::Failed { class } => return facts.failed(*class),
         Phase::Backoff { until, crashes } => return facts.backoff(*until, *crashes),
@@ -357,6 +367,14 @@ impl<'a> Facts<'a> {
         self.now().duration_since(since).unwrap_or(Duration::ZERO)
     }
 
+    /// `quiet`, a silence up to now, counted from the computer's last wake at the earliest:
+    /// across a sleep nobody polled the node, so the timers start again, as the herd's do.
+    fn awake(&self, quiet: Duration) -> Duration {
+        self.input
+            .woke_at
+            .map_or(quiet, |woke| quiet.min(self.ago(woke)))
+    }
+
     /// How long the current phase has been going.
     fn phase_for(&self) -> Duration {
         self.ago(self.input.phase_since)
@@ -392,6 +410,30 @@ impl<'a> Facts<'a> {
         self.sync_snapshot().map(|sync| sync.stage)
     }
 
+    /// [`Facts::stage`] for the stall rules: a line whose silence began before the computer
+    /// last woke says nothing, since zebrad times it on the wall clock too, so its first stall
+    /// lines after a sleep count the sleep. Nor does a line older than the last rise in the
+    /// height: zebrad writes one a minute, so its stall line stays the newest for up to a
+    /// minute after the node gets a block, as [`Facts::quiet_for`] knows.
+    fn stage_since_wake(&self) -> Option<SyncStage> {
+        let sync = self.sync_snapshot()?;
+        if self.last_block_at().is_some_and(|rise| rise > sync.at) {
+            return None;
+        }
+        if let Some(woke) = self.input.woke_at {
+            let said = sync
+                .since_last_block
+                .as_deref()
+                .and_then(humantime_secs)
+                .unwrap_or(0);
+            let began = sync.at.checked_sub(Duration::from_secs(said));
+            if began.is_none_or(|began| began < woke) {
+                return None;
+            }
+        }
+        Some(sync.stage)
+    }
+
     /// When the height last went up in this run.
     fn last_block_at(&self) -> Option<SystemTime> {
         self.input
@@ -420,7 +462,7 @@ impl<'a> Facts<'a> {
     }
 
     /// How long no new block has arrived: from the samples, or longer when zebrad's own
-    /// progress line, newer than the last rise we saw, says so.
+    /// progress line, newer than the last rise we saw, says so; from the last wake at most.
     fn quiet_for(&self) -> Option<Duration> {
         let own = self
             .unchanged_since(Field::Height)
@@ -433,10 +475,11 @@ impl<'a> Facts<'a> {
                 let said = humantime_secs(sync.since_last_block.as_deref()?)?;
                 Some(Duration::from_secs(said) + self.ago(sync.at))
             });
-        match (own, zebrad) {
+        let quiet = match (own, zebrad) {
             (Some(own), Some(zebrad)) => Some(own.max(zebrad)),
             (own, zebrad) => own.or(zebrad),
-        }
+        };
+        quiet.map(|quiet| self.awake(quiet))
     }
 
     /// A metric from the newest snapshot, with when that snapshot was read: the published one,
@@ -497,10 +540,7 @@ impl<'a> Facts<'a> {
             None if self.status().phase == Phase::Running => parts.push("estimating…".to_owned()),
             None => {}
             Some(rate) => {
-                parts.push(format!(
-                    "{} blocks/min",
-                    thousands(rate.round().max(0.0) as u64)
-                ));
+                parts.push(format!("{} blocks/min", rate_text(rate)));
                 parts.push(
                     history
                         .eta_to_tip_from(Some(HERO_RATE_WINDOW), started, now)
@@ -686,6 +726,18 @@ impl<'a> Facts<'a> {
         Verdict::new(Level::Neutral, 5, "Stopped", reason, vec![Action::Start])
     }
 
+    // Rule 6, before the spawn: the start downloads its release first. Stop, in the strip,
+    // ends it.
+    fn downloading(tag: &str) -> Verdict {
+        Verdict::new(
+            Level::Neutral,
+            6,
+            "Starting",
+            format!("Downloading and verifying {tag} before zebrad starts"),
+            Vec::new(),
+        )
+    }
+
     // Rule 6.
     fn starting(&self) -> Verdict {
         let elapsed = self.run_for();
@@ -714,14 +766,15 @@ impl<'a> Facts<'a> {
     fn rpc_silent(&self) -> Option<Verdict> {
         let age = match self.latest {
             Some(sample) => {
-                let age = self.ago(sample.at);
+                let age = self.awake(self.ago(sample.at));
                 if age <= STALE_AFTER {
                     return None;
                 }
                 age
             }
+            // Running is the RPC's first answer: a slow start is not silence.
             None => {
-                let age = self.run_for();
+                let age = self.awake(self.phase_for());
                 if age < RPC_FIRST_ANSWER {
                     return None;
                 }
@@ -786,7 +839,7 @@ impl<'a> Facts<'a> {
             return None;
         }
         let stage_stalled = matches!(
-            self.stage(),
+            self.stage_since_wake(),
             Some(SyncStage::Stalled | SyncStage::GenesisStalled)
         );
         let quiet = self.quiet_for();
@@ -831,14 +884,20 @@ impl<'a> Facts<'a> {
             return None;
         }
         let quiet = self.quiet_for()?;
-        let stage_stalled = self.stage() == Some(SyncStage::Stalled);
+        let stage_stalled = self.stage_since_wake() == Some(SyncStage::Stalled);
         if quiet < STALL_AT_TIP && !stage_stalled {
             return None;
         }
+        // The target spacing of the block the node waits for: 25 s from NU7, 75 s before.
+        // Heights stay far below u32::MAX; a larger one counts as the newest era's.
+        let next = u32::try_from(latest.height.saturating_add(1)).unwrap_or(u32::MAX);
+        let spacing = target_spacing(self.input.resources.info.network, next).as_secs();
         let reason = match latest.remaining() {
-            0 | 1 => "Blocks usually arrive every 75 s · the tip estimate has not moved".to_owned(),
+            0 | 1 => {
+                format!("Blocks usually arrive every {spacing} s · the tip estimate has not moved")
+            }
             behind => format!(
-                "Blocks usually arrive every 75 s · the tip estimate is {} blocks ahead",
+                "Blocks usually arrive every {spacing} s · the tip estimate is {} blocks ahead",
                 thousands(behind)
             ),
         };
@@ -1008,7 +1067,7 @@ impl<'a> Facts<'a> {
                         .rpc_error
                         .map(|problem| rpc_kind_text(problem.kind)),
                 );
-                parts.push(for_text(self.run_for()));
+                parts.push(for_text(self.phase_for()));
                 Verdict::new(Level::Neutral, 17, "Running", parts.join(" · "), Vec::new())
             }
             Some(latest) if !latest.at_tip() => {
@@ -1594,6 +1653,7 @@ mod tests {
         machine_history: MachineHistory,
         now: SystemTime,
         phase_since: SystemTime,
+        woke_at: Option<SystemTime>,
     }
 
     impl Scene {
@@ -1619,10 +1679,11 @@ mod tests {
                 machine_history: resources::machine_history(),
                 now: t(now),
                 phase_since: t(0),
+                woke_at: None,
             }
         }
 
-        /// A node at the tip for `now` seconds, a block every 75 s.
+        /// A node at the tip for `now` seconds, a block every 75 s: Mainnet before NU7.
         fn at_tip(now: u64) -> Self {
             let mut scene = Scene::syncing(now);
             let mut history = StatsHistory::default();
@@ -1665,6 +1726,7 @@ mod tests {
                 },
                 now: self.now,
                 phase_since: self.phase_since,
+                woke_at: self.woke_at,
             }
         }
 
@@ -2142,6 +2204,37 @@ mod tests {
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
     }
 
+    /// Sweep 2 T14: while a start downloaded its release, its phase still stopped, the verdict
+    /// read "Stopped · Not started yet" with Start under a strip that offered Stop alone, and
+    /// a node that had failed before stayed red. The start is under way: rule 6, nothing to
+    /// press.
+    #[test]
+    fn rule_6_a_start_that_downloads_its_release() {
+        let mut scene = Scene::syncing(600);
+        scene.status = Status {
+            downloading: Some("v1.9.1".into()),
+            kind: launcher_types::NodeKind::Zakura,
+            ..Status::default()
+        };
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (6, Level::Neutral));
+        assert_eq!(verdict.title(), "Starting");
+        assert_eq!(
+            verdict.reason,
+            "Downloading and verifying v1.9.1 before zakurad starts"
+        );
+        assert!(verdict.actions.is_empty());
+        scene.status.phase = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        assert_eq!(scene.verdict(), verdict);
+        // A restart downloads before it stops the node: the running node keeps its verdict.
+        let mut running = Scene::syncing(600);
+        let before = running.verdict();
+        running.status.downloading = Some("v1.9.1".into());
+        assert_eq!(running.verdict(), before);
+    }
+
     #[test]
     fn rule_6_starting_and_slow_start() {
         let mut scene = Scene::syncing(20);
@@ -2206,9 +2299,10 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (7, Level::Problem));
         assert_eq!(verdict.actions, vec![Action::Restart]);
-        // A sample from the previous run does not count for this one.
+        // A sample from the previous run does not count for this one, Running from `t(610)`.
         let mut scene = Scene::syncing(600);
         scene.status.started_at = Some(t(610));
+        scene.phase_since = t(610);
         scene.now = t(620);
         let verdict = scene.verdict();
         assert_eq!(verdict.rule, 17, "{verdict:?}");
@@ -2237,6 +2331,47 @@ mod tests {
         // `STALE_AFTER` exactly is still fresh.
         scene.now = t(600) + STALE_AFTER;
         assert_ne!(scene.verdict().rule, 7);
+    }
+
+    #[test]
+    fn rule_7_times_the_silence_from_running_not_from_the_spawn() {
+        // A state that took 6 min to open: the RPC answered its first tip at `t(360)`, which
+        // made the node Running, and the statistics come with a later tick. Until then the
+        // RPC problem still holds the refusals of the start.
+        let mut scene = Scene::syncing(362);
+        scene.stats = None;
+        scene.history = StatsHistory::default();
+        scene.phase_since = t(360);
+        scene.rpc_error = Some(RpcProblem {
+            message: "RPC request failed: error sending request".into(),
+            since: t(30),
+            failures: 40,
+            kind: RpcProblemKind::Refused,
+        });
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (17, Level::Neutral),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.title(), "Running");
+        assert_eq!(
+            verdict.reason,
+            "Waiting for zebrad's RPC · connection refused · for 2 s"
+        );
+        assert!(verdict.actions.is_empty());
+        // No statistics a minute and more after that first answer: the RPC went quiet.
+        scene.now = t(360 + 90);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
+        assert_eq!(
+            verdict.reason,
+            "Connection refused · no answer for 1 min · zebrad is still running (pid 4242)"
+        );
+        scene.now = t(360 + 5 * 60);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Problem));
+        assert_eq!(verdict.actions, vec![Action::Restart]);
     }
 
     #[test]
@@ -2450,6 +2585,114 @@ mod tests {
         assert_eq!(stalled.verdict().rule, 8);
     }
 
+    /// Sweep 3 U4: rule 10 said "Blocks usually arrive every 75 s" on every network at every
+    /// height, but from NU7 (Mainnet 3,543,405, Testnet 4,465,026) a block comes every 25 s,
+    /// so ten quiet minutes are 24 blocks, not 8, and the sentence contradicted its own count.
+    /// It names the target spacing at the node's height on its network.
+    #[test]
+    fn rule_10_names_the_block_spacing_at_the_nodes_height() {
+        // A node at the tip from `base` on `network`, a block every `spacing` s until 600 s,
+        // then none until 1200 s while zebrad's estimate creeps on a block per `spacing` s.
+        let quiet = |network, chain: &str, base: u64, spacing: u64| {
+            let sample = |secs: u64| {
+                let height = base + secs.min(600) / spacing;
+                let estimate = height + secs.saturating_sub(600) / spacing;
+                NodeStats {
+                    estimated_height: estimate,
+                    verification_progress: height as f64 / estimate as f64,
+                    chain: chain.into(),
+                    ..stats(secs, height, 12)
+                }
+            };
+            let mut scene = Scene::at_tip(1200);
+            scene.info.network = network;
+            scene.history = StatsHistory::default();
+            for secs in (5..=1200).step_by(5) {
+                scene.history.push(&sample(secs));
+            }
+            scene.stats = Some(sample(1200));
+            scene.verdict()
+        };
+        for (network, chain, base, spacing) in [
+            (launcher_types::Network::Mainnet, "main", 3_600_000, 25),
+            (launcher_types::Network::Testnet, "test", 4_700_000, 25),
+            // Before NU7, a block every 75 s: Testnet reaches NU7 later than Mainnet.
+            (launcher_types::Network::Mainnet, "main", 3_120_000, 75),
+            (launcher_types::Network::Testnet, "test", 3_600_000, 75),
+        ] {
+            let verdict = quiet(network, chain, base, spacing);
+            assert_eq!(
+                (verdict.rule, verdict.level, verdict.headline.as_str()),
+                (10, Level::Attention, "No new block for 10 min"),
+                "{verdict:?}"
+            );
+            assert_eq!(
+                verdict.reason,
+                format!(
+                    "Blocks usually arrive every {spacing} s · the tip estimate is {} blocks ahead",
+                    600 / spacing
+                ),
+                "{network:?} at {base}"
+            );
+        }
+    }
+
+    /// Sweep 3 U2: zebrad writes a progress line once a minute, so its "chain updates have
+    /// stalled" line stays the newest for up to a minute after the node gets a block. Behind
+    /// the tip that old line kept the verdict at "Problem · Sync stalled · No new block for
+    /// 5 s" with Restart, on a node that had just recovered; at the tip, at rule 10's "No new
+    /// block for 5 s". A stall line older than the last rise in the height says nothing.
+    #[test]
+    fn a_stall_line_says_nothing_once_a_block_follows_it() {
+        // The height stands still from 300 s on, zebrad's line at 550 s says so, and a block
+        // comes at 565 s.
+        let stall = |scene: Scene, percent: &str| {
+            let mut scene = scene;
+            scene.frozen_from(300);
+            scene.insights = insights(&[
+                tracing_started(0, 1),
+                progress(
+                    1,
+                    550,
+                    &format!(
+                        "chain updates have stalled, state height has not increased for 4 minutes. Hint: check your network connection sync_percent={percent}% current_height=Height(2950000) time_since_last_state_block=4m 10s"
+                    ),
+                ),
+            ]);
+            let stalled = scene.verdict();
+            let height = scene.stats.as_ref().unwrap().height + 1;
+            scene.history.push(&stats(565, height, 12));
+            scene.history.push(&stats(570, height, 12));
+            scene.stats = Some(stats(570, height, 12));
+            scene.now = t(570);
+            (stalled, scene.verdict())
+        };
+        // Behind the tip: the line makes it a problem until the block, then it is a sync again.
+        let (stalled, resumed) = stall(Scene::syncing(560), "94.567");
+        assert_eq!(
+            (stalled.rule, stalled.level, stalled.headline.as_str()),
+            (9, Level::Problem, "Sync stalled"),
+            "{stalled:?}"
+        );
+        assert_eq!(
+            (resumed.rule, resumed.level),
+            (17, Level::Neutral),
+            "{resumed:?}"
+        );
+        // At the tip: the line fires rule 10 before ten quiet minutes, and the block ends it.
+        let (stalled, resumed) = stall(Scene::at_tip(560), "99.999");
+        assert_eq!(
+            (stalled.rule, stalled.level, stalled.headline.as_str()),
+            (10, Level::Attention, "No new block for 4 min"),
+            "{stalled:?}"
+        );
+        assert_eq!(
+            (resumed.rule, resumed.level),
+            (18, Level::Healthy),
+            "{resumed:?}"
+        );
+    }
+
     #[test]
     fn a_node_alone_on_its_network_gets_its_stall_verdicts_without_the_herd() {
         // With one running node the network's herd runs no rounds and is Off (docs/HERD.md, A
@@ -2478,6 +2721,123 @@ mod tests {
         let verdict = quiet.verdict();
         assert_eq!((verdict.rule, verdict.level), (10, Level::Attention));
         assert_eq!(verdict.headline, "No new block for 10 min");
+    }
+
+    /// Sweep 2 T1: a laptop with the Dashboard open sleeps 8 h while its zebrad is at the tip.
+    /// The rules timed the silence on the wall clock across the sleep: until the monitor's
+    /// first poll after the wake, the statistics from before it read "RPC not answering · no
+    /// answer for 8 h" (rule 7, a problem, with Restart); then, zebrad's time-based estimate
+    /// having moved 384 blocks on while the height had not, "Sync stalled · No new block for
+    /// 8 h" (rule 9, the same), until zebrad verified its first block. Both count from the
+    /// wake, as the herd's timers do, and so does zebrad's own stall line.
+    #[test]
+    fn a_sleep_is_neither_a_silent_rpc_nor_a_stall() {
+        const WOKE: u64 = 1200 + 8 * 60 * 60;
+        let mut scene = Scene::at_tip(1200);
+        let height = scene.stats.as_ref().unwrap().height;
+        scene.woke_at = Some(t(WOKE));
+        // The page's first step after the wake: the statistics are still from before the sleep.
+        scene.now = t(WOKE);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (18, Level::Healthy),
+            "{verdict:?}"
+        );
+        // The monitor's first poll after the wake: the same height, the estimate 384 blocks on.
+        let woken = |secs: u64| NodeStats {
+            estimated_height: height + 384 + (secs - WOKE) / 75,
+            verification_progress: height as f64 / (height + 384 + (secs - WOKE) / 75) as f64,
+            ..stats(secs, height, 12)
+        };
+        scene.history.push(&woken(WOKE + 10));
+        scene.stats = Some(woken(WOKE + 10));
+        scene.now = t(WOKE + 15);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (17, Level::Neutral),
+            "{verdict:?}"
+        );
+        // zebrad's own stall line after the wake counts the sleep too: it says nothing.
+        for secs in (WOKE + 20..=WOKE + 60).step_by(10) {
+            scene.history.push(&woken(secs));
+        }
+        scene.stats = Some(woken(WOKE + 60));
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                WOKE + 60,
+                "chain updates have stalled, state height has not increased for 481 minutes. Hint: check your network connection sync_percent=99.988% current_height=Height(3120016) time_since_last_state_block=8h 1m",
+            ),
+        ]);
+        scene.now = t(WOKE + 65);
+        assert_eq!(scene.verdict().rule, 17, "{:?}", scene.verdict());
+
+        // Still no block ten minutes after the wake: the stall is found, timed from the wake.
+        for secs in (WOKE + 70..=WOKE + 600).step_by(10) {
+            scene.history.push(&woken(secs));
+        }
+        scene.stats = Some(woken(WOKE + 600));
+        scene.now = t(WOKE + 600);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (9, Level::Problem),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .reason
+                .starts_with("No new block for 10 min at height"),
+            "{}",
+            verdict.reason
+        );
+        // Blocks after the wake, then none from 170 s on: our own timer says attention, and
+        // zebrad's stall line, whose silence began after the wake, makes it a problem.
+        let mut scene = Scene::syncing(600);
+        scene.woke_at = Some(t(100));
+        scene.frozen_from(170);
+        assert_eq!(scene.verdict().level, Level::Attention);
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                590,
+                "chain updates have stalled, state height has not increased for 7 minutes. Hint: check your network connection sync_percent=94.567% current_height=Height(2950000) time_since_last_state_block=7m 2s",
+            ),
+        ]);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (9, Level::Problem),
+            "{verdict:?}"
+        );
+
+        // An RPC that stays silent after the wake is found, timed from the wake too.
+        let mut scene = Scene::at_tip(1200);
+        scene.woke_at = Some(t(WOKE));
+        scene.now = t(WOKE + 60);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (7, Level::Attention),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict.reason.starts_with("No answer for 1 min"),
+            "{}",
+            verdict.reason
+        );
+        scene.now = t(WOKE) + RPC_SILENT_PROBLEM;
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (7, Level::Problem),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.actions, vec![Action::Restart]);
     }
 
     #[test]
@@ -2559,6 +2919,36 @@ mod tests {
         assert_eq!(verdict.headline, "Syncing slowly");
         assert_eq!(verdict.reason, "94.5 % · 96 blocks/min · about 29 h left");
         assert!(verdict.actions.is_empty());
+    }
+
+    #[test]
+    fn rule_13_slow_sync_under_a_block_a_minute() {
+        // 2,000 blocks behind, 6 blocks verified in the 15 min window, the last one just now:
+        // 0.4 a minute, not the stuck wording "0 blocks/min" beside a finite ETA.
+        let mut scene = Scene::syncing(900);
+        let mut history = StatsHistory::default();
+        for secs in (0..=900).step_by(5) {
+            history.push(&stats(secs, 3_118_000 + secs / 150, 12));
+        }
+        scene.stats = history.latest().map(|s| stats(900, s.height, s.peers));
+        scene.history = history;
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                890,
+                "initial sync is very slow, or estimated tip is wrong. Hint: check your network connection sync_percent=99.9% current_height=Height(3118006)",
+            ),
+        ]);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.headline.as_str()),
+            (13, "Syncing slowly")
+        );
+        assert_eq!(
+            verdict.reason,
+            "99.9 % · 0.4 blocks/min · about 3 days left"
+        );
     }
 
     #[test]

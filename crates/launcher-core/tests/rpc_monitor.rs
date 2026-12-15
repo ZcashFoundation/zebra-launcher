@@ -40,10 +40,10 @@ const T: Duration = Duration::from_secs(20);
 /// (1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s), less a day.
 const TIP_TO_EOS: u64 = 1_043_404 * 75 + 162_596 * 25 - 86_400;
 
-/// The same from the network's height, fake-zebrad's estimated height 3,000,000: 543,404 blocks
-/// up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s, less a day. The halt comes this soon
-/// once the node catches up, 500,000 blocks at 75 s sooner than zebrad's date.
-const ESTIMATED_TO_EOS: u64 = 543_404 * 75 + 162_596 * 25 - 86_400;
+/// The same from the network's height, fake-zebrad's estimated height 2,510,000: 1,033,404
+/// blocks up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s, less a day. The halt comes
+/// this soon once the node catches up, 10,000 blocks at 75 s sooner than zebrad's date.
+const ESTIMATED_TO_EOS: u64 = 1_033_404 * 75 + 162_596 * 25 - 86_400;
 
 /// The same from fake-zebrad's highest checkpoint, 2,900,000, which zebrad dates from before
 /// its state has a block (`FAKE_ZEBRAD_NO_TIP_ANSWERS`): 643,404 blocks at 75 s, then 162,596
@@ -165,8 +165,8 @@ async fn rpc_client_calls_every_method() {
         .expect("in time")
         .expect("getblockchaininfo");
     assert_eq!(chain.blocks, 2_500_000);
-    assert_eq!(chain.estimated_height, 3_000_000);
-    assert_eq!(chain.verification_progress, 0.8333);
+    assert_eq!(chain.estimated_height, 2_510_000);
+    assert_progress(chain.verification_progress);
     assert_eq!(chain.chain, "main");
     assert_eq!(chain.headers, Some(2_500_001));
     assert_eq!(chain.difficulty, Some(123_456_789.5));
@@ -569,8 +569,8 @@ async fn monitor_follows_the_supervisor_status() {
     .await
     .expect("some");
     assert_eq!(first.height, 2_500_000);
-    assert_eq!(first.estimated_height, 3_000_000);
-    assert_eq!(first.verification_progress, 0.8333);
+    assert_eq!(first.estimated_height, 2_510_000);
+    assert_progress(first.verification_progress);
     assert_eq!(first.peers, 8);
     assert_eq!(first.mempool_transactions, 42);
     assert_eq!(first.chain, "main");
@@ -873,6 +873,54 @@ async fn the_end_of_support_is_dated_once_the_node_has_a_tip() {
     );
     // zebrad was asked once, with its tip, so no other date was ever published.
     assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
+    assert!(
+        !rpc_error.has_changed().expect("the monitor runs"),
+        "no RPC problem: {:?}",
+        *rpc_error.borrow()
+    );
+}
+
+/// A first sync: the node has no tip yet, then a tip far behind (500,000 blocks), whose
+/// estimated height zebrad projects from the tip block's time at target spacing. The chain has
+/// run slower than that, so the estimate is past the network's height by days, and a date
+/// corrected by it would be days early, often "End of support reached" (bugs-sweep-4 V13). The
+/// monitor gives no date and asks no `getdeprecationinfo` while the tip is more than 4 weeks
+/// behind its estimate, and that is no RPC problem. Before, the date was corrected by the whole
+/// 500,000 blocks.
+#[tokio::test]
+async fn a_node_far_behind_gets_no_end_of_support_date() {
+    let fake = spawn_fake_with(&[
+        ("FAKE_ZEBRAD_NO_TIP_ANSWERS", "10"),
+        ("FAKE_ZEBRAD_ESTIMATED_HEIGHT", "3000000"),
+    ])
+    .await;
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            rpc_error,
+            ..
+        },
+    ) = monitor_for(&fake);
+    let far = wait_for(&mut stats, "the tip far behind", |s| {
+        s.as_ref().is_some_and(|s| s.estimated_height == 3_000_000)
+    })
+    .await
+    .expect("some");
+    assert_eq!(far.eos, None);
+    // Polls of the tip, `getinfo` and `getmempoolinfo` go on every 100 ms; end of support stays
+    // undated.
+    let mut seen = far.updated_at;
+    for _ in 0..5 {
+        let next = wait_for(&mut stats, "a newer poll", |s| {
+            s.as_ref().is_some_and(|s| s.updated_at > seen)
+        })
+        .await
+        .expect("some");
+        assert_eq!(next.eos, None, "no date for a node far behind");
+        seen = next.updated_at;
+    }
+    assert_eq!(deprecation_calls(&fake).await, 0);
     assert!(
         !rpc_error.has_changed().expect("the monitor runs"),
         "no RPC problem: {:?}",
@@ -1275,4 +1323,16 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
         .expect("in time")
         .expect("the right cookie still gets answers");
     assert_eq!(info["blocks"], 2_500_000);
+}
+
+/// Checks fake-zebrad's verification progress, the tip's share of its estimated height.
+/// The value has no short decimal form, and serde_json's default float parser may read
+/// its JSON one unit in the last place away on some targets, so it is compared within
+/// that.
+fn assert_progress(progress: f64) {
+    let expected = 2_500_000.0 / 2_510_000.0;
+    assert!(
+        (progress - expected).abs() <= f64::EPSILON,
+        "{progress} is not {expected}"
+    );
 }

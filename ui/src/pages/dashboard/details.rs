@@ -12,15 +12,16 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
-    charts::{byte_rate, hhmm, tz_offset_min_at, uptime_text},
+    charts::{byte_rate, uptime_text},
     clipboard::copy_to_clipboard,
     components::{
         rows::{Row, Rows},
         transient::Transient,
     },
     format::{
-        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
-        pools_text, relative, rough_duration, short_hash, thousands, zec_text,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short,
+        local_when_short, named, pools_text, relative, rough_duration, short_hash, thousands,
+        zec_text,
     },
     health::warning_text,
     stats_history::{Sample, StatsHistory},
@@ -94,8 +95,8 @@ pub fn network_text(in_bps: f64, out_bps: f64) -> String {
     format!("{} in · {} out", byte_rate(in_bps), byte_rate(out_bps))
 }
 
-/// The zebrad row: `7.0.0 · /Zebra:7.0.0/`, the version with the P2P user agent when the
-/// details carry one.
+/// The version row, labelled with the node's program: `7.0.0 · /Zebra:7.0.0/`, the version with
+/// the P2P user agent when the details carry one.
 pub fn zebrad_text(version: &str, subversion: Option<&str>) -> String {
     match subversion {
         Some(subversion) if subversion != version => format!("{version} · {subversion}"),
@@ -155,7 +156,8 @@ fn chain_row(label: &'static str, text: String) -> ChainRow {
 
 /// The Verification row: `checkpoints to 2,500,000, then full` while the checkpoint verifier
 /// is at work (`checkpoint`, from [`MetricsFacts::checkpoint_at_work`]), else `full
-/// validation since 14:02` when the log said so.
+/// validation since 14:02` when the log said so (`11 Dec, 14:02` on an earlier day,
+/// [`local_when_short`]).
 pub fn verification_text(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
     match checkpoint {
         Some(checkpoint) => Some(format!(
@@ -243,11 +245,6 @@ pub fn chain_rows(
     rows
 }
 
-/// `time` as `HH:MM` in the browser's zone at that instant.
-fn local_hhmm(time: SystemTime) -> String {
-    hhmm(time, tz_offset_min_at(time))
-}
-
 fn text_cell(text: String) -> AnyView {
     text.into_any()
 }
@@ -327,7 +324,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             });
             if let Some(version) = version.or(last_version) {
                 rows.push((
-                    "zebrad",
+                    status.kind.program(),
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
@@ -399,12 +396,12 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             if !status.stop_is_graceful {
                 rows.push((
                     "Stop",
-                    text_cell("hard stop: zebrad gets no shutdown".to_owned()),
+                    text_cell(named("hard stop: zebrad gets no shutdown", status.kind)),
                 ));
             }
         } else if let Some(version) = version.or(last_version) {
             rows.push((
-                "zebrad",
+                status.kind.program(),
                 view! { <span class="muted">{version}</span> }.into_any(),
             ));
         }
@@ -432,11 +429,19 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         rows
     };
 
+    // Dated once the day it began is over: the clock is read only here, so the rows are not
+    // built again every second.
+    let full_since = Memo::new(move |_| {
+        let now = state.now.get();
+        state.node().insights.with(|insights| {
+            insights
+                .checkpoints()
+                .final_reached
+                .map(|at| local_when_short(at, now))
+        })
+    });
     let chain = Memo::new(move |_| {
-        let full_since = state
-            .node()
-            .insights
-            .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
+        let full_since = full_since.get();
         let facts = dash.metrics.get();
         let node = state.node();
         node.stats.with(|stats| {
@@ -508,7 +513,14 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                 <h3>"Chain"</h3>
                 <Show
                     when=move || chain.with(|rows| !rows.is_empty())
-                    fallback=|| view! { <p class="muted">"No data from zebrad's RPC yet."</p> }
+                    fallback=move || view! {
+                        <p class="muted">
+                            {move || {
+                                let kind = state.node().status.with(|status| status.kind);
+                                named("No data from zebrad's RPC yet.", kind)
+                            }}
+                        </p>
+                    }
                 >
                     {chain_view}
                 </Show>

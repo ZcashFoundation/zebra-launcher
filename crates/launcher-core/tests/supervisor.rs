@@ -226,7 +226,9 @@ async fn a_run_publishes_the_build_it_executed() {
 /// panics, and its panics exit 101. A Zakura node reaches Running through its RPC, stops
 /// cleanly, and each failure is classified, a stray `ZAKURA_*` variable its loader refuses
 /// included. Its line for a locked database is the one for any database RocksDB cannot open,
-/// a folder it cannot write or a broken one, so it is not taken for a lock.
+/// a folder it cannot write or a broken one, so it is not taken for a lock. A configuration it
+/// loaded and then refused, on its fatal error line or its `shutting down` line, is a
+/// configuration error with Zakura's reason, not a crash restarted into the same file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zakura_node_runs_stops_and_is_classified() {
     let fx = zakura_fixture("ok");
@@ -261,6 +263,20 @@ async fn a_zakura_node_runs_stops_and_is_classified() {
             1,
             "`ZAKURA_X`",
         ),
+        (
+            "config-refused",
+            None,
+            ExitClass::ConfigError,
+            1,
+            "mining.miner_mesh requires the Zakura P2P v2 stack",
+        ),
+        (
+            "storage-refused",
+            None,
+            ExitClass::ConfigError,
+            1,
+            "tx_retention (5000) must be at least 10000",
+        ),
     ];
     for (mode, stray, class, code, detail) in cases {
         let mut fx = zakura_fixture(mode);
@@ -284,6 +300,65 @@ async fn a_zakura_node_runs_stops_and_is_classified() {
         assert!(text.contains(detail), "{mode}: {info:?}");
         within(handle.shutdown()).await.expect("shutdown");
     }
+}
+
+/// The message of fake-zebrad's `caught-panic` panic.
+const CAUGHT_PANIC: &str = "simulated caught panic";
+
+/// A Zakura node in the `caught-panic` mode, which panics after start-up and runs on, as Zakura
+/// does after a panic it catches: started, and run on 500 ms past its panic, where a panic
+/// counts as how a run ends only if it ends within 100 ms.
+async fn outlived_caught_panic() -> (Fixture, Monitored) {
+    let mut fx = zakura_fixture("caught-panic");
+    fx.config.panic_exit_within = Duration::from_millis(100);
+    let handle = fx.spawn();
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    within(handle.start()).await.expect("start");
+    while !contains(&sub.history, CAUGHT_PANIC) {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (fx, handle)
+}
+
+/// Zakura catches the panics of the tasks it can drop, as a peer's, and runs on: a stop long
+/// after one is clean and does not name the panic, though its text names a cause that a
+/// restart cannot fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_zakura_outlives_is_not_how_a_stop_ends() {
+    let (_fx, handle) = outlived_caught_panic().await;
+    within(handle.stop()).await.expect("stop");
+    let exit = handle.status().last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    let detail = exit.detail.as_deref().unwrap_or_default();
+    assert!(!detail.contains(CAUGHT_PANIC), "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A kill of a Zakura that outlived a panic is a crash by the kill's signal, and is restarted:
+/// the panic is neither its detail nor, by its text, a cause that refuses a restart.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_zakura_outlives_is_not_how_a_kill_ends() {
+    let (_fx, handle) = outlived_caught_panic().await;
+    let pid = handle.status().pid.expect("zakurad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    let killed = SystemTime::now();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zakurad");
+    let status = wait_status(&handle, LIMIT, "the kill's exit", |s| {
+        s.last_exit.as_ref().is_some_and(|exit| exit.at >= killed)
+    })
+    .await;
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Crash, "{exit:?}");
+    assert_eq!(
+        exit.detail.as_deref(),
+        Some("killed by signal 9"),
+        "{exit:?}"
+    );
+    wait_status(&handle, LIMIT, "the restart", |s| s.run == 2).await;
+    within(handle.shutdown()).await.expect("shutdown");
 }
 
 /// Only the current run's Ready makes it Running: one from an earlier run, sent before a
@@ -1721,7 +1796,8 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
     // orphan (which ignores SIGTERM) and must answer well within STALE_KILL_WAIT; on Windows
     // the termination is immediate and the actor may be busy starting zebrad, which a cold
-    // process spawn can make slow.
+    // process spawn can make slow, after probing the RPC port the orphan held until the
+    // system released it (up to 2 s).
     let answer_within = if cfg!(unix) {
         Duration::from_secs(1)
     } else {
@@ -1756,6 +1832,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
             Some(orphan_pid)
         );
     } else {
+        // Not refused for the RPC port the orphan held: the start waited for it to be released.
         result.expect("the stale zebrad was terminated");
     }
     // It exits after the wait gave up on it: no longer shown as running.
@@ -1768,6 +1845,100 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         |s| s.stale.is_none(),
     )
     .await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// On Windows a port a terminated stale zebrad listened on can still be refused for a moment
+/// after it has ended, so a start that terminated one probes a port in use again for a while;
+/// on Unix its sockets are closed by the time it is gone, so a port still in use is another
+/// program's and fails the start at once. Here the test holds the RPC port for the stale zebrad
+/// and releases it a while after the zebrad is gone, as Windows can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_terminated_a_stale_zebrad_waits_for_its_port_on_windows_only() {
+    /// How long after the stale zebrad is gone the test releases the RPC port: about halfway
+    /// through the supervisor's 2 s wait on Windows, and long after its one probe on Unix.
+    const LATE_RELEASE: Duration = Duration::from_secs(1);
+
+    let fx = fixture("ok");
+    let holder = std::net::TcpListener::bind(fx.rpc.addr).expect("the RPC port was free");
+    // The stale zebrad's config has no [rpc]: the test holds the port in its place.
+    let orphan_config = fx.config.command.config.with_file_name("orphan.toml");
+    std::fs::write(&orphan_config, "[network]\nnetwork = \"Regtest\"\n").expect("write config");
+    let mut orphan = Command::new(fake_zebrad())
+        .args(["-c", &orphan_config.display().to_string(), "start"])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orphan");
+    // By its first line it runs the binary the pid file names. The rest of its output is read
+    // too: a write to a closed pipe would end it before the start finds it.
+    let mut stdout = BufReader::new(orphan.stdout.take().expect("piped stdout"));
+    let mut stdout = tokio::task::spawn_blocking(move || {
+        let mut first_line = String::new();
+        stdout.read_line(&mut first_line).map(|_| stdout)
+    })
+    .await
+    .expect("task")
+    .expect("the orphan started");
+    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+    let orphan_pid = orphan.id();
+    pidfile::write(
+        fx.config.pidfile.as_ref().unwrap(),
+        orphan_pid,
+        &fake_zebrad(),
+    )
+    .expect("write pidfile");
+
+    // Releases the port LATE_RELEASE after the orphan is gone by the supervisor's own check.
+    let release = tokio::task::spawn_blocking(move || {
+        // A zombie counts as alive: it is reaped once it exits.
+        #[cfg(unix)]
+        orphan.wait().expect("reap orphan");
+        let deadline = std::time::Instant::now() + LIMIT;
+        while pidfile::is_alive(orphan_pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the orphan was not terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // On Windows it is gone only once its process object is signaled, which a wait on it
+        // shows, and not as soon as its exit code is set.
+        #[cfg(windows)]
+        assert!(
+            orphan.try_wait().expect("the orphan's state").is_some(),
+            "the orphan was taken as gone before it ended"
+        );
+        std::thread::sleep(LATE_RELEASE);
+        drop(holder);
+    });
+
+    let handle = fx.spawn();
+    let result = within(handle.start_with(StartOptions {
+        kill_stale: true,
+        ..StartOptions::default()
+    }))
+    .await;
+    if cfg!(windows) {
+        result.expect("the start waited for the RPC port the stale zebrad held");
+        assert_eq!(handle.status().phase, Phase::Running);
+        within(handle.stop()).await.expect("stop");
+    } else {
+        let addr = fx.rpc.addr.to_string();
+        assert!(
+            matches!(&result, Err(SupervisorError::PortInUse(m)) if m.contains(&addr)),
+            "{result:?}"
+        );
+        assert_eq!(handle.status().pid, None, "zebrad never ran");
+    }
+    let history = within(handle.history_since(0)).await.expect("history");
+    let terminated =
+        format!("terminated a zebrad left behind by an earlier run (pid {orphan_pid})");
+    assert!(contains(&history, &terminated), "{:#?}", messages(&history));
+    within(release)
+        .await
+        .expect("the port is released once the orphan is gone");
     within(handle.shutdown()).await.expect("shutdown");
 }
 
@@ -2045,5 +2216,69 @@ async fn stop_is_not_starved_during_a_stderr_flood() {
     within(handle.start()).await.expect("start");
     within(handle.stop()).await.expect("stop");
     assert_eq!(handle.status().phase, Phase::Stopped);
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Sweep-4 V12: every node spawns from the registry's one spawner, and a node whose program
+/// sits on a network share that stopped answering blocks it in `open()` for minutes. A FIFO
+/// plays that program: opening it to read waits for a writer. Another node's start on the same
+/// spawner waited behind it with no limit, and its actor answered no Stop or logs meanwhile.
+///
+/// Linux only: there the spawner opens the program before it runs it, and that open waits on
+/// the FIFO. Elsewhere exec refuses a FIFO at once (macOS's posix_spawn too), so the spawn
+/// would fail instead of hang. The dispatch is the same on every platform, but nothing tests a
+/// spawn that hangs on a Mac (in posix_spawn) or on Windows (in CreateProcessW on a dead SMB
+/// share): CI there only lints the dispatch and runs it with spawns that return.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_does_not_open_holds_up_no_other_nodes_start() {
+    use launcher_core::process::Spawner;
+
+    /// Gives the blocked `open()` its writer, so the spawner thread goes on even if the test
+    /// fails.
+    struct Writer(PathBuf);
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&self.0);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hung_program = dir.path().join("zebrad");
+    nix::unistd::mkfifo(&hung_program, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+    let writer = Writer(hung_program.clone());
+    let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
+
+    let mut hung = Box::pin(spawner.spawn(ZebradCommand::new(
+        hung_program,
+        dir.path().join("zebrad.toml"),
+    )));
+    assert!(
+        timeout(Duration::from_millis(300), &mut hung)
+            .await
+            .is_err(),
+        "the spawner is blocked opening the hung node's program"
+    );
+
+    let mut fx = fixture("ok");
+    fx.config.spawner = Some(spawner.clone());
+    let handle = fx.spawn();
+    let limit = Duration::from_secs(10);
+    within_limit(limit, "the other node's start", handle.start())
+        .await
+        .expect("start");
+    assert_eq!(handle.status().phase, Phase::Running);
+    within_limit(limit, "the other node's stop", handle.stop())
+        .await
+        .expect("stop");
+    assert_eq!(handle.status().phase, Phase::Stopped);
+
+    drop(writer);
+    let spawned = within(hung).await;
+    assert!(spawned.is_err(), "a FIFO does not run");
     within(handle.shutdown()).await.expect("shutdown");
 }

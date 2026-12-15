@@ -27,6 +27,7 @@ use launcher_core::net::PeerAddr;
 use launcher_core::nodes::{NodeLayout, NodeSpec};
 use launcher_core::origins::{self, OriginsHandle};
 use launcher_core::p2p::conn::{LIMITS, Limits};
+use launcher_core::p2p::crawl::BUILT;
 use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pInputs};
 use launcher_core::paths::Paths;
 use launcher_core::registry::{self, RegistryConfig};
@@ -181,6 +182,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         outbound: (peers.iter())
             .map(|at| (PeerAddr::new(at.ip(), at.port()).expect("an address"), 1))
             .collect(),
+        fewest: BUILT,
     };
     let (crawling, on) = watch::channel(true);
     let (_own, own) = watch::channel(Arc::new(own));
@@ -207,7 +209,8 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     let crawler = p2p::spawn(inputs, config);
     let origins = origins::spawn(&registry, on, crawler.heard);
 
-    let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
+    // Each seed's probe gets in while the sample is short, and stays open as a listener connection.
+    let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
     let wait = async {
         while !listening() {
             ahead.fetch_add(10_000, Relaxed);
@@ -216,7 +219,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     };
     timeout(LIMIT, wait)
         .await
-        .expect("a listener connection to A and one to B");
+        .expect("the probes to A and B kept as listener connections");
     sleep(ms(200)).await;
 
     // A, a Zakura, announces each block first, and B 300 ms later; 0xc0 is no block's.

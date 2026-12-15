@@ -66,7 +66,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, the Notifier, commands; the crawler and Origins (`crawl_network`) |
 | Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the Alerts task, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
-| Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
+| Spawner, one | a task, and the thread `zebrad-spawner`: one more each time a request waits while every thread has spent `SPAWN_STALL` (2 s) on one spawn | every node's spawn; on Linux `PDEATHSIG` follows the thread that spawned it, and each thread lives as long as the registry | — | the supervisors |
 | RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers; the perf prober while the node is probed | `stats`, `details`, `rpc_error`, `rpc` (the client) and `probe` (`ProbeTip`); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the Alerts task, the bridge's tick |
 | Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the Alerts task, the bridge's tick |
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the Alerts task, the bridge's tick |
@@ -130,9 +130,10 @@ files are brought up to date and its actors started in
   a data folder the user chose for a new node, the shutdown at quit) runs in a task that
   reports back, so it never holds up the others; a node being added keeps its name, id,
   ports and folder from other changes until its check ends.
-- **Summaries.** A small task per node forwards its phase changes, and the actor
-  publishes each node's `NodeInfo` with its phase, which the tray and the `nodes` event
-  follow.
+- **Summaries.** A small task per node forwards its phase changes, and a start's download
+  beginning or ending, and the actor publishes each node's `NodeInfo` with its phase and
+  whether a start downloads its release (`NodeSummary::downloading`), which the tray and
+  the `nodes` event follow.
 - **Files.** The first node, migrated from a single-node launcher or created at the first
   run, keeps the launcher's own locations (`NodeLayout::Launcher`: `zebrad.toml` in the
   config directory, pid file, cookie and state in the data directory, `zebrad.log` in the
@@ -178,7 +179,8 @@ files are brought up to date and its actors started in
   empty, the last node goes too (`RegistryConfig::keep_one`). The removal takes all of the
   node's start permits and its config permit (no start or apply can begin), stops it,
   and checks the pid file: the supervisor removes it when its own run ends, so a live
-  zebrad there is one an earlier launcher run left, and the removal fails naming its pid
+  zebrad there is one an earlier launcher run left, and the removal fails naming its
+  program (zakurad for a Zakura node) and pid
   (the user stops it, or starts the node and lets Zeal stop it). Then the node leaves the
   list, which is saved, and the Alerts task forgets it, and only then, in a task, its supervisor ends and its chain state
   is deleted with `delete_node_data`'s rules when asked, then its stored history, which the
@@ -188,8 +190,12 @@ files are brought up to date and its actors started in
   node or a new data folder that reaches the removed node's folders is refused
   (`NodeError::DataDirDeleting`). A quit during a long deletion
   so never leaves the node listed with part of its state gone; what cannot be deleted
-  stays, named in the error (`NodeError::LeftBehind`), which the UI shows in the error
-  banner since the node has gone. Kept data stays where it is. A removed node's id is held
+  stays, named in the error (`NodeError::LeftBehind`; also a chain state whose data folder
+  is missing, its disk unplugged), which the UI shows in the error
+  banner since the node has gone. A chain state that cannot be deleted stops the removal
+  there: a folder node's own folder stays too, unnamed in the error (with the history,
+  unless the state was renamed first, as does the first node's history), for the user to
+  delete by hand, as the node is off the list. Kept data stays where it is. A removed node's id is held
   back only while `<app data>/nodes/<id>` exists: the first node keeps its files in the
   launcher's own folders, so its id can go to a new node even when its data was kept.
 - **A peer cache of its own.** zebrad's default `network.cache_dir = true` shares one peer
@@ -295,19 +301,24 @@ ends the start at once and frees its permit, though the supervisor has nothing t
 every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches the
 count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`). The
 download goes on. A failure is sent to the supervisor as the program's reason, so the spawn
-fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). A restart, and
+fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>", or "release
+failed verification: <why>" for one `ReleaseError::Rejected`). A restart, and
 an update that changes the program, resolve it before anything else and do not send a failure
 (`set_program(keep)`): the restart fails with the reason before it stops the node, which runs
-on with its program, crash restarts included. Before every spawn of a release's program, crash
-restarts and the config editor's restarts included, the supervisor checks its size and sha256
-against `verified.json` on the blocking thread of its spawn step (`check_release`): a program
-changed or gone since fails the spawn the same way ("<tag> does not match its verification").
-The registry tells the task which releases are in use (each node's program, and the program of
-a run that has not ended) whenever its summaries change, so a removal deletes an unused
-release outside the window at once; it fetches every release in use in the background when it
-starts, and retires a release whose run halted with `EosHalt` (`ReleasesHandle::retire`, kept
-in `releases.json`). All three channels are bundled for offline use despite the installer-size
-cost.
+on with its program, crash restarts included. A config apply does so too, while the node runs
+(`NodeHandle::program_for_restart`). Neither reads as a failed start: the error is
+`StartError::ProgramNotReady`, "the node's program is not ready, so nothing was stopped: <why>"
+(an apply's: "... so nothing was saved: <why>"). A start, a restart and an apply all name a
+release in the node's status while it downloads (`Status::downloading`). Before every spawn of
+a release's program, crash restarts and the config editor's restarts included, the supervisor
+checks its size and sha256 against `verified.json` on the blocking thread of its spawn step
+(`check_release`): a program changed or gone since fails the spawn the same way ("<tag> does
+not match its verification"). The registry tells the task which releases are in use (each
+node's program, and the program of a run that has not ended) whenever its summaries change, so
+a removal deletes an unused release outside the window at once; it fetches every release in use
+in the background when it starts, and retires a release whose run halted with `EosHalt`
+(`ReleasesHandle::retire`, kept in `releases.json`). All three channels are bundled for offline
+use despite the installer-size cost.
 
 The Docs tab's Book, Config and Changes sections call
 `get_node_docs(node) -> Result<NodeDocs, String>`. `NodeDocs` carries the
@@ -425,7 +436,10 @@ Zeal (`zeal`) or of the computer (`machine`) from the stored history
 tick's rows; see "History" in [Status and metrics](#status-and-metrics)). A chart that
 refreshes passes the last answer's `at` as `since` and gets only the points of rows taken
 after it, which it adds to its own; a `since` past `at` (the clock stepped back) gets the
-whole span, which replaces them, and the answer's `since` is then empty. For a span read
+whole span, which replaces them, and the answer's `since` is then empty. A node's height,
+blocks behind and by-height series hold only the rows taken since its network last changed
+(`node.json`'s `network`), and a `since` from before that change also gets the whole span,
+with the answer's `since` empty. For a span read
 from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
 row stood for the step while it was open, and replaces its points from there. The mock
 answers from rows it keeps of its own samples.
@@ -487,7 +501,13 @@ by the webview, or the window hidden by Zeal, which a webview may not tell the p
 again, by either, it waits for the tick the show asks for and moves with it, or after 2 s
 without one (the mock, a failed call): moved first, it would read the values from before
 the hide as old as the hide was long, and a node that is fine would read "RPC not answering"
-until the tick landed. `set_ui_visible` carries `AppState.shown` too, from the page's
+until the tick landed. Each second, shown or not, `PageClock::wake_check` also reads the
+page's monotonic clock (`performance.now()`) and notices a sleep as the herd's `wake_check`
+does: a step 30 s longer by the wall clock than by the monotonic one, which stops in a sleep
+on Linux and macOS, or, the page shown throughout, a step of a minute or more by the
+monotonic clock, which counts a sleep on Windows (a sleep while hidden goes unnoticed there).
+It sets `AppState::woke_at`, from which the health verdict and the node summaries count a
+node's silence. `set_ui_visible` carries `AppState.shown` too, from the page's
 `visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
 window is in the tray does not start the ticks, and the last call has the state of now.
 
@@ -561,19 +581,29 @@ notifications are registered with. It must not be a tokio blocking-pool thread, 
 Linux `PR_SET_PDEATHSIG` fires when the spawning *thread* exits. The registry starts one
 spawner and gives it to every node's supervisor (`SupervisorConfig::spawner`), so every
 node's parent-death signal follows that one thread, which lives as long as the registry;
-a supervisor given none (the tests) starts a thread of its own. `Spawner::spawned`
-counts the processes the thread spawned.
+a supervisor given none (the tests) starts a thread of its own. The spawner's task hands
+each request to a thread that is not spawning. A spawn can hang: opening a program on a
+drive or network share that stopped answering blocks in the kernel for minutes. So once
+every thread has spent `SPAWN_STALL` (2 s) on one spawn and a request waits, the task starts
+another thread, which lives as long, and no node's start waits behind another's.
+`Spawner::spawned` counts the processes its threads spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The
 deterministic causes are detected from the node's own lines, read in its implementation's
 `LogDialect` (`logs::Detector`), and win over the exit code (zebrad exits 1 for a config
 error and aborts with 134 for the panics, Zakura's panics unwind with 101, which alone say
-little). `ExitClass` has these variants:
+little). A panic counts only if the node exits within `PANIC_EXIT_WITHIN` (10 s,
+`SupervisorConfig::panic_exit_within`) of it, and then the first such panic: zebrad's panics
+abort it at once, but Zakura catches those of the tasks it can drop, such as a peer's, and
+runs on. A panic it outlives is neither the detail of a later exit (a stop, a kill by a
+signal) nor, by its text, its class, which would refuse a restart, and it does not hide a
+panic that ends the run, however soon after it that one comes (a run keeps its latest 16
+panics until it outlives them). `ExitClass` has these variants:
 
 | Class | Set when | Then |
 | --- | --- | --- |
-| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`) | `Failed`, not retried |
+| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`). Zakura also refuses a file it loaded: any `error: zakura fatal error:` line on stderr (its checks of the loaded file, `mining.miner_mesh` without the v2 stack say; Zakura prints that line only when it cannot start, where zebrad prints it also when a component fails to shut down), or its `shutting down Zakura due to an error` line saying `invalid state storage configuration:` or `block verification concurrency limits`; the exit's detail is Zakura's reason | `Failed`, not retried |
 | `EosHalt` | panic `Zebra refuses to run` (Zakura: `Zakura refuses to run`) | `Failed`, not retried |
 | `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on) | `Failed`, not retried |
 | `DbOpenFailed` | Zakura's `shutting down Zakura due to an error` line saying `cannot open state database at`: Zakura gives that error for anything RocksDB refuses (a lock another process holds, a folder it cannot write, a broken database) and drops RocksDB's reason, so Zeal does not call it a lock | `Failed`, not retried |
@@ -635,7 +665,12 @@ and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
 - **Stale process:** an orphan cannot be adopted, because its pipes are gone. On startup
   the user chooses "wait for it to exit" or "kill". While `Status.stale` shows it, the
   supervisor checks every second whether it is still alive and clears the field once it
-  exits, also when it outlived the 5 s wait after "kill".
+  exits, also when it outlived the 5 s wait after "kill". After "kill" the start waits up to
+  5 s for the process to be gone: on Windows, where `TerminateProcess` only starts the
+  termination, until its process object is signaled, which follows the closing of its
+  handles. The port check that follows then probes a port in use again for up to 2 s on
+  Windows, which can refuse a port for a moment after the process that held it ended; on
+  Unix the process's sockets are closed by the time it is gone, so it does not wait.
 - **AppImage:** a node's selected channel sidecar is copied out of the FUSE mount into a
   channel- and launcher-version-specific app data directory and run from there, so zebrad
   survives the mount going away. A channel is found and copied once while Zeal runs, at
@@ -717,17 +752,22 @@ Applying an edit:
 2. `apply_config` checks TOML syntax and the token, so an external edit is never silently
    overwritten. It refuses non-loopback RPC (including the indexer and lightwalletd
    listeners), metrics or health addresses and cookie auth off. It writes atomically (temp file + rename, `.bak` kept) and sets a pending-apply
-   marker.
+   marker. A `zebrad.toml` that is a symbolic link (kept in a dotfiles folder, say) stays
+   one: this save, `ensure` and a rollback write the file it leads to. On Unix every
+   write keeps the file's mode, so a `zakura.toml` made owner-only (`chmod 600`) for its
+   inline `zakura_node_secret_key` stays so, and its `.bak`, `.abandoned` and
+   `.before-reset` copies get that mode too.
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. While zebrad is stopping the save is refused
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
    no rollback. Otherwise zebrad restarts gracefully, and the save waits as long as the
    start does: until its RPC answers, or 30 s with zebrad still starting (both `applied`). On
-   `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
-   stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
+   `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows the exit's
+   detail, the node's refusal (from its stderr, or the reason on Zakura's `shutting down`
+   line for its storage-mode and verification-limit checks), plus "rolled back". A start refused before anything ran (a port taken, a stale
    zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
    `not_started` and the refusal, and the editor keeps the draft. Any other failed start
-   keeps the new file, which zebrad got past loading (outcome `not_started`). A launcher
+   keeps the new file, which zebrad got past loading and checking (outcome `not_started`). A launcher
    exit during the restart restores the `.bak` too, since zebrad never loaded the new
    file. A crash mid-apply rolls back on the next launch via the marker. Both ways the interrupted file is kept as
    `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's
@@ -769,7 +809,9 @@ a save may hold a value an older Zeal cannot parse: 4 for the release and picked
 file of an older version as it was, as `launcher.json.v<version>` (replacing a copy from an
 earlier upgrade from that version), for going back to a Zeal that cannot read the new one
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
-of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
+of a development build's file still loads and is dropped by the next save. A leading UTF-8 byte order mark, which
+Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and the next save leaves it out. A
+`launcher.json` that is a symbolic link stays one: saves write the file it leads to. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep
@@ -795,13 +837,14 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | `check_program(kind, path)` | `String` (the version) | `impls::check_program`: runs a picked file with `--version` as `add_node` and `update_node` do, and gives its version or why a node of `kind` cannot take it |
 | `list_releases(kind)` | `Vec<ReleaseInfo>` | the kind's window and every release with a state (Listed, Downloading, Verified, Failed, Rejected, Unsupported), newest first; empty off Linux |
 | `fetch_release(kind, tag)` | `()` | downloads and verifies a release unless it is kept (any tag that verifies, a Zebra beta too); off Linux "Zebra and Zakura publish Linux binaries only" |
-| `refresh_releases` | `()` | fetches the release lists from GitHub now, then cleans up |
+| `refresh_releases` | `()` | fetches the release lists from GitHub now, then cleans up; fails with each kind whose list was not fetched and why (a 403 rate limit, no network); the lists are then fetched again after 5 min, 30 min, then every 2 h until they are |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
-| `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |
+| `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier. Settings stays mounted, so it reads it each time its page comes on screen, and while it is, when the folder changes or Delete node data ends |
+| `node_ids_with_files` | `Vec<NodeId>` | read-only: the ids whose folder is in `<app data>/nodes` (`nodes::ids_with_files`), which `add_node` gives no new node, so a removed node's kept folder holds its id back; the add-node dialog reads them each time it opens and shows the id and folder `add_node` gives, not a kept one; nothing when the folder cannot be read |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
 | `delete_legacy_state` | `u64` (bytes freed) | removes `dirs::cache_dir()/zebra/state` only (the peer cache stays), with the rules of `delete_node_data` and the zebra cache dir as the only root; refuses when a node's own state dir is inside that cache dir |
-| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the Alerts task forgets the node's sync record, so its next start is a first start (what it raised stays raised), and the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the node and its history all the same, then fails |
-| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log, then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
+| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: refused, with nothing deleted, while the node's pid file names a live zebrad from an earlier launcher run (on macOS one outlives a force quit), which has the chain open, so the deletion would free none of its space (the error names the node's program, zakurad for a Zakura node, and its pid); otherwise removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; a chain on a disk of its own, mounted at the state (or where a `state` link leads) or at zebrad's database folder `state/state`, is emptied where it is instead (but for the `lost+found` at the top of the disk, which belongs to the filesystem and only root can delete) and stays mounted, as a mount point cannot be renamed and one below the state would move into `state.deleting` with it, leaving zebrad's next start to make its chain on another disk; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the Alerts task forgets the node's sync record, so its next start is a first start (what it raised stays raised), and the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the node and its history all the same, then fails. A node whose data folder is missing (its disk unplugged, or the mount or share it is in not mounted) fails it with nothing deleted, its history included, rather than freeing 0 bytes: the chain on that disk stays. A data folder that is itself a mount point is an empty folder while unmounted, so it is not caught: the call frees 0 bytes and forgets the history |
+| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log (the values of credential keys redacted in both), then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
 | `complete_first_run` | `()` | sets `first_run_done`; from then on the nodes that start at launch do |
 
 No node is started before the first run is complete: `firstrun::start_allowed` is the
@@ -836,9 +879,10 @@ the node while it is stopped and removed.
 
 ```text
 tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad running"
+  (one Zakura node: Start zakurad | Stop zakurad          tooltip: "Zeal: zakurad running")
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
-window close --(close_to_tray && tray exists)--> hide; the nodes keep running, and the
-  ticks and herd events wait until the window is shown again
+window close --(close_to_tray && tray exists && a second launch reaches Zeal)--> hide; the
+  nodes keep running, and the ticks and herd events wait until the window is shown again
             '--(otherwise)--> last window closed -> ExitRequested
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
@@ -846,16 +890,30 @@ Quit / ExitRequested -> prevent_exit -> wait for an update install that is repla
   max(grace + 10 s, 70 s) -> the history recorder's flush, capped at 10 s -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
 second launch / macOS dock while quitting -> exit::restart: Zeal starts again after the exit
+second launch / macOS dock with no app state (startup running or failed) -> window left as is
 ```
 
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's
   summaries: Start (all) starts every node that is stopped or failed, Stop (all) stops
-  every node that runs; with one node the items and the tooltip read as they always did.
+  every node that runs; a node whose start downloads its release counts as starting
+  (`tray::shown_phase`), so Stop ends that start and Start leaves it. A node whose start was
+  refused because a zebrad from an earlier run still holds it (`NodeSummary::stale`) is
+  blocked (`tray::is_blocked`): Start leaves it, and the tooltip counts it on its own
+  ("Zeal: 1 running, 0 stopped, 2 blocked by an earlier run"), or reads "Zeal: an earlier
+  zebrad is still running" when it is the only node. Otherwise, with one node the items and
+  the tooltip read as they always did. Texts for one node name its program
+  (`NodeKind::program`), so a Zakura node's read "Start zakurad", "Zeal: zakurad running" and
+  "Zeal: an earlier zakurad is still running".
   Submenus per node come later. On Linux it is
   libayatana-appindicator: menu only, no click events, no tooltip. If the library is
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
   hook leaves it out of the log, where it would read as a launcher crash) the tray is
   skipped with a warning, `AppState::tray_ready` stays false and closing the window quits.
+  The library builds the icon even where no desktop draws it, so a hidden window may come
+  back only through a second launch, which on Linux reaches Zeal over the session D-Bus.
+  `tray_ready` is therefore set only once `launcher_core::instance::relaunch_reaches_this_zeal`
+  connected to that bus (within 5 s; always on Windows and macOS): without one (WSL without
+  systemd) closing the window quits, with a warning in the log.
 - The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics
   (`launcher_core::exit::ExitGuard`): a second exit request passes through once the
   shutdown finished; `RunEvent::Exit` blocks on the shutdown as a last resort. On macOS,
@@ -869,13 +927,26 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
   running Zeal, which shows its window. On Linux the plugin needs a session D-Bus and
   lets the second launch run without one, so startup also takes an exclusive lock on
   `<config>/zeal.lock` (`launcher_core::instance`) before it reads anything, and refuses
-  to start while another Zeal holds it. A restart waits up to 5 s for the old Zeal to let go.
+  to start while another Zeal holds it. A restart, or a launch while Zeal quits, waits up
+  to 5 s for the old Zeal to let go, and then as long as the quitting Zeal's mark says (at
+  most 2 h): every shutdown, a restart's included, first writes `quitting <secs>` into the
+  lock file, the sum of its caps (`InstanceLock::mark_quitting`). So without a session
+  D-Bus, a second launch while quitting starts once the old Zeal exits, as the plugin's
+  restart does where it hands the launch over. Windows keeps a locked file from being read,
+  so there a restart waits the 5 s only, and the plugin hands every other launch over
+  anyway. The next Zeal to take the lock empties the file, and a launch waiting on the
+  mark stops as soon as it is gone, so of two launches while quitting the one that loses
+  the race is refused once the other starts. A second shutdown (`RunEvent::Exit`) writes
+  its mark over the first, so the file is never empty meanwhile.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
   hidden and a native error dialog names the error (for a directory that cannot be
   created, that directory) and the log directory, except for a paths error, which comes
   before the log is opened; dismissing it
   exits with code 1, and so does a dialog that could not be shown or got no answer within
-  60 s. A
+  60 s. A second launch or a dock click meanwhile leaves the window hidden
+  (`launcher_core::exit::Relaunch::of`): startup made no app state, so every command in it
+  would fail with "state not managed", and closing it would end Zeal before the dialog was
+  read. A
   `zebrad.toml` that cannot be updated is not fatal: zebrad reports it and the editor can
   fix it. Nor is a node's `zebrad.log` that cannot be opened: that node's output stays in
   memory only, and its log's first line says why.
@@ -893,8 +964,14 @@ from the others, so a slow or failing call holds up no other tier (`Cadence::def
 tip every 10 s, every 2 s early in a start; `getinfo`, `getmempoolinfo` and `/ready` every
 minute; `getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
 tip, so `eos_from` moves the date earlier by the node's lag, and a node with no tip yet gets
-no date (`end_of_support`); the dashboard's countdown, the health verdict and the updater's
-`eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
+no date (`end_of_support`). Neither does a node more than 4 weeks behind its estimated height
+(`MAX_DATED_LAG`), such as a first sync, which is not asked until it catches up to that:
+zebrad projects the estimate from its tip block's time at target spacing, and the chain has
+run about 0.5 % slower, so from a tip months or years old the estimate is days past the
+network's height and the date would be days early, often "End of support reached". The
+dashboard's countdown, the health verdict and the updater's `eos_within` read the corrected
+date. The monitor publishes
+`watch<Option<NodeStats>>`
 (`best`, the best block's height and hash from one state read, which the herd compares;
 `warning`, zebrad's own `getinfo.errors`; `ready`, whether `/ready` last answered 200)
 and `watch<Option<NodeDetails>>`. `/ready` is asked only while the node is `Running` with a
@@ -1042,22 +1119,31 @@ come only from the peer lists). The page asks for them at once and every 30 s wh
 on screen in a shown window, each time with `since` from where the last answers reached,
 and takes the answers of all kinds together, one ask at a time. Answers that land after the
 series started over, for another node or span or for the same one picked again (the series'
-version moved), are dropped: they follow points the series no longer has. A node or range
+version moved), are dropped: they follow points the series no longer has. Delete node data
+starts them over too (`NodeState.chain_forgotten`), on a page on screen when it ends: the
+backend forgot the node's series, and an answer that follows a `since` with no points changes
+none. A node or range
 picked, or the page shown again, while an ask is out is asked for as soon as that ask
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
 all of the stored history. The Height and Peers tiles' deltas come from it over every
 range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
-of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
+of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). A
+node's heights are only those of its network since it last changed, as the backend serves
+them (docs/RESOURCES.md, "Chart series"). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
 the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
 gaps, and a memo compared by value would tell its readers it changed every time it ran.
 Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
-monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
+monitor's 10 s tips; a sample of another chain, from a node moved to another network,
+starts them again) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 60 s; a time reads the counts of the
 newest list at most 120 s before it). It answers, over a window, the block rate, the ETA to
-the tip, the last height change and how long the peer count has been low, and whether the
+the tip (at the rate the blocks left shrink: zebrad's estimate of the tip rises with the clock,
+so a node slower than the network's own blocks is "not catching up", with no ETA; the samples
+before genesis, with an estimate of 0, are left out), the last height change and how long the
+peer count has been low, and whether the
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most
 120 s apart from one at or before that time up to now, none with an inbound peer (two lists
 far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
@@ -1104,7 +1190,8 @@ The 21 rules are tried in order and the first match wins, cause before symptom: 
 launcher update (1: on every node when the update did not complete, and only on a node
 that did not come back until it runs with RPC and its channel's zebrad); every phase but
 running (2 to 6: failed, backoff or crash loop, stopping, stopped or an earlier zebrad
-still running, starting or a slow start); what can be wrong while running: the disk with
+still running, starting or a slow start, a start that downloads its release counting as
+starting while its phase is still stopped or failed); what can be wrong while running: the disk with
 the node's data almost full (19) and the computer's memory nearly exhausted (20, on the
 node that carries the memory verdict), before 7 to 16 (a silent RPC, no peers, a stalled
 sync, no new block at the tip, an urgent end of support or an install countdown, few
@@ -1120,7 +1207,19 @@ are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips m
 `STALL_AT_TIP` 10 min, `RECENT_ERRORS` 10 min, `RECENT_CRASH` 1 h, `CRASH_LOOP` 3,
 `EOS_URGENT` 3 days). `NodeState.phase_since` records when the node's phase last changed,
 for every node whether selected or not, for the "stop requested N s ago" and "for N min" in
-the reason. `summary_text` builds the plain-text report
+the reason. A running node's wait for its first statistics (rules 7 and 17) counts from it
+too, not from the spawn: Running is the RPC's first answer, and a slow start is rule 6's.
+zebrad's own stall line ("chain updates have stalled") makes rule 9 a problem and fires
+rule 10 at once, until the height rises after it: zebrad writes a progress line once a
+minute, so an older one says nothing about the silence since the last block.
+After a sleep (`HealthInput.woke_at`), rule 7's silence and the stall times of rules 9 and 10
+count from the wake at the earliest, as the herd's timers do: nobody polled the node across
+it, the statistics stay from before it until the monitor's next poll, and zebrad's tip
+estimate runs on while the height waits for its first block. A stall line of zebrad's whose
+silence began before the wake says nothing either: zebrad times it on the wall clock too.
+The sidebar's, the overview's and the node header's "RPC not answering", and the Dashboard's
+freshness sentence ("No RPC answer for N min"), count from the wake the same way.
+`summary_text` builds the plain-text report
 that "Copy summary" puts on the clipboard (verdict, versions, phase, sync, peers, mempool,
 disk, the node's resources and the computer's, ports, end of support, the newest problems and
 the run's events, with absolute local times) from the same input, so it cannot disagree with
@@ -1130,12 +1229,18 @@ the page.
 chart data and the page order; the cards are in `ui/src/pages/dashboard/`. `status_card.rs`
 shows the verdict with its actions and the Copy summary button beside the sync hero
 (figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
-metrics and the log). `tiles.rs` holds the range row with its freshness sentence and the
+metrics and the log). A node runs for days, so the times that are often from an earlier day
+(full validation since, here, in the Chain card and in This run; the mempool's start in This
+run; the process table's Started) give their day once it is over: `14:02` on the day itself,
+`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its freshness sentence and the
 six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
 from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
 minute from the heights; `count_change`), the statistics history, the metrics and the free space on
 the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
-warning tone while the verdict's peer or disk rules hold. The page itself
+warning tone while the verdict's peer or disk rules hold. Before a node's first answer of the
+session, the Disk tile's detail and the Peers card's caption wait for zebrad's metrics or RPC
+only while it starts, runs or waits to restart (`Phase::is_active`); a stopping, stopped or
+failed node's say its phase, as the sync hero does (`charts::idle_note`). The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
 crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
 tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table
@@ -1143,7 +1248,12 @@ adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere
 only while the page is shown) and the peer set's ready and unready counts from the metrics. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
-value is a gap in its line. `resources.rs` is the Resources card under the charts (see
+value is a gap in its line. The x axis has at most four times on a clean step, from 15 s up to
+52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
+across a midnight a tick on a midnight reads as its date (`15 Dec`), or over more than a year
+as its month and year (`Oct 2025`), and the tooltip, the table and the summary date a sample
+from an earlier day than today (`9 Dec, 03:10:00`, `charts::sample_time`). `resources.rs` is
+the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
 over the last minute and sparklines and three charts of the stored history on the range
 control (CPU and memory beside the computer's, and disk I/O read and written), the table of
@@ -1172,8 +1282,11 @@ reachable only at the tip and when the lists of the run cover the last 15 minute
 an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
 statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
 card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
-outlive the page, which is mounted only while it is shown. Every other slot
-renders in every state: loading, running, stopped and refetching replace values in place.
+outlive the page, which is mounted only while it is shown. Delete node data forgets them,
+with the statistics and metrics histories whose newest values the hero and tiles show
+(`NodeState::forget_chain`), and starts the page's series over (above), so the page shows no
+figure of the deleted chain, whether it is on screen when the deletion ends or shown after.
+Every other slot renders in every state: loading, running, stopped and refetching replace values in place.
 
 **Peers page.** `ui/src/pages/peers.rs` compares the Running nodes on the selected node's
 network, the first 8 in node order, as `get_peers` reports them ([PEERS.md](PEERS.md)). Each
@@ -1181,8 +1294,9 @@ node has a chip, on by default; the rest are greyed ("8 at most"), and a chip wh
 fails has a warning mark with the failure's kind. A chip change narrows the report's masks to the
 chosen nodes in the UI (`project`) and asks nothing. A toggle picks the connected peers or the
 address books. Address book is refused, with a tooltip, once a book report found that no chosen
-node's run has `getnodeaddresses`. A book's state row (All, live, stale, connecting, never
-connected, failed, and unknown while an entry has a state Zeal does not know) picks its entries,
+node's run has `getnodeaddresses`, and never while every chip is off. A book's state row (All,
+live, stale, connecting, never connected, failed, and unknown while an entry has a state Zeal
+does not know) picks its entries,
 and the range control (4 h by default) the history. The page asks for the report and the history
 (`get_peer_history`) at once and every 60 s (`PEERS_EVERY`) while it is the shown tab in a
 visible window and a node runs, and again when the Running nodes change. A change of set or
@@ -1203,7 +1317,8 @@ gauges as a 0 to 5,000 bar (live solid, stale light, pending outline, new dots, 
 and the rows' `ab` as columns on one y scale; `churn.rs` draws the `pc` differences, headed by
 `NodePeers::connected`. Both build
 each node's chart once from one memo of the history, say "Collecting: one point a minute."
-below 2 columns, outline a column with no value, and name a column by its time, or under All
+below 2 columns, outline a column with no value (so their empty text stands only when every
+column is known and zero, `Columns::blank`), and name a column by its time, or under All
 by its day and time. `overlap.rs` heads each column with the node's set size and source,
 draws each pattern's bar as a share of the largest row's, and for connected peers captions a
 Zakura node's v2 count (`PeerGauges::v2`). `diversity.rs` lists a node only
@@ -1239,6 +1354,8 @@ the lines from before the run's spawn, which a replay brings, tell nothing of it
 run's start line among them counts as an earlier run). The Logs page shows these cards in a
 collapsible analysis panel, with the stage card and the activity chart; the dashboard
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
+list's lines show their time in the browser's zone, as these cards do (`log_view::log_time`);
+the hover title keeps the line's UTC timestamp. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
 Logs page was last looked at (`NodeState::unseen_problems`): the growth of `problems_total` in
 the backend's `LogCounts`, which the ticks bring, since the counts taken when the page was
@@ -1258,7 +1375,13 @@ previous run stopped: `launcher_event` reads the supervisor's `zebrad started (p
 lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
 a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
 timeline, its run's header) are written for zebrad and name a Zakura node's program and file
-through `format::named`, with the status's `kind`.
+through `format::named`, with the node's `kind`. So do these Dashboard texts: the Node card's
+hard-stop row, the Chain card's empty state, the Peers caption, the Disk tile's detail, the
+Blocks behind subtitle, This run's empty state and the Grafana line; and on the Logs page the
+Sync stage card, the startup timeline's empty state and the log list's empty state; and the
+verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The Node
+card's version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
+`named` must not touch) name the program with `kind.program()`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
 zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration
@@ -1441,6 +1564,9 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
      or stopping on the way to a start, as in a restart or a config apply)
   -> stop every node (graceful, kill after its grace period), capped at the longest
      supervisor::shutdown_cap = max(grace + 10 s, 70 s), the exit flow's cap
+  -> NodeControl::before_install, outside that cap: the history recorder closes the runs that
+     stopped and writes and syncs its files (RecorderHandle::checkpoint, at most 10 s), which
+     the Windows installer's exit skips
   -> write <config>/pending_update_check {from, to, zebrad_was_running, running_nodes}
   -> Update::install -> exit::restart: the exit flow, then Tauri's restart
      (Windows: the installer exits the app)
@@ -1465,10 +1591,16 @@ since, must be running. Every node the marker lists as running
 (`PendingUpdate::nodes_to_check`: a marker from a single-node launcher means the first
 node, and a node removed since is left out) must also reach `Running` with an RPC address
 within 5 minutes, each checked side by side and started first unless it starts at launch
-by itself. A node that had halted at its end of support is not in the list.
+by itself. A node that had halted at its end of support is not in the list. The 5 minutes
+count only the time the computer is awake: the gate counts them in steps of at most 10 s,
+and a step of a minute or more spans a sleep, which the monotonic clock counts on Windows,
+so it counts nothing.
 
-Once a node's RPC stats answer, the gate checks the reported zebrad version with that
-node's own `ZebradChannel::version_matches`. The base version must equal the channel pin.
+Once a node's RPC stats carry a zebrad version, the gate checks it with that node's own
+`ZebradChannel::version_matches`. Stats published after zebrad's first `getinfo` failed
+carry none: the gate waits for the next `getinfo` (a minute later) within the 5 minutes,
+and a node that reports no version by then fails as not healthy. The base version must
+equal the channel pin.
 Build metadata does not relax that check: when it reports a commit hash, such as
 `7.1.0-alpha.0+git.<commit>`, the hash must also match the pinned commit. A base-version
 or reported-commit mismatch fails the gate promptly instead of waiting for the 5-minute
@@ -1482,7 +1614,7 @@ when the update did not complete), and recovery hints:
 | still the old launcher version: the update did not complete | open logs, releases page |
 | a running node's RPC stats report another base version than its channel pin | reinstall the intended bundle, open logs, releases page |
 | zebrad `Failed { EosHalt }`: past its end of support, update required | releases page |
-| zebrad failed otherwise, stopped by itself (exit code 0 with no stop asked for, which is not restarted), or not `Running` with RPC in 5 minutes | open logs, reset config, releases page |
+| zebrad failed otherwise, stopped by itself (exit code 0 with no stop asked for, which is not restarted), or not `Running` with RPC (and a reported version) in 5 minutes | open logs, reset config, releases page |
 | a stale zebrad (`Status.stale`) still blocks the start at the limit, or blocked it and exited while the node stayed stopped; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start

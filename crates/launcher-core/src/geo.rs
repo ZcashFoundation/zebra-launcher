@@ -20,10 +20,10 @@ use crate::{fetch::FetchError, net::public, paths::Paths};
 
 /// Where DB-IP publishes `dbip-city-lite-YYYY-MM.csv.gz`, for this month and the one before.
 pub const BASE: &str = "https://download.db-ip.com/free";
-/// A download fails past 160 MiB (84.5 MB in December 2026), 60 s with no byte or 30 minutes.
+/// A download fails past 160 MiB (84.5 MB in December 2026) or once 60 s pass with no byte. The
+/// whole has no time limit, so a slow link that keeps sending finishes.
 const MAX_DOWNLOAD: u64 = 160 << 20;
 const STALL: Duration = Duration::from_secs(60);
-const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TABLE: &str = "dbip-city-lite-";
 /// How often an idle `Ready` reads the clock, to offer a month it has turned to.
 const RECHECK: Duration = Duration::from_secs(3600);
@@ -103,8 +103,8 @@ async fn run(config: GeoConfig, out: Out, mut cmds: mpsc::Receiver<GeoCmd>) {
         let GeoCmd::Fetch = cmd else { continue };
         let GeoView { state, table } = out.borrow().clone();
         let built = tokio::select! {
-            fetched = tokio::time::timeout(TIMEOUT, download(&config, &out)) => {
-                match fetched.unwrap_or(Err(GeoFail::Network)) {
+            fetched = download(&config, &out) => {
+                match fetched {
                     Ok(Some(month)) => install(&config, &out, month).await.map(Some),
                     other => other.map(|_| None),
                 }
@@ -144,8 +144,8 @@ async fn download(config: &GeoConfig, out: &Out) -> Result<Option<String>, GeoFa
     for month in months.iter().filter(|m| installed < Some(m.as_str())) {
         progress(0, None);
         let get = client.get(format!("{}/{TABLE}{month}.csv.gz", config.base));
-        let sent = tokio::time::timeout(config.stall, get.send()).await;
-        let response = sent.ok().and_then(Result::ok).ok_or(GeoFail::Network)?;
+        let sent = crate::fetch::unstalled(config.stall, get.send()).await;
+        let response = sent.map_err(|_| GeoFail::Network)?;
         if response.status() == reqwest_tls::StatusCode::NOT_FOUND {
             continue;
         }

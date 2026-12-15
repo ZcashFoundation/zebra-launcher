@@ -46,11 +46,12 @@ has turned, and a day after a failure ([HEADLESS.md](HEADLESS.md#config)).
   while Zeal keeps running; Zeal never fetches it on its own.
 
 **The download.** HTTPS only, and no redirect may leave HTTPS. It is refused past 160 MiB,
-whether the server declares that size or sends it, after 60 s with no byte, or after 30 minutes
-in all. Its progress shows every second, and Cancel stops it and deletes the partial file. The
-file is then decompressed and checked row by row ([SECURITY.md](SECURITY.md#untrusted-input)), in
-a few seconds. A failure names its kind (network, not found, not yet published, too large,
-invalid file, or disk), and the table in use stays.
+whether the server declares that size or sends it, or after 60 s with no byte, however long it
+has gone on: a slow link that keeps sending finishes. Its progress shows every second, and
+Cancel stops it and deletes the partial file. The file is then decompressed and checked row by
+row ([SECURITY.md](SECURITY.md#untrusted-input)), in a few seconds. A failure names its kind
+(network, not found, not yet published, too large, invalid file, or disk), and the table in use
+stays.
 
 **On disk.** `<app_local_data_dir>/zeal/geoip/` ([UNINSTALL.md](UNINSTALL.md)) holds public data
 only, never a peer's address:
@@ -112,20 +113,28 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Rule | Value |
 |---|---|
 | New connections | At most 1 a second, and at most 4 probes at a time |
-| One IP | One connection at a time, and none within 120 s of the last one's end: Zebra refuses a second inbound connection from an IP within 119 s |
+| First pass | No dial until each Running Mainnet node lists 25 outbound peers (Zebra's initial peer set), or for 30 minutes after the crawl first saw one. While an own node builds its peer set, its dials and Zeal's from the same IP take each other's place at remotes, whose free inbound slots are few and which turn away an IP's second connection within 119 s. The wait is once a crawl: a node that restarts later does not hold it again |
+| One IP | One connection at a time, and none within 150 s of the last one's end: Zebra and Zakura refuse a second inbound connection from an IP within 119 s of the first, by their clocks, and Zeal's may run a few % fast |
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
 | Untried entries | At most 300 dials an hour to entries that never completed a handshake |
-| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a remote that is slow (to complete its handshake too), silent for 3 minutes or stops reading, or one that closes or resets a connection after the handshake is such a failure. A malformed frame, a passed byte budget, or a handshake the remote refuses, closes or resets rests the IP 24 h at once: Zebra and Zakura refuse a handshake by closing the connection |
+| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a remote that is slow (to complete its handshake too), silent for 3 minutes or stops reading, or one that closes or resets a connection after the handshake is such a failure. A malformed frame, a passed byte budget, or a handshake the remote refuses, closes or resets after its first byte rests the IP 24 h at once: Zebra and Zakura refuse a handshake by closing the connection |
+| Busy remotes | A remote that closes or resets the connection before its first byte turned this IP away when it accepted the connection, as Zebra and Zakura do while their inbound slots are full or within 119 s of this IP's last connection, and as zcashd does while it is full. It is tried again 10 and 30 minutes later, then 1, 3 and 6 hours later; after 6 such dials in a row, its IP rests 24 h. Busy dials and the other failed dials are counted apart, each in a row since the IP's last completed handshake, so neither moves the other's schedule |
 | `getaddr` | At most 2 an hour, each to the reachable node asked longest ago, and each node at most once a day |
 | Daily budget | 100 MB in and out from 00:00 UTC. Once it is spent, Zeal dials nothing and closes the listener until the next 00:00 UTC |
 
 **The listener.** It keeps k = min(8, ⌈N/8⌉, E) connections for N reachable nodes and E eligible
 /16s. A node is eligible when it is current (within 1,000 blocks of the own tip), Zeal probed it
-itself, no own node is connected to it, its last contact ended over 120 s ago and it is not
-resting; the sample takes at most one node per /16, picked uniformly at random. Each connection
-lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample. A connection to an
-IP that an own node connects to closes at once.
+itself, no own node is connected to it, its last contact ended over 150 s ago and it is not
+resting; the sample takes at most one node per /16, picked uniformly at random. A probe that
+completes its handshake with a node that would be eligible but for those 150 s, while the sample
+is short of k, stays open as a listener connection instead (after its `addr` dump, if it asked
+for one): in Zeal's Mainnet evidence runs most nodes turned most dials away before their first
+byte, so a probe that got in holds a slot that a dial 150 s later would seldom find. Each connection lasts a random 60 to
+110 minutes, and its IP then rests 6 h from the sample, as it does after a listener connection
+that failed or was turned away: the listener dials an IP at most once in 6 h, since a nearly full
+remote may let a probe in and then turn the next dial away. A connection to an IP that an own
+node connects to closes at once.
 
 **First sightings.** For each block hash, the crawler keeps the time of its first announcement,
 the place and implementation of the node that made it, the lead over the next connection that
@@ -186,9 +195,11 @@ and their highest tip as its start height.
 - **Probe.** When a `getaddr` is due, Zeal sends one and waits for a real dump, 10 s at most from
   the send, so a probe lasts 16 s at most: more than one entry, or one that is not the node
   itself, answering meanwhile as the listener does.
-  Then, or right after the handshake when no `getaddr` is due, it closes. A node that closes or
-  resets the connection during that wait still completed its handshake, so the probe keeps it with
-  no dump.
+  Then, or right after the handshake when no `getaddr` is due, it closes, unless the listener keeps
+  it ([The listener](#network-crawling)), from then on as a listener connection with the listener's
+  limits. A node that closes or resets the connection during that wait still completed its
+  handshake, so the probe keeps it with no dump; a probe whose wait ended without a whole dump is
+  never kept.
 - **Listener.** The connection stays open and Zeal answers:
 
   | The remote sends | Zeal answers |

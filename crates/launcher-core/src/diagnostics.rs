@@ -5,7 +5,10 @@
 //! issue.
 //!
 //! The RPC cookie is a credential and is never read here. URLs in the
-//! settings lose any user info before they are printed.
+//! settings lose any user info before they are printed. In the config files
+//! and the log tails, the value of a key named as a credential
+//! (`SECRET_KEY_SUFFIXES`), such as Zakura's `zakura_node_secret_key` or
+//! zebrad's `rpc_password`, becomes `"[redacted]"`.
 
 use std::{
     fmt::Write as _,
@@ -20,6 +23,7 @@ use launcher_types::{
     MachineResources, NodeInfo, NodeResources, NodeStats, RpcProblem, Settings, Status,
     ZebradChannel, alerts::AlertSettings,
 };
+use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 use crate::{
     alerts::status::url_hash,
@@ -234,6 +238,90 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
+/// The endings, in any case, of the config keys whose values are credentials: the ones
+/// zebrad will not take from environment variables (such as `rpc_password`), plus
+/// `secret_key` for Zakura's `zakura_node_secret_key`, its long-term P2P identity key.
+const SECRET_KEY_SUFFIXES: [&str; 6] = [
+    "password",
+    "secret",
+    "token",
+    "cookie",
+    "private_key",
+    "secret_key",
+];
+
+/// What a credential's value becomes in the bundle.
+const REDACTED: &str = "[redacted]";
+
+/// Whether the key named `key` holds a credential ([`SECRET_KEY_SUFFIXES`]).
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SECRET_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// A node's config file `text` with the value of every credential key ([`is_secret_key`])
+/// replaced by `"[redacted]"`. A file that parses has those values replaced at any depth,
+/// whatever lines they span; then [`redact_lines`] covers keys in comments, and a file that
+/// does not parse.
+fn redact_config(text: &str) -> String {
+    if let Ok(mut doc) = text.parse::<DocumentMut>()
+        && redact_table(doc.as_table_mut())
+    {
+        return redact_lines(&doc.to_string());
+    }
+    redact_lines(text)
+}
+
+/// Replaces the value of each credential key in `table` and the tables in it, returning
+/// whether there was one.
+fn redact_table(table: &mut dyn TableLike) -> bool {
+    let mut redacted = false;
+    for (key, item) in table.iter_mut() {
+        if is_secret_key(key.get()) {
+            *item = Item::Value(Value::from(REDACTED));
+            redacted = true;
+        } else if let Some(table) = item.as_table_like_mut() {
+            redacted |= redact_table(table);
+        } else if let Some(tables) = item.as_array_of_tables_mut() {
+            for table in tables.iter_mut() {
+                redacted |= redact_table(table);
+            }
+        }
+    }
+    redacted
+}
+
+/// `text` with the rest of each line after a credential key and its `=` (`key = value` in
+/// TOML, `key=value` in a log's fields) replaced by `"[redacted]"`. It covers what a TOML
+/// parser does not see: keys in comments, a file that does not parse, and the line a TOML
+/// parse error quotes in a log.
+fn redact_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let secret = body.match_indices('=').map(|(at, _)| at).find(|&at| {
+            let before = body[..at].trim_end().trim_end_matches(['"', '\'']);
+            let rest = before
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            is_secret_key(&before[rest.len()..])
+        });
+        match secret {
+            Some(at) => {
+                let _ = write!(
+                    out,
+                    "{} \"{REDACTED}\"{}",
+                    &body[..=at],
+                    &line[body.len()..]
+                );
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// One node's part of the bundle.
 pub struct NodeReport<'a> {
     /// The node as the UI sees it.
@@ -260,7 +348,8 @@ pub struct NodeReport<'a> {
 /// updater record and the pending-update marker, see [`updates`], and the
 /// tail of the launcher's daily logs) and from each node's files (its managed
 /// `zebrad.toml` and the tail of its log, see [`log_tail`]). The computer's
-/// part is [`machine_section`].
+/// part is [`machine_section`]. Credentials in the config files and the log
+/// tails are redacted (`redact_config`, `redact_lines`).
 ///
 /// `sidecar` is the stable zebrad binary the launcher resolved, if known. Each
 /// node report also carries the binary resolved for its own channel.
@@ -350,7 +439,10 @@ pub fn bundle(
     section(&mut out, &format!("launcher log, last {TAIL_LINES} lines"));
     push_block(
         &mut out,
-        &log_tail(&launcher_logs(&paths.launcher_log(), launcher_log_written)),
+        &redact_lines(&log_tail(&launcher_logs(
+            &paths.launcher_log(),
+            launcher_log_written,
+        ))),
     );
 
     for node in nodes {
@@ -409,7 +501,7 @@ pub fn bundle(
         let config = node.paths.zebrad_config();
         let _ = writeln!(out, "# {}", config.display());
         match fs::read_to_string(&config) {
-            Ok(text) => push_block(&mut out, &text),
+            Ok(text) => push_block(&mut out, &redact_config(&text)),
             Err(err) => {
                 let _ = writeln!(out, "(could not read it: {err})");
             }
@@ -419,7 +511,7 @@ pub fn bundle(
             &mut out,
             &format!("{name}: zebrad log, last {TAIL_LINES} lines"),
         );
-        push_block(&mut out, &log_tail(&zebrad_logs(node.paths)));
+        push_block(&mut out, &redact_lines(&log_tail(&zebrad_logs(node.paths))));
     }
     out
 }
@@ -767,6 +859,49 @@ mod tests {
         assert_eq!(redact_url("localhost:3000"), "localhost:3000");
     }
 
+    #[test]
+    fn config_files_lose_credential_values_wherever_they_are() {
+        let text = "network.zakura_node_secret_key = 'a1' # pinned\n\
+                    \"RPC_Password\" = \"b2\"\n\
+                    admin = { listen_addr = \"127.0.0.1:8232\", rpc_password = \"c3\" }\n\
+                    [rpc]\n\
+                    rpc_password_file = \"/run/pw\"\n\
+                    cookie_dir = \"/data\"\n\
+                    [[peers]]\n\
+                    token = \"\"\"\nd4\n\"\"\"\n\
+                    [state.keys]\n\
+                    private_key = [\n  \"e5\",\n]\n";
+        // It parses, so the values over several lines are replaced whole.
+        text.parse::<DocumentMut>().expect("valid TOML");
+        let redacted = redact_config(text);
+        for secret in ["a1", "b2", "c3", "d4", "e5", "pinned"] {
+            assert!(!redacted.contains(secret), "{secret:?} in:\n{redacted}");
+        }
+        for needle in [
+            "network.zakura_node_secret_key = \"[redacted]\"\n",
+            "\"RPC_Password\" = \"[redacted]\"\n",
+            "admin = { listen_addr = \"127.0.0.1:8232\", rpc_password = \"[redacted]\"",
+            "rpc_password_file = \"/run/pw\"\n",
+            "cookie_dir = \"/data\"\n",
+            "[[peers]]\ntoken = \"[redacted]\"\n",
+            "private_key = \"[redacted]\"\n",
+        ] {
+            assert!(
+                redacted.contains(needle),
+                "missing {needle:?} in:\n{redacted}"
+            );
+        }
+
+        // A file with no credential comes back as it was, line endings included.
+        let plain = "[network]\r\nnetwork = \"Mainnet\" # main\r\n";
+        assert_eq!(redact_config(plain), plain);
+        assert_eq!(redact_lines("a = 1\nb\n"), "a = 1\nb\n");
+        assert_eq!(
+            redact_lines("x secret=s3 y\r\nno newline token = t"),
+            "x secret= \"[redacted]\"\r\nno newline token = \"[redacted]\""
+        );
+    }
+
     fn stats() -> NodeStats {
         NodeStats {
             best: None,
@@ -972,6 +1107,103 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(".cookie"), "{text}");
+    }
+
+    #[test]
+    fn bundle_redacts_secrets_in_config_files_and_logs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        paths.ensure_dirs().expect("dirs");
+        let zakura = NodeSpec {
+            id: NodeId::new("zakura-mainnet").unwrap(),
+            kind: NodeKind::Zakura,
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(Network::Mainnet)
+        };
+        let zebrad = NodeSpec {
+            id: NodeId::new("zebrad-testnet").unwrap(),
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(Network::Testnet)
+        };
+        let (zakura_files, zebrad_files) = (zakura.paths(&paths), zebrad.paths(&paths));
+        zakura_files.ensure_dirs().expect("node dirs");
+        zebrad_files.ensure_dirs().expect("node dirs");
+        let key = "01".repeat(32);
+        let old_key = "02".repeat(32);
+        let quoted_key = "03".repeat(32);
+        fs::write(
+            zakura_files.zebrad_config(),
+            format!(
+                "# zakura_node_secret_key = \"{old_key}\"\n\
+                 [network]\n\
+                 zakura_node_secret_key = \"{key}\"\n\
+                 \n\
+                 [rpc]\n\
+                 listen_addr = \"127.0.0.1:8232\"\n\
+                 rpc_password = \"hunter2\"\n"
+            ),
+        )
+        .expect("config");
+        // A node's own error about a file that does not parse quotes the line.
+        fs::write(
+            zakura_files.zebrad_log(),
+            format!(
+                "Error: TOML parse error at line 3, column 26\n  |\n\
+                 3 | zakura_node_secret_key = {quoted_key}\n  |                          ^\n"
+            ),
+        )
+        .expect("zakura log");
+        // A hand-edited file that does not parse, and Zeal's log line about it.
+        fs::write(
+            zebrad_files.zebrad_config(),
+            "[rpc]\nrpc_password = hunter3\nlisten_addr = \"127.0.0.1:18232\"\n",
+        )
+        .expect("config");
+        fs::write(
+            paths.launcher_log(),
+            "ERROR could not update the managed keys in zebrad.toml \
+             err=zebrad.toml is not valid TOML: TOML parse error at line 2, column 16\n  |\n\
+             2 | rpc_password = hunter3\n  |                ^\n",
+        )
+        .expect("launcher log");
+
+        let (zakura_info, zebrad_info) = (zakura.info(&paths), zebrad.info(&paths));
+        let status = Status::default();
+        let report = |info, paths| NodeReport {
+            info,
+            paths,
+            sidecar: None,
+            status: &status,
+            stats: None,
+            rpc_error: None,
+            resources: None,
+            stop_grace: Duration::from_secs(60),
+        };
+        let text = bundle(
+            &paths,
+            &Settings::default(),
+            &[
+                report(&zakura_info, &zakura_files),
+                report(&zebrad_info, &zebrad_files),
+            ],
+            None,
+            None,
+        );
+        for secret in [key.as_str(), &old_key, &quoted_key, "hunter2", "hunter3"] {
+            assert!(!text.contains(secret), "{secret:?} in:\n{text}");
+        }
+        for needle in [
+            "# zakura_node_secret_key = \"[redacted]\"\n",
+            "\nzakura_node_secret_key = \"[redacted]\"\n",
+            "\nrpc_password = \"[redacted]\"\n",
+            "3 | zakura_node_secret_key = \"[redacted]\"\n",
+            "2 | rpc_password = \"[redacted]\"\n",
+            "listen_addr = \"127.0.0.1:8232\"",
+            "listen_addr = \"127.0.0.1:18232\"",
+            "err=zebrad.toml is not valid TOML: TOML parse error at line 2, column 16",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
     }
 
     #[test]

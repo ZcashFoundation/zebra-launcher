@@ -24,8 +24,10 @@ pub struct AppState {
     pub core: Zeal,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
-    /// Set once the tray icon exists, so closing the window may hide it
-    /// instead of quitting.
+    /// Set once the tray icon exists and a second launch can reach this Zeal
+    /// (on Linux, over the session D-Bus), so closing the window may hide it
+    /// instead of quitting: the window can come back even where the desktop
+    /// draws no icon.
     pub tray_ready: Arc<AtomicBool>,
     /// Held for as long as Zeal runs, so a second Zeal refuses to start;
     /// `None` when the lock file could not be used.

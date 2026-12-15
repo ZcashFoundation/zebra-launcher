@@ -30,7 +30,9 @@ pub struct Row {
     /// older than the one before it.
     #[serde(rename = "t")]
     pub t: u64,
-    /// A run of the node was live. Zeal's and the computer's rows are always up.
+    /// A run of the node was live. Zeal's rows are always up; the computer's are up when its
+    /// sampler held a sample (not before the first, nor after its reader panicked), except
+    /// the first of a session of Zeal, which counted no CPU-seconds yet.
     #[serde(rename = "up")]
     pub up: bool,
     /// The node's best verified block; `None` while it does not answer.
@@ -46,6 +48,11 @@ pub struct Row {
     /// to the hundredth of a second ([`hundredths`]).
     #[serde(rename = "c", serialize_with = "hundredths")]
     pub cpu_secs: f64,
+    /// The row's sample had no CPU figure: the computer's on Windows with more than one
+    /// processor group, a node's under Rosetta. `c` did not move, and a CPU rate to or from
+    /// the row is a gap, not 0 cores. Left out of the line when false.
+    #[serde(rename = "cu", default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_unknown: bool,
     /// Memory in use. The computer's row: the computer's memory in use.
     #[serde(rename = "m")]
     pub rss: u64,
@@ -58,6 +65,11 @@ pub struct Row {
     /// Bytes written to disk; a node's net of its cancelled writes.
     #[serde(rename = "w")]
     pub written: u64,
+    /// The row's sample had no I/O counters, which the OS refused: `r` and `w` did not move,
+    /// and a read or write rate to or from the row is a gap, not 0 B/s. Left out of the line
+    /// when false.
+    #[serde(rename = "iu", default, skip_serializing_if = "std::ops::Not::not")]
+    pub io_unknown: bool,
     /// Bytes the node received from peers (P2P over TCP, and Zakura's QUIC), from its metrics.
     /// Zeal's row: its own P2P bytes while Network crawling was on, once there are any.
     #[serde(rename = "ni", default, skip_serializing_if = "Option::is_none")]
@@ -278,7 +290,9 @@ pub struct SeriesReply {
     /// which go after the chart's own; `None` when they are the whole span, which replace the
     /// chart's. A `since` later than `at` gets the whole span: the clock stepped back after
     /// the answer that gave it, and the chart's points from before the step lie after the
-    /// new ones.
+    /// new ones. A node's height, blocks behind and by-height series hold only the rows taken
+    /// since its network last changed (`node.json`'s `network`), and a `since` from before
+    /// that change also gets the whole span: the chart's points are of another chain.
     pub since: Option<u64>,
     /// The series of each name asked for that has one, in the order asked.
     pub series: Vec<Series>,
@@ -307,7 +321,10 @@ impl SeriesReply {
 /// - Two rows are not joined, so a rate is a gap and a value's line breaks, when the clock
 ///   stood still or stepped back between them, when they are more than [`GAP_STEPS`] steps
 ///   apart, or when a counter fell. A node's row taken while it was not running has no value
-///   (its data size excepted), so a start or a stop breaks the line too.
+///   (its data size excepted), so a start or a stop breaks the line too, and neither has the
+///   computer's row taken with no sample of it, or the first of a session of Zeal. A row
+///   whose sample had no CPU figure, or no I/O counters, has no CPU or I/O value: its
+///   counter stood still there, which is not 0 cores or 0 B/s.
 /// - The by-height kinds put the lifetime counter on y and the height on x.
 /// - At most [`MAX_POINTS`] points: neighbours are merged, a rate into the rate over their
 ///   whole interval and a value into its newest, and every gap is kept.
@@ -424,9 +441,9 @@ enum Read {
 impl SeriesKind {
     fn read(self) -> Read {
         match self {
-            Self::CpuCores => Read::Rate(|row| live(row).map(|row| row.cpu_secs)),
-            Self::ReadRate => Read::Rate(|row| live(row).map(|row| float(row.read))),
-            Self::WriteRate => Read::Rate(|row| live(row).map(|row| float(row.written))),
+            Self::CpuCores => Read::Rate(|row| cpu(row).map(|row| row.cpu_secs)),
+            Self::ReadRate => Read::Rate(|row| io(row).map(|row| float(row.read))),
+            Self::WriteRate => Read::Rate(|row| io(row).map(|row| float(row.written))),
             Self::NetInRate => Read::Rate(|row| live(row)?.net_in.map(float)),
             Self::NetOutRate => Read::Rate(|row| live(row)?.net_out.map(float)),
             Self::Memory => Read::Level(|row| live(row).map(|row| float(row.rss))),
@@ -445,9 +462,21 @@ impl SeriesKind {
     }
 }
 
-/// A node's row of a live run: one taken while the node was not running measured nothing.
+/// A row that measured something: a node's taken while the node was not running, or the
+/// computer's taken with no sample of it, measured nothing, and the computer's first of a
+/// session of Zeal counted no CPU-seconds.
 fn live(row: &Row) -> Option<&Row> {
     row.up.then_some(row)
+}
+
+/// A row that measured its CPU.
+fn cpu(row: &Row) -> Option<&Row> {
+    live(row).filter(|row| !row.cpu_unknown)
+}
+
+/// A row that measured its I/O counters.
+fn io(row: &Row) -> Option<&Row> {
+    live(row).filter(|row| !row.io_unknown)
 }
 
 /// What `read` reads from `row`, if it is a number a chart can draw.

@@ -13,7 +13,7 @@ use tokio::{io::AsyncWriteExt, time::Instant};
 pub(crate) enum FetchError {
     #[error("over {} MiB", .0 >> 20)]
     TooLarge(u64),
-    #[error("stalled for {} s", .0.as_secs())]
+    #[error("nothing arrived for {} s", .0.as_secs())]
     Stalled(Duration),
     #[error(transparent)]
     Http(#[from] reqwest_tls::Error),
@@ -35,6 +35,17 @@ pub(crate) fn client(https_only: bool) -> Result<Client, String> {
         .map_err(|err| format!("HTTPS is not available: {err}"))
 }
 
+/// `step`, a request or a read of its answer, unless nothing arrives for `stall`.
+pub(crate) async fn unstalled<T>(
+    stall: Duration,
+    step: impl Future<Output = Result<T, reqwest_tls::Error>>,
+) -> Result<T, FetchError> {
+    let answer = tokio::time::timeout(stall, step)
+        .await
+        .map_err(|_| FetchError::Stalled(stall))?;
+    answer.map_err(FetchError::Http)
+}
+
 /// Streams `response` to `file`, at most `max` bytes with no wait for a byte over `stall`,
 /// giving `on_progress` the bytes done and the declared total at most once per `every`, and
 /// returns its sha256.
@@ -51,8 +62,7 @@ pub(crate) async fn save(
     }
     let mut out = tokio::fs::File::create(file).await?;
     let (mut hasher, mut done, mut told) = (Sha256::new(), 0u64, Instant::now());
-    let mut next = async || tokio::time::timeout(stall, response.chunk()).await;
-    while let Some(chunk) = next().await.map_err(|_| FetchError::Stalled(stall))?? {
+    while let Some(chunk) = unstalled(stall, response.chunk()).await? {
         done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if done > max {
             return Err(FetchError::TooLarge(max));

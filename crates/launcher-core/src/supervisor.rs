@@ -72,6 +72,12 @@ pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
 /// How long a start waits for its run to be ready before it is answered anyway, with zebrad
 /// still starting: the default [`SupervisorConfig::start_reply_wait`].
 pub const START_REPLY_WAIT: Duration = Duration::from_secs(30);
+/// How soon after a panic zebrad must exit for the panic to be how its run ended: the default
+/// [`SupervisorConfig::panic_exit_within`]. zebrad's panics abort it at once. Zakura's unwind
+/// and it catches those of the tasks it can drop, such as a peer's, and runs on: a panic it
+/// outlives by this long was caught. Longer than an exit held for its final reading
+/// ([`FINAL_READING_WAIT`]) and the unwinding of an uncaught panic.
+pub const PANIC_EXIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -123,6 +129,10 @@ pub struct SupervisorConfig {
     /// After zebrad exits, how long to wait for its pipes to close before the
     /// run is classified (a grandchild could keep them open).
     pub exit_drain: Duration,
+    /// How soon after a panic zebrad must exit for the panic to be the run's exit detail and,
+    /// by its text, its class ([`PANIC_EXIT_WITHIN`]). The first panic counts, unless the run
+    /// outlived it by this long: then the first one after it does.
+    pub panic_exit_within: Duration,
     /// How long a start waits for its run to be ready ([`SupervisorHandle::mark_ready`]) before
     /// it is answered with zebrad still starting.
     pub start_reply_wait: Duration,
@@ -269,10 +279,10 @@ fn tcp_in_use(addr: SocketAddr) -> Option<Refusal> {
 
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
-    /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default
-    /// restart policy, no revive, no pid file, no log file, nothing before a spawn and so no
-    /// address to check, logs in the span current at [`spawn`], no final readings
-    /// and a spawner thread of its own.
+    /// task shutdown timeout is 20 s), [`PANIC_EXIT_WITHIN`], [`START_REPLY_WAIT`], 2,000
+    /// lines of history, the default restart policy, no revive, no pid file, no log file,
+    /// nothing before a spawn and so no address to check, logs in the span current at
+    /// [`spawn`], no final readings and a spawner thread of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -280,6 +290,7 @@ impl SupervisorConfig {
             before_spawn: None,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
+            panic_exit_within: PANIC_EXIT_WITHIN,
             start_reply_wait: START_REPLY_WAIT,
             history_capacity: 2_000,
             broadcast_capacity: 1024,
@@ -621,8 +632,8 @@ impl SupervisorHandle {
         self.send(Cmd::SetCommand { program, lease }).await
     }
 
-    /// Shows in the status the release a start waits for while it downloads, or none once it
-    /// ends ([`Status::downloading`]).
+    /// Shows in the status the release a start, a restart or a config apply waits for while it
+    /// downloads, or none once it ends ([`Status::downloading`]).
     pub async fn set_downloading(&self, tag: Option<String>) -> Result<(), SupervisorError> {
         self.send(Cmd::Downloading(tag)).await
     }

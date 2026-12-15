@@ -59,22 +59,25 @@ pub type CrawlView = Option<CrawlLayer>;
 
 /// The Running Mainnet own nodes as the crawler needs them, which PeerWatch publishes after each
 /// poll: their highest protocol version (`None`: Mainnet is not crawled, as while one has no peer
-/// list) and tip, the IPs they are connected to, and their outbound peers with each one's
-/// implementation. Its `Debug` prints counts only.
+/// list) and tip, the IPs they are connected to, their outbound peers with each one's
+/// implementation, and the fewest outbound peers that one of them lists. Its `Debug` prints
+/// counts only.
 #[derive(Default, PartialEq)]
 pub struct OwnNet {
     pub version: Option<u32>,
     pub tip: u32,
     pub connected: Vec<IpAddr>,
     pub outbound: Vec<(PeerAddr, usize)>,
+    pub fewest: usize,
 }
 
 impl fmt::Debug for OwnNet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (version, tip, out) = (self.version, self.tip, self.outbound.len());
-        let connected = self.connected.len();
+        let (connected, fewest) = (self.connected.len(), self.fewest);
         write!(f, "OwnNet {{ version: {version:?}, tip: {tip}, ")?;
-        write!(f, "connected: {connected}, outbound: {out} }}")
+        write!(f, "connected: {connected}, outbound: {out}, ")?;
+        write!(f, "fewest: {fewest} }}")
     }
 }
 
@@ -248,8 +251,9 @@ fn run(io: P2pInputs, out: Out, stop: oneshot::Receiver<()>, _alive: oneshot::Se
 
 /// The crawl until `stop`. Each tick it follows the own nodes, counts the daily budget, closes the
 /// listener connections due, asks the seeders, starts the next connection and sends the first
-/// sightings due; it feeds back each connection's end and each announcement as they come, and
-/// publishes the view, placing new entries, every 10 s and when the GeoIP table changes.
+/// sightings due; it feeds back each connection's end, each probe that got in (which it may keep
+/// as a listener connection) and each announcement as they come, and publishes the view, placing
+/// new entries, every 10 s and when the GeoIP table changes.
 async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot::Receiver<()>) {
     let start = (crate::tick::unix_ms(SystemTime::now()), Instant::now());
     let clock = || clocks(start, config.ahead.load(Relaxed));
@@ -257,6 +261,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
     let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
+    let (keep_tx, mut keep): (conn::Keep, _) = mpsc::channel(4);
     let mut tasks = JoinSet::new();
     let mut dials = HashMap::<_, (Dial, task::AbortHandle)>::new();
     let mut tick = tokio::time::interval(config.tick);
@@ -273,6 +278,23 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
             Some(found) = seeds.recv() => {
                 let ([now, wall], found) = (clock(), found.into_iter());
                 crawl.add(found.map(|at| (wall, PeerAddr::new(at.ip(), at.port()))), true, now);
+            }
+            Some((addr, probe, answer)) = keep.recv() => {
+                let now = clock()[0];
+                crawl.done(addr, Ok(probe), now);
+                // The probe's task now ends as the listener connection it becomes, or unread.
+                let probing = |dial: &Dial| matches!(dial, Dial::Probe { addr: at, .. } if *at == addr);
+                let task = dials.iter().find_map(|(task, (dial, _))| probing(dial).then_some(*task));
+                let Some(task) = task else { continue };
+                match crawl.adopt(addr, now) {
+                    Some((id, until)) => {
+                        let age = Duration::from_millis(until.saturating_sub(now));
+                        let _ = answer.send(Some((id, age)));
+                        let kept = Dial::Listen { id, addr, until };
+                        dials.entry(task).and_modify(|(dial, _)| *dial = kept);
+                    }
+                    None => _ = dials.remove(&task),
+                }
             }
             Some(joined) = tasks.join_next_with_id() => {
                 // A task that panicked met a frame that broke the parser.
@@ -293,7 +315,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     mainnet = own.version.map(|version| (version, own.tip));
                     if mainnet.is_some() {
                         let (connected, outbound) = (own.connected.iter(), own.outbound.iter());
-                        crawl.own(own.tip, connected.copied(), outbound.copied(), now);
+                        crawl.own(own.tip, connected.copied(), outbound.copied(), own.fewest, now);
                     }
                 }
                 let total = totals(&io.counters);
@@ -321,8 +343,9 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                             }
                         };
                         let (counters, events) = (Arc::clone(&io.counters), events_tx.clone());
+                        let keep = keep_tx.clone();
                         let task = tasks.spawn(async move {
-                            conn::run(addr, mode, &params, &counters, &events).await
+                            conn::run(addr, mode, &params, &counters, &events, Some(&keep)).await
                         });
                         dials.insert(task.id(), (dial, task));
                     }
@@ -376,11 +399,12 @@ async fn resolve(seeders: Vec<String>, found: mpsc::Sender<Vec<SocketAddr>>) {
 }
 
 /// How a close counts against its IP: a refused or dropped handshake (the remote closing or
-/// resetting it, too), a frame the codec refused or a byte budget passed rests it a day; a failed
-/// connect, a slow remote or one that closes or resets the connection after the handshake is
-/// retried.
+/// resetting it after its first byte, too), a frame the codec refused or a byte budget passed
+/// rests it a day; a busy remote, a failed connect, a slow remote or one that closes or resets
+/// the connection after the handshake is retried.
 fn fault(close: Close) -> Fault {
     match close {
+        Close::Busy => Fault::Busy,
         Close::Connect | Close::Slow | Close::Idle | Close::Write | Close::Age => Fault::Failed,
         close if close.dropped() => Fault::Failed,
         Close::Handshake | Close::Codec(_) => Fault::Misbehaved,

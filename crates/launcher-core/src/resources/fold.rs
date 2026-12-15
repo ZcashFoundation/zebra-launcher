@@ -105,6 +105,11 @@ impl ProcEntry {
 /// - `sticky`: seen as a member before and still alive with the same start, so it stays one
 ///   after it is orphaned and re-parented to init or a subreaper.
 ///
+/// Once the root or a member is known, a process with the pid `group` that is neither has a
+/// reused pid: it and the group members that started after it are left out. Before then it is
+/// taken as the root, which the run's first reading finds unreaped: a slow exec can date the
+/// root too far before the spawn for the reader's spawn check to find it.
+///
 /// Kernel threads are in group 0 and are children of pid 2, so they never qualify.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub fn select(
@@ -113,7 +118,7 @@ pub fn select(
     root: Option<Identity>,
     sticky: &[Identity],
 ) -> Vec<Identity> {
-    let reused_group_start = (group != 0)
+    let reused_group_start = (group != 0 && (root.is_some() || !sticky.is_empty()))
         .then(|| {
             entries
                 .iter()
@@ -957,16 +962,32 @@ mod tests {
         );
         // When the group's pid is recycled to an unrelated process in its own pgrp, neither
         // that process nor children it spawned join the exited node's tree, while an older
-        // lingering member from before the reuse still counts.
+        // lingering member from before the reuse, seen then, still counts.
         let recycled = [
             entry(100, 1, 100, 9000),
             entry(205, 100, 100, 9100),
             entry(101, 1, 100, 1100),
         ];
-        assert_eq!(select(&recycled, 100, None, &[]), vec![id(101, 1100)]);
+        assert_eq!(
+            select(&recycled, 100, None, &[id(101, 1100)]),
+            vec![id(101, 1100)]
+        );
         assert_eq!(
             select(&recycled, 100, Some(id(100, 1000)), &[]),
             vec![id(101, 1100)]
+        );
+    }
+
+    #[test]
+    fn a_root_that_failed_the_spawn_check_is_found_through_its_group() {
+        // A slow exec (a virus scan of a new zebrad, a stalled disk) dates the root more than
+        // 5 s before the spawn, so the reader finds no root at the run's first reading. Nothing
+        // is known of the run then, and the process with the group's pid is Zeal's unreaped
+        // child: it and its group are the tree, and the fold adopts the root from it.
+        let entries = [entry(100, 1, 100, 1000), entry(101, 100, 100, 1010)];
+        assert_eq!(
+            select(&entries, 100, None, &[]),
+            vec![id(100, 1000), id(101, 1010)]
         );
     }
 

@@ -421,12 +421,12 @@ impl Actor<'_> {
         if (peers.serial, peers.run) != run {
             return;
         }
-        let at = unix(SystemTime::now());
+        let (at, mono) = (unix(SystemTime::now()), Instant::now());
         let read = answer.map(|answer| {
             if let Err(kind) = &answer {
                 tracing::debug!(%node, ?kind, "asking a node for its address book failed");
             }
-            panics::catch_expected(AssertUnwindSafe(|| peers.took_book(answer, at)))
+            panics::catch_expected(AssertUnwindSafe(|| peers.took_book(answer, at, mono)))
         });
         if !matches!(read, Some(Ok(()))) {
             tracing::warn!(%node, "reading a node's address book panicked");
@@ -466,8 +466,9 @@ impl Actor<'_> {
                         (id, peers)
                     })
                     .collect();
-                let (at, geo) = (unix(SystemTime::now()), self.geo.borrow().clone());
-                let built = AssertUnwindSafe(|| report::report(at, query, &compared, &geo));
+                let (at, now) = (unix(SystemTime::now()), Instant::now());
+                let geo = self.geo.borrow().clone();
+                let built = AssertUnwindSafe(|| report::report(at, now, query, &compared, &geo));
                 match panics::catch_expected(built) {
                     Ok(report) => {
                         let _ = reply.send(report);
@@ -491,20 +492,23 @@ impl Actor<'_> {
 
     /// The Running Mainnet nodes, the one network crawled, as the crawler follows them: their
     /// highest protocol version, `None` until each of them has a list (the crawler waits, as it
-    /// knows no peer of the others), and tip, the IPs their lists hold, and their outbound peers
-    /// with each one's implementation.
+    /// knows no peer of the others), and tip, the IPs their lists hold, their outbound peers
+    /// with each one's implementation, and the fewest outbound peers one of them lists.
     fn own_net(&self) -> OwnNet {
         let (members, mainnet) = (self.members.borrow(), Network::Mainnet);
-        let (mut net, mut listed) = (OwnNet::default(), true);
+        let (mut net, mut listed, mut fewest) = (OwnNet::default(), true, None);
         for member in (members.iter()).filter(|m| m.runs() && m.network() == mainnet) {
             let (details, stats) = (member.details.borrow(), member.stats.borrow());
             let version = details.as_ref().and_then(|d| d.protocol_version);
             let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
             net.version = net.version.max(version);
             net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
-            listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
+            let list = (self.nodes.get(&member.id)).and_then(|(.., run)| run.list.as_ref());
+            listed &= list.is_some();
+            let outbound = list.map_or(0, |list| list.iter().filter(|(_, p)| !p.inbound).count());
+            fewest = Some(fewest.map_or(outbound, |fewest: usize| fewest.min(outbound)));
         }
-        net.version = net.version.filter(|_| listed);
+        (net.version, net.fewest) = (net.version.filter(|_| listed), fewest.unwrap_or(0));
         for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == mainnet) {
             for (addr, peer) in run.list.iter().flatten() {
                 net.connected.push(addr.ip());
@@ -734,12 +738,12 @@ impl RunPeers {
         self.support != Support::NoMethod && self.book_asked.is_some_and(since)
     }
 
-    /// Takes a fetch's answer at `at` (Unix seconds). A refused `verbose` (`-8`) is asked
-    /// again at once without it, and `-32601` marks the method missing. A book's shape decides
-    /// the support: the whole book when every entry has a state, else the gossiped set. An
-    /// empty one has no shape: while the support is unknown it decides nothing and is not
-    /// kept, so the node stays waiting.
-    fn took_book(&mut self, answer: BookAnswer, at: u64) {
+    /// Takes a fetch's answer at `at` (Unix seconds) and `mono` (monotonic). A refused `verbose`
+    /// (`-8`) is asked again at once without it, and `-32601` marks the method missing. A book's
+    /// shape decides the support: the whole book when every entry has a state, else the gossiped
+    /// set. An empty one has no shape: while the support is unknown it decides nothing and is
+    /// not kept, so the node stays waiting.
+    fn took_book(&mut self, answer: BookAnswer, at: u64, mono: Instant) {
         let verbose = self.support.verbose();
         match answer {
             Err(RpcProblemKind::Rpc(-8)) if verbose => {
@@ -760,7 +764,7 @@ impl RunPeers {
                     (false, Support::Gossiped { .. }) => self.support,
                     (false, _) => Support::Gossiped { refused: false },
                 };
-                let book = Some(Book::read(answer, at, full));
+                let book = Some(Book::read(answer, at, mono, full));
                 (self.book, self.book_problem, self.places[1]) = (book, None, Placed::default());
             }
         }
@@ -1051,7 +1055,7 @@ mod tests {
             };
             let (at, geo) = (unix(SystemTime::now()), actor.geo.borrow().clone());
             let nodes = [(node.clone(), Some(&actor.nodes[&node].2))];
-            let map = report::report(at, query, &nodes, &geo)
+            let map = report::report(at, Instant::now(), query, &nodes, &geo)
                 .map
                 .expect("asked for");
             let mut placed: Vec<(String, u32)> = (map.peers.iter())
@@ -1212,6 +1216,11 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
+        // With one dispatcher registered, tracing-core asks only the default of the thread that
+        // first reaches a callsite whether it is interested, and keeps the answer. Another test
+        // reaches this test's book line on a thread without a subscriber, which would leave it
+        // out. With a second dispatcher, idle, it asks every one registered.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let outs = outs();
         let (_cmds, mut cmds) = mpsc::channel(1);
         let node = NodeId::new("a").expect("a valid id");
@@ -1400,6 +1409,7 @@ mod tests {
             (main.version, &main.outbound[..]),
             (Some(170_140), &[(zebra, 0)][..])
         );
+        assert_eq!(main.fewest, 0, "`a` lists no outbound peer");
         let printed = format!("{main:?} {main:#?}");
         assert!(!printed.contains("192.0.") && printed.contains("connected: 2, outbound: 1"));
 
@@ -1468,6 +1478,23 @@ mod tests {
             (true, false),
             "not fetched for another network"
         );
+
+        // `a` lists 2 outbound peers and an inbound one: `c`'s 1 outbound peer is the fewest.
+        let items = vec![
+            peer("192.0.2.3:8233", false, ""),
+            peer("192.0.2.4:8233", false, ""),
+            peer("192.0.2.5:8233", true, ""),
+        ];
+        actor.take(Polled {
+            node: NodeId::new("a").expect("a valid id"),
+            run: (1, 1),
+            answer: Some(Ok(Bounded {
+                items,
+                truncated: false,
+            })),
+        });
+        actor.publish();
+        assert_eq!(own.borrow().fewest, 1);
     }
 
     #[test]
@@ -1532,18 +1559,18 @@ mod tests {
         let mut run = RunPeers::new(1, 1);
         (run.book_asked, run.book_tried) = (Some(now), Some(now));
         assert!(run.support.verbose(), "first asked as [0, null, true]");
-        run.took_book(Err(RpcProblemKind::Rpc(-8)), 0);
+        run.took_book(Err(RpcProblemKind::Rpc(-8)), 0, now);
         assert_eq!(run.support, Support::Gossiped { refused: true });
         assert!(run.wants_book(now), "asked again at once");
         assert!(!run.support.verbose(), "as [0]");
         run.book_tried = Some(now);
-        run.took_book(Err(RpcProblemKind::Rpc(-8)), 0);
+        run.took_book(Err(RpcProblemKind::Rpc(-8)), 0, now);
         assert_eq!(run.book_problem, Some(RpcProblemKind::Rpc(-8)));
         assert!(!run.wants_book(now), "once only");
         assert_eq!(run.support, Support::Gossiped { refused: true });
 
         let mut run = RunPeers::new(1, 1);
-        run.took_book(Err(RpcProblemKind::Rpc(-32601)), 0);
+        run.took_book(Err(RpcProblemKind::Rpc(-32601)), 0, now);
         assert_eq!(run.support, Support::NoMethod);
         run.book_asked = Some(now);
         assert!(
@@ -1556,26 +1583,26 @@ mod tests {
     fn an_answer_s_shape_decides_whether_the_run_lists_its_whole_book() {
         let full = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected"});
         let bare = json!({"address": "192.0.2.2", "port": 8233});
-        let mut run = RunPeers::new(1, 1);
+        let (mut run, now) = (RunPeers::new(1, 1), Instant::now());
         // An empty answer decides nothing and shows no book, so neither a full book's source
         // nor its counts: the next fetch asks with verbose again.
-        run.took_book(book_answer(&[]), 7);
+        run.took_book(book_answer(&[]), 7, now);
         assert_eq!(run.support, Support::Unknown);
         assert!(run.book.is_none());
-        run.took_book(book_answer(std::slice::from_ref(&full)), 8);
+        run.took_book(book_answer(std::slice::from_ref(&full)), 8, now);
         assert_eq!(run.support, Support::Verbose);
         assert!(run.book.as_ref().is_some_and(|book| book.full));
         // Once the node lists its whole book, an empty one is its whole book.
-        run.took_book(book_answer(&[]), 8);
+        run.took_book(book_answer(&[]), 8, now);
         let counts = run.book.as_ref().and_then(Book::counts);
         assert_eq!(counts.map(|counts| counts.states), Some([[0; 2]; 6]));
         // One entry without a state: the gossiped set, and verbose was ignored.
-        run.took_book(book_answer(&[full, bare]), 9);
+        run.took_book(book_answer(&[full, bare]), 9, now);
         assert_eq!(run.support, Support::Gossiped { refused: false });
         let book = run.book.as_ref().expect("a book");
         assert_eq!((book.full, book.entries.len()), (false, 2));
         // A failure keeps the last book and the support.
-        run.took_book(Err(RpcProblemKind::TooLarge), 10);
+        run.took_book(Err(RpcProblemKind::TooLarge), 10, now);
         assert_eq!(run.book.as_ref().map(|book| book.at), Some(9));
         assert_eq!(run.book_problem, Some(RpcProblemKind::TooLarge));
         assert!(
@@ -1592,7 +1619,7 @@ mod tests {
         run.book_asked = Some(start);
         assert!(run.wants_book(start));
         run.book_tried = Some(start);
-        run.took_book(Err(RpcProblemKind::Timeout), 0);
+        run.took_book(Err(RpcProblemKind::Timeout), 0, start);
         // A failed fetch waits as a good one does, and then only for a new ask.
         run.book_asked = Some(start + BOOK_EVERY / 2);
         assert!(!run.wants_book(start + BOOK_EVERY / 2));
@@ -1604,9 +1631,9 @@ mod tests {
         );
 
         let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "failed"});
-        run.took_book(book_answer(&[entry]), 0);
+        run.took_book(book_answer(&[entry]), 0, start);
         run.places[1].pairs = vec![1];
-        run.took_book(Err(RpcProblemKind::Timeout), 0);
+        run.took_book(Err(RpcProblemKind::Timeout), 0, start);
         let asked = start + BOOK_EVERY / 2;
         run.keep_book(asked + BOOK_KEEP - Duration::from_secs(1));
         assert!(run.book.is_some(), "asked within BOOK_KEEP");
@@ -1616,5 +1643,30 @@ mod tests {
         run.keep_book(asked + BOOK_KEEP);
         assert!(run.book.is_none() && run.book_asked.is_none() && run.book_problem.is_none());
         assert!(run.places[1].pairs.is_empty());
+    }
+
+    /// A sleep stops the monotonic clock on Linux and macOS, which times the next fetch: it does
+    /// not age the book either, so a view that wakes shows it, with no fetch due.
+    #[test]
+    fn a_book_stays_shown_after_a_sleep_until_its_next_fetch_is_due() {
+        const AT: u64 = 1_800_000_000;
+        let fetched = Instant::now();
+        let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected"});
+        let mut run = RunPeers::new(1, 1);
+        run.book_tried = Some(fetched);
+        run.took_book(book_answer(&[entry]), AT, fetched);
+        // The computer sleeps an hour 2 min after the fetch; the view asks again on waking.
+        let woke = fetched + Duration::from_secs(120);
+        run.book_asked = Some(woke);
+        assert!(!run.wants_book(woke), "no fetch is due");
+        let query = PeersQuery {
+            network: Network::Mainnet,
+            set: PeerSetKind::Book { state: None },
+            map: false,
+        };
+        let node = NodeId::new("a").expect("an id");
+        let nodes = [(node, Some(&run))];
+        let report = report::report(AT + 3_720, woke, query, &nodes, &absent());
+        assert_eq!(report.nodes[0].source, SetSource::Book { at: AT });
     }
 }

@@ -18,7 +18,7 @@
 //! ResourceHub, shared by every node, reads the process trees of the
 //! supervisors' runs, and one spawner thread spawns every node's zebrad, so
 //! each node's parent-death signal follows that thread, which lives as long as
-//! the registry. The
+//! the registry (another starts while a spawn hangs: [`Spawner`]). The
 //! registry actor only changes the list and saves it; starting, stopping and
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
@@ -69,7 +69,7 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use {
-    crate::releases::{InUse, ReleasesHandle},
+    crate::releases::{InUse, ReleaseError, ReleasesHandle},
     launcher_types::ExitClass::EosHalt,
 };
 
@@ -247,6 +247,11 @@ pub(crate) fn listeners(spec: &NodeSpec) -> Vec<Listener> {
 pub struct NodeSummary {
     pub info: NodeInfo,
     pub phase: Phase,
+    /// A start downloads the node's release first ([`launcher_types::Status::downloading`]).
+    pub downloading: bool,
+    /// A zebrad from an earlier launcher run still holds the node, so its starts are refused
+    /// until that zebrad exits ([`launcher_types::Status::stale`]).
+    pub stale: bool,
 }
 
 /// The phases of the nodes that run a bundled zebrad as one, for the updater,
@@ -376,6 +381,11 @@ pub enum StartError {
     /// launcher run is [`SupervisorError::StaleProcess`].
     #[error(transparent)]
     Supervisor(#[from] SupervisorError),
+    /// A restart's or a config apply's program does not resolve (a release that does not
+    /// download or verify), so it ended before it stopped anything: the node runs on, if it
+    /// ran, with the program it has (`NodeHandle::set_program`'s `keep`). It holds the reason.
+    #[error("the node's program is not ready, so nothing was stopped: {0}")]
+    ProgramNotReady(String),
 }
 
 impl NodeHandle {
@@ -521,10 +531,10 @@ impl NodeHandle {
     /// spawn on, crash restarts included: a release is downloaded first unless it is kept
     /// ([`Self::release`]). A program that does not resolve is given as its reason, which fails
     /// the next spawn as `SpawnFailed`, unless `keep`: then the supervisor keeps the program it
-    /// has and the reason is the error, so a restart or an update does not cost a running node
-    /// its program. A start's call and an update's may run at once, so one that resolved an
-    /// older spec can send after the other: it then resolves and sends again, until the spec it
-    /// sent for is still the node's.
+    /// has and the reason is the error ([`StartError::ProgramNotReady`]), so a restart or an
+    /// update does not cost a running node its program. A start's call and an update's may run
+    /// at once, so one that resolved an older spec can send after the other: it then resolves
+    /// and sends again, until the spec it sent for is still the node's.
     async fn set_program(&self, keep: bool) -> Result<(), StartError> {
         loop {
             let spec = self.spec();
@@ -551,18 +561,17 @@ impl NodeHandle {
             if *self.spec.borrow() == spec {
                 return match unresolved {
                     None => Ok(()),
-                    Some(why) => {
-                        let why = io::Error::new(io::ErrorKind::NotFound, why);
-                        Err(SupervisorError::Spawn(why).into())
-                    }
+                    Some(why) => Err(StartError::ProgramNotReady(why)),
                 };
             }
         }
     }
 
     /// The program of `spec`'s release, downloaded and verified first unless it is kept, or why
-    /// it does not run. The supervisor checks it against its `verified.json` before each spawn.
-    /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
+    /// it does not run: "release failed verification: <why>" for one rejected, "release not
+    /// downloaded: <why>" for the rest. The supervisor checks it against its `verified.json`
+    /// before each spawn. `None` for another program, or without [`RegistryConfig::releases`]:
+    /// the resolver's.
     #[cfg(target_os = "linux")]
     async fn release(
         &self,
@@ -578,7 +587,10 @@ impl NodeHandle {
                     let lease: Arc<dyn std::any::Any + Send + Sync> = Arc::new(lease);
                     (path, lease)
                 })
-                .map_err(|err| format!("release not downloaded: {err}")),
+                .map_err(|err| match err {
+                    ReleaseError::Rejected(why) => format!("release failed verification: {why}"),
+                    err => format!("release not downloaded: {err}"),
+                }),
         )
     }
 
@@ -594,13 +606,27 @@ impl NodeHandle {
     /// Before a config apply restarts the node, which goes through its supervisor and not
     /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
     /// runs the one saved since it started, a release downloaded first. One that cannot be had
-    /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
-    /// start permit.
+    /// is the error ([`StartError::ProgramNotReady`]), and the supervisor keeps the program it
+    /// runs. The caller holds the node's start permit. The status names a release it downloads,
+    /// as a start's ([`Self::prepare`]), until the node leaves its active phase: a stop, an exit
+    /// of its own or a failure then ends the wait with `Ok`, as the apply restarts no such node,
+    /// and the download goes on without it.
     pub async fn program_for_restart(&self) -> Result<(), StartError> {
         if !self.supervisor.status().phase.is_active() {
             return Ok(());
         }
-        self.set_program(true).await
+        let downloading = self.downloading();
+        if downloading.is_some() {
+            self.supervisor.set_downloading(downloading.clone()).await?;
+        }
+        let set = tokio::select! {
+            set = self.set_program(true) => set,
+            Ok(_) = self.supervisor.wait_until(|status| !status.phase.is_active()) => Ok(()),
+        };
+        if downloading.is_some() {
+            self.supervisor.set_downloading(None).await?;
+        }
+        set
     }
 
     /// Starts the revive its supervisor announced ([`supervisor::SupervisorHandle::revives_due`])
@@ -725,7 +751,7 @@ enum Cmd {
 type RemovalPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 enum Event {
-    /// A node's phase changed.
+    /// A node's phase changed, or a start's download began or ended.
     Phase,
     /// A removal stopped its node, or could not.
     Stopped {
@@ -1169,8 +1195,9 @@ impl RegistryHandle {
     }
 
     /// Makes `path` the node's data folder: its chain state then lives in
-    /// `<path>/state`. The folder is created if needed and must be writable,
-    /// and may not be another node's, also with links resolved
+    /// `<path>/state`. `path` is taken as given, not trimmed: a folder's name
+    /// may end in whitespace. The folder is created if needed and must be
+    /// writable, and may not be another node's, also with links resolved
     /// ([`nodes::check_data_dir_with`], giving up on a folder that does not
     /// answer within [`RegistryConfig::folder_read_limit`]); choosing the
     /// node's default folder restores the default. Only while the node is
@@ -1185,7 +1212,7 @@ impl RegistryHandle {
         let node = self.node(id)?;
         let _data = node.gates.data_change_permit().map_err(NodeError::Failed)?;
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
-        let dir = PathBuf::from(path.trim());
+        let dir = PathBuf::from(path);
         let check_dir = dir.clone();
         let default = node.paths.data_dir().to_path_buf();
         let check = tokio::task::spawn_blocking(move || {
@@ -1205,7 +1232,7 @@ impl RegistryHandle {
         if !is_default {
             // With links resolved, the folder may be no other node's either.
             let next = NodeSpec {
-                data_dir: Some(path.trim().to_string()),
+                data_dir: Some(path.to_string()),
                 ..node.spec()
             };
             let others = self.nodes().iter().map(NodeHandle::spec).collect();
@@ -1213,7 +1240,7 @@ impl RegistryHandle {
                 .check(next, others, node.launcher.clone())
                 .await?;
         }
-        let dir = (!is_default).then(|| path.trim().to_string());
+        let dir = (!is_default).then(|| path.to_string());
         let id = id.clone();
         let info = self.ask(|reply| Cmd::SetDataDir { id, dir, reply }).await?;
         Ok((info, free))
@@ -1284,11 +1311,15 @@ impl RegistryHandle {
     /// rules (its config, logs and RPC cookie stay), then has the Alerts task
     /// forget the node's sync ([`Forget::Data`]) and the history Recorder its
     /// history ([`forget_history`]), and returns
-    /// the bytes freed. Only while the node is stopped. A history that cannot
+    /// the bytes freed. Only while the node is stopped, and refused while a
+    /// zebrad from an earlier launcher run is running for the node (its pid
+    /// file names it), which has the chain open: on macOS one outlives a
+    /// force-quit launcher. A history that cannot
     /// be deleted fails the call, after the chain state went. A deletion that
     /// fails once it moved the state aside (the rest of it waits in the
     /// trash) forgets the node and its history all the same, then fails
-    /// ([`forget_if_moved_aside`]).
+    /// ([`forget_if_moved_aside`]). A node whose data folder is missing (its
+    /// disk unplugged) fails it with nothing deleted, its history included.
     ///
     /// The state is not walked just to count it: the bytes come from a size
     /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
@@ -1299,6 +1330,23 @@ impl RegistryHandle {
             .gates
             .data_change_permit()
             .map_err(NodeError::Failed)?;
+        // The supervisor removes the pid file when its own run ends, and the
+        // node is stopped, so a live zebrad there is one an earlier launcher
+        // run left. The deletion would free none of the space it holds open,
+        // and leave it running on a deleted chain.
+        let pidfile = handle.paths.pidfile();
+        if let Some(stale) = blocking(move || pidfile::check(&pidfile))
+            .await
+            .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
+        {
+            let program = handle.spec().kind.program();
+            return Err(NodeError::Failed(format!(
+                "a {program} from an earlier launcher run is still running (pid {}) with the chain \
+                 open: stop it (or start the node and let Zeal stop it, then stop the node), then \
+                 delete the node data",
+                stale.pid
+            )));
+        }
         let roots = handle.data_roots();
         let forbidden = handle.forbidden_data_roots();
         let other_states: Vec<PathBuf> = self
@@ -1630,26 +1678,35 @@ impl Actor {
             spec_rx.clone(),
             config_writer.clone(),
         )?;
-        // Phase changes reach the summaries through the actor. A run of a release that halts
-        // at its end of support retires the release.
+        // Phase changes, a start's download beginning or ending, and a zebrad from an
+        // earlier run showing or going reach the summaries through the actor. A run of a
+        // release that halts at its end of support retires the release.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
         #[cfg(target_os = "linux")]
         let (releases, kind) = (self.config.releases.clone(), spec.kind);
         tokio::spawn(async move {
-            let mut last = status.borrow_and_update().phase.clone();
+            let shown = |status: &launcher_types::Status| {
+                (
+                    status.phase.clone(),
+                    status.downloading.is_some(),
+                    status.stale.is_some(),
+                )
+            };
+            let mut last = shown(&status.borrow_and_update());
             while status.changed().await.is_ok() {
-                let phase = status.borrow_and_update().phase.clone();
-                if phase != last {
+                let (phase, downloading, stale) = shown(&status.borrow_and_update());
+                if phase != last.0 || downloading != last.1 || stale != last.2 {
                     #[cfg(target_os = "linux")]
                     if let (Some(releases), Phase::Failed { class: EosHalt }) = (&releases, &phase)
+                        && phase != last.0
                     {
                         let program = status.borrow().program.clone();
                         if let Some(NodeProgram::Release { tag }) = program {
                             releases.retire(kind, &tag).await;
                         }
                     }
-                    last = phase;
+                    last = (phase, downloading, stale);
                     if events.send(Event::Phase).await.is_err() {
                         return;
                     }
@@ -1742,9 +1799,14 @@ impl Actor {
         let summaries: Vec<NodeSummary> = self
             .nodes
             .iter()
-            .map(|runtime| NodeSummary {
-                info: runtime.handle.info(),
-                phase: runtime.handle.supervisor.status().phase,
+            .map(|runtime| {
+                let status = runtime.handle.supervisor.status();
+                NodeSummary {
+                    info: runtime.handle.info(),
+                    phase: status.phase,
+                    downloading: status.downloading.is_some(),
+                    stale: status.stale.is_some(),
+                }
             })
             .collect();
         self.summaries_tx.send_if_modified(|current| {
@@ -2463,8 +2525,9 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
         .await
         .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
     {
+        let program = node.spec().kind.program();
         return Err(NodeError::Failed(format!(
-            "a zebrad from an earlier launcher run is still running (pid {}): stop it, or start \
+            "a {program} from an earlier launcher run is still running (pid {}): stop it, or start \
              the node and let Zeal stop it, then remove the node",
             stale.pid
         )));
@@ -2552,6 +2615,8 @@ async fn delete_files(
 /// next start, so the node's history is forgotten all the same
 /// ([`forget_history`]), as after a deletion that ended. What of the history
 /// cannot be deleted is logged: the deletion's own error is the one reported.
+/// A state whose data folder is missing too (its disk unplugged) was not
+/// moved aside: the chain is still on that disk, and the history stays.
 async fn forget_if_moved_aside(
     state: &Path,
     recorder: Option<&RecorderSender>,
@@ -2562,7 +2627,7 @@ async fn forget_if_moved_aside(
         Ok(matches!(
             std::fs::symlink_metadata(&target),
             Err(err) if err.kind() == io::ErrorKind::NotFound
-        ))
+        ) && target.parent().is_some_and(Path::exists))
     })
     .await
     // The check panicked: the state may still be there.

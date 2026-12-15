@@ -52,6 +52,7 @@ const COMMANDS: &[&str] = &[
     "fetch_release",
     "refresh_releases",
     "free_space",
+    "node_ids_with_files",
     "import_legacy_state",
     "delete_node_data",
     "delete_legacy_state",

@@ -64,6 +64,10 @@ minisign-verify = "0.3"
 # platform. Already in the tree through Tauri.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+# Whether a second launch reaches this Zeal, Linux only (launcher-core's instance module): the
+# single-instance plugin hands it over the session D-Bus. Already in the tree through that plugin;
+# held at its major, so it moves to zbus 6 with the plugin (deny.toml).
+zbus = "5.9"
 
 [workspace.lints.clippy]
 # Shared state uses channels, `watch`, atomics or semaphores. See clippy.toml.

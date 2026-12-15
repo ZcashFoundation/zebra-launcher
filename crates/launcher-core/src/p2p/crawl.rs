@@ -18,14 +18,24 @@ const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 const MAX_ENTRIES: usize = 10_000;
-/// The least time between two contacts with one IP: Zebra refuses a second one within 119 s.
-const GAP: u64 = 2 * MINUTE;
+/// The least time from the end of a contact with one IP to the next: Zebra and Zakura refuse a
+/// second one within 119 s of the first's accept, and a monotonic clock may run a few % fast.
+const GAP: u64 = 150_000;
 /// A node is probed again 6 h after its last handshake, and counts as reachable for 12 h.
 const REPROBE: u64 = 6 * HOUR;
 /// The waits after a 1st and a 2nd failed dial in a row; a 3rd rests the entry for a day.
 const RETRY: [u64; 2] = [HOUR, 6 * HOUR];
+/// The waits after the 1st to 5th dial in a row that a busy remote turned away; a 6th rests the
+/// entry for a day. A Zebra frees an inbound slot as a peer leaves, and this IP's 119 s pass.
+/// Busy dials are counted apart from the other failed ones: neither moves the other's schedule.
+const BUSY: [u64; 5] = [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR];
 /// Dials an hour to entries that never completed a handshake.
 const UNTRIED_PER_HOUR: usize = 300;
+/// The first pass waits until each own node lists this many outbound peers, Zebra's initial peer
+/// set, or for [`HOLD`] after the own nodes are first seen: while one builds its set, its dials and
+/// Zeal's from the same IP turn each other away from remotes' few free slots and 119 s windows.
+pub const BUILT: usize = 25;
+const HOLD: u64 = 30 * MINUTE;
 /// Bytes in and out a UTC day.
 pub const DAILY: u64 = 100_000_000;
 /// The most distinct block hashes a listener connection times in any minute.
@@ -61,7 +71,8 @@ enum State {
 }
 
 /// A table entry, its times in ms (0 for never): `probed` once it completed a handshake with
-/// Zeal, not only with an own node; no probe before `due`, no listener connection before `rest`;
+/// Zeal, not only with an own node; `busy` and `failures` its busy and other failed dials in a
+/// row since its last handshake; no probe before `due`, no listener connection before `rest`;
 /// `claimed` (Unix ms) is the last contact an answer claimed, which orders untried dials and
 /// eviction; `implementation` is set by each handshake that makes it reachable.
 #[derive(Default)]
@@ -70,6 +81,7 @@ struct Entry {
     seed: bool,
     state: State,
     probed: bool,
+    busy: u8,
     failures: u8,
     due: u64,
     rest: u64,
@@ -99,16 +111,27 @@ impl Entry {
     }
 
     fn reached(&mut self, current: bool, now: u64) {
-        (self.state, self.failures) = (State::Reachable { at: now, current }, 0);
+        self.state = State::Reachable { at: now, current };
+        (self.busy, self.failures) = (0, 0);
         self.due = now.saturating_add(REPROBE);
     }
 
-    /// A failed dial: retried after [`RETRY`]; resting a day after the 3rd in a row, or at once
-    /// after misbehaving.
+    /// Whether its last dial failed, busy or not.
+    fn failing(&self) -> bool {
+        self.busy > 0 || self.failures > 0
+    }
+
+    /// A failed dial: retried after [`BUSY`] by the busy dials in a row when the remote was busy,
+    /// else after [`RETRY`] by the other failed dials in a row; resting a day once that schedule
+    /// runs out, or at once after misbehaving.
     fn failed(&mut self, fault: Fault, now: u64) {
-        self.failures = self.failures.saturating_add(1);
-        let wait = RETRY.get(usize::from(self.failures) - 1);
-        let wait = wait.filter(|_| fault == Fault::Failed);
+        let (count, waits): (&mut u8, &[u64]) = match fault {
+            Fault::Busy => (&mut self.busy, &BUSY),
+            Fault::Failed => (&mut self.failures, &RETRY),
+            Fault::Misbehaved => (&mut self.failures, &[]),
+        };
+        *count = count.saturating_add(1);
+        let wait = waits.get(usize::from(*count) - 1);
         if wait.is_none() {
             self.state = State::Resting;
         }
@@ -116,17 +139,19 @@ impl Entry {
     }
 
     /// Whether the listener may take it: current, probed by Zeal, not failing or resting, and
-    /// contacted over [`GAP`] ago.
-    fn eligible(&self, now: u64) -> bool {
-        let idle = self.contacted.saturating_add(GAP) <= now && self.rest <= now;
-        self.reachable(now) == Some(true) && self.probed && self.failures == 0 && idle
+    /// contacted over `gap` ago.
+    fn eligible(&self, gap: u64, now: u64) -> bool {
+        let idle = self.contacted.saturating_add(gap) <= now && self.rest <= now;
+        self.reachable(now) == Some(true) && self.probed && !self.failing() && idle
     }
 }
 
-/// Why a dial or a connection failed: `Failed` (refused, timed out, dropped) is retried;
-/// `Misbehaved` (a malformed frame, a byte budget passed, a refused handshake) rests the IP a day.
+/// Why a dial or a connection failed: `Busy` (turned away before the remote's first byte) is
+/// retried within minutes, `Failed` (refused, timed out, dropped) within hours; `Misbehaved` (a
+/// malformed frame, a byte budget passed, a refused handshake) rests the IP a day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
+    Busy,
     Failed,
     Misbehaved,
 }
@@ -170,6 +195,9 @@ pub struct Crawl<S = RandomState> {
     tip: u32,
     own: HashSet<Ipv4Addr>,
     me: VecDeque<Ipv4Addr>,
+    /// Until when (ms) the first pass waits for the own nodes' peer sets: set when they are first
+    /// seen, and 0 once each lists [`BUILT`] outbound peers.
+    hold: Option<u64>,
     /// The last dial, the probes in flight, and the last hour's untried dials and `getaddr`s.
     last: u64,
     flight: u8,
@@ -215,17 +243,20 @@ impl<S: BuildHasher> Crawl<S> {
         self.own.contains(ip) || self.me.contains(ip)
     }
 
-    /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, and
-    /// their outbound peers with each one's implementation, reachable without a probe on any port
-    /// but the other coins'.
+    /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, their
+    /// outbound peers with each one's implementation, reachable without a probe on any port but
+    /// the other coins', and the fewest outbound peers one of them lists, for the first pass.
     pub fn own(
         &mut self,
         tip: u32,
         connected: impl IntoIterator<Item = IpAddr>,
         outbound: impl IntoIterator<Item = (PeerAddr, usize)>,
+        fewest: usize,
         now: u64,
     ) {
         self.tip = tip;
+        let hold = self.hold.unwrap_or(now.saturating_add(HOLD));
+        self.hold = Some(if fewest >= BUILT { 0 } else { hold });
         self.own = connected.into_iter().filter_map(ipv4).collect();
         for (addr, kind) in outbound {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
@@ -268,7 +299,7 @@ impl<S: BuildHasher> Crawl<S> {
     fn insert(&mut self, ip: Ipv4Addr, entry: Entry) -> Option<&mut Entry> {
         if self.table.len() >= MAX_ENTRIES && !self.table.contains_key(&ip) {
             let victim = (self.table.iter())
-                .filter(|(_, old)| old.state == State::Untried && old.failures == 0)
+                .filter(|(_, old)| old.state == State::Untried && !old.failing())
                 .min_by_key(|(ip, old)| (old.claimed, **ip))
                 .map(|(ip, _)| *ip)?;
             self.table.remove(&victim);
@@ -285,24 +316,39 @@ impl<S: BuildHasher> Crawl<S> {
         }
     }
 
-    /// The next connection to open, at most one a second and none while the daily budget is
-    /// spent: a listener connection while the sample is short, else a probe.
+    /// The next connection to open, at most one a second, none while the daily budget is spent
+    /// or the first pass waits: a listener connection while the sample is short, else a probe.
     pub fn next(&mut self, now: u64) -> Option<Dial> {
-        if self.paused || now < self.last.saturating_add(1_000) {
+        let held = now < self.hold.unwrap_or(0);
+        if self.paused || held || now < self.last.saturating_add(1_000) {
             return None;
         }
-        let dial = self.listen(now).or_else(|| self.probe(now))?;
+        let dial = self.listen(None, now).or_else(|| self.probe(now))?;
         self.last = now;
         Some(dial)
     }
 
+    /// Whether a probe that completed its handshake at `at` (and was [`done`](Self::done)) keeps
+    /// its connection as a listener connection, `Some((id, until))`: while the sample is short and
+    /// the node is eligible but for the gap, which this same contact fills. The listener's own
+    /// dial 150 s later would need a free slot again, which a nearly full remote seldom has.
+    pub fn adopt(&mut self, at: PeerAddr, now: u64) -> Option<(u64, u64)> {
+        let kept = ipv4(at.to_connect().ip())?;
+        match self.listen(Some(kept), now)? {
+            Dial::Listen { id, until, .. } => Some((id, until)),
+            Dial::Probe { .. } => None,
+        }
+    }
+
     /// The listener's target k = min(8, ⌈N/8⌉, E) for N reachable nodes and E the /16s sampled or
-    /// eligible, and the eligible nodes outside the sampled /16s, in order.
-    fn pool(&self, now: u64) -> (usize, usize, Vec<Ipv4Addr>) {
+    /// eligible, and the eligible nodes outside the sampled /16s, in order; `kept` is eligible
+    /// with no gap since its last contact.
+    fn pool(&self, kept: Option<Ipv4Addr>, now: u64) -> (usize, usize, Vec<Ipv4Addr>) {
         let sampled: HashSet<IpAddr> = self.open.iter().map(|conn| group(conn.ip.into())).collect();
         let reachable = self.table.values().filter_map(|e| e.reachable(now)).count();
-        let eligible =
-            (self.table.iter()).filter(|(ip, entry)| entry.eligible(now) && !self.excluded(ip));
+        let gap = |ip: &Ipv4Addr| if kept == Some(*ip) { 0 } else { GAP };
+        let eligible = (self.table.iter())
+            .filter(|(ip, entry)| entry.eligible(gap(ip), now) && !self.excluded(ip));
         let mut free: Vec<Ipv4Addr> = eligible.map(|(ip, _)| *ip).collect();
         let mut groups = sampled.clone();
         groups.extend(free.iter().map(|ip| group((*ip).into())));
@@ -313,9 +359,10 @@ impl<S: BuildHasher> Crawl<S> {
     }
 
     /// A listener connection, for a random 60 to 110 minutes, to a node picked uniformly among the
-    /// free ones while the sample is under its target.
-    fn listen(&mut self, now: u64) -> Option<Dial> {
-        let (k, _, free) = (self.open.len() < 8).then(|| self.pool(now))?;
+    /// free ones while the sample is under its target, or to `kept` alone.
+    fn listen(&mut self, kept: Option<Ipv4Addr>, now: u64) -> Option<Dial> {
+        let (k, _, mut free) = (self.open.len() < 8).then(|| self.pool(kept, now))?;
+        free.retain(|ip| kept.is_none_or(|kept| kept == *ip));
         if self.open.len() >= k || free.is_empty() {
             return None;
         }
@@ -358,7 +405,7 @@ impl<S: BuildHasher> Crawl<S> {
                 continue;
             }
             let reachable = matches!(entry.state, State::Reachable { .. });
-            let fresh = entry.failures == 0 && entry.asked.saturating_add(DAY) <= now;
+            let fresh = !entry.failing() && entry.asked.saturating_add(DAY) <= now;
             let askable = reachable && asking && fresh;
             if askable && ask.is_none_or(|old| (entry.asked, *ip) < old) {
                 ask = Some((entry.asked, *ip));
@@ -422,8 +469,10 @@ impl<S: BuildHasher> Crawl<S> {
         ids
     }
 
-    /// A listener connection's end, which counts as a probe unless it failed; its IP then rests
-    /// 6 h from the sample.
+    /// A listener connection's end, which counts as a probe unless it failed. However it ended,
+    /// its IP then rests 6 h from the sample, so the listener dials an IP at most once in 6 h: a
+    /// nearly full remote that turned it away may let a probe in minutes later, and be full again
+    /// by the listener's next dial.
     pub fn closed(&mut self, id: u64, end: Result<(), Fault>, now: u64) {
         let Some(i) = self.open.iter().position(|conn| conn.id == id) else {
             return;
@@ -432,13 +481,10 @@ impl<S: BuildHasher> Crawl<S> {
         let Some(entry) = self.table.get_mut(&ip) else {
             return;
         };
-        entry.contacted = now;
+        (entry.contacted, entry.rest) = (now, now.saturating_add(REPROBE));
         match (end, entry.state) {
             (Err(fault), _) => entry.failed(fault, now),
-            (Ok(()), State::Reachable { current, .. }) => {
-                entry.reached(current, now);
-                entry.rest = now.saturating_add(REPROBE);
-            }
+            (Ok(()), State::Reachable { current, .. }) => entry.reached(current, now),
             (Ok(()), _) => {}
         }
     }
@@ -517,7 +563,7 @@ impl<S: BuildHasher> Crawl<S> {
     /// current or behind and by implementation; the table's size; the sample's connections, target
     /// and eligible /16s; and `cost`, the P2P thread's.
     pub fn view(&self, now: u64, cost: P2pCost) -> CrawlLayer {
-        let (k, eligible, _) = self.pool(now);
+        let (k, eligible, _) = self.pool(None, now);
         let (mut places, mut kinds, mut current, mut behind) = (BTreeMap::new(), [0; 4], 0, 0);
         for entry in self.table.values().filter(|e| e.reachable(now).is_some()) {
             let is_current = entry.reachable(now) == Some(true);
@@ -677,7 +723,7 @@ mod tests {
         );
 
         let outbound = [(addr("11.7.0.1:9999"), 1), (addr("11.3.0.1:8033"), 3)];
-        crawl.own(0, [], outbound, T0);
+        crawl.own(0, [], outbound, BUILT, T0);
         assert!(keys(&crawl).contains(&ip("11.7.0.1")) && !keys(&crawl).contains(&ip("11.3.0.1")));
         let own = &crawl.table[&ip("11.7.0.1")];
         assert_eq!(
@@ -691,7 +737,7 @@ mod tests {
     #[test]
     fn own_connected_ips_and_the_last_2_addr_recv_ips_are_neither_added_nor_dialed() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [ip("11.1.0.1").into()], [], T0);
+        crawl.own(100_000, [ip("11.1.0.1").into()], [], BUILT, T0);
         let mut first = answer(&["11.1.0.1:8233", "11.9.0.1:8233", "11.2.0.1:8233"], T0);
         first.addr_recv = Some(addr("11.9.0.1:8233"));
         seed(&mut crawl, [addr("11.0.0.1:8233")], T0);
@@ -701,7 +747,7 @@ mod tests {
             BTreeSet::from([ip("11.0.0.1"), ip("11.2.0.1")])
         );
 
-        crawl.own(100_000, [ip("11.2.0.1").into()], [], T0);
+        crawl.own(100_000, [ip("11.2.0.1").into()], [], BUILT, T0);
         quiet(&mut crawl, T0);
         assert_eq!(
             crawl.next(T0 + HOUR),
@@ -740,7 +786,7 @@ mod tests {
             BTreeSet::from([ip("11.0.0.1"), ip("11.2.0.1")])
         );
         assert_eq!(crawl.table[&ip("11.0.0.1")].port, 8233, "the first port");
-        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), 3)], T0);
+        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), 3)], BUILT, T0);
         assert_eq!(keys(&crawl).len(), 2, "IPv6 dials are cut");
     }
 
@@ -789,26 +835,29 @@ mod tests {
         );
     }
 
+    /// Zebra and Zakura turn away an IP's connection within 119 s of its last one's accept, by
+    /// their clocks; 150 s from the end of the last contact leaves room for a monotonic clock that
+    /// runs a few % fast, as WSL2's did (2.9 %).
     #[test]
-    fn an_ip_is_contacted_again_120_s_after_its_last_contact_ends() {
-        let mut crawl = Test::default();
+    fn an_ip_is_contacted_again_150_s_after_its_last_contact_ends() {
+        let (mut crawl, gap) = (Test::default(), 150 * SECOND);
         let at = reach(&mut crawl, &[nth(1)], 0, T0);
-        assert_eq!(crawl.next(at + GAP - 1), None);
-        let Some(Dial::Listen { id, .. }) = crawl.next(at + GAP) else {
+        assert_eq!(crawl.next(at + gap - 1), None);
+        let Some(Dial::Listen { id, .. }) = crawl.next(at + gap) else {
             panic!("a listener")
         };
         assert_eq!(
-            crawl.next(at + GAP + HOUR - 1),
+            crawl.next(at + gap + HOUR - 1),
             None,
             "a listener holds the IP"
         );
         crawl.closed(id, Ok(()), at + HOUR);
-        assert_eq!(crawl.next(at + HOUR + GAP - 1), None);
+        assert_eq!(crawl.next(at + HOUR + gap - 1), None);
         let getaddr = Dial::Probe {
             addr: nth(1),
             getaddr: true,
         };
-        assert_eq!(crawl.next(at + HOUR + GAP), Some(getaddr));
+        assert_eq!(crawl.next(at + HOUR + gap), Some(getaddr));
     }
 
     // Schedule.
@@ -816,7 +865,7 @@ mod tests {
     #[test]
     fn a_reachable_node_is_probed_again_6_hours_after_its_last_handshake() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let at = reach(&mut crawl, &[nth(1)], 0, T0);
         quiet(&mut crawl, at);
         assert_eq!(
@@ -910,6 +959,125 @@ mod tests {
         );
     }
 
+    /// A remote that turned Zeal away before its first byte (its inbound slots full, or this IP
+    /// within its 119 s) is tried again after 10 and 30 minutes, then 1, 3 and 6 hours; the 6th
+    /// in a row rests it a day. A listener connection turned away is probed again 10 minutes later.
+    #[test]
+    fn a_busy_remote_is_tried_again_within_minutes_then_less_often_then_rests_a_day() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        let mut now = T0;
+        for wait in [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR] {
+            assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+            crawl.done(nth(1), Err(Fault::Busy), now);
+            assert_eq!(crawl.next(now + wait - 1), None);
+            now += wait;
+        }
+        assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+        crawl.done(nth(1), Err(Fault::Busy), now);
+        let entry = &crawl.table[&ip("11.1.0.1")];
+        assert_eq!((entry.state, entry.due), (State::Resting, now + DAY));
+
+        let mut crawl = Test::default();
+        let at = reach(&mut crawl, &[nth(2)], 0, T0);
+        quiet(&mut crawl, at);
+        let Some(Dial::Listen { id, .. }) = crawl.next(at + HOUR) else {
+            panic!("a listener")
+        };
+        crawl.closed(id, Err(Fault::Busy), at + HOUR);
+        assert_eq!(crawl.next(at + HOUR + 10 * MINUTE - 1), None);
+        let reprobe = Dial::Probe {
+            addr: nth(2),
+            getaddr: false,
+        };
+        assert_eq!(crawl.next(at + HOUR + 10 * MINUTE), Some(reprobe));
+    }
+
+    /// A node whose listener dials are turned away while its probes get in, as a nearly full
+    /// remote's can be, gets at most 6 dials over the 10.7 h of [`BUSY`], as an always busy one
+    /// does: a listener connection's end rests its IP 6 h from the sample however it ended, so here
+    /// a listener dial and the busy retry 10 minutes later, twice, whose connection is not kept.
+    #[test]
+    fn listener_dials_turned_away_between_probes_that_get_in_are_bounded() {
+        let mut crawl = Test::default();
+        let at = reach(&mut crawl, &[nth(1)], 0, T0);
+        quiet(&mut crawl, at);
+        let start = at + GAP;
+        let mut dials = Vec::new();
+        for now in (start..start + BUSY.iter().sum::<u64>()).step_by(1_000) {
+            match crawl.next(now) {
+                Some(Dial::Listen { id, .. }) => crawl.closed(id, Err(Fault::Busy), now),
+                Some(Dial::Probe { addr, .. }) => {
+                    crawl.done(addr, Ok(reached(0)), now);
+                    assert_eq!(crawl.adopt(addr, now), None, "resting from the sample");
+                }
+                None => continue,
+            }
+            dials.push((now - start) / MINUTE);
+        }
+        assert_eq!(dials, [0, 10, 360, 370], "minutes from the first");
+    }
+
+    /// Dials `faults` in turn to one seed, each as soon as it is due: the wait after each.
+    fn waits(faults: &[Fault]) -> Vec<u64> {
+        let (mut crawl, mut now) = (Test::default(), T0);
+        seed(&mut crawl, [nth(1)], T0);
+        let mut waits = Vec::new();
+        for &fault in faults {
+            assert!(matches!(crawl.next(now), Some(Dial::Probe { .. })));
+            crawl.done(nth(1), Err(fault), now);
+            let entry = &crawl.table[&ip("11.1.0.1")];
+            assert_eq!(entry.state, State::Untried, "not resting");
+            waits.push(entry.due - now);
+            now = entry.due;
+        }
+        waits
+    }
+
+    /// Busy dials and the other failed ones count apart, so neither moves the other's schedule:
+    /// a failed dial after 2 busy ones is the first failed one, and a busy dial after a failed one
+    /// the first busy one.
+    #[test]
+    fn busy_and_failed_dials_each_keep_their_own_schedule() {
+        let (busy, failed) = (Fault::Busy, Fault::Failed);
+        assert_eq!(
+            waits(&[busy, busy, failed, busy]),
+            [10 * MINUTE, 30 * MINUTE, HOUR, HOUR]
+        );
+        assert_eq!(
+            waits(&[failed, busy, failed, busy]),
+            [HOUR, 10 * MINUTE, 6 * HOUR, 30 * MINUTE]
+        );
+        let mut many = vec![busy; 5];
+        many.extend([failed, failed]);
+        assert_eq!(
+            waits(&many),
+            [10, 30, 60, 180, 360, 60, 360].map(|m| m * MINUTE),
+            "5 busy dials, then 2 failed ones, rest nothing yet"
+        );
+    }
+
+    /// The first pass waits until each own node lists 25 outbound peers, or 30 minutes after the
+    /// own nodes were first seen; an own node that builds its set again later holds nothing.
+    #[test]
+    fn the_first_pass_waits_for_the_own_nodes_peer_sets_or_30_minutes() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        crawl.own(0, [], [], 0, T0);
+        crawl.own(0, [], [], BUILT - 1, T0 + MINUTE);
+        assert_eq!(crawl.next(T0 + 30 * MINUTE - 1), None);
+        assert!(crawl.next(T0 + 30 * MINUTE).is_some(), "30 minutes at most");
+
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1), nth(2)], T0);
+        crawl.own(0, [], [], BUILT - 1, T0);
+        assert_eq!(crawl.next(T0 + MINUTE), None);
+        crawl.own(0, [], [], BUILT, T0 + 2 * MINUTE);
+        assert!(crawl.next(T0 + 2 * MINUTE).is_some(), "each lists 25");
+        crawl.own(0, [], [], 0, T0 + 3 * MINUTE);
+        assert!(crawl.next(T0 + 3 * MINUTE).is_some(), "the first pass only");
+    }
+
     #[test]
     fn at_most_300_dials_an_hour_go_to_untried_or_failed_entries() {
         let mut crawl = Test::default();
@@ -932,7 +1100,7 @@ mod tests {
     #[test]
     fn reprobes_come_before_seeds_and_seeds_before_the_newest_gossip() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let at = reach(&mut crawl, &[nth(9)], 0, T0);
         quiet(&mut crawl, at);
         let now = at + REPROBE;
@@ -954,7 +1122,7 @@ mod tests {
     #[test]
     fn getaddr_goes_to_the_node_asked_longest_ago_twice_an_hour_and_once_a_day_each() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let nodes: Vec<PeerAddr> = (1..=5).map(nth).collect();
         let start = reach(&mut crawl, &nodes, 0, T0);
         let mut asked: Vec<(u64, PeerAddr)> = Vec::new();
@@ -1107,7 +1275,7 @@ mod tests {
         for (n, k) in [(1, 1usize), (8, 1), (9, 2), (20, 3), (64, 8), (100, 8)] {
             let mut crawl = Test::default();
             (0..n).for_each(|i| probed(&mut crawl, nth(i), T0));
-            assert_eq!(crawl.pool(T0 + GAP).0, k, "N = {n}");
+            assert_eq!(crawl.pool(None, T0 + GAP).0, k, "N = {n}");
         }
         // 100 reachable nodes, but 90 are behind, known from own nodes only, or own nodes' peers.
         let mut crawl = Test::default();
@@ -1116,8 +1284,8 @@ mod tests {
             entry.probed = ip.octets()[1] < 30;
             entry.reached(!entry.probed, T0);
         }
-        crawl.own(0, (60..90).map(|i| nth(i).to_connect().ip()), [], T0);
-        let (k, eligible, free) = crawl.pool(T0 + GAP);
+        crawl.own(0, (60..90).map(|i| nth(i).to_connect().ip()), [], BUILT, T0);
+        let (k, eligible, free) = crawl.pool(None, T0 + GAP);
         assert_eq!((k, eligible, free.len()), (8, 10, 10));
         let view = crawl.view(T0 + GAP, P2pCost::default());
         assert_eq!(
@@ -1165,8 +1333,8 @@ mod tests {
         assert_eq!(crawl.close(until - 1), Vec::<u64>::new());
         assert_eq!(crawl.close(until), [id]);
         let at = ipv4(at.to_connect().ip()).expect("IPv4");
-        assert!(!crawl.pool(until + REPROBE - 1).2.contains(&at));
-        assert!(crawl.pool(until + REPROBE).2.contains(&at));
+        assert!(!crawl.pool(None, until + REPROBE - 1).2.contains(&at));
+        assert!(crawl.pool(None, until + REPROBE).2.contains(&at));
     }
 
     #[test]
@@ -1176,10 +1344,39 @@ mod tests {
         let open = listen_all(&mut crawl, T0 + GAP);
         assert_eq!(open.len(), 2);
         let (id, at, _) = open[0];
-        crawl.own(0, [at.to_connect().ip()], [], T0 + HOUR);
+        crawl.own(0, [at.to_connect().ip()], [], BUILT, T0 + HOUR);
         assert_eq!(crawl.close(T0 + HOUR), [id]);
         let at = ipv4(at.to_connect().ip()).expect("IPv4");
-        assert!(!crawl.pool(T0 + 2 * HOUR).2.contains(&at));
+        assert!(!crawl.pool(None, T0 + 2 * HOUR).2.contains(&at));
+    }
+
+    /// A probe that gets in keeps its connection as a listener connection, with no dial of its
+    /// own, while the sample is short of its target and the node is one the listener could take
+    /// but for the 150 s since the probe's own contact: current, and not resting from the sample.
+    #[test]
+    fn a_probe_that_gets_in_keeps_its_connection_while_the_sample_is_short() {
+        let mut crawl = Test::default();
+        crawl.own(100_000, [], [], BUILT, T0);
+        seed(&mut crawl, [nth(1), nth(2), nth(3)], T0);
+        let dials: Vec<Dial> = (0..3).filter_map(|i| crawl.next(T0 + i * SECOND)).collect();
+        assert_eq!(dials.len(), 3, "3 probes");
+        let now = T0 + 3 * SECOND;
+        crawl.done(nth(2), Ok(reached(0)), now);
+        assert_eq!(crawl.adopt(nth(2), now), None, "behind");
+        crawl.done(nth(1), Ok(reached(100_000)), now);
+        let (id, until) = crawl.adopt(nth(1), now).expect("kept");
+        assert!((60 * MINUTE..=110 * MINUTE).contains(&(until - now)));
+        let view = crawl.view(now, P2pCost::default());
+        assert_eq!(view.sample, [1, 1, 1], "N = 2 reachable nodes, so k = 1");
+        crawl.done(nth(3), Ok(reached(100_000)), now);
+        assert_eq!(crawl.adopt(nth(3), now), None, "the sample is full");
+
+        assert_eq!(crawl.close(until), [id]);
+        crawl.done(nth(1), Ok(reached(100_000)), until + REPROBE - 1);
+        let rested = crawl.adopt(nth(1), until + REPROBE - 1);
+        assert_eq!(rested, None, "resting 6 h from the sample");
+        crawl.done(nth(1), Ok(reached(100_000)), until + REPROBE);
+        assert!(crawl.adopt(nth(1), until + REPROBE).is_some());
     }
 
     // First sightings.
@@ -1306,6 +1503,7 @@ mod tests {
             0,
             [ip("11.200.0.1").into()],
             [(addr("11.201.0.1:8233"), 3)],
+            BUILT,
             T0,
         );
         let shown = format!("{crawl:?} {crawl:#?}");

@@ -123,6 +123,7 @@ pub fn run() {
             commands::fetch_release,
             commands::refresh_releases,
             commands::free_space,
+            commands::node_ids_with_files,
             commands::import_legacy_state,
             commands::delete_node_data,
             commands::delete_legacy_state,

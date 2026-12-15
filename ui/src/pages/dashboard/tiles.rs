@@ -8,12 +8,13 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{ExitInfo, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
+use launcher_types::{ExitInfo, NodeKind, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
 use leptos::prelude::*;
 
 use crate::{
     charts::{
-        MAX_POINTS, Range, compact, downsample, phase_note, signed, signed_bytes, uptime_text,
+        MAX_POINTS, Range, compact, downsample, idle_note, phase_note, signed, signed_bytes,
+        uptime_text,
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
@@ -47,14 +48,16 @@ pub struct Freshness {
 
 /// The freshness sentence: when the RPC, the metrics page and the log last answered, against
 /// `now`; a warning once the RPC is silent for [`STALE_AFTER`] while zebrad runs (the limit of
-/// the verdict's rule 7, so the two agree). In any other phase, that phase's note and the
-/// last answer.
+/// the verdict's rule 7, so the two agree). As rule 7's, the silence counts from the computer's
+/// last wake from a sleep, `woke_at` (`AppState::woke_at`), at the earliest: nobody polled the
+/// node across it. In any other phase, that phase's note and the last answer.
 pub fn freshness(
     phase: &Phase,
     rpc_at: Option<SystemTime>,
     metrics_at: Option<SystemTime>,
     log_at: Option<SystemTime>,
     now: SystemTime,
+    woke_at: Option<SystemTime>,
 ) -> Freshness {
     let plain = |text: String| Freshness {
         icon: None,
@@ -70,7 +73,9 @@ pub fn freshness(
     let Some(rpc_at) = rpc_at else {
         return plain("Waiting for the first answer".to_owned());
     };
-    let age = now.duration_since(rpc_at).unwrap_or(Duration::ZERO);
+    let since = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
+    let age = since(rpc_at);
+    let age = woke_at.map_or(age, |woke| age.min(since(woke)));
     if age > STALE_AFTER {
         return Freshness {
             icon: Some(Icon::Warning),
@@ -89,7 +94,8 @@ pub fn freshness(
 }
 
 /// A blocks-per-minute figure: whole with separators from 10 up, one decimal below (the
-/// chain's own pace at the tip is under one block a minute).
+/// chain's own pace at the tip is under one block a minute). The Blocks per minute tile, the
+/// sync hero and the verdict's sync line all show it, so a slow pace never reads "0".
 pub fn rate_text(rate: f64) -> String {
     let rate = rate.max(0.0);
     if rate >= 9.95 {
@@ -168,19 +174,33 @@ pub fn mempool_detail(size: Option<u64>, delta: Option<i64>, over: &str) -> Stri
 }
 
 /// `+1.1 GB in the last hour`; without a delta yet, how the number arrives, every
-/// [`METRICS_INTERVAL`]. Then the free space on the node's data volume, when it is read:
-/// `· 212.4 GB free`.
-pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>) -> String {
+/// [`METRICS_INTERVAL`], from the metrics of the program of `kind`. Then the free space on the
+/// node's data volume, when it is read: `· 212.4 GB free`.
+pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>, kind: NodeKind) -> String {
     let growth = match delta {
         Some(delta) => format!("{} {over}", signed_bytes(delta)),
-        None => format!(
-            "from zebrad's metrics, every {} s",
-            METRICS_INTERVAL.as_secs()
+        None => named(
+            &format!(
+                "from zebrad's metrics, every {} s",
+                METRICS_INTERVAL.as_secs()
+            ),
+            kind,
         ),
     };
     match free {
         Some(free) => format!("{growth} · {} free", bytes(free)),
         None => growth,
+    }
+}
+
+/// The Disk tile's detail before the metrics give the database's size, naming the program of
+/// `kind`: `waiting for zakurad's metrics · 212.4 GB free`, or the phase's note while no
+/// metrics will come ([`idle_note`]): `zebrad is stopped · 212.4 GB free`.
+pub fn disk_waiting(free: Option<u64>, idle: Option<&str>, kind: NodeKind) -> String {
+    let why = named(idle.unwrap_or("waiting for zebrad's metrics"), kind);
+    match free {
+        Some(free) => format!("{why} · {} free", bytes(free)),
+        None => why,
     }
 }
 
@@ -232,7 +252,14 @@ pub(super) fn RangeRow(dash: Dash) -> impl IntoView {
         let metrics_at = dash.metrics.get().map(|facts| facts.at);
         let log_at = state.node().insights.with(|insights| insights.last_at());
         state.node().status.with(|status| {
-            let mut fresh = freshness(&status.phase, rpc_at, metrics_at, log_at, now);
+            let mut fresh = freshness(
+                &status.phase,
+                rpc_at,
+                metrics_at,
+                log_at,
+                now,
+                state.woke_at.get(),
+            );
             fresh.text = named(&fresh.text, status.kind);
             fresh
         })
@@ -465,11 +492,12 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
     let disk_detail = Signal::derive(move || {
+        let (kind, idle) = state
+            .node()
+            .status
+            .with(|status| (status.kind, idle_note(&status.phase)));
         if disk_bytes.get().is_none() {
-            return match free.get() {
-                Some(free) => format!("waiting for zebrad's metrics · {} free", bytes(free)),
-                None => "waiting for zebrad's metrics".to_owned(),
-            };
+            return disk_waiting(free.get(), idle, kind);
         }
         let now = state.now.get();
         let span = dash.span();
@@ -480,7 +508,12 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 .map(|snapshot| snapshot.at);
             (history.disk_delta(span, now), first)
         });
-        disk_detail(delta, &over(range.get().since(first, now)), free.get())
+        disk_detail(
+            delta,
+            &over(range.get().since(first, now)),
+            free.get(),
+            kind,
+        )
     });
 
     // Uptime: since the run was spawned; stopped, how the last run ended.
@@ -670,7 +703,14 @@ mod tests {
     fn freshness_sentences() {
         let now = at(1000);
         let running = Phase::Running;
-        let fresh = freshness(&running, Some(at(997)), Some(at(992)), Some(at(999)), now);
+        let fresh = freshness(
+            &running,
+            Some(at(997)),
+            Some(at(992)),
+            Some(at(999)),
+            now,
+            None,
+        );
         assert_eq!(
             fresh,
             Freshness {
@@ -681,36 +721,53 @@ mod tests {
         );
         // Sources that have not answered are left out.
         assert_eq!(
-            freshness(&running, Some(at(997)), None, None, now).text,
+            freshness(&running, Some(at(997)), None, None, now, None).text,
             "RPC answered 3 s ago"
         );
-        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now);
+        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now, None);
         assert!(stale.warning);
         assert_eq!(stale.icon, Some(Icon::Warning));
         assert_eq!(stale.text, "No RPC answer for 50 s");
         assert_eq!(
-            freshness(&running, Some(at(955)), None, None, now).text,
+            freshness(&running, Some(at(955)), None, None, now, None).text,
             "RPC answered 45 s ago",
             "exactly the limit is not stale yet"
         );
         assert_eq!(
-            freshness(&running, None, None, None, now).text,
+            freshness(&running, None, None, None, now, None).text,
             "Waiting for the first answer"
         );
-        let stopped = freshness(&Phase::Stopped, Some(at(280)), None, None, now);
+        let stopped = freshness(&Phase::Stopped, Some(at(280)), None, None, now, None);
         assert!(!stopped.warning);
         assert_eq!(stopped.text, "zebrad is stopped · last answer 12 min ago");
         assert_eq!(
-            freshness(&Phase::Stopped, None, None, None, now).text,
+            freshness(&Phase::Stopped, None, None, None, now, None).text,
             "zebrad is stopped"
         );
         assert_eq!(
-            freshness(&Phase::Starting, None, None, None, now).text,
+            freshness(&Phase::Starting, None, None, None, now, None).text,
             "zebrad is starting"
         );
         assert_eq!(
-            freshness(&Phase::Stopping, Some(at(999)), None, None, now).text,
+            freshness(&Phase::Stopping, Some(at(999)), None, None, now, None).text,
             "zebrad is stopping · last answer just now"
+        );
+        // Sweep 2 T1: after an 8 h sleep, the RPC's last answer from before it is 8 h old until
+        // the monitor's first poll after the wake. Its silence counts from the wake, as rule 7's
+        // does: no warning right after it, and one for a silence that goes on after it.
+        let woke = at(1000 + 8 * 60 * 60);
+        let after_wake = |secs: u64| {
+            let now = woke + Duration::from_secs(secs);
+            freshness(&running, Some(at(997)), None, None, now, Some(woke))
+        };
+        let said = |fresh: Freshness| (fresh.warning, fresh.text);
+        assert_eq!(
+            said(after_wake(5)),
+            (false, "RPC answered 8 h ago".to_owned())
+        );
+        assert_eq!(
+            said(after_wake(60)),
+            (true, "No RPC answer for 1 min".to_owned())
         );
     }
 
@@ -780,23 +837,60 @@ mod tests {
     #[test]
     fn disk_and_uptime_words() {
         let hour = "in the last hour";
+        let zebrad = NodeKind::Zebrad;
         assert_eq!(
-            disk_detail(Some(1_100_000_000), hour, None),
+            disk_detail(Some(1_100_000_000), hour, None, zebrad),
             "+1.1 GB in the last hour"
         );
         assert_eq!(
-            disk_detail(Some(-200_000_000), "since 9 Dec, 12:09", None),
+            disk_detail(Some(-200_000_000), "since 9 Dec, 12:09", None, zebrad),
             "-200.0 MB since 9 Dec, 12:09"
         );
         // Without two readings in the range: how often the backend reads them.
         assert_eq!(
-            disk_detail(None, hour, None),
+            disk_detail(None, hour, None, zebrad),
             "from zebrad's metrics, every 30 s"
         );
-        assert_eq!(disk_detail(Some(0), hour, None), "0 bytes in the last hour");
         assert_eq!(
-            disk_detail(Some(1_100_000_000), hour, Some(212_400_000_000)),
+            disk_detail(Some(0), hour, None, zebrad),
+            "0 bytes in the last hour"
+        );
+        assert_eq!(
+            disk_detail(Some(1_100_000_000), hour, Some(212_400_000_000), zebrad),
             "+1.1 GB in the last hour · 212.4 GB free"
+        );
+        // Before the metrics give the database's size.
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), None, zebrad),
+            "waiting for zebrad's metrics · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_waiting(None, None, zebrad),
+            "waiting for zebrad's metrics"
+        );
+        // V5: a stopped or failed node gives no size until the user starts it; the tile
+        // said "waiting for zebrad's metrics" under a hero that read "zebrad failed".
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), Some("zebrad failed"), zebrad),
+            "zebrad failed · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_waiting(None, Some("zebrad is stopped"), zebrad),
+            "zebrad is stopped"
+        );
+        // A Zakura node's tile names zakurad; it said zebrad.
+        let zakura = NodeKind::Zakura;
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), None, zakura),
+            "waiting for zakurad's metrics · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_waiting(None, Some("zebrad is stopped"), zakura),
+            "zakurad is stopped"
+        );
+        assert_eq!(
+            disk_detail(None, hour, None, zakura),
+            "from zakurad's metrics, every 30 s"
         );
         // The tiles take their tones from the verdict's rules: the disk's and the memory's.
         assert_eq!(DISK_RULES, [19, 21]);

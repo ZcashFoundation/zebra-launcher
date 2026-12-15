@@ -11,10 +11,10 @@
 //! answered when it fails. Only the tip is asked until it answers; the statistics and details
 //! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
 //! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
-//! the next answer of the tip clears. The end of support is dated by the node's lag
-//! (`end_of_support`); the peer list is no tier: PeerWatch polls it ([`crate::peers`]). A
-//! running node with a health address is asked its `/ready` ([`Tier::Ready`]), which is no RPC
-//! call: its failures are no RPC problem.
+//! the next answer of the tip clears. The end of support is dated by the node's lag, once that
+//! is 4 weeks or less (`end_of_support`); the peer list is no tier: PeerWatch polls it
+//! ([`crate::peers`]). A running node with a health address is asked its `/ready`
+//! ([`Tier::Ready`]), which is no RPC call: its failures are no RPC problem.
 //!
 //! While the plan of its network probes a running node ([`MonitorConfig::perf`]), a prober asks
 //! its tip every tick ([`crate::perf`]), and the monitor follows what it sees ([`ProbeTip`]): each
@@ -62,6 +62,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest between two calls of the tip while a prober asks it.
 pub const TIP_WHILE_PROBED: Duration = Duration::from_secs(60);
 
+/// The most a node's tip may lag its estimated height, at Mainnet target spacing, for its end
+/// of support to be dated by that lag ([`eos_from`]). zebrad projects the estimate from its tip
+/// block's time at target spacing, and the chain has run about 0.5 % slower than that, so the
+/// date comes out early by about 0.5 % of the lag: hours at 4 weeks, but about 17 days from a
+/// tip near genesis, as in a first sync.
+const MAX_DATED_LAG: Duration = Duration::from_secs(28 * 24 * 60 * 60);
+
 /// The kinds of polls, each on its own schedule ([`Cadence`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tier {
@@ -71,9 +78,10 @@ pub enum Tier {
     Info,
     /// `getmempoolinfo`.
     Mempool,
-    /// Once the tip says the node is on Mainnet: `getblockchaininfo` for the heights zebrad
-    /// dates its end of support from, then, once they show a tip, `getdeprecationinfo`, its date
-    /// corrected by them ([`eos_from`]).
+    /// Once the tip says the node is on Mainnet, at most [`MAX_DATED_LAG`] behind its estimated
+    /// height: `getblockchaininfo` for the heights zebrad dates its end of support from, then,
+    /// once they show such a tip, `getdeprecationinfo`, its date corrected by them
+    /// ([`eos_from`]).
     Eos,
     /// `GET /ready` on the health address of a [`Phase::Running`] node: [`NodeStats::ready`].
     Ready,
@@ -120,7 +128,8 @@ pub struct Cadence {
     /// Between two `getmempoolinfo` calls.
     pub mempool: Duration,
     /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
-    /// may pass next time, or found no tip to date from, is due again after [`Cadence::tip`].
+    /// may pass next time, or found no tip to date from (none, or one too far behind), is due
+    /// again after [`Cadence::tip`].
     pub eos: Duration,
     /// Between two `/ready` calls.
     pub ready: Duration,
@@ -377,6 +386,10 @@ enum EosCheck {
     /// The node has no tip yet, so zebrad dates its end of support from its highest checkpoint,
     /// which says nothing of when the node halts.
     NoTip,
+    /// The node's tip is more than [`MAX_DATED_LAG`] behind its estimated height, which is then
+    /// past the network's by about 0.5 % of the lag, days for a tip months or years old (17 days
+    /// near genesis): a date corrected by it would be early by as much.
+    FarBehind,
 }
 
 impl Answer {
@@ -502,18 +515,18 @@ impl Run {
 
     /// The tiers this run polls: only the tip until it has answered, so no other call fails
     /// while the node does not answer yet, and end of support only once the tip says Mainnet,
-    /// where it is enforced, and `/ready` only with a health address.
+    /// where it is enforced, with a tip it can be dated from ([`datable`]), and `/ready` only
+    /// with a health address.
     fn tiers(&self) -> impl Iterator<Item = Tier> + use<> {
         let answered = self.tip.is_some();
-        let mainnet = self
-            .tip
-            .as_ref()
-            .is_some_and(|(chain, _)| chain.chain == "main");
+        let eos = self.tip.as_ref().is_some_and(|(chain, _)| {
+            chain.chain == "main" && datable(chain.blocks, chain.estimated_height)
+        });
         let health = self.health.is_some();
         Tier::ALL.into_iter().filter(move |tier| match tier {
             Tier::Tip => true,
             Tier::Info | Tier::Mempool => answered,
-            Tier::Eos => mainnet,
+            Tier::Eos => eos,
             Tier::Ready => health,
         })
     }
@@ -602,8 +615,8 @@ impl Run {
                 self.eos = eos;
             }
             // No date to keep for an hour, and nothing wrong: asked again after the tip's
-            // interval, and the run keeps what it had.
-            Answer::Eos(Ok(EosCheck::NoTip)) => self.polled.retry_eos(true),
+            // interval, once the tip is close enough (`tiers`), and the run keeps what it had.
+            Answer::Eos(Ok(EosCheck::NoTip | EosCheck::FarBehind)) => self.polled.retry_eos(true),
             // An older zebrad without the method: no countdown, and no point asking again
             // before the next interval.
             Answer::Eos(Err(
@@ -832,13 +845,19 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
 /// later one and the date is at worst a few blocks early. Without a tip (an estimated height of
 /// 0) zebrad dates from its highest checkpoint, a height Zeal does not know: [`EosCheck::NoTip`],
 /// without asking. Asked the other way round, a tip that came between the calls would have had
-/// the checkpoint's date corrected from height 0, years early.
+/// the checkpoint's date corrected from height 0, years early. A tip more than
+/// [`MAX_DATED_LAG`] behind its estimated height is [`EosCheck::FarBehind`], also without
+/// asking: the tip's last poll let the check be made ([`Run::tiers`]), but this answer may be
+/// the first with a tip, a first sync's genesis block.
 async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosCheck, RpcError> {
     let chain: BlockchainInfo = client
         .call_timeout("getblockchaininfo", json!([]), timeout)
         .await?;
     if chain.estimated_height == 0 {
         return Ok(EosCheck::NoTip);
+    }
+    if !datable(chain.blocks, chain.estimated_height) {
+        return Ok(EosCheck::FarBehind);
     }
     let info: DeprecationInfo = client
         .call_timeout("getdeprecationinfo", json!([]), timeout)
@@ -850,9 +869,9 @@ async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosChec
 }
 
 /// zebrad's end of support, dated from its own tip `blocks`, moved earlier by the Mainnet
-/// target spacing of the blocks up to `estimated_height`, where the network already is. The
-/// correction never moves the date before `at`, when zebrad answered; a date zebrad itself
-/// gives before then stays.
+/// target spacing of the blocks up to `estimated_height`, about where the network is for a tip
+/// that is [`datable`]. The correction never moves the date before `at`, when zebrad answered;
+/// a date zebrad itself gives before then stays.
 fn eos_from(
     end_of_service: &EndOfService,
     blocks: u64,
@@ -870,6 +889,16 @@ fn eos_from(
             .checked_sub(lag)
             .map_or(earliest, |date| date.max(earliest)),
     }
+}
+
+/// Whether a tip at `blocks` lags its `estimated_height` by [`MAX_DATED_LAG`] or less, at
+/// Mainnet target spacing, so [`eos_from`] can date its end of support. Without a tip zebrad
+/// answers 0 for both, which passes: [`end_of_support`] then finds no tip.
+fn datable(blocks: u64, estimated_height: u64) -> bool {
+    // zebrad's heights are u32s; a larger one is no height of a real chain.
+    let height = |height: u64| u32::try_from(height).unwrap_or(u32::MAX);
+    let lag = spacing::duration_between(Network::Mainnet, height(blocks), height(estimated_height));
+    lag <= MAX_DATED_LAG
 }
 
 /// The best block of one `getblockchaininfo` answer: `blocks` and `bestblockhash` come from
@@ -1316,6 +1345,38 @@ mod tests {
         assert!(!run.unsupported, "{tip:?}");
         run.probe(probed(), &out.probe);
         assert!(run.prober.is_some(), "still probed");
+    }
+
+    /// A node far behind, as in a first sync, is not asked its end of support (bugs-sweep-4
+    /// V13). zebrad projects its estimated height from the tip block's time at target spacing,
+    /// and the chain has run slower than that: from a tip at NU5 (1,687,104) the estimate,
+    /// 3,704,500, is 8 days of 25 s blocks past the network's 3,677,000 and past a halt at
+    /// 3,700,000. The date corrected by it was clamped to the answer, "End of support
+    /// reached", for a node with about 5.6 days to go. Up to 4 weeks behind (32,256 blocks at
+    /// 75 s) the check is made.
+    #[test]
+    fn a_node_far_behind_is_not_asked_its_end_of_support() {
+        let tip = |blocks: u64, estimated_height: u64| {
+            Answer::Tip(Ok(serde_json::from_value(json!({
+                "blocks": blocks,
+                "estimatedheight": estimated_height,
+                "verificationprogress": 0.5,
+                "chain": "main",
+            }))
+            .expect("the fields getblockchaininfo needs")))
+        };
+        let asks_eos = |run: &Run| run.tiers().any(|tier| tier == Tier::Eos);
+        let (mut run, out, _stats) = run_and_outputs();
+        let p = &mut None;
+        run.apply(tip(1_687_104, 3_704_500), p, &out, false);
+        assert!(!asks_eos(&run), "a first sync's tip at NU5");
+        run.apply(tip(3_000_000, 3_032_256), p, &out, false);
+        assert!(asks_eos(&run), "4 weeks behind");
+        run.apply(tip(3_000_000, 3_032_257), p, &out, false);
+        assert!(!asks_eos(&run), "a block more");
+        // Without a tip zebrad estimates no height: asked, and the check finds no tip.
+        run.apply(tip(0, 0), p, &out, false);
+        assert!(asks_eos(&run), "no tip yet");
     }
 
     #[tokio::test]

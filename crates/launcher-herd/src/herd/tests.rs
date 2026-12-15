@@ -237,6 +237,64 @@ fn a_node_behind_and_still_advancing_lags() {
 }
 
 #[test]
+fn a_lagging_node_is_a_problem_only_once_more_than_12_behind_for_12_s() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    let level = |view: &HerdView| view.node(&id(2)).expect("in the view").level;
+    // Five blocks behind and keeping pace for 400 s, past 12 S: lagging, attention.
+    for _ in 0..5 {
+        herd.grow(&[0, 1]);
+    }
+    let view = herd.run_with(400, |herd, elapsed| {
+        if elapsed % 25 == 0 {
+            herd.grow(&[0, 1, 2]);
+        }
+    });
+    assert_eq!(view.effective_spacing_secs, 25);
+    assert_eq!(relation(&view, 2), Relation::Lagging { blocks: 5 });
+    assert_eq!(level(&view), Level::Attention);
+    // A quick run of blocks puts it 13 behind, then it hovers around 12: attention, with
+    // no flips from round to round.
+    for _ in 0..8 {
+        herd.grow(&[0, 1]);
+    }
+    for round in 0..6 {
+        if round % 2 == 1 {
+            herd.grow(&[2, 2]);
+        } else if round > 0 {
+            herd.grow(&[0, 0, 1, 1]);
+        }
+        let view = herd.run(0);
+        let blocks = if round % 2 == 1 { 11 } else { 13 };
+        assert_eq!(relation(&view, 2), Relation::Lagging { blocks }, "{round}");
+        assert_eq!(
+            level(&view),
+            Level::Attention,
+            "{blocks} behind, round {round}"
+        );
+        assert_eq!(view.level, Level::Attention, "round {round}");
+    }
+    // More than 12 behind for 12 S in a row: a problem.
+    herd.grow(&[0, 0, 1, 1]);
+    let view = herd.run_with(295, |herd, elapsed| {
+        if elapsed % 25 == 0 && elapsed > 0 {
+            herd.grow(&[0, 1, 2]);
+        }
+    });
+    assert_eq!(relation(&view, 2), Relation::Lagging { blocks: 13 });
+    assert_eq!(level(&view), Level::Attention, "for 295 s");
+    let view = herd.run(0);
+    assert_eq!(view.effective_spacing_secs, 25);
+    assert_eq!(level(&view), Level::Problem, "for 300 s");
+    assert_eq!(view.level, Level::Problem);
+    // Back to 11 behind: attention again.
+    herd.grow(&[2, 2]);
+    let view = herd.run(0);
+    assert_eq!(relation(&view, 2), Relation::Lagging { blocks: 11 });
+    assert_eq!(level(&view), Level::Attention);
+}
+
+#[test]
 fn a_node_whose_tip_stops_while_the_others_move_stalls() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.run(10);

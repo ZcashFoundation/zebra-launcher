@@ -85,6 +85,16 @@ pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {
     }
 }
 
+/// The release a start downloads ([`Status::downloading`]) while the node is still stopped or
+/// failed: the node is starting, whatever its phase says. A restart's download, the node still
+/// running, is not.
+pub fn start_download(status: &Status) -> Option<&str> {
+    status
+        .downloading
+        .as_deref()
+        .filter(|_| status.phase.is_settled())
+}
+
 /// Which of Start, Stop and Restart make sense in a status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
@@ -355,6 +365,35 @@ pub fn datetime_short(time: SystemTime, tz_offset_min: i32) -> String {
     )
 }
 
+/// `9 Dec`: the day of `time` in the zone `tz_offset_min` minutes behind UTC, for a chart's
+/// tick on a midnight and a chart sample from an earlier day.
+pub fn day_month(time: SystemTime, tz_offset_min: i32) -> String {
+    let (_, month, day, _, _) = local_parts(time, tz_offset_min);
+    format!("{day} {}", MONTHS[(month - 1) as usize])
+}
+
+/// `Oct 2025`: the month of `time` in the zone `tz_offset_min` minutes behind UTC, for a tick
+/// of a chart over more than a year, where a day without its year is ambiguous.
+pub fn month_year(time: SystemTime, tz_offset_min: i32) -> String {
+    let (year, month, _, _, _) = local_parts(time, tz_offset_min);
+    format!("{} {year}", MONTHS[(month - 1) as usize])
+}
+
+/// `14:02` when `time` falls on the day of `now`, else `11 Dec, 14:02` ([`datetime_short`]):
+/// for an instant that is often days old ("full validation since …", a process's start), so
+/// it does not read as earlier today. Each instant is in the zone in force at it, `tz_at(it)`
+/// minutes behind UTC. [`local_when_short`] picks the user's zone.
+pub fn when_short(time: SystemTime, now: SystemTime, tz_at: impl Fn(SystemTime) -> i32) -> String {
+    let tz = tz_at(time);
+    let (year, month, day, hour, minute) = local_parts(time, tz);
+    let (now_year, now_month, now_day, _, _) = local_parts(now, tz_at(now));
+    if (year, month, day) == (now_year, now_month, now_day) {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        datetime_short(time, tz)
+    }
+}
+
 /// `3 Dec 2026`: a short date for an estimate ("about 3 Dec 2026"), in the zone
 /// `tz_offset_min` minutes behind UTC. [`local_date_short`] picks the user's zone.
 pub fn date_short(time: SystemTime, tz_offset_min: i32) -> String {
@@ -379,6 +418,11 @@ fn tz_offset_min_at(time: SystemTime) -> i32 {
 /// (`10/23/2026, 9:13:58 PM`) for the dashboard's shorter texts.
 pub fn local_datetime_short(time: SystemTime) -> String {
     datetime_short(time, tz_offset_min_at(time))
+}
+
+/// [`when_short`] in the user's zone: `14:02` today, `11 Dec, 14:02` on an earlier day.
+pub fn local_when_short(time: SystemTime, now: SystemTime) -> String {
+    when_short(time, now, tz_offset_min_at)
 }
 
 /// [`date_short`] in the user's zone: `3 Dec 2026`.
@@ -692,5 +736,45 @@ mod tests {
         // Natively the user's zone is UTC.
         assert_eq!(local_datetime_short(evening), "23 Oct, 19:13");
         assert_eq!(local_date_short(leap), "29 Feb 2024");
+    }
+
+    #[test]
+    fn a_time_on_an_earlier_day_names_its_day() {
+        let hours = |n: u64| Duration::from_secs(n * 3600);
+        let utc_minus_5 = |_| 300;
+        // Monday 14 Dec 2026, 14:02 at UTC-5 (19:02 UTC): the final checkpoint passes.
+        let monday = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_274_920);
+        assert_eq!(when_short(monday, monday + hours(3), utc_minus_5), "14:02");
+        // Thursday afternoon, with the node running all along.
+        assert_eq!(
+            when_short(monday, monday + hours(3 * 24 + 1), utc_minus_5),
+            "14 Dec, 14:02"
+        );
+        // The day is the user's, not UTC's: 23:30 at UTC-5 is Tuesday in UTC, still Monday.
+        let monday_night = monday + hours(9) + Duration::from_secs(28 * 60);
+        assert_eq!(when_short(monday, monday_night, utc_minus_5), "14:02");
+        assert_eq!(
+            when_short(
+                monday,
+                monday + hours(10) + Duration::from_secs(10 * 60),
+                utc_minus_5
+            ),
+            "14 Dec, 14:02",
+            "00:12 on Tuesday"
+        );
+        // Each instant in the zone in force at it: 00:30 EDT on Sunday 1 Nov 2026 (04:30 UTC)
+        // and 23:30 EST the same Sunday (04:30 UTC on Monday) are one day; the clocks went
+        // back at 06:00 UTC.
+        let night = SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_507_400);
+        let switch = night + Duration::from_secs(90 * 60);
+        let us_eastern = |time| if time < switch { 240 } else { 300 };
+        assert_eq!(when_short(night, night + hours(24), us_eastern), "00:30");
+        assert_eq!(
+            when_short(night, night + hours(25), us_eastern),
+            "1 Nov, 00:30"
+        );
+        // Natively the user's zone is UTC.
+        assert_eq!(local_when_short(monday, monday + hours(4)), "19:02");
+        assert_eq!(local_when_short(monday, monday + hours(5)), "14 Dec, 19:02");
     }
 }

@@ -313,6 +313,13 @@ pub async fn list_nodes() -> Vec<NodeInfo> {
     list()
 }
 
+/// The kept folders' ids. The backend lists the listed nodes' folders too, which the add-node
+/// dialog knows already.
+pub async fn node_ids_with_files() -> Vec<NodeId> {
+    sleep(50).await;
+    KEPT.with_borrow(Clone::clone)
+}
+
 pub fn on_nodes(handler: impl Fn(Vec<NodeInfo>) + 'static) {
     register(&NODES, handler);
 }
