@@ -32,6 +32,14 @@ pub enum Relaunch {
     RestartAfterExit,
 }
 
+impl Relaunch {
+    /// What launching Zeal again does: `guard` is the app state's exit
+    /// guard, `None` while startup has made no app state.
+    pub fn of(guard: Option<&ExitGuard>) -> Self {
+        guard.map_or(Self::ShowWindow, ExitGuard::relaunch)
+    }
+}
+
 /// What an exit request from the event loop does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnExitRequest {

@@ -44,10 +44,8 @@ use crate::app_state::AppState;
 /// lost when the process exits, so this asks for a restart, which the exit
 /// flow carries out once the nodes stopped.
 pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
-    let relaunch = app
-        .try_state::<AppState>()
-        .map_or(Relaunch::ShowWindow, |state| state.exit.relaunch());
-    match relaunch {
+    let state = app.try_state::<AppState>();
+    match Relaunch::of(state.as_ref().map(|state| &*state.exit)) {
         Relaunch::ShowWindow => crate::show_main_window(app),
         Relaunch::RestartAfterExit => {
             tracing::info!(
