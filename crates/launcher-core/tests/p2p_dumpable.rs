@@ -1,8 +1,8 @@
-//! While Network crawling is on, the process is not dumpable, so the kernel writes no core file
-//! that would hold the crawl; it is again once crawling stops, and a child started meanwhile is,
-//! as `execve` resets the flag. Zeal's own Resources row still reads its I/O, though the flag
-//! gives `/proc/self/io` to root. Off also ends every `zeal-p2p*` thread. Its own test binary,
-//! since the flag is the process's. Linux only.
+//! Once Network crawling starts, the process is not dumpable, so the kernel writes no core file
+//! that would hold the crawl; it stays so after crawling stops, since freed memory can still hold
+//! it, and a child started meanwhile is dumpable, as `execve` resets the flag. Zeal's own
+//! Resources row still reads its I/O, though the flag gives `/proc/self/io` to root. Off ends
+//! every `zeal-p2p*` thread. Its own test binary, since the flag is the process's. Linux only.
 
 #![cfg(target_os = "linux")]
 
@@ -23,7 +23,7 @@ use tokio::time::timeout;
 const CHILD: &str = "ZEAL_P2P_DUMPABLE_CHILD";
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// The child that [`the_process_is_not_dumpable_while_crawling`] starts: prints its own flag.
+/// The child that [`the_process_is_not_dumpable_once_crawling_starts`] starts: prints its flag.
 #[test]
 fn child_prints_its_flag() {
     if std::env::var_os(CHILD).is_some() {
@@ -62,7 +62,7 @@ fn own_row_written() -> u64 {
 }
 
 #[tokio::test]
-async fn the_process_is_not_dumpable_while_crawling() {
+async fn the_process_is_not_dumpable_once_crawling_starts() {
     assert!(dumpable());
     let (on, on_rx) = watch::channel(false);
     let (_own, own) = watch::channel(Arc::default());
@@ -114,6 +114,6 @@ async fn the_process_is_not_dumpable_while_crawling() {
             .expect("off joins the thread")
             .expect("the supervisor runs"),
     );
-    assert!(dumpable(), "dumpable again");
+    assert!(!dumpable(), "freed memory can still hold the crawl");
     assert_eq!(p2p_threads(), 0, "the thread is joined");
 }

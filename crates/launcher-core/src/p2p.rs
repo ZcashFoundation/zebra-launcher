@@ -138,14 +138,15 @@ async fn until(on: &mut watch::Receiver<bool>, want: bool) -> bool {
     on.wait_for(|on| *on == want).await.is_ok() && on.has_changed().is_ok()
 }
 
-/// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable.
-/// When it turns off or the thread ends (a panic), stops and joins the thread, restores the flag
-/// and clears the view, keeping the counters; after a panic, waits for off. Ends once the
-/// setting's sender is gone.
+/// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable
+/// from then on. When it turns off or the thread ends (a panic), stops and joins the thread and
+/// clears the view, keeping the counters; after a panic, waits for off. Ends once the setting's
+/// sender is gone.
 async fn supervise(mut inputs: P2pInputs, out: Out) {
     while until(&mut inputs.on, true).await {
+        undumpable();
         let ((stop, stopped), (alive, ended)) = (oneshot::channel::<()>(), oneshot::channel());
-        let (io, to, was) = (inputs.clone(), out.clone(), dumpable(false));
+        let (io, to) = (inputs.clone(), out.clone());
         let run = move || run(io, to, stopped, alive);
         match thread::Builder::new().name("zeal-p2p".into()).spawn(run) {
             Ok(thread) => {
@@ -160,27 +161,22 @@ async fn supervise(mut inputs: P2pInputs, out: Out) {
             }
             Err(error) => tracing::warn!(kind = ?error.kind(), "the P2P thread did not start"),
         }
-        dumpable(was);
         out.1.send_replace(Arc::new(None));
         until(&mut inputs.on, false).await;
     }
 }
 
-/// Sets whether Linux may dump the process's core, and returns what it was: off while crawling,
-/// so no core file holds the crawl. `execve` resets it, so the nodes Zeal starts meanwhile can.
+/// Stops Linux dumping the process's core until it exits, so no core file holds the crawl: not
+/// while it runs, nor the memory it freed after it stops. `execve` resets the flag, so the nodes
+/// Zeal starts can still dump theirs.
 #[cfg(target_os = "linux")]
-fn dumpable(on: bool) -> bool {
-    use nix::sys::prctl::{get_dumpable, set_dumpable};
-    let was = get_dumpable().unwrap_or(true);
-    let set = set_dumpable(on);
+fn undumpable() {
+    let set = nix::sys::prctl::set_dumpable(false);
     set.unwrap_or_else(|error| tracing::warn!(%error, "the dumpable flag did not change"));
-    was
 }
 
 #[cfg(not(target_os = "linux"))]
-fn dumpable(_: bool) -> bool {
-    true
-}
+fn undumpable() {}
 
 /// The `zeal-p2p` thread: the crawl on a current-thread runtime, whose one blocking thread,
 /// `zeal-p2p-dns`, resolves the seeders. `_alive` drops when the thread ends, whatever ends it.

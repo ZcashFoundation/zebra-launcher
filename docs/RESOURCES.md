@@ -590,7 +590,7 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   The kernel takes these blocks from the same counters as `read_bytes` and `write_bytes`.
   Both are gross: unlike a node's, Zeal's written is not net of cancelled writes, which are
   about 0 for its append-only logs. `getrusage` needs no `/proc` file, so the row keeps its
-  I/O while [Network crawling](MAP.md#memory-only) has made Zeal's process not dumpable,
+  I/O once [Network crawling](MAP.md#memory-only) has made Zeal's process not dumpable,
   which gives its `/proc/self/io` to root. When the call fails, or the kernel has no I/O
   accounting (no `io` file), the reading carries no I/O for Zeal's process, and the fold
   keeps its last figures. macOS does not add a reaped child's I/O to its parent, so there

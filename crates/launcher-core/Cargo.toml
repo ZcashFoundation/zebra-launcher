@@ -42,7 +42,7 @@ tempfile = { workspace = true }
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
 # "resource": getrusage(RUSAGE_SELF), so Zeal's own row leaves out its reaped nodes' I/O.
 # "time": a thread's CPU clock, for the P2P thread's cost and fake-zebrad's spins.
-# "process": also the dumpable flag, off while Network crawling is on.
+# "process": also the dumpable flag, off once Network crawling has started.
 nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -137,12 +137,14 @@ memory. None of them is written to disk, and turning crawling off, or quitting Z
   nowhere. On any thread named `zeal-p2p*`, Zeal's panic hook logs only where a panic happened,
   never its message, and prints nothing
   ([`panics.rs`](../crates/launcher-core/src/panics.rs)).
-- **Core dumps (Linux).** While crawling is on, Zeal marks its process as not dumpable
+- **Core dumps (Linux).** When crawling first starts, Zeal marks its process as not dumpable
   (`prctl(PR_SET_DUMPABLE, 0)`), so the kernel writes no core file of it and systemd-coredump
-  stores none. The flag is restored when crawling stops. The nodes Zeal starts meanwhile can
-  still dump theirs, since `execve` resets it. The flag also gives Zeal's `/proc/self/io` to
-  root, so Zeal's own row on the Resources page reads its disk I/O from `getrusage` instead
-  ([RESOURCES.md](RESOURCES.md#zeals-own-row)).
+  stores none. The flag stays until Zeal quits: after crawling stops, the memory it freed can
+  still hold its results until it is reused. The nodes Zeal starts can still dump theirs, since
+  `execve` resets the flag. The flag also gives Zeal's `/proc/<pid>` files to root, so other
+  programs of the same user cannot read the private ones or attach a debugger to Zeal until it
+  restarts. Zeal's own row on the Resources page reads its disk I/O from `getrusage` instead of
+  `/proc/self/io` ([RESOURCES.md](RESOURCES.md#zeals-own-row)).
 
 What it does not cover: the system may write Zeal's memory to swap or to a hibernation image,
 and on macOS and Windows a crash report or a dump may hold it. Zeal neither locks its memory nor
