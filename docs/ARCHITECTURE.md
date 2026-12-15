@@ -606,7 +606,12 @@ and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
 - **Stale process:** an orphan cannot be adopted, because its pipes are gone. On startup
   the user chooses "wait for it to exit" or "kill". While `Status.stale` shows it, the
   supervisor checks every second whether it is still alive and clears the field once it
-  exits, also when it outlived the 5 s wait after "kill".
+  exits, also when it outlived the 5 s wait after "kill". After "kill" the start waits up to
+  5 s for the process to be gone: on Windows, where `TerminateProcess` only starts the
+  termination, until its process object is signaled, which follows the closing of its
+  handles. The port check that follows then probes a port in use again for up to 2 s on
+  Windows, which can refuse a port for a moment after the process that held it ended; on
+  Unix the process's sockets are closed by the time it is gone, so it does not wait.
 - **AppImage:** a node's selected channel sidecar is copied out of the FUSE mount into a
   channel- and launcher-version-specific app data directory and run from there, so zebrad
   survives the mount going away. A channel is found and copied once while Zeal runs, at

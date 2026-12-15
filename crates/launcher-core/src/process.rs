@@ -41,7 +41,8 @@ mod unix;
 pub(crate) mod windows;
 
 /// Returns true when a process with `pid` exists: on Unix also when it
-/// belongs to another user, on Windows only while it has not exited.
+/// belongs to another user, on Windows only until it has ended (its process
+/// object is signaled, once its handles are closed).
 ///
 /// For a process the launcher did not start; the pid file's check adds the
 /// rules about pid 0 and the launcher's own pid.

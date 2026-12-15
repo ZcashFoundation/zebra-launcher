@@ -1562,7 +1562,8 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
     // orphan (which ignores SIGTERM) and must answer well within STALE_KILL_WAIT; on Windows
     // the termination is immediate and the actor may be busy starting zebrad, which a cold
-    // process spawn can make slow.
+    // process spawn can make slow, after probing the RPC port the orphan held until the
+    // system released it (up to 2 s).
     let answer_within = if cfg!(unix) {
         Duration::from_secs(1)
     } else {
@@ -1597,6 +1598,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
             Some(orphan_pid)
         );
     } else {
+        // Not refused for the RPC port the orphan held: the start waited for it to be released.
         result.expect("the stale zebrad was terminated");
     }
     // It exits after the wait gave up on it: no longer shown as running.

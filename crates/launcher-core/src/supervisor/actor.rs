@@ -70,6 +70,17 @@ fn check_release(_: &Path, _: &str) -> io::Result<(Option<String>, String)> {
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// How long to wait for a stale zebrad to exit after terminating it.
 const STALE_KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long a start that terminated a stale zebrad gives the ports it held to be released before
+/// one still in use fails the start ([`first_taken`]). Windows only: there a port a process
+/// listened on can still be refused for a moment after the process has ended. On Unix its
+/// sockets are closed before it is gone, so a port in use there is another program's.
+const STALE_PORT_WAIT: Duration = if cfg!(windows) {
+    Duration::from_secs(2)
+} else {
+    Duration::ZERO
+};
+/// How often [`first_taken`] probes a port in use again within its wait.
+const PORT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// How often to check whether the stale zebrad the status shows is still alive.
 const STALE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// The `target` of the actor's own notes.
@@ -645,7 +656,7 @@ impl Actor {
                 Err(err) => tracing::warn!(?err, "could not read the zebrad pid file"),
             }
         }
-        self.launch(options, start_replies).await;
+        self.launch(options, start_replies, Duration::ZERO).await;
     }
 
     /// Fails `start_replies` with the stale zebrad and shows it in the status
@@ -763,7 +774,8 @@ impl Actor {
         self.note(format!(
             "terminated a zebrad left behind by an earlier run (pid {pid})"
         ));
-        self.launch(pending.options, pending.start_replies).await;
+        self.launch(pending.options, pending.start_replies, STALE_PORT_WAIT)
+            .await;
     }
 
     /// Spawns zebrad for a start with `options`; the stale check has passed.
@@ -772,11 +784,14 @@ impl Actor {
     /// check, the file the step wrote and the run come from one reading of the node. A program
     /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would,
     /// and so does a release's program that is no longer the file Zeal verified
-    /// ([`check_release`]).
+    /// ([`check_release`]). A port in use is probed again for up to `port_wait`
+    /// ([`STALE_PORT_WAIT`] once a stale zebrad was terminated) before it fails the start; the
+    /// actor waits for that as for the rest of the start's preparation.
     async fn launch(
         &mut self,
         options: StartOptions,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+        port_wait: Duration,
     ) {
         self.status.send_modify(|s| s.stale = None);
         if let Some((_, task)) = self.stale_watch.take() {
@@ -821,7 +836,10 @@ impl Actor {
                 "the start could not be prepared: {err}"
             )))
         });
-        let taken = (prepared.as_ref().ok()).and_then(|(listeners, ..)| first_taken(listeners));
+        let taken = match &prepared {
+            Ok((listeners, ..)) => first_taken(listeners, port_wait, super::refusal).await,
+            Err(_) => None,
+        };
         if let Some((taken, refusal)) = taken {
             let (role, addr) = (taken.role.label(), taken.addr);
             let detail = match refusal {
@@ -1546,10 +1564,26 @@ impl Actor {
     }
 }
 
-/// The first of `listeners` whose address another program holds or the system refuses
-/// ([`super::refusal`]), and why.
-fn first_taken(listeners: &[Listener]) -> Option<(Listener, Refusal)> {
-    (listeners.iter()).find_map(|listener| Some((*listener, super::refusal(listener)?)))
+/// The first of `listeners` whose address another program holds or the system refuses, by
+/// `refusal` ([`super::refusal`] outside tests), and why. While one is in use and `wait` has not
+/// passed, they are probed again every [`PORT_RETRY_INTERVAL`]; a port the system refuses is
+/// not waited for.
+async fn first_taken(
+    listeners: &[Listener],
+    wait: Duration,
+    refusal: impl Fn(&Listener) -> Option<Refusal>,
+) -> Option<(Listener, Refusal)> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let taken = (listeners.iter()).find_map(|listener| Some((*listener, refusal(listener)?)));
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match taken {
+            Some((_, Refusal::InUse)) if !left.is_zero() => {
+                tokio::time::sleep(left.min(PORT_RETRY_INTERVAL)).await;
+            }
+            taken => return taken,
+        }
+    }
 }
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {
@@ -1741,6 +1775,89 @@ fn sha256_of(mut file: File) -> io::Result<BuildId> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    /// An RPC port for [`super::first_taken`], whose probes the tests make up.
+    fn rpc_port() -> [super::Listener; 1] {
+        [super::Listener {
+            role: launcher_types::PortRole::Rpc,
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 18232)),
+        }]
+    }
+
+    /// After a stale zebrad was terminated on Windows, the port it listened on can be refused
+    /// for a moment after it ended: a port in use is probed again until the wait has passed, so
+    /// the start goes ahead once the port is released, and fails only after the whole wait when
+    /// another program holds it.
+    #[tokio::test(start_paused = true)]
+    async fn a_port_in_use_is_probed_again_until_the_wait_has_passed() {
+        use super::*;
+
+        let listeners = rpc_port();
+        let wait = Duration::from_secs(2);
+
+        let probes = Cell::new(0);
+        let released_after_three_probes = |_: &Listener| {
+            probes.set(probes.get() + 1);
+            (probes.get() <= 3).then_some(Refusal::InUse)
+        };
+        let start = tokio::time::Instant::now();
+        let taken = first_taken(&listeners, wait, released_after_three_probes).await;
+        assert_eq!(taken, None);
+        assert_eq!(probes.get(), 4);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= 3 * PORT_RETRY_INTERVAL && elapsed < wait,
+            "{elapsed:?}"
+        );
+
+        let start = tokio::time::Instant::now();
+        let held = |_: &Listener| Some(Refusal::InUse);
+        let taken = first_taken(&listeners, wait, held).await;
+        assert_eq!(taken, Some((listeners[0], Refusal::InUse)));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= wait && elapsed < wait + PORT_RETRY_INTERVAL,
+            "{elapsed:?}"
+        );
+    }
+
+    /// A port the system refuses is not waited for; without a wait, as at every start but one
+    /// after a stale zebrad was terminated on Windows, a port in use is probed once.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_port_in_use_is_probed_again_and_only_with_a_wait() {
+        use super::*;
+
+        let listeners = rpc_port();
+        let probes = &Cell::new(0);
+        let probe = |refusal: Option<Refusal>| {
+            probes.set(0);
+            move |_: &Listener| {
+                probes.set(probes.get() + 1);
+                refusal
+            }
+        };
+
+        let denied = first_taken(
+            &listeners,
+            Duration::from_secs(2),
+            probe(Some(Refusal::Denied)),
+        );
+        assert_eq!(denied.await, Some((listeners[0], Refusal::Denied)));
+        assert_eq!(probes.get(), 1);
+
+        let in_use = first_taken(&listeners, Duration::ZERO, probe(Some(Refusal::InUse)));
+        assert_eq!(in_use.await, Some((listeners[0], Refusal::InUse)));
+        assert_eq!(probes.get(), 1);
+
+        let free = first_taken(&listeners, Duration::from_secs(2), probe(None));
+        assert_eq!(free.await, None);
+        assert_eq!(probes.get(), 1);
+
+        // On Unix a terminated zebrad's sockets are closed before it is gone.
+        assert_eq!(STALE_PORT_WAIT.is_zero(), cfg!(not(windows)));
+    }
+
     /// A panic the run outlived does not hide a later one that ends it, as Zakura's fatal
     /// `Zakura refuses to run` logged soon after a panic it caught: here the caught panic at
     /// 0 ms, the fatal one at 50 ms and the end at 120 ms, where a panic counts within 100 ms.
