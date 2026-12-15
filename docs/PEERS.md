@@ -64,8 +64,8 @@ or is removed counts no departures.
 ## Address books
 
 Only the desktop reads address books, while it shows a book view, with `getnodeaddresses`,
-which Zebra PR #12847 adds (no release has it yet). The planned headless mode and website will
-not read one.
+which Zebra PR #12847 adds (no release has it yet). `zeal-headless`, which has no book view,
+never reads one, and the planned website will not either.
 
 - **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
   old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with

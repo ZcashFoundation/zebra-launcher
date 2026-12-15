@@ -737,8 +737,7 @@ no node request, and the Dashboard asks for it once a minute (every 15 s before 
 On top of that, only while the desktop shows a book view, PeerWatch asks each
 node with `getnodeaddresses` at most once per 5 minutes (up to 0.2 a minute, and never again
 in the run of a node without the method), one fetch at a time across the nodes, and buffers
-its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); the planned headless mode will
-not ask it. The footprint test checks these budgets on fake nodes
+its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); `zeal-headless` never asks it. The footprint test checks these budgets on fake nodes
 ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)): ≤12 requests a minute to each, 0.2 more while a
 book view is shown; `getpeerinfo` once a minute, which the Dashboard's asks do not add to;
 `getnodeaddresses` at most once per 5 minutes of a shown book view, and once at most after
