@@ -81,7 +81,10 @@ own runtime, with one more thread, `zeal-p2p-dns`, for the DNS lookups
 ([`p2p.rs`](../crates/launcher-core/src/p2p.rs)). Its loop runs once a second: it follows the own
 nodes, starts at most one connection, and closes the listener connections that are due. It
 publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
-table changes. While it may not run, it dials nothing and the listener closes.
+table changes. Its schedule keeps a monotonic clock, so a step of the system clock (an NTP or
+VM resync) moves no due time; the UTC day of the daily budget, the times that answers claim and
+the times shown follow the system clock. While it may not run, it dials nothing and the
+listener closes.
 Turning crawling off stops and joins the thread, and drops everything it found; only the counts
 of Zeal's own P2P bytes, dials and requests stay. Off and on again, however quickly, starts a
 fresh crawl.

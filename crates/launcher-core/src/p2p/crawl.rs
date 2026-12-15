@@ -1,7 +1,7 @@
 //! The crawl's state ([MAP.md](../../../../docs/MAP.md#network-crawling)): Mainnet's table of IPv4
 //! nodes, the dial scheduler with its limits and budgets, the listener sample and each block's
-//! first sighting. Pure: the caller passes the time (Unix ms) and the randomness (`S`, std's
-//! `RandomState` outside tests), and does the I/O. No `Debug` prints an address.
+//! first sighting. Pure: the caller passes the time (ms; see [`Crawl::wall`]) and the randomness
+//! (`S`, std's `RandomState` outside tests), and does the I/O. No `Debug` prints an address.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -47,7 +47,7 @@ fn addr(ip: Ipv4Addr, port: u16) -> PeerAddr {
     PeerAddr::new(ip.into(), port).expect("a table entry's IP is dialable and its port not 0")
 }
 
-/// A reachable node completed a handshake at `at` (Unix ms), and is `current` within 1,000 blocks
+/// A reachable node completed a handshake at `at` (ms), and is `current` within 1,000 blocks
 /// of the own tip. An untried entry with failures is a failed one. A resting entry is dropped, and
 /// kept until its `due` only so that no answer adds it again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,10 +61,10 @@ enum State {
     Resting,
 }
 
-/// A table entry, its times in Unix ms (0 for never): `probed` once it completed a handshake with
+/// A table entry, its times in ms (0 for never): `probed` once it completed a handshake with
 /// Zeal, not only with an own node; no probe before `due`, no listener connection before `rest`;
-/// `claimed` is the last contact that an answer claimed, which orders untried dials and eviction;
-/// `implementation` is set by each handshake that makes it reachable.
+/// `claimed` (Unix ms) is the last contact an answer claimed, which orders untried dials and
+/// eviction; `implementation` is set by each handshake that makes it reachable.
 #[derive(Default)]
 struct Entry {
     port: u16,
@@ -133,7 +133,7 @@ pub enum Fault {
 }
 
 /// A connection to open: a probe, which sends `getaddr` if `getaddr`, or a listener connection,
-/// which closes by `until` (Unix ms).
+/// which closes by `until` (ms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dial {
     Probe { addr: PeerAddr, getaddr: bool },
@@ -189,6 +189,9 @@ pub struct Crawl<S = RandomState> {
     /// Tests only: loopback IPs are dialable, and `port` is canonical too.
     pub loopback: bool,
     pub port: u16,
+    /// The system clock (Unix ms) when `now` is a monotonic clock, which no step of the system's
+    /// moves: answers' claimed times are set against it, and sightings timed in it.
+    pub wall: Option<u64>,
     rand: S,
     draws: u64,
 }
@@ -244,19 +247,19 @@ impl<S: BuildHasher> Crawl<S> {
     where
         A: IntoIterator<Item = (u64, Option<PeerAddr>)>,
     {
-        let mut groups = HashMap::<IpAddr, u8>::new();
+        let (mut groups, wall) = (HashMap::<IpAddr, u8>::new(), self.wall.unwrap_or(now));
         for (claimed, addr) in found.into_iter().filter_map(|(at, addr)| Some((at, addr?))) {
             let (Some(ip), port) = (ipv4(addr.to_connect().ip()), addr.to_connect().port()) else {
                 continue;
             };
             let canonical = CANONICAL.contains(&port) || port == self.port;
-            let fresh = claimed.saturating_add(3 * HOUR) >= now && canonical;
+            let fresh = claimed.saturating_add(3 * HOUR) >= wall && canonical;
             let new = self.dialable(ip.into()) && !self.table.contains_key(&ip);
             let new = new && !self.excluded(&ip);
             let count = groups.entry(group(ip.into())).or_default();
             if fresh && new && *count < 32 {
                 *count += 1;
-                self.insert(ip, Entry::new(port, seeds, claimed.min(now)));
+                self.insert(ip, Entry::new(port, seeds, claimed.min(wall)));
             }
         }
     }
@@ -495,15 +498,17 @@ impl<S: BuildHasher> Crawl<S> {
         self.seen.push_back((heard, vec![id], false));
     }
 
-    /// The first sightings 10 s old, each once.
+    /// The first sightings 10 s old, each once, timed by the system clock.
     pub fn settled(&mut self, now: u64) -> Vec<Heard> {
         let sampled = u8::try_from(self.open.len()).unwrap_or(u8::MAX);
+        let wall = self.wall.unwrap_or(now);
         let due = self.seen.iter_mut();
         let due = due.filter(|(heard, _, sent)| !sent && heard.at.saturating_add(10_000) <= now);
         let settle = |(heard, conns, sent): &mut (Heard, Vec<u64>, bool)| {
             *sent = true;
             let count = u8::try_from(conns.len()).unwrap_or(u8::MAX);
             Heard {
+                at: heard.at.saturating_add(wall).saturating_sub(now),
                 heard: count,
                 sampled,
                 ..heard.clone()
@@ -1228,6 +1233,25 @@ mod tests {
         };
         assert_eq!(crawl.settled(now + 10 * SECOND), [heard]);
         assert_eq!(crawl.settled(now + 10 * SECOND + 1), [], "once");
+    }
+
+    /// With the schedule's clock an hour ahead of the system's, as after a step back of the
+    /// system clock, answers' claims are set against the system clock, and a first sighting is
+    /// timed in it.
+    #[test]
+    fn claims_and_sightings_follow_the_system_clock() {
+        let (now, wall) = (T0 + 2 * HOUR, T0 + HOUR);
+        let (mut crawl, open) = sampled(T0 + GAP);
+        crawl.wall = Some(wall);
+        let at = nth(0);
+        crawl.done(at, Ok(answer(&["12.1.0.1:8233"], wall - 3 * HOUR)), now);
+        crawl.done(at, Ok(answer(&["12.2.0.1:8233"], wall - 3 * HOUR - 1)), now);
+        assert!(crawl.table.contains_key(&ip("12.1.0.1")));
+        assert!(!crawl.table.contains_key(&ip("12.2.0.1")));
+        crawl.announced(open[0].0, [7; 32], now);
+        crawl.wall = Some(wall + 10 * SECOND);
+        let heard = crawl.settled(now + 10 * SECOND);
+        assert_eq!(heard.iter().map(|h| h.at).collect::<Vec<_>>(), [wall]);
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub struct P2pInputs {
 
 /// The crawl's settings: the DNS seeders ("host:port"); a port canonical beside 8233 and 18233
 /// (0: none); whether loopback IPs are dialable; each connection's limits; the loop's period; and
-/// how many ms the crawl's clock runs ahead of the system's. Tests change all but the limits.
+/// how many ms the crawl's clocks run ahead of the system's. Tests change all but the limits.
 pub struct P2pConfig {
     pub seeders: Vec<String>,
     pub port: u16,
@@ -253,8 +253,8 @@ fn run(io: P2pInputs, out: Out, stop: oneshot::Receiver<()>, _alive: oneshot::Se
 /// sightings due; it feeds back each connection's end and each announcement as they come, and
 /// publishes the view, placing new entries, every 10 s and when the GeoIP table changes.
 async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot::Receiver<()>) {
-    let clock =
-        || crate::tick::unix_ms(SystemTime::now()).saturating_add(config.ahead.load(Relaxed));
+    let start = (crate::tick::unix_ms(SystemTime::now()), Instant::now());
+    let clock = || clocks(start, config.ahead.load(Relaxed));
     let mut crawl = Crawl::<RandomState>::default();
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
@@ -264,7 +264,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
         HashMap::<_, (Dial, task::AbortHandle)>::new(),
     );
     let mut tick = tokio::time::interval(config.tick);
-    let (since, base) = (clock() / 1_000, totals(&io.counters));
+    let (since, base) = (clock()[0] / 1_000, totals(&io.counters));
     let (mut mainnet, mut seeded, mut published, mut located) = (None, None, 0u64, None);
     io.own.mark_changed();
     loop {
@@ -272,17 +272,17 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
             _ = &mut stop => break,
             Some((id, hash, at)) = events.recv() => {
                 let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                crawl.announced(id, hash, clock().saturating_sub(ago));
+                crawl.announced(id, hash, clock()[0].saturating_sub(ago));
             }
             Some(found) = seeds.recv() => {
-                let (now, found) = (clock(), found.into_iter());
-                crawl.add(found.map(|at| (now, PeerAddr::new(at.ip(), at.port()))), true, now);
+                let ([now, wall], found) = (clock(), found.into_iter());
+                crawl.add(found.map(|at| (wall, PeerAddr::new(at.ip(), at.port()))), true, now);
             }
             Some(joined) = tasks.join_next_with_id() => {
                 // A task that panicked met a frame that broke the parser.
                 let broke = Err(Close::Codec(CodecError::Malformed));
                 let (id, end) = joined.unwrap_or_else(|error| (error.id(), broke));
-                let now = clock();
+                let now = clock()[0];
                 match dials.remove(&id).map(|(dial, _)| dial) {
                     Some(Dial::Probe { addr, .. }) => crawl.done(addr, end.map_err(fault), now),
                     Some(Dial::Listen { id, .. }) => crawl.closed(id, lasted(end), now),
@@ -290,7 +290,8 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 }
             }
             _ = tick.tick() => {
-                let now = clock();
+                let [now, wall] = clock();
+                crawl.wall = Some(wall);
                 if io.own.has_changed().unwrap_or(false) {
                     let own = Arc::clone(&io.own.borrow_and_update());
                     let mut nets = own.0.iter().filter(|(network, _)| *network == Network::Mainnet);
@@ -302,7 +303,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     }
                 }
                 let total = totals(&io.counters);
-                let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], now);
+                let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], wall);
                 let paused = crawl.paused;
                 // Mainnet with no version (no Running own node, or one with no list) is paused too.
                 crawl.paused |= mainnet.is_none();
@@ -355,6 +356,15 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     }
 }
 
+/// The crawl's clocks in ms, both `ahead` (tests move them): its schedule's, monotonic from
+/// `start` (the Unix ms and instant it started), which no step of the system clock moves; and
+/// the system's, for the UTC day, the times that answers claim and the times shown.
+fn clocks((unix, start): (u64, Instant), ahead: u64) -> [u64; 2] {
+    let since = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let system = crate::tick::unix_ms(SystemTime::now());
+    [unix.saturating_add(since), system].map(|ms| ms.saturating_add(ahead))
+}
+
 /// The counters' bytes in and out, dials, and requests that remotes asked.
 fn totals(c: &P2pCounters) -> [u64; 4] {
     [&c.bytes_in, &c.bytes_out, &c.dials, &c.asked].map(|n| n.load(Relaxed))
@@ -400,7 +410,22 @@ mod tests {
     use launcher_types::{Settings, Theme};
     use tokio::sync::watch;
 
-    use super::follow;
+    use super::{SystemTime, clocks, follow};
+
+    /// The schedule's clock runs on from the crawl's start when the system clock steps back:
+    /// here the crawl started 5 s ago, when the system clock read an hour more than now.
+    #[test]
+    fn the_schedule_runs_on_when_the_system_clock_steps_back() {
+        let unix = crate::tick::unix_ms(SystemTime::now());
+        let start = tokio::time::Instant::now().checked_sub(Duration::from_secs(5));
+        let start = start.expect("a machine up for 5 s");
+        let [now, wall] = clocks((unix + 3_600_000, start), 7);
+        assert!(now >= unix + 3_605_007, "{now} from {unix}");
+        assert!(
+            (unix + 7..unix + 1_007).contains(&wall),
+            "{wall} from {unix}"
+        );
+    }
 
     #[tokio::test]
     async fn crawling_follows_the_setting_until_the_settings_end() {
