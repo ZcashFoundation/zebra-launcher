@@ -1237,7 +1237,10 @@ impl RegistryHandle {
     /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
     /// rules (its config, logs and RPC cookie stay), then has the history
     /// Recorder forget the node's history ([`forget_history`]), and returns
-    /// the bytes freed. Only while the node is stopped. A history that cannot
+    /// the bytes freed. Only while the node is stopped, and refused while a
+    /// zebrad from an earlier launcher run is running for the node (its pid
+    /// file names it), which has the chain open: on macOS one outlives a
+    /// force-quit launcher. A history that cannot
     /// be deleted fails the call, after the chain state went. A deletion that
     /// fails once it moved the state aside (the rest of it waits in the
     /// trash) forgets the history all the same, then fails
@@ -1253,6 +1256,22 @@ impl RegistryHandle {
             .gates
             .data_change_permit()
             .map_err(NodeError::Failed)?;
+        // The supervisor removes the pid file when its own run ends, and the
+        // node is stopped, so a live zebrad there is one an earlier launcher
+        // run left. The deletion would free none of the space it holds open,
+        // and leave it running on a deleted chain.
+        let pidfile = handle.paths.pidfile();
+        if let Some(stale) = blocking(move || pidfile::check(&pidfile))
+            .await
+            .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
+        {
+            return Err(NodeError::Failed(format!(
+                "a zebrad from an earlier launcher run is still running (pid {}) with the chain \
+                 open: stop it (or start the node and let Zeal stop it, then stop the node), then \
+                 delete the node data",
+                stale.pid
+            )));
+        }
         let roots = handle.data_roots();
         let forbidden = handle.forbidden_data_roots();
         let other_states: Vec<PathBuf> = self

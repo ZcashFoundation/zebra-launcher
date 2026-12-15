@@ -2693,6 +2693,56 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
     within(fx.registry.shutdown()).await;
 }
 
+/// Sweep 4 V3: on macOS a zebrad outlives a force-quit Zeal and keeps the
+/// chain open. Delete node data looked only at the phase, which reads
+/// Stopped, so it deleted the chain and the history and said so, while that
+/// zebrad kept the files' space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_data_from_being_deleted() {
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = node.state_dir().join("v29").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    fs::write(node.paths.runs_jsonl(), b"").expect("a history");
+    let mut orphan = std::process::Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
+
+    let refused = within(fx.registry.delete_data(&added.id)).await;
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    let refused = refused.expect_err("the orphan was still running");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("(pid {})", orphan.id())),
+        "{refused}"
+    );
+    assert!(chain.join("000001.sst").exists(), "the chain stays");
+    assert!(node.paths.runs_jsonl().exists(), "and its history");
+
+    // Once it is gone, the data can go.
+    within(fx.registry.delete_data(&added.id))
+        .await
+        .expect("deleted");
+    assert!(!chain.exists());
+    assert!(!node.paths.runs_jsonl().exists());
+    within(fx.registry.shutdown()).await;
+}
+
 /// Sweep 4 V1: a start refused because a zebrad from an earlier launcher
 /// run still holds the node leaves it stopped, and the list the tray reads
 /// had only the phase: it counted the node as stopped and offered Start all,

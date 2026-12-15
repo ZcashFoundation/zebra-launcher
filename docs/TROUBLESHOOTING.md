@@ -110,7 +110,9 @@ Until then the node reads "An earlier zebrad is still running" on its overview c
 "blocked" in the sidebar, with a red status dot there and in its header, and the tray
 counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
-again once the node is stopped, so the removal never leaves it running unseen.
+again once the node is stopped, so the removal never leaves it running unseen. Settings →
+Delete node data is refused too, naming its pid, even before a start has met it: that
+zebrad has the chain open, so deleting it would free none of its space.
 
 The launcher never reuses a terminal zebrad's state directory, so otherwise this means two
 launchers or a manual zebrad pointed at the launcher's data dir.

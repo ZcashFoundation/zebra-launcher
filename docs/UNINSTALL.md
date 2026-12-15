@@ -62,7 +62,9 @@ example `/mnt/ssd` from `/etc/fstab`, picked as the data folder) is an empty fol
 mounted, which Zeal cannot tell apart from a node that has not synced yet: it frees 0 bytes and deletes the
 history (a removal with its data deletes `nodes/<id>` too), and the chain stays on the disk, so mount it
 first. It refuses to delete anything that is not a `state` directory inside
-the launcher's data dir or the data dir chosen in the settings. A data dir you chose
+the launcher's data dir or the data dir chosen in the settings. It also deletes nothing while a
+zebrad from an earlier Zeal run still has the chain open (on macOS, one outlives a force-quit Zeal),
+as that would free none of its space: the error names its pid, so stop it and try again. A data dir you chose
 yourself is never removed by an uninstaller; delete it by hand if you no longer want it.
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
