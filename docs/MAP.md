@@ -34,7 +34,9 @@ the changes. The map card shows, on the desktop and the website alike:
 with "DB-IP" linked to <https://db-ip.com> and "CC BY 4.0" to the licence.
 
 **When it is downloaded.** Only when asked: the first time the map is opened, and when an update
-is asked for. Zeal makes no request in the background.
+is asked for. Zeal makes no request in the background, except `zeal-headless` with `[map] geoip
+= true`, which has no one to ask: it downloads the table when it has none and once the month
+has turned, and a day after a failure ([HEADLESS.md](HEADLESS.md#config)).
 
 - An update tries this UTC month, then last month, and skips a month that is not newer than the
   table in use.

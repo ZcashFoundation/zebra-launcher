@@ -57,8 +57,18 @@ struct File {
     alerts: Option<Alerts>,
     releases: Option<Releases>,
     perf: Option<Perf>,
+    map: Option<Map>,
     #[serde(default)]
     node: Vec<Node>,
+}
+
+/// `[map]` (docs/MAP.md): `crawl` left out keeps launcher.json's; `geoip` is off unless set.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Map {
+    crawl: Option<bool>,
+    #[serde(default)]
+    geoip: bool,
 }
 
 /// `[perf]`: a key left out takes the default, measuring on.
@@ -138,6 +148,10 @@ pub struct Config {
     alerts: Option<AlertSettings>,
     /// `None`: `launcher.json`'s.
     perf: Option<PerfSettings>,
+    /// Network crawling; `None`: `launcher.json`'s.
+    crawl: Option<bool>,
+    /// Keep DB-IP's GeoIP table current: fetch it when absent and each month.
+    pub geoip: bool,
     /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
     /// and never saved.
     pub urls: UrlOverride,
@@ -271,6 +285,7 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
             "at most {MAX_NODES} nodes, [releases] keep times the kinds followed included"
         ));
     }
+    let (crawl, geoip) = file.map.map_or((None, false), |map| (map.crawl, map.geoip));
     let nodes: Vec<_> = file.node.into_iter().map(node).collect::<Result<_, _>>()?;
     if !nodes.is_empty() {
         nodes::check_list(&nodes).map_err(|err| err.to_string())?;
@@ -289,6 +304,8 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
                 testnet: perf.baseline.testnet,
             },
         }),
+        crawl,
+        geoip,
         urls,
         keep,
         follow,
@@ -362,6 +379,9 @@ impl Config {
         if let Some(perf) = &self.perf {
             settings.perf = perf.clone();
         }
+        if let Some(crawl) = self.crawl {
+            settings.crawl_network = crawl;
+        }
         saved.retain(|old| !old.from_file || self.nodes.iter().any(|node| node.id == old.id));
         for node in &self.nodes {
             let Some(old) = saved.iter_mut().find(|old| old.id == node.id) else {
@@ -410,6 +430,8 @@ impl Config {
             }
             plan
         });
+        let on = |on: bool| ["off", "on"][usize::from(on)].to_string();
+        let crawl = self.crawl.map_or(saved.clone(), on);
         let alerts = self.alerts.as_ref();
         let webhook = url(&self.urls.webhook_url, alerts.map(|a| &a.webhook_url));
         let heartbeat = url(&self.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
@@ -424,6 +446,7 @@ impl Config {
             format!("keep          {} releases of each kind", self.keep),
             format!("follow        {}", self.follow_plan()),
             format!("perf          {perf}"),
+            format!("map           crawl {crawl}, geoip {}", on(self.geoip)),
         ];
         lines.extend(self.nodes.iter().map(|node| {
             let ports = node
@@ -511,5 +534,36 @@ mod tests {
             Some("zakura-b")
         );
         assert_eq!(perf.baseline.mainnet, None);
+    }
+
+    /// `[map] crawl` goes to launcher.json's Network crawling setting, which keeps its own
+    /// without it; `geoip` is off unless set; another key in `[map]` is refused.
+    #[test]
+    fn map_sets_crawling_and_the_geoip_table() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let loaded = |text: &str| {
+            std::fs::write(&path, format!("{data}{text}")).expect("the config");
+            load(&path)
+        };
+        let reconciled = |text: &str| {
+            let config = loaded(text).expect("it loads");
+            let mut settings = Settings {
+                crawl_network: true,
+                ..Settings::default()
+            };
+            config
+                .reconcile(&mut settings, &mut Vec::new())
+                .expect("it fits");
+            (settings.crawl_network, config.geoip)
+        };
+        assert_eq!(reconciled(""), (true, false), "launcher.json's");
+        assert_eq!(reconciled("[map]\ngeoip = true"), (true, true));
+        assert_eq!(reconciled("[map]\ncrawl = false"), (false, false));
+        let err = loaded("[map]\ncrawler = true")
+            .err()
+            .expect("an unknown key");
+        assert!(err.contains("unknown field"), "{err}");
     }
 }

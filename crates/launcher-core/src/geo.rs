@@ -27,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TABLE: &str = "dbip-city-lite-";
 /// How often an idle `Ready` reads the clock, to offer a month it has turned to.
 const RECHECK: Duration = Duration::from_secs(3600);
+/// How long [`keep_current`] waits after a failed download before it asks again: a day.
+pub const RETRY: Duration = Duration::from_secs(24 * 3600);
 
 /// Where the table lives, where it comes from, the download's caps, the build's, and the clock
 /// that gives the month; tests replace all but `dir`. An `http:` base is for tests.
@@ -214,6 +216,36 @@ async fn tidy(dir: &Path) -> Option<GeoTable> {
     tokio::task::spawn_blocking(tidy).await.ok()?
 }
 
+/// Keeps the table current with no one to ask, for `zeal-headless` with `[map] geoip = true`
+/// (docs/HEADLESS.md): asks for it when there is none and once the clock's month passes the
+/// table's, and after a failure, as when DB-IP has not yet published the month, again `retry`
+/// later. Ends with the task. Must run inside a runtime.
+pub fn keep_current(geo: GeoHandle, retry: Duration) {
+    let GeoHandle { mut view, cmds } = geo;
+    tokio::spawn(async move {
+        loop {
+            let state = view.borrow_and_update().state.clone();
+            let fetch = match state {
+                GeoState::Absent | GeoState::Ready { newer: true } => true,
+                GeoState::Failed { .. } => tokio::select! {
+                    () = tokio::time::sleep(retry) => true,
+                    changed = view.changed() => match changed {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    },
+                },
+                _ => false,
+            };
+            if fetch && cmds.send(GeoCmd::Fetch).await.is_err() {
+                return;
+            }
+            if view.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// The idle view: `Ready`, newer when the clock's month is past the table's, or `Absent`.
 fn idle(table: Option<Arc<GeoTable>>, now: fn() -> SystemTime) -> GeoView {
     let [month, _] = months(now());
@@ -238,6 +270,46 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// The keeper asks when there is no table and when the month turns, not while a download
+    /// runs or the table is current, and after a failure once more a day later, not sooner.
+    #[tokio::test(start_paused = true)]
+    async fn keep_current_asks_for_a_missing_or_old_table_and_a_day_after_a_failure() {
+        let building = GeoView {
+            state: GeoState::Building,
+            table: None,
+        };
+        let (out, view) = watch::channel(building);
+        let (cmds, mut asked) = mpsc::channel(8);
+        keep_current(GeoHandle { view, cmds }, RETRY);
+        let set = |state| out.send_modify(|view| view.state = state);
+        let second = Duration::from_secs(1);
+        tokio::time::sleep(second).await;
+        assert!(
+            asked.try_recv().is_err(),
+            "Zeal's start, which opens the table"
+        );
+        set(GeoState::Absent);
+        assert_eq!(asked.recv().await, Some(GeoCmd::Fetch));
+        set(GeoState::Fetching {
+            done: 0,
+            total: None,
+        });
+        set(GeoState::Ready { newer: false });
+        tokio::time::sleep(second).await;
+        assert!(asked.try_recv().is_err(), "a current table");
+        set(GeoState::Ready { newer: true });
+        assert_eq!(asked.recv().await, Some(GeoCmd::Fetch));
+        let kind = GeoFail::NotYetPublished;
+        set(GeoState::Failed { kind });
+        tokio::time::sleep(RETRY - second).await;
+        assert!(asked.try_recv().is_err(), "not before a day");
+        tokio::time::sleep(2 * second).await;
+        assert_eq!(asked.try_recv(), Ok(GeoCmd::Fetch));
+        // The task's end ends the keeper, which drops its commands' sender.
+        drop(out);
+        assert_eq!(asked.recv().await, None);
     }
 
     #[test]

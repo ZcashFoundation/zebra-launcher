@@ -77,6 +77,7 @@ mod headless {
 
     use launcher_core::{
         alerts::notifier,
+        geo,
         instance::{self, ClaimError},
         logging::{NOTE_QUEUE, NoteLayer, RoutedNote, forwarded},
         panics,
@@ -294,6 +295,10 @@ mod headless {
                 return if invalid { INVALID } else { FAILED };
             }
         };
+        // `[map] geoip`: DB-IP's table, fetched when absent and each month.
+        if config.geoip {
+            geo::keep_current(zeal.geo.clone(), geo::RETRY);
+        }
         let (settings, nodes) = (zeal.settings.current(), zeal.registry.nodes());
         for node in nodes.iter().filter(|node| node.spec().autostart) {
             reconcile::start(node.clone(), settings.clone(), false);

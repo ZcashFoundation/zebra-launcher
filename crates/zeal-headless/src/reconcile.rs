@@ -49,9 +49,11 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
     let addr = zeal.settings.current().status_addr;
     if (&next.name, next.revive, next.keep, settings.status_addr)
         != (&old.name, old.revive, old.keep, addr)
-        || next.follow != old.follow
+        || (&next.follow, next.geoip) != (&old.follow, old.geoip)
     {
-        tracing::warn!("a new name, status_addr, revive or [releases] waits for a restart");
+        tracing::warn!(
+            "a new name, status_addr, revive, [releases] or [map] geoip waits for a restart"
+        );
     }
     // No one else writes the settings in headless.
     let saved = zeal.settings.update(move |current| *current = settings);

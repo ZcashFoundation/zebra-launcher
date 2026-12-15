@@ -216,6 +216,7 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
         "fake-1: zebrad on",
         "follow        off",
         "perf          as launcher.json has it",
+        "map           crawl as launcher.json has it, geoip off",
         "TimeoutStopSec=100",
     ] {
         assert!(stdout.contains(line), "{line}:\n{stdout}");
@@ -257,6 +258,11 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
     let stdout = String::from_utf8_lossy(&plan.stdout);
     assert!(plan.status.success(), "{plan:?}");
     let line = "perf          off, baseline testnet fake-0";
+    assert!(stdout.contains(line), "{stdout}");
+    let plan = Setup::new(2, "[map]\ncrawl = true\ngeoip = true").check();
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "map           crawl on, geoip on";
     assert!(stdout.contains(line), "{stdout}");
     // The environment's webhook wins over the file's, and neither URL is shown.
     assert!(stdout.contains(&format!("webhook_url   sha256 {}", url_hash(ENV_URL))));
