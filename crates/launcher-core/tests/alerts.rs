@@ -660,7 +660,8 @@ async fn the_peer_set_rules_read_peerwatch() {
     ];
     let mut nodes: Vec<_> = unreachable.iter().filter_map(|a| a.node.clone()).collect();
     let mut ids: Vec<_> = zeal.nodes.iter().map(|n| n.id.clone()).collect();
-    (nodes.sort(), ids.sort());
+    nodes.sort();
+    ids.sort();
     assert_eq!(nodes, ids);
     zeal.peers(1, &[(2, false), (4, true)]);
     zeal.next(AlertKind::Reachable).await;
