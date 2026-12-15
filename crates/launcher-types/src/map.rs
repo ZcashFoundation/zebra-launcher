@@ -120,6 +120,13 @@ pub enum GeoFail {
     Disk,
 }
 
+/// Fetch the newest month that is newer than the table in use, or Cancel its download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeoCmd {
+    Fetch,
+    Cancel,
+}
+
 /// A best-chain block first announced to Zeal at `at` (Unix ms) from `place`, `lead_ms` before
 /// the next announcement, by `heard` of the `sampled` connections; `template` is its 🦓 or 🌸 mark.
 /// A block too large to read has height 0 and the tag "too large to read".

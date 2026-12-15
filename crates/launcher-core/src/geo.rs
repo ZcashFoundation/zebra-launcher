@@ -13,6 +13,7 @@ use flate2::read::GzDecoder;
 use launcher_types::map::{GeoFail, GeoState};
 use tokio::sync::{mpsc, watch};
 
+pub use launcher_types::map::GeoCmd;
 pub use table::{GeoTable, Limits, TableError};
 
 use crate::{fetch::FetchError, net::public, paths::Paths};
@@ -61,13 +62,6 @@ impl GeoConfig {
 pub struct GeoView {
     pub state: GeoState,
     pub table: Option<Arc<GeoTable>>,
-}
-
-/// Fetch the newest month that is newer than the table in use, or Cancel its download.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GeoCmd {
-    Fetch,
-    Cancel,
 }
 
 /// The task's view and commands; it stops once every sender of commands is gone.
