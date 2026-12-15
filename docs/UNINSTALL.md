@@ -54,7 +54,8 @@ existing state; the old directory stays until you delete it.
 node's stored history (`history/`, `node.json` and `runs.jsonl`, in `<app_local_data_dir>`
 for the first node and in `nodes/<id>` for the others), which starts again from nothing:
 `zebrad.toml`, `launcher.json` (the launcher settings), the logs
-and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed. When the node's data folder is missing
+and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed when Zeal knows it (it does not
+measure the state just to count it); otherwise it says only that the data was deleted. When the node's data folder is missing
 (its disk unplugged, or the mount or network share it is in not mounted), it deletes nothing, the history
 included, and says so: connect the disk and try again. A data folder that is itself a mount point (for
 example `/mnt/ssd` from `/etc/fstab`, picked as the data folder) is an empty folder while its disk is not

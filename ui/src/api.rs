@@ -709,8 +709,8 @@ pub async fn delete_legacy_state() -> ApiResult<u64> {
     Ok(tauri::invoke0("delete_legacy_state").await?)
 }
 
-/// Deletes a node's chain state and returns the bytes freed. Only while it is stopped or
-/// failed.
+/// Deletes a node's chain state and returns the bytes freed (0 when unknown). Only while it is
+/// stopped or failed.
 pub async fn delete_node_data(node: &NodeId) -> ApiResult<u64> {
     if !is_tauri() {
         return Ok(wire(

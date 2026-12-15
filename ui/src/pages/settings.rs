@@ -922,9 +922,14 @@ fn Diagnostics() -> impl IntoView {
     }
 }
 
-/// What "Delete node data" says once the deletion freed `freed` bytes.
+/// What "Delete node data" says once the deletion freed `freed` bytes. The backend returns 0
+/// when it did not measure the state, which is not shown as "0 bytes".
 fn deleted_text(freed: u64) -> String {
-    format!("Deleted the node data, freeing {}.", bytes(freed))
+    if freed > 0 {
+        format!("Deleted the node data, freeing {}.", bytes(freed))
+    } else {
+        "Deleted the node data.".to_owned()
+    }
 }
 
 /// "Delete node data": deletes the chain state after the user types [`DELETE_WORD`]. Only while
@@ -1036,6 +1041,16 @@ mod tests {
         owner.cleanup();
         take_free_space(dir_in_use, free_in_use, "/data", Some(2));
         assert!(free_in_use.is_disposed());
+    }
+
+    #[test]
+    fn a_deletion_of_unknown_size_does_not_say_it_freed_0_bytes() {
+        // The backend returns 0 for a state it did not measure, as for a node's.
+        assert_eq!(deleted_text(0), "Deleted the node data.");
+        assert_eq!(
+            deleted_text(312_400_000_000),
+            "Deleted the node data, freeing 312.4 GB."
+        );
     }
 
     #[test]
