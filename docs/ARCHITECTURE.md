@@ -714,7 +714,10 @@ Applying an edit:
    overwritten. It refuses non-loopback RPC (including the indexer and lightwalletd
    listeners), metrics or health addresses and cookie auth off. It writes atomically (temp file + rename, `.bak` kept) and sets a pending-apply
    marker. A `zebrad.toml` that is a symbolic link (kept in a dotfiles folder, say) stays
-   one: this save, `ensure` and a rollback write the file it leads to.
+   one: this save, `ensure` and a rollback write the file it leads to. On Unix every
+   write keeps the file's mode, so a `zakura.toml` made owner-only (`chmod 600`) for its
+   inline `zakura_node_secret_key` stays so, and its `.bak`, `.abandoned` and
+   `.before-reset` copies get that mode too.
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. While zebrad is stopping the save is refused
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with

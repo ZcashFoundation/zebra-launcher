@@ -18,11 +18,39 @@ pub(crate) const TEMP_SUFFIX: &str = ".tmp";
 /// A `path` that is a symbolic link (a `zebrad.toml` kept in a dotfiles folder) is written
 /// through: the file the link leads to is replaced and the link stays, as a rename over the
 /// link would replace the link itself.
+///
+/// On Unix the new file keeps the mode of the one it replaces, as editors do, so a
+/// `zakura.toml` the user made owner-only (`chmod 600`) for the identity key it holds stays
+/// so. A new file gets the default mode (0666 less the umask).
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let path = &follow_links(path)?;
+    let permissions = match fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    replace(path, contents, permissions)
+}
+
+/// [`write_atomic`] for `contents` read from the file at `source`: on Unix the copy gets
+/// `source`'s mode, whatever an earlier copy at `path` had, so the backup of an owner-only
+/// file is owner-only too.
+pub(crate) fn write_copy_atomic(path: &Path, contents: &[u8], source: &Path) -> io::Result<()> {
+    let permissions = fs::metadata(source)?.permissions();
+    replace(&follow_links(path)?, contents, Some(permissions))
+}
+
+/// Copies `from` over `to` atomically, see [`write_copy_atomic`].
+pub(crate) fn copy_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    let contents = fs::read(from)?;
+    write_copy_atomic(to, &contents, from)
+}
+
+/// The body of [`write_atomic`], for `path` with its links already followed.
+fn replace(path: &Path, contents: &[u8], permissions: Option<fs::Permissions>) -> io::Result<()> {
     let tmp = temp_path(path)?;
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let mut file = create_temp(&tmp, permissions)?;
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
@@ -34,10 +62,30 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Copies `from` over `to` atomically, see [`write_atomic`].
-pub(crate) fn copy_atomic(from: &Path, to: &Path) -> io::Result<()> {
-    let contents = fs::read(from)?;
-    write_atomic(to, &contents)
+/// Creates the temporary file `tmp` with `permissions`, or the default mode when there are
+/// none. It is owner-only until they are set, so no other user can open it before the
+/// contents are written.
+#[cfg(unix)]
+fn create_temp(tmp: &Path, permissions: Option<fs::Permissions>) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(permissions) = permissions else {
+        return fs::File::create(tmp);
+    };
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(tmp)?;
+    file.set_permissions(permissions)?;
+    Ok(file)
+}
+
+/// Creates the temporary file `tmp`. Outside Unix a new file takes its folder's access rules
+/// (Windows ACLs), and copying the read-only flag would keep a failed write from removing it.
+#[cfg(not(unix))]
+fn create_temp(tmp: &Path, _permissions: Option<fs::Permissions>) -> io::Result<fs::File> {
+    fs::File::create(tmp)
 }
 
 /// Removes `path`; a missing file is not an error.
@@ -152,6 +200,45 @@ mod tests {
         };
         assert_eq!(names(&node), ["zebrad.toml"]);
         assert_eq!(names(&dotfiles), ["linked.toml", "zebrad.toml"]);
+    }
+
+    /// The mode bits of the file at `path`.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    /// A file the user made owner-only stays so when it is rewritten, whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zakura.toml");
+        write_atomic(&path, b"one").expect("first write");
+        for kept in [0o600, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(kept)).expect("chmod");
+            write_atomic(&path, b"two").expect("rewrite");
+            assert_eq!(mode(&path), kept, "{kept:o}");
+        }
+    }
+
+    /// A copy gets the mode of the file it copies, over a copy left by an earlier write too.
+    #[cfg(unix)]
+    #[test]
+    fn copy_atomic_gives_the_copy_the_sources_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (dir.path().join("zakura.toml"), dir.path().join("copy"));
+        fs::write(&from, b"secret").expect("write");
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o600)).expect("chmod");
+        copy_atomic(&from, &to).expect("a new copy");
+        assert_eq!(mode(&to), 0o600);
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o644)).expect("chmod");
+        copy_atomic(&from, &to).expect("a copy over an older one");
+        assert_eq!(mode(&to), 0o600);
+        assert_eq!(fs::read(&to).expect("read"), b"secret");
     }
 
     /// Links that lead back to themselves fail the write, rather than looping, and leave

@@ -702,7 +702,7 @@ pub fn begin_apply(
     if marker.exists() {
         return Err(ConfigEditError::ApplyInProgress);
     }
-    fsutil::write_atomic(&paths.zebrad_config_backup(), &current)?;
+    fsutil::write_copy_atomic(&paths.zebrad_config_backup(), &current, &config)?;
     fsutil::write_atomic(
         &marker,
         b"zebrad.toml is being replaced; zebrad.toml.bak is the previous version\n",
@@ -770,7 +770,9 @@ pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, Co
     let config = paths.zebrad_config();
     fs::create_dir_all(paths.config_dir())?;
     match fs::read(&config) {
-        Ok(current) => fsutil::write_atomic(&paths.zebrad_config_before_reset(), &current)?,
+        Ok(current) => {
+            fsutil::write_copy_atomic(&paths.zebrad_config_before_reset(), &current, &config)?
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
@@ -830,7 +832,7 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
     let abandoned = match abandoned_bytes {
         Some(bytes) => {
             let path = paths.zebrad_config_abandoned();
-            fsutil::write_atomic(&path, &bytes)?;
+            fsutil::write_copy_atomic(&path, &bytes, &paths.zebrad_config())?;
             Some(path)
         }
         None => None,
@@ -1561,6 +1563,54 @@ tx_cost_limit = 1000
         assert!(ensure(&paths, &keys).expect("ensure"));
         assert!(is_link());
         assert_eq!(fs::read_to_string(&target).expect("read"), edited);
+    }
+
+    /// A `zakura.toml` the user made owner-only, for the identity key it holds inline, stays
+    /// so through a save, an `ensure` that sets a managed key again, a rollback at launch and
+    /// a reset, and the `.bak`, `.abandoned` and `.before-reset` copies of it are owner-only too.
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_only_config_and_its_copies_stay_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths, keys) = setup();
+        let paths = paths.with_config_file("zakura.toml");
+        ensure(&paths, &keys).expect("ensure");
+        let config = paths.zebrad_config();
+        let text = fs::read_to_string(&config).expect("read").replace(
+            "[network]\n",
+            "[network]\nzakura_node_secret_key = \"0123456789abcdef\"\n",
+        );
+        fs::write(&config, &text).expect("write");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let assert_owner_only = |files: &[PathBuf]| {
+            for file in files {
+                let mode = fs::metadata(file).expect("stat").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} is {mode:o}", file.display());
+            }
+        };
+
+        let current = read(&paths).expect("read");
+        begin_apply(&paths, &format!("{}# edit\n", current.text), &current.token)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert_owner_only(&[config.clone(), paths.zebrad_config_backup()]);
+
+        fs::write(&config, text.replace("127.0.0.1:9999", "127.0.0.1:1")).expect("write");
+        assert!(ensure(&paths, &keys).expect("ensure"));
+        assert_owner_only(std::slice::from_ref(&config));
+
+        let current = read(&paths).expect("read");
+        // A launcher exit mid-apply: the pending apply is never resolved.
+        drop(
+            begin_apply(&paths, &format!("{}# lost\n", current.text), &current.token)
+                .expect("begin"),
+        );
+        assert!(recover(&paths).expect("recover").is_some());
+        assert_owner_only(&[config.clone(), paths.zebrad_config_abandoned()]);
+
+        reset(&paths, &keys).expect("reset");
+        assert_owner_only(&[config, paths.zebrad_config_before_reset()]);
     }
 
     #[test]
