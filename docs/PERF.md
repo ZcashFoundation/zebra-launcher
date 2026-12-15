@@ -63,16 +63,17 @@ than a tick makes the next tick fire late, at once; the one after is on the grid
 **Timed.** A probe's tick is a block's time on the node only if the probe is *timed*, which
 takes all four of:
 
-- the probe before it was at the previous tick (k−1), answered, and was itself sent and
-  answered within the limits below;
+- the probe before it was at the previous tick (k−1), answered, was sent within 50 ms of its
+  tick and took 100 ms or less;
 - its round trip was 100 ms or less;
 - it was sent within 50 ms of its tick;
 - the wall-clock and monotonic gaps since that probe differ by less than 0.5 s (no suspend,
   no clock step).
 
 So every timed sighting comes from two reads one tick apart, and the tick-quantized lag
-between two nodes has the true mean. A late tick, a slow answer, a failed probe or a clock
-jump makes that probe untimed, and the next one too.
+between two nodes has the true mean. A late tick or a slow answer makes that probe untimed,
+and the next one too; a failed probe leaves the next one untimed. A clock jump makes only
+the probe that sees it untimed: the clock check is not asked of the probe before.
 
 **A new block.** When the hash differs from the last one the prober saw, it starts
 `getblock <hash> 1` with a 5 s limit beside the probes, so a slow `getblock` never delays a
