@@ -44,7 +44,7 @@ use crate::{
 
 /// While a node's book is `Waiting`, its fetch takes seconds: the page asks again this soon,
 /// [`RETRIES`] times at most for one query. It also asks this often while the map's GeoIP table
-/// downloads or builds ([`geo_busy`]).
+/// downloads or builds ([`PeersPage::busy`]).
 const RETRY_EVERY: Duration = Duration::from_secs(5);
 const RETRIES: u8 = 6;
 /// The state row, in zebrad's words.
@@ -85,6 +85,9 @@ struct PeersPage {
     /// the report, the range only the history.
     wanted: Memo<Option<(PeersQuery, Vec<Run>)>>,
     wanted_history: Memo<Option<(Network, Range, Vec<Run>)>>,
+    /// The wanted report while the held one's GeoIP table downloads or builds, so the map changes
+    /// within seconds: it is asked for every [`RETRY_EVERY`] too.
+    busy: Memo<Option<(PeersQuery, Vec<Run>)>>,
     /// The last report and the set it answered, which the cards label it by.
     report: RwSignal<Option<(PeerSetKind, PeersReport)>>,
     history: RwSignal<Option<PeerHistory>>,
@@ -127,6 +130,13 @@ impl PeersPage {
         };
         let wanted = Memo::new(move |_| Some((query(), runs()?)));
         let wanted_history = Memo::new(move |_| Some((network.get(), range.get(), runs()?)));
+        let report = RwSignal::new(None::<(PeerSetKind, PeersReport)>);
+        let busy = Memo::new(move |_| {
+            let geo = |(_, report): &(_, PeersReport)| Some(report.map.as_ref()?.geo.clone());
+            let geo = report.with(|report| report.as_ref().and_then(geo));
+            let busy = matches!(geo, Some(GeoState::Fetching { .. } | GeoState::Building));
+            wanted.get().filter(|_| busy)
+        });
         PeersPage {
             running,
             off: RwSignal::new(Vec::new()),
@@ -134,7 +144,8 @@ impl PeersPage {
             range,
             wanted,
             wanted_history,
-            report: RwSignal::new(None),
+            busy,
+            report,
             history: RwSignal::new(None),
             history_of: StoredValue::new(None),
             no_book: RwSignal::new(Vec::new()),
@@ -230,11 +241,7 @@ impl PeersPage {
         };
         let again = move |_: &_| self.ask_report(banner, self.quick.get_value().0);
         ask_while(self.wanted, PEERS_EVERY, first, again);
-        let busy = Memo::new(move |_| {
-            let busy = self.report.with(|report| geo_busy(report.as_ref()));
-            self.wanted.get().filter(|_| busy)
-        });
-        ask_while(busy, RETRY_EVERY, |_| {}, again);
+        ask_while(self.busy, RETRY_EVERY, |_| {}, again);
         let history = move |_: &_| {
             spawn_local(async move {
                 if let Some(text) = self.ask_history(api::get_peer_history).await {
@@ -309,12 +316,6 @@ fn state_choices(
 /// can asking again soon bring one.
 fn waits(peers: &NodePeers) -> bool {
     peers.source == SetSource::Waiting && peers.problem.is_none()
-}
-
-/// Whether the report's GeoIP table downloads or builds, so the map changes within seconds.
-fn geo_busy(report: Option<&(PeerSetKind, PeersReport)>) -> bool {
-    let map = report.and_then(|(_, report)| report.map.as_ref());
-    map.is_some_and(|map| matches!(map.geo, GeoState::Fetching { .. } | GeoState::Building))
 }
 
 /// Whether the page shows [`FIRST_SAMPLE`]: before the first report, and while every node of
@@ -810,31 +811,54 @@ mod tests {
         });
     }
 
-    /// While the map's GeoIP table downloads or builds, the page asks every 5 s as well.
+    /// While the held report's GeoIP table downloads or builds, the page also asks for the wanted
+    /// report every 5 s: not before a report or a download, once the table is ready or failed, nor
+    /// while the tab or the window is hidden.
     #[test]
     fn a_map_whose_table_downloads_or_builds_is_asked_for_every_5_s() {
-        let with = |geo| {
-            let map = launcher_types::map::MapLayer {
-                geo,
-                month: None,
-                peers: Vec::new(),
-                unplaced: 0,
-                trimmed: 0,
-                crawl: None,
+        Owner::new().with(|| {
+            let (page, tab, shown) = page(vec![running_node("zebra-a", 1)]);
+            let hold = |geo| {
+                let map = launcher_types::map::MapLayer {
+                    geo,
+                    month: None,
+                    peers: Vec::new(),
+                    unplaced: 0,
+                    trimmed: 0,
+                    crawl: None,
+                };
+                let report = PeersReport {
+                    map: Some(map),
+                    ..PeersReport::default()
+                };
+                page.report.set(Some((PeerSetKind::Connected, report)));
+                page.busy.get_untracked()
             };
-            let report = PeersReport {
-                map: Some(map),
-                ..PeersReport::default()
+            let wanted = page.wanted.get_untracked();
+            assert!(wanted.is_some());
+            assert_eq!(page.busy.get_untracked(), None, "no report yet");
+            let fetching = GeoState::Fetching {
+                done: 1,
+                total: None,
             };
-            geo_busy(Some(&(PeerSetKind::Connected, report)))
-        };
-        let fetching = GeoState::Fetching {
-            done: 1,
-            total: None,
-        };
-        assert!(with(fetching) && with(GeoState::Building));
-        assert!(!with(GeoState::Absent) && !with(GeoState::Ready { newer: true }));
-        assert!(!geo_busy(None));
+            assert_eq!(hold(fetching), wanted);
+            assert_eq!(hold(GeoState::Building), wanted);
+            assert_eq!(hold(GeoState::Absent), None);
+            assert_eq!(hold(GeoState::Ready { newer: true }), None);
+            let failed = GeoState::Failed {
+                kind: launcher_types::map::GeoFail::Network,
+            };
+            assert_eq!(hold(failed), None);
+            assert_eq!(hold(GeoState::Building), wanted);
+            tab.set(Tab::Dashboard);
+            assert_eq!(page.busy.get_untracked(), None, "another tab");
+            tab.set(Tab::Peers);
+            shown.set(false);
+            assert_eq!(page.busy.get_untracked(), None, "a hidden window");
+            shown.set(true);
+            assert_eq!(page.busy.get_untracked(), wanted);
+            assert_eq!(RETRY_EVERY, Duration::from_secs(5));
+        });
     }
 
     /// Book is refused only once a book report found every chosen node's run without
