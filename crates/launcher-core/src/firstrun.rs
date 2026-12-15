@@ -601,13 +601,28 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// a link goes with the folder it leads to, or alone, freeing 0 bytes, when
 /// that folder is gone. A chain on a disk of its own, mounted at the state
 /// or at the `state` folder in it, is emptied but for the disk's own
-/// `lost+found`, and stays mounted. A missing directory frees 0 bytes. The
-/// caller makes sure zebrad is stopped.
+/// `lost+found`, and stays mounted. A missing directory frees 0 bytes: zebrad
+/// has not made its state yet. A missing data folder, the one `state_dir` is
+/// in (or a link to it that leads nowhere), is an error instead, and nothing
+/// is deleted: its disk is unplugged, or its mount point or share not
+/// mounted, and the chain on it stays. The caller makes sure zebrad is
+/// stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
     sizes: &SizeCache,
 ) -> io::Result<u64> {
+    if let Some(data_dir) = state_dir.parent().filter(|dir| !dir.as_os_str().is_empty())
+        && matches!(fs::metadata(data_dir), Err(err) if err.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the data folder {} is missing (is its disk connected?)",
+                data_dir.display()
+            ),
+        ));
+    }
     delete_state_dir(
         state_dir,
         allowed_roots,
@@ -1383,6 +1398,37 @@ mod tests {
         // Already gone.
         assert_eq!(
             delete_node_data(&state, &[paths.data_dir()], &sizes).expect("again"),
+            0
+        );
+    }
+
+    #[test]
+    fn delete_refuses_a_state_whose_data_folder_is_missing() {
+        let dir = tempdir();
+        let usb = dir.path().join("usb");
+        let data = usb.join("zcash");
+        let state = data.join("state");
+        let block = state.join("v27/mainnet/000001.sst");
+        write_file(&block, 3);
+        let away = dir.path().join("usb-away");
+        fs::rename(&usb, &away).expect("the disk is unplugged");
+
+        // Nothing is there to delete, but the chain is not gone either.
+        let err = delete_node_data(&state, &[data.as_path()], &SizeCache::default())
+            .expect_err("the data folder is missing");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains(&data.display().to_string()),
+            "{err}"
+        );
+        fs::rename(&away, &usb).expect("the disk is back");
+        assert!(block.exists(), "the chain stays");
+
+        // A state zebrad has not made yet frees 0 bytes.
+        fs::remove_dir_all(&state).expect("no state yet");
+        assert_eq!(
+            delete_node_data(&state, &[data.as_path()], &SizeCache::default())
+                .expect("not made yet"),
             0
         );
     }

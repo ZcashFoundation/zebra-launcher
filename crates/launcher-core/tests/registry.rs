@@ -2308,6 +2308,62 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
     within(fx.registry.shutdown()).await;
 }
 
+/// Delete node data on a node whose data folder is missing (its disk
+/// unplugged, its mount point not mounted) deletes nothing and says so: the
+/// chain on that disk and the node's history stay. A removal with the data
+/// takes the node off the list and names the chain state it could not
+/// delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_data_of_a_node_whose_data_folder_is_missing_deletes_nothing() {
+    let fx = fixture().await;
+    let usb = fx.dir.path().join("usb");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(usb.join("zcash").display().to_string()),
+        ..draft(Network::Testnet, "On the SSD")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = node.state_dir().join("v27").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    let block = chain.join("000001.sst");
+    fs::write(&block, b"blocks").expect("a block file");
+    earlier_history(SeriesFiles::node(&node.paths));
+    let files = SeriesFiles::node(&node.paths);
+    let away = fx.dir.path().join("usb-away");
+    fs::rename(&usb, &away).expect("the disk is unplugged");
+
+    let err = within(fx.registry.delete_data(&added.id))
+        .await
+        .expect_err("nothing was deleted");
+    assert!(
+        err.to_string()
+            .contains(&node.data_dir().display().to_string()),
+        "{err}"
+    );
+    for kept in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(kept.exists(), "{kept:?} is kept");
+    }
+
+    let err = within(fx.registry.remove(&added.id, true))
+        .await
+        .expect_err("the chain stays on the disk");
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { path, .. } if *path == node.state_dir().display().to_string()
+        ),
+        "{err}"
+    );
+    assert!(
+        fx.registry.node(&added.id).is_err(),
+        "the node left the list"
+    );
+    fs::rename(&away, &usb).expect("the disk is back");
+    assert!(block.exists(), "the chain is still on the disk");
+    within(fx.registry.shutdown()).await;
+}
+
 /// A removal saves the list before it deletes anything, so what cannot be
 /// deleted leaves the node off the list, named in the error, with its
 /// folder keeping its id from a new node.

@@ -54,13 +54,16 @@ existing state; the old directory stays until you delete it.
 node's stored history (`history/`, `node.json` and `runs.jsonl`, in `<app_local_data_dir>`
 for the first node and in `nodes/<id>` for the others), which starts again from nothing:
 `zebrad.toml`, `launcher.json` (the launcher settings), the logs
-and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed. It refuses to delete anything that is not a `state` directory inside
+and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed. When the node's data folder is missing
+(its disk unplugged, or its mount point or network share not mounted), it deletes nothing, the history
+included, and says so: connect the disk and try again. It refuses to delete anything that is not a `state` directory inside
 the launcher's data dir or the data dir chosen in the settings. A data dir you chose
 yourself is never removed by an uninstaller; delete it by hand if you no longer want it.
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
-later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
+later, the rest of its `nodes/<id>` folder. A chain state whose data folder is missing stays
+where it is, and the error names it. For the first node, whose files sit in the
 launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
 in the data dir); its `zebrad.toml` and logs stay.
 Kept data stays where it is; delete it by hand if you no longer want it.

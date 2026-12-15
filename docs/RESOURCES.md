@@ -1015,7 +1015,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   Delete node data (after the state went) and names its path in a removal's error. For a
   node with a folder of its own, the folder's removal takes what the forget left. A
   deletion cut short once the state was moved aside to `state.deleting` (a file there that
-  cannot be removed) still forgets the history, since the chain is gone, and then fails.
+  cannot be removed) still forgets the history, since the chain is gone, and then fails. A
+  deletion refused because the node's data folder is missing (its disk unplugged) forgets
+  nothing: the chain is still on that disk.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
   tick, and a second flush finds the first done, while a Recorder whose thread ended
   without one reports no flush; counters never fall across runs, closes and their races; the hub closes each run

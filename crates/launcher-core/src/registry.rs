@@ -1214,7 +1214,8 @@ impl RegistryHandle {
     /// be deleted fails the call, after the chain state went. A deletion that
     /// fails once it moved the state aside (the rest of it waits in the
     /// trash) forgets the history all the same, then fails
-    /// ([`forget_if_moved_aside`]).
+    /// ([`forget_if_moved_aside`]). A node whose data folder is missing (its
+    /// disk unplugged) fails it with nothing deleted, its history included.
     ///
     /// The state is not walked just to count it: the bytes come from a size
     /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
@@ -2418,6 +2419,8 @@ async fn delete_files(
 /// next start, so the node's history is forgotten all the same
 /// ([`forget_history`]), as after a deletion that ended. What of the history
 /// cannot be deleted is logged: the deletion's own error is the one reported.
+/// A state whose data folder is missing too (its disk unplugged) was not
+/// moved aside: the chain is still on that disk, and the history stays.
 async fn forget_if_moved_aside(
     state: &Path,
     recorder: Option<&RecorderSender>,
@@ -2428,7 +2431,7 @@ async fn forget_if_moved_aside(
         Ok(matches!(
             std::fs::symlink_metadata(&target),
             Err(err) if err.kind() == io::ErrorKind::NotFound
-        ))
+        ) && target.parent().is_some_and(Path::exists))
     })
     .await
     // The check panicked: the state may still be there.
