@@ -686,15 +686,16 @@ async fn jump(by: Duration) {
     tokio::time::resume();
 }
 
-/// The status once the node gave up after the exit `last` shows: failed, with a later exit and
-/// a revive scheduled. A give-up takes three spawns of fake-zebrad and their exits, which a
-/// machine busy with other builds can each hold up for seconds: 3 times [`LIMIT`].
+/// The status once the node gave up after the exit `last` shows: failed, with another exit and
+/// a revive scheduled. The exit is told apart, not ordered by its wall time, which a step of the
+/// system clock (WSL2 steps it back) can put before the last one's. A give-up takes three
+/// spawns of fake-zebrad and their exits, which a machine busy with other builds can each hold
+/// up for seconds: 3 times [`LIMIT`].
 async fn gave_up_after(handle: &SupervisorHandle, last: &Status) -> Status {
-    let at = last.last_exit.as_ref().map(|exit| exit.at);
     wait_status(handle, LIMIT * 3, "the next give-up", |s| {
         matches!(s.phase, Phase::Failed { .. })
             && s.revive_at.is_some()
-            && s.last_exit.as_ref().map(|exit| exit.at) > at
+            && s.last_exit != last.last_exit
     })
     .await
 }
