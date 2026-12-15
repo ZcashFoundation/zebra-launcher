@@ -286,6 +286,7 @@ async fn measure(reads: TreeReads) {
         AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default()),
         alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers),
         forget_rx,
+        None,
     );
     let ipc = Arc::new(Ipc::default());
     // The window opens shown; the UI's `set_ui_visible` sets it.

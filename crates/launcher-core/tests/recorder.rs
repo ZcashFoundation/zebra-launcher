@@ -36,9 +36,11 @@ use launcher_core::{
 use launcher_types::{
     BuildId, ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
     NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
+    herd::BuildTag,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
     peers::PeerGauges,
+    perf::{Flag, Obs, Outcome, PerfBlock, Rtt},
 };
 use tokio::sync::{oneshot, watch};
 use tracing::Level;
@@ -2380,4 +2382,113 @@ impl Reader for FakeReader {
             job: None,
         })
     }
+}
+
+/// A perf record of `height` at `at_ms`, with one node that showed it and one that missed it.
+fn perf_block(height: u32, at_ms: u64) -> PerfBlock {
+    let seen = Obs {
+        outcome: Outcome::Seen,
+        lag_ms: Some(240),
+        getblock: Some(Rtt::Ms(1.6)),
+        peers: Some(8),
+        rtt_p50: Some(40),
+        build: Some(BuildTag(0x3f2a_1b9c_4d5e_6f70)),
+    };
+    let missed = Obs {
+        outcome: Outcome::Missing,
+        lag_ms: None,
+        getblock: Some(Rtt::Timeout),
+        peers: None,
+        rtt_p50: None,
+        build: None,
+    };
+    PerfBlock {
+        height,
+        hash: "0a".repeat(32),
+        at_ms,
+        size: Some(1_500),
+        tx_count: Some(2),
+        tick_ms: 1_000,
+        busy_cores: Some(1.5),
+        flag: Some(Flag::Stale),
+        nodes: [("zebrad-mainnet".into(), seen), ("zakura".into(), missed)].into(),
+    }
+}
+
+/// Perf records go to a file per network and UTC day and read back as they were; a torn last
+/// line is skipped and the next write starts a new line; past 31 days a day's file goes, and
+/// the files kept are counted.
+#[test]
+fn perf_records_round_trip_and_a_torn_line_is_skipped() {
+    const DAY_MS: u64 = 86_400_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let perf = Paths::under(dir.path()).perf_dir();
+    let t = T0 * 1_000;
+    let (a, b, c) = (
+        perf_block(1, t),
+        perf_block(2, t + DAY_MS),
+        perf_block(3, t),
+    );
+    let blocks = [
+        (Network::Mainnet, a.clone()),
+        (Network::Mainnet, b.clone()),
+        (Network::Testnet, c.clone()),
+    ];
+    store::append_perf(&perf, &blocks).expect("written");
+    let second = store::perf_file(&perf, Network::Mainnet, t + DAY_MS);
+    assert!(second.ends_with(format!("mainnet-{}.jsonl", day(T0 + 86_400))));
+    let mut torn = fs::OpenOptions::new()
+        .append(true)
+        .open(&second)
+        .expect("there");
+    io::Write::write_all(&mut torn, br#"{"h":4,"id":"#).expect("written");
+    let read = |network, since| store::read_perf(&perf, network, since).expect("read");
+    assert_eq!(read(Network::Mainnet, 0), [a.clone(), b.clone()]);
+    assert_eq!(read(Network::Mainnet, t + 1), std::slice::from_ref(&b));
+    assert_eq!(read(Network::Testnet, 0), [c]);
+    let d = perf_block(5, t + DAY_MS + 1);
+    store::append_perf(&perf, &[(Network::Mainnet, d.clone())]).expect("written");
+    assert_eq!(read(Network::Mainnet, 0), [a, b.clone(), d.clone()]);
+
+    let mut pruned = store::Pruned::default();
+    let kept = store::prune_perf(&perf, T0 + 32 * 86_400, &mut pruned);
+    assert_eq!(pruned.removed.len(), 2, "{pruned:?}");
+    assert_eq!(read(Network::Mainnet, 0), [b, d]);
+    let len = fs::metadata(&second).expect("kept").len();
+    assert_eq!(kept, len);
+}
+
+/// The UTC day of `t` (Unix seconds), as a tier file of 10 s rows names it.
+fn day(t: u64) -> String {
+    let name = Tier::TenSeconds.file_name(t);
+    name["10s-".len()..name.len() - ".jsonl".len()].to_owned()
+}
+
+/// The Recorder appends the perf records it is sent with its flush, and answers a query with
+/// the stored ones and those not written yet, each once.
+#[test]
+fn the_recorder_stores_and_serves_perf_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 2);
+    let t = T0 * 1_000;
+    let ask = |recorder: &mut Recorder, since| {
+        let (reply, mut answer) = oneshot::channel();
+        let query = RecMsg::PerfBlocks(Network::Mainnet, since, reply);
+        tx.send(query).expect("the recorder listens");
+        recorder.receive_between_ticks();
+        answer.try_recv().expect("answered at once")
+    };
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(1, t)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0));
+    assert!(!paths.perf_dir().exists(), "written with the flush");
+    assert_eq!(ask(&mut recorder, 0), [perf_block(1, t)]);
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(2, t + 1)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    let stored = store::read_perf(&paths.perf_dir(), Network::Mainnet, 0).expect("read");
+    assert_eq!(stored, [perf_block(1, t), perf_block(2, t + 1)]);
+    assert_eq!(ask(&mut recorder, t + 1), [perf_block(2, t + 1)]);
 }

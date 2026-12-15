@@ -389,6 +389,14 @@ pub fn read_p2p_listen_ip(paths: &NodePaths) -> Option<IpAddr> {
     host.trim_matches(['[', ']']).parse::<IpAddr>().ok()
 }
 
+/// Whether the `zebrad.toml` in `paths` sets `mining.miner_address`; not when the file is
+/// missing or does not parse.
+pub fn read_miner(paths: &NodePaths) -> bool {
+    let text = fs::read_to_string(paths.zebrad_config()).ok();
+    let doc = text.and_then(|text| text.parse::<DocumentMut>().ok());
+    doc.is_some_and(|doc| lookup(&doc, "mining", "miner_address").is_some())
+}
+
 /// The P2P port zebrad uses with the `zebrad.toml` in `paths`: the port of
 /// `network.listen_addr`, or the network's default when it names none or
 /// the file is missing or cannot be read.

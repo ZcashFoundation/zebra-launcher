@@ -854,7 +854,7 @@ fn top(obs: &Observation, network: Network, wall: u64) -> Option<u64> {
 }
 
 /// `node`'s statistics, if their tip answered within [`STALE_AFTER`] of `wall`.
-pub(super) fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
+pub(crate) fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
     let fresh = |s: &&NodeStats| unix(s.updated_at).saturating_add(STALE_AFTER.as_secs()) >= wall;
     node.stats.as_ref().filter(fresh)
 }

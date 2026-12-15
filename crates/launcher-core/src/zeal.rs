@@ -177,6 +177,9 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     // Made first too: the registry tells the Alerts task of each node it forgets.
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx.clone());
+    // And perf's plans, which every node's monitor follows, and its queue of sightings.
+    let (perf_link, perf_ends) = crate::perf::link();
+    config.perf = Some(perf_link);
     let registry = registry::spawn(config, settings.clone())?;
     // The newest releases as nodes, when headless's config follows a kind.
     #[cfg(target_os = "linux")]
@@ -221,7 +224,8 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     };
     let mut config = AlertsConfig::new(paths.clone(), mode, restarts.clone());
     config.name = name.clone();
-    let (status, raised) = alerts::spawn(config, sources, forget_rx);
+    let perf = Some((perf_ends, recorder.clone()));
+    let (status, raised) = alerts::spawn(config, sources, forget_rx, perf);
     // The status server, at the settings' address: by default 127.0.0.1:9900 in headless, and
     // none on the desktop.
     if let Some(addr) = settings.current().status_addr

@@ -2,9 +2,10 @@
 
 Zeal compares how soon each of its synced nodes shows a new block, and how fast each answers
 `getblock` for it, in the manner of [perf.zfnd.org](https://perf.zfnd.org/). This page
-describes the probing (`crates/launcher-core/src/perf.rs`). The probing is built, but no
-network is measured yet: the Alerts task, which publishes the plans, keeps `measure` off until
-it turns the sightings into one record per block.
+describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and plans the
+Alerts task keeps, and the records it makes of what the probers see, one per block
+(`perf/tracker.rs`), which the Recorder stores for 31 days. Measuring is on by default
+(`AlertsConfig::perf`).
 
 ## What a node is asked
 
@@ -34,6 +35,23 @@ only writer:
 Every node's monitor follows its network's plan. While `measure` holds, the node is in
 `probe` and it is `Running`, the monitor runs a prober for it; it stops the prober as soon as
 any of these ends, and with the run.
+
+`measure` holds while measuring is on and the network's probe set has 2 nodes or more: one
+node has nothing to be compared with.
+
+## The probe set
+
+The Alerts task keeps one probe set per network and steps it on each of its 10 s ticks, on
+what the rules see of the nodes:
+
+- **Enter** after 2 good ticks in a row: the node is `Running`, ready (`/ready` answers 200,
+  or without a health port its tip is at the network's estimate), and its height is at most
+  2 below the network's top, the highest fresh tip of its `Running` nodes.
+- **Leave** at once when it leaves `Running` or a new run starts, and after 3 bad ticks in a
+  row: not ready, its statistics stale, or more than 6 blocks below the top.
+
+So a syncing node never enters, gets no probe and no `getblock`, and keeps the monitor's usual
+polls. Each member keeps the tick of the grid it entered at, which its warm-up counts from.
 
 ## The prober
 
@@ -87,16 +105,65 @@ node's `ProbeTip` and:
 - asks `getblockchaininfo` once each new block's `getblock` ended, after it and not beside it,
   and at least every minute.
 
+## Records
+
+On each tick the Alerts task gives the tracker the sightings that came, each network's members
+(the node, its run, the tick it entered, its build, whether it mines, its peers' median ping
+time from [PeerWatch](PEERS.md#alerts)), the networks whose herd reports a chain split, and
+the computer's busy cores over the last minute (the Recorder's rows of it). The tracker is
+pure, so each rule below is a test with fake ticks.
+
+| Step | Rule |
+|---|---|
+| Settle | Sightings are handled once their tick is 15 s old, in (tick, node) order, since a `getblock` of up to 5 s can reorder them. A `getblock`'s parent is kept as it arrives: 200 blocks per network |
+| Key | A record is a network and a block hash. Nodes are compared only with nodes of their network |
+| Credit walk | A node's sighting of tip T credits it, from T back along the parents, with each open record it was not credited for, and opens a record for a block above its last tip that has none. It stops at a record it was credited for, at a block at or below its last tip with no open record, or where a parent is missing. A block above its last tip takes the sighting's tick and timing, so a jump from h to h+3 credits all three; one at or below it came through a reorg and is untimed, so the winner of a block race is credited and its node is not missing. A node's first sighting of a run credits its tip alone |
+| Eligible | A record's nodes are decided when it opens: the network's members in their set for the warm-up (10 min, from each start), whose tip, with the sightings of that tick, is at the record's height − 1 or above; a node further behind is catching up. A node whose run changes before it is credited leaves the record |
+| `t0` and lag | `t0` is the first timed sighting among the eligible nodes, and the record's `at` is its wall time. A node's lag is (its tick − `t0`'s) × the tick, set only when both are timed: an untimed sighting never sets `t0`. A Testnet node whose `zebrad.toml` sets `mining.miner_address` shows its own blocks at once: it never sets `t0` and gets no lag |
+| Finalize | Once every eligible node is credited, no sooner than 15 s after `t0` (or after the record's first sighting without one); otherwise 10 min after it, when a record that the highest eligible tip has another block for at its height is **stale**, and the nodes that did not show it are left out. Otherwise a node not credited showed it **untimed** when its chain reaches it or breaks off before it (a sighting lost to a full queue), and **missed** it when its chain has another block there or its tip is below |
+| Split | A record open while the herd reports a split on its network is flagged `split` |
+| Context | A node's peer count at the sighting, its peers' median ping and its build; the record's size and transactions from the first `getblock` answer, and the busy cores when it opened |
+
+Records still open when Zeal quits are dropped, as are those with no eligible node. At most
+200 records per network are open.
+
+## Storage
+
+The Recorder appends each record, a JSON line, to `<data>/zeal/perf/<network>-YYYY-MM-DD.jsonl`
+(the UTC day of its `at`) with its rows' buffered flush, every 5 minutes and at exit; a write
+that fails drops those records with a warning, so a retry never writes one twice. Every 10
+minutes it deletes the files over 31 days old, and the files kept count against the history's
+1 GiB cap ([RESOURCES.md](RESOURCES.md#history-on-disk)). A torn last line is skipped on read.
+When the Alerts task starts it loads each network's last 7 days
+(`RecorderHandle::perf_blocks`, the records not written yet included), and keeps 7 days in
+memory for the statistics. No address is stored: nodes are named by id.
+
+```json
+{"h":3551204,"id":"0000…","at":1765195210123,"sz":1500,"tx":2,"t":1000,"bc":1.4,
+ "n":{"zakura-v1-9-1":{"o":"seen","l":240,"g":{"ms":1.9},"pc":8,"rt":41,"b":"3f2a1b9c4d5e6f70"},
+      "zebrad-v7-3-0":{"o":"seen","l":0,"g":{"ms":1.6},"pc":7,"rt":38,"b":"9a0e…"}}}
+```
+
+`f` is `stale` or `split` when set; `o` is `seen`, `untimed` or `missing`; `g` is `{"ms":…}`,
+`"error"`, `"timeout"` or `"skipped"`.
+
 ## Cost
 
 Per probed node, about 60 probes a minute, which read a `watch` in the node, one `getblock` per
 block, and `getblockchaininfo` once per block instead of 6 times a minute. A prober wakes about
-twice a second (its timer and its answer). Nothing is written to disk.
+twice a second (its timer and its answer). On disk, about 500 B per record with 4 nodes: about
+0.6 MB a day per network at 75 s blocks.
 
 ## Testing
 
-`tests/perf.rs` runs probers on tokio's paused clock against a scripted node: three probers
-on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a
+`perf/tracker.rs`'s tests cover each rule of [Records](#records), and a seeded simulation of
+20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
+errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
+`tests/alerts.rs` checks that a syncing fake gets no probe and no `getblock` while two synced
+ones are probed, and `tests/recorder.rs` the files.
+
+`tests/perf.rs` covers the probe set's ticks, and a sighting that finds the queue full. It runs
+probers on tokio's paused clock against a scripted node: three probers on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a
 third new block skipped, and each way a probe becomes untimed. It also runs a node's monitor
 against fake-zebrad, whose chain can be put on a shared schedule with lags, jitter, skipped
 heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC_DELAY_MS`,

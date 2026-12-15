@@ -793,7 +793,8 @@ rows.
   10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
   270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
   day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
-  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
+  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, less
+  what the perf records keep ([PERF.md](PERF.md#storage)), `prune`
   deletes the oldest files first, by the day their period starts and a coarser tier first on
   the same day, but never the newest file of a tier, which rows go to. Only file names of a
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB

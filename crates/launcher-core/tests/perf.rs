@@ -1,7 +1,8 @@
 //! The perf prober (docs/PERF.md) on tokio's paused clock against a scripted node: one grid for
 //! every prober, one probe in flight, `getblock` beside the probes, and the "timed" rule. Then
 //! the monitor's wiring against fake-zebrad: nothing changes while the plan measures nothing,
-//! and a probed node's tip is asked once per block.
+//! and a probed node's tip is asked once per block. And the probe set's hysteresis, and a
+//! sighting that finds the Alerts task's queue full.
 
 use std::{
     cell::Cell,
@@ -10,21 +11,22 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_core::{
+    alerts::NodeObs,
     monitor::{self, Cadence, MonitorConfig},
     nodes::NodeSpec,
     perf::{
-        self, PerfLink, PerfPlan, PerfPlans, ProbeTip, Prober, ProberConfig, RpcFail, SIGHTINGS,
-        Sighting,
+        self, PerfLink, PerfPlan, PerfPlans, ProbeSet, ProbeTip, Prober, ProberConfig, RpcFail,
+        SIGHTINGS, Sighting,
     },
     rpc::{BestBlock, BlockSummary, RpcError},
 };
-use launcher_types::{Network, NodeId, Phase, Status};
+use launcher_types::{Network, NodeId, NodeStats, Phase, Status};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
@@ -507,4 +509,104 @@ async fn the_monitor_probes_only_while_the_plan_says_so() {
     let since = |method| count(&after, method) - count(&stopped, method);
     assert_eq!(since("getbestblockheightandhash"), 0, "{after}");
     assert!(since("getblockchaininfo") >= 5, "{after}");
+}
+
+/// A sighting that finds the Alerts task's queue full is dropped and counted.
+#[tokio::test(start_paused = true)]
+async fn a_sighting_that_finds_the_queue_full_is_counted() {
+    let (script, _sent) = Script::new(Instant::now(), quick, Duration::from_millis(1));
+    let (sightings, _never_read) = mpsc::channel(1);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (tip, _probe) = watch::channel(ProbeTip::default());
+    let _prober = perf::spawn(ProberConfig {
+        rpc: script.clone(),
+        node: NodeId::new("a").expect("a valid id"),
+        run: 1,
+        tick: TICK,
+        epoch: script.0.epoch,
+        link: PerfLink {
+            plans: no_plans(),
+            sightings,
+            dropped: dropped.clone(),
+            wall: test_wall,
+        },
+        tip: Arc::new(tip),
+        peers: watch::channel(Some(8)).1,
+    });
+    // A new block at each of the ticks 0 to 5: the first sighting fills the queue.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    assert_eq!(dropped.load(Ordering::Relaxed), 5);
+}
+
+/// `name` on Mainnet in `phase`, its tip fresh at `height` of `estimated`, with `ready`.
+fn node(name: &str, phase: Phase, (height, estimated): (u64, u64), ready: Option<bool>) -> NodeObs {
+    let stats = NodeStats {
+        height,
+        estimated_height: estimated,
+        best: None,
+        verification_progress: 0.5,
+        peers: 8,
+        mempool_transactions: 0,
+        chain: "main".into(),
+        zebrad_version: String::new(),
+        warning: None,
+        ready,
+        eos: None,
+        updated_at: SystemTime::now(),
+    };
+    NodeObs {
+        id: NodeId::new(name).expect("a valid id"),
+        network: Network::Mainnet,
+        phase,
+        run: 1,
+        restarts: 0,
+        stats: Some(stats),
+        headers: None,
+        counters: None,
+        rpc_problem: None,
+        last_exit: None,
+        revive_at: None,
+        stop_requested: false,
+        peers: None,
+        v2_peers: false,
+    }
+}
+
+/// The probe set's members, with the tick each entered at.
+fn members(set: &ProbeSet) -> Vec<(String, u64)> {
+    set.members()
+        .map(|(id, since)| (id.to_string(), since))
+        .collect()
+}
+
+/// A node enters after 2 good ticks and leaves after 3 bad ones, or at once when it leaves
+/// Running; a syncing node never enters; a node without a health port counts at the tip.
+#[test]
+fn the_probe_set_takes_2_good_ticks_to_enter_and_3_bad_ones_to_leave() {
+    const H: u64 = 3_000_000;
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let mut set = ProbeSet::default();
+    let a = node("a", Phase::Running, (H, H), Some(true));
+    let b = node("b", Phase::Running, (H - 2, H - 2), None);
+    let syncing = node("c", Phase::Running, (H - 1_000, H), Some(false));
+    set.step(&[&a, &b, &syncing], wall, 10);
+    assert!(members(&set).is_empty());
+    set.step(&[&a, &b, &syncing], wall, 20);
+    assert_eq!(members(&set), [("a".into(), 20), ("b".into(), 20)]);
+    let behind = node("a", Phase::Running, (H - 9, H), Some(true));
+    let ahead = node("b", Phase::Running, (H - 2, H - 2), None);
+    for tick in [30, 40] {
+        set.step(&[&behind, &ahead, &syncing], wall, tick);
+        assert_eq!(members(&set).len(), 2, "{tick}");
+    }
+    set.step(&[&behind, &ahead, &syncing], wall, 50);
+    assert_eq!(members(&set), [("b".into(), 20)]);
+    let stopping = node("b", Phase::Stopping, (H - 2, H - 2), None);
+    set.step(&[&a, &stopping, &syncing], wall, 60);
+    assert!(members(&set).iter().all(|(id, _)| id != "b"));
+    set.step(&[&a, &stopping, &syncing], wall, 70);
+    assert_eq!(members(&set), [("a".into(), 70)]);
 }

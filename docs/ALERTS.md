@@ -142,6 +142,10 @@ PeerWatch's samples, the releases and the webhook's health.
   the next step does not bring it back, for a node that may get the same id.
 - **Raised elsewhere.** Follow mode sends its VERSIONS on the same channel; the task keeps,
   saves, appends and sends each at once, as a step's alerts.
+- **Perf.** Every tick it also steps each network's perf probe set, publishes its plan, and
+  turns the probers' sightings into one record per block, which go to the Recorder and to the
+  last 7 days it keeps in memory, loaded from the Recorder when it starts
+  ([PERF.md](PERF.md#the-probe-set)).
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
   which the herds, PeerWatch and the Notifier add their restarts to as well), so the next

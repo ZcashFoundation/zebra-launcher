@@ -3,10 +3,13 @@
 //! (`getbestblockheightandhash`) on a grid of ticks that every prober of this Zeal shares, one
 //! probe at a time, and `getblock <hash> 1` once per new block, beside the probes. It publishes
 //! what it sees in the node's [`ProbeTip`], which wakes the Monitor, and sends one [`Sighting`]
-//! per new block to the Alerts task, which turns them into one record per block.
+//! per new block to the Alerts task, whose [`ProbeSet`]s decide what is probed and whose
+//! [`tracker`] turns the sightings into one record per block.
+
+pub mod tracker;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{
         Arc,
@@ -15,7 +18,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use launcher_types::{Network, NodeId, RpcProblemKind};
+use launcher_types::{Network, NodeId, Phase, RpcProblemKind, at_tip};
 use tokio::{
     sync::{Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
@@ -23,6 +26,7 @@ use tokio::{
 };
 
 use crate::{
+    alerts::{NodeObs, rules::fresh},
     monitor::METHOD_NOT_FOUND,
     rpc::{BestBlock, BlockSummary, RpcClient, RpcError, hash_hex},
 };
@@ -74,6 +78,11 @@ impl PerfPlan {
     pub fn probes(&self, node: &NodeId) -> bool {
         self.measure && self.probe.contains(node)
     }
+
+    /// The tick of the grid `at` falls in.
+    pub fn tick_at(&self, at: Instant) -> u64 {
+        grid(self.epoch, self.tick.max(MIN_TICK), at).0
+    }
 }
 
 /// Each network's plan, as every node's Monitor gets it.
@@ -101,6 +110,108 @@ pub struct PerfLink {
     pub sightings: mpsc::Sender<Sighting>,
     pub dropped: Arc<AtomicU64>,
     pub wall: fn() -> u64,
+}
+
+/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, and
+/// takes the sightings.
+#[derive(Debug)]
+pub struct PerfEnds {
+    pub plans: [watch::Sender<PerfPlan>; 2],
+    pub sightings: mpsc::Receiver<Sighting>,
+    pub dropped: Arc<AtomicU64>,
+}
+
+/// The plans, both measuring nothing on one 1 s grid from now, and the sightings' queue
+/// ([`SIGHTINGS`]): the monitors' end and the Alerts task's.
+pub fn link() -> (PerfLink, PerfEnds) {
+    let plan = PerfPlan::off();
+    let (mainnet, mainnet_rx) = watch::channel(plan.clone());
+    let (testnet, testnet_rx) = watch::channel(plan);
+    let (sightings, received) = mpsc::channel(SIGHTINGS);
+    let dropped = Arc::<AtomicU64>::default();
+    let link = PerfLink {
+        plans: PerfPlans {
+            mainnet: mainnet_rx,
+            testnet: testnet_rx,
+        },
+        sightings,
+        dropped: dropped.clone(),
+        wall: wall_ms,
+    };
+    let ends = PerfEnds {
+        plans: [mainnet, testnet],
+        sightings: received,
+        dropped,
+    };
+    (link, ends)
+}
+
+/// A network's probe set (docs/PERF.md, "The probe set"), which the Alerts task steps on each
+/// of its ticks. A node enters after 2 good ticks in a row: `Running`, ready (`/ready` 200, or
+/// at the tip without a health port) and within 2 blocks of the network's top. It leaves at
+/// once when it leaves `Running` or restarts, and after 3 bad ticks in a row: not ready,
+/// statistics stale, or more than 6 blocks below the top.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeSet(BTreeMap<NodeId, Streak>);
+
+#[derive(Clone, Debug, Default)]
+struct Streak {
+    run: u64,
+    good: u8,
+    bad: u8,
+    /// The tick it entered the set at.
+    since: Option<u64>,
+}
+
+impl ProbeSet {
+    /// One tick, at `tick` of the grid, over one network's `nodes` as the rules see them at
+    /// `wall` (Unix seconds).
+    pub fn step(&mut self, nodes: &[&NodeObs], wall: u64, tick: u64) {
+        let running = |node: &NodeObs| node.phase == Phase::Running;
+        let tips = nodes
+            .iter()
+            .filter(|n| running(n))
+            .filter_map(|n| fresh(n, wall));
+        let top = tips.map(|stats| stats.height).max().unwrap_or(0);
+        self.0
+            .retain(|id, _| nodes.iter().any(|node| node.id == *id));
+        for node in nodes {
+            let streak = self.0.entry(node.id.clone()).or_default();
+            if !running(node) || streak.run != node.run {
+                *streak = Streak {
+                    run: node.run,
+                    ..Streak::default()
+                };
+            }
+            let stats = fresh(node, wall).filter(|_| running(node));
+            let synced = |s: &launcher_types::NodeStats| {
+                (s.ready).unwrap_or_else(|| {
+                    at_tip(s.height, s.estimated_height, s.verification_progress)
+                })
+            };
+            let ready = stats.is_some_and(synced);
+            let height = stats.map_or(0, |stats| stats.height);
+            let good = ready && height.saturating_add(2) >= top;
+            let bad = !ready || height.saturating_add(6) < top;
+            streak.good = if good {
+                streak.good.saturating_add(1)
+            } else {
+                0
+            };
+            streak.bad = if bad { streak.bad.saturating_add(1) } else { 0 };
+            if streak.since.is_none() && streak.good >= 2 {
+                streak.since = Some(tick);
+            }
+            if !running(node) || streak.bad >= 3 {
+                streak.since = None;
+            }
+        }
+    }
+
+    /// The nodes in the set, with the tick each entered at.
+    pub fn members(&self) -> impl Iterator<Item = (&NodeId, u64)> {
+        (self.0.iter()).filter_map(|(id, streak)| streak.since.map(|since| (id, since)))
+    }
 }
 
 /// The wall clock in Unix ms; 0 before 1970.

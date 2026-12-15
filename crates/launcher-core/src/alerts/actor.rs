@@ -3,8 +3,13 @@
 //! rules first, saves their state and writes and sends their alerts. It makes no node request.
 //! A task beside the actor holds its outputs and its channel, and after a panic starts a new
 //! actor from `alerts.json` and adds to Zeal's restart counter, which raises ZEAL ERROR.
+//!
+//! With perf's ends (docs/PERF.md) each tick also steps each network's probe set, publishes
+//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder
+//! and to a 7-day store, loaded from the Recorder when the actor starts.
 
 use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     pin::pin,
@@ -17,8 +22,11 @@ use std::{
 };
 
 use launcher_types::{
-    LogCounts, MAX_NODES, MachineResources, NodeId, NodeInfo, Phase, ReleaseInfo, Status,
+    BuildId, LogCounts, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, Phase, ReleaseInfo,
+    Status,
     alerts::Alert,
+    herd::HerdView,
+    perf::PerfBlock,
     status::{MAX_ALERTS, Mode, StatusDoc, WebhookStatus},
 };
 use tokio::{
@@ -27,7 +35,7 @@ use tokio::{
 };
 
 use super::{
-    rules::{Clock, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix},
+    rules::{self, Clock, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix},
     status::{self, Inputs, NodeIn},
     store,
 };
@@ -35,7 +43,11 @@ use crate::{
     herd::HerdHandle,
     paths::Paths,
     peers::{PeerWatchHandle, Samples},
-    recorder::{Latest, RecorderHandle},
+    perf::{
+        PerfEnds, ProbeSet,
+        tracker::{Member, Now, PerfTracker, Timing, index},
+    },
+    recorder::{Latest, MACHINE, RecorderHandle},
     registry::{NodeHandle, RegistryHandle},
 };
 
@@ -47,6 +59,12 @@ pub const RULES_EVERY: u64 = 3;
 const QUEUE: usize = 256;
 /// Zeal's version, which the status document names.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// How long the perf store keeps a record, in ms: 7 days.
+const PERF_STORE_MS: u64 = 7 * 86_400_000;
+
+/// What the task measures perf with: the ends of [`crate::perf::link`], and the Recorder, which
+/// stores the records.
+pub type Perf = (PerfEnds, RecorderHandle);
 
 /// The webhook's health, as the Notifier publishes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +88,8 @@ pub struct AlertsConfig {
     pub thresholds: Thresholds,
     /// The restarts of Zeal's tasks after a panic, which the rules read and this task adds to.
     pub restarts: Arc<AtomicU64>,
+    /// Perf measures the networks with 2 synced nodes or more: on by default.
+    pub perf: bool,
 }
 
 impl AlertsConfig {
@@ -83,6 +103,7 @@ impl AlertsConfig {
             every,
             thresholds,
             restarts,
+            perf: true,
         }
     }
 }
@@ -143,14 +164,15 @@ pub fn channel() -> (mpsc::Sender<Forget>, mpsc::Receiver<Forget>) {
     mpsc::channel(2 * MAX_NODES)
 }
 
-/// Starts the task, which forgets what `forget` names and ends once every receiver of the
-/// status document is gone: the Notifier drops its own once the settings actor ends. Returns
-/// that document, following its changes, and the alerts raised, for the Notifier. Must be
-/// called inside a Tokio runtime.
+/// Starts the task, which forgets what `forget` names, measures with `perf` if given, and ends
+/// once every receiver of the status document is gone: the Notifier drops its own once the
+/// settings actor ends. Returns that document, following its changes, and the alerts raised,
+/// for the Notifier. Must be called inside a Tokio runtime.
 pub fn spawn(
     config: AlertsConfig,
     sources: Sources,
     forget: mpsc::Receiver<Forget>,
+    perf: Option<Perf>,
 ) -> (watch::Receiver<Arc<StatusDoc>>, mpsc::Receiver<Alert>) {
     let started_at = unix(SystemTime::now());
     // Until the first tick: Zeal and nothing else.
@@ -175,7 +197,7 @@ pub fn spawn(
         alerts,
         started_at,
     };
-    tokio::spawn(supervise(config, sources, forget, out));
+    tokio::spawn(supervise(config, sources, forget, perf, out));
     (doc, raised)
 }
 
@@ -192,6 +214,7 @@ async fn supervise(
     config: AlertsConfig,
     sources: Sources,
     mut forget: mpsc::Receiver<Forget>,
+    mut perf: Option<Perf>,
     out: Out,
 ) {
     loop {
@@ -211,6 +234,13 @@ async fn supervise(
             recent: saved.recent,
             ticks: 0,
             stepped: Instant::now(),
+            tracker: perf
+                .as_ref()
+                .map(|(ends, _)| PerfTracker::new(Timing::of(ends.plans[0].borrow().tick))),
+            perf: perf.as_mut(),
+            probe: Default::default(),
+            store: Default::default(),
+            miners: BTreeMap::new(),
         };
         if caught(actor.run()).await.is_some() {
             return;
@@ -249,10 +279,27 @@ struct Actor<'a> {
     ticks: u64,
     /// The monotonic time the rules have been given up to.
     stepped: Instant,
+    perf: Option<&'a mut Perf>,
+    probe: [ProbeSet; 2],
+    tracker: Option<PerfTracker>,
+    /// Each network's perf records of the last 7 days, oldest first, for the statistics.
+    store: [VecDeque<PerfBlock>; 2],
+    /// Whether a Testnet node's run mines, by its config, with the run.
+    miners: BTreeMap<NodeId, (u64, bool)>,
 }
 
 impl Actor<'_> {
     async fn run(mut self) {
+        if let Some((_, recorder)) = self.perf.as_deref() {
+            let since = crate::perf::wall_ms().saturating_sub(PERF_STORE_MS);
+            for network in [Network::Mainnet, Network::Testnet] {
+                let stored = recorder
+                    .perf_blocks(network, since)
+                    .await
+                    .unwrap_or_default();
+                self.store[index(network)] = stored.into();
+            }
+        }
         let mut ticks = tokio::time::interval(self.config.every);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -279,7 +326,7 @@ impl Actor<'_> {
     /// [`RULES_EVERY`]th tick.
     async fn tick(&mut self) {
         let (wall, sources) = (unix(SystemTime::now()), self.sources);
-        let (nodes, latest) = ((sources.nodes)(), sources.latest.borrow().clone());
+        let (handles, latest) = ((sources.nodes)(), sources.latest.borrow().clone());
         let samples = sources.peers.borrow().clone();
         let notifier = sources.notifier.borrow().clone();
         let herds = sources.herd.views();
@@ -287,7 +334,7 @@ impl Actor<'_> {
             .iter()
             .flat_map(|h| h.splits.iter().map(|s| (h.network, s.clone())));
         let machine = sources.machine.borrow().clone();
-        let (nodes, seen): (Vec<_>, Vec<_>) = nodes
+        let (nodes, seen): (Vec<_>, Vec<_>) = handles
             .iter()
             .map(|node| observe(node, &latest, &samples))
             .unzip();
@@ -305,6 +352,8 @@ impl Actor<'_> {
         if self.ticks.is_multiple_of(RULES_EVERY) {
             self.step(&obs, wall).await;
         }
+        let context = (herds.as_slice(), latest.as_ref());
+        self.measure(&obs, &seen, &handles, context, wall).await;
         self.ticks = self.ticks.wrapping_add(1);
         let nodes = obs.nodes.iter().zip(&seen);
         let nodes = nodes.map(|(obs, (info, status, logs, pruned, peak_rss))| NodeIn {
@@ -331,6 +380,106 @@ impl Actor<'_> {
             alerts: &self.recent,
         });
         self.out.status.send_replace(Arc::new(doc));
+    }
+
+    /// Steps each network's probe set and publishes its plan, then gives the tracker the
+    /// sightings that came, and stores the records it finalizes. A Testnet member's config is
+    /// read once a run, for its miner address, which counts from the next tick.
+    async fn measure(
+        &mut self,
+        obs: &Observation,
+        seen: &[Seen],
+        nodes: &[NodeHandle],
+        (herds, latest): (&[HerdView], &Latest),
+        wall: u64,
+    ) {
+        let (Some((ends, recorder)), Some(tracker)) = (self.perf.as_deref_mut(), &mut self.tracker)
+        else {
+            return;
+        };
+        let tick = ends.plans[0].borrow().tick_at(Instant::now());
+        let mut members = Vec::new();
+        for network in [Network::Mainnet, Network::Testnet] {
+            let probe = &mut self.probe[index(network)];
+            let on: Vec<&NodeObs> = obs.nodes.iter().filter(|n| n.network == network).collect();
+            probe.step(&on, wall, tick);
+            let set: BTreeSet<NodeId> = probe.members().map(|(id, _)| id.clone()).collect();
+            let measure = self.config.perf && set.len() >= 2;
+            ends.plans[index(network)].send_if_modified(|plan| {
+                let changed = plan.measure != measure || *plan.probe != set;
+                if changed {
+                    (plan.measure, plan.probe) = (measure, Arc::new(set));
+                }
+                changed
+            });
+            for (id, since) in probe.members() {
+                let Some((node, (_, status, ..))) =
+                    obs.nodes.iter().zip(seen).find(|(node, _)| node.id == *id)
+                else {
+                    continue;
+                };
+                let mines = self.miners.get(id) == Some(&(node.run, true));
+                members.push(Member {
+                    node: id.clone(),
+                    network,
+                    run: node.run,
+                    since,
+                    build: status.build.as_ref().and_then(BuildId::tag),
+                    miner: network == Network::Testnet && mines,
+                    rtt_p50: rules::sample(node, wall)
+                        .and_then(|s| s.rtt_ms)
+                        .map(|[p50, _]| p50),
+                });
+            }
+        }
+        let arrived = std::iter::from_fn(|| ends.sightings.try_recv().ok()).collect();
+        let now = Now {
+            tick,
+            splits: herds
+                .iter()
+                .filter(|h| !h.splits.is_empty())
+                .map(|h| h.network)
+                .collect(),
+            busy_cores: busy_cores(latest),
+            members,
+        };
+        let since = crate::perf::wall_ms().saturating_sub(PERF_STORE_MS);
+        for (network, block) in tracker.tick(&now, arrived) {
+            recorder.perf(network, block.clone());
+            self.store[index(network)].push_back(block);
+        }
+        for store in &mut self.store {
+            while store.front().is_some_and(|block| block.at_ms < since) {
+                store.pop_front();
+            }
+        }
+        // The Testnet members whose run's config was not read yet.
+        self.miners
+            .retain(|id, _| obs.nodes.iter().any(|n| n.id == *id));
+        let unread: Vec<_> = (now.members.iter())
+            .filter(|m| m.network == Network::Testnet)
+            .filter(|m| {
+                self.miners
+                    .get(&m.node)
+                    .is_none_or(|(run, _)| *run != m.run)
+            })
+            .filter_map(|m| {
+                nodes
+                    .iter()
+                    .find(|n| n.id == m.node)
+                    .map(|n| (m, n.paths.clone()))
+            })
+            .map(|(m, paths)| (m.node.clone(), m.run, paths))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        let read = tokio::task::spawn_blocking(move || {
+            (unread.into_iter())
+                .map(|(id, run, paths)| (id, (run, crate::config::read_miner(&paths))))
+                .collect::<Vec<_>>()
+        });
+        self.miners.extend(read.await.unwrap_or_default());
     }
 
     /// Runs the rules on `obs` and raises their alerts ([`Self::raise`]).
@@ -389,6 +538,21 @@ impl Actor<'_> {
             self.saved = saved;
         }
     }
+}
+
+/// The computer's busy cores over the last minute, from the Recorder's rows of it.
+fn busy_cores(latest: &Latest) -> Option<f32> {
+    let recent = latest.get(MACHINE)?;
+    let before = recent.min1?;
+    let secs = recent
+        .now
+        .t
+        .checked_sub(before.t)
+        .filter(|secs| *secs > 0)?;
+    // Seconds between two rows, far below 2^52, so the cast is exact.
+    let busy = (recent.now.cpu_secs - before.cpu_secs) / secs as f64;
+    // A count of cores, which f32 holds to far finer than the 2 decimals shown.
+    (busy.is_finite() && busy >= 0.0).then_some(busy as f32)
 }
 
 /// What the status document shows of a node besides what the rules see: its settings, its
@@ -463,7 +627,7 @@ mod tests {
             notifier: watch::channel(NotifierHealth::default()).1,
         };
         let (forget, forgets) = channel();
-        let (mut doc, _raised) = spawn(config, sources, forgets);
+        let (mut doc, _raised) = spawn(config, sources, forgets, None);
         // The first tick publishes its document after its step.
         doc.changed().await.expect("the task runs");
         forget
@@ -504,7 +668,7 @@ mod tests {
             notifier: watch::channel(NotifierHealth::default()).1,
         };
         let (raise, raises) = channel();
-        let (mut doc, mut raised) = spawn(config, sources, raises);
+        let (mut doc, mut raised) = spawn(config, sources, raises, None);
         doc.changed().await.expect("the task runs");
         let alert = Alert {
             at: 1,

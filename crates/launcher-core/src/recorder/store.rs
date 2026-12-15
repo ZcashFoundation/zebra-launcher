@@ -13,6 +13,9 @@
 //! A coarse row's `mx` is the most memory of the rows it stands for. Writes, bounds,
 //! `node.json`, `runs.jsonl` and the recovery after a crash are described in
 //! docs/RESOURCES.md, "History on disk".
+//!
+//! The perf records (docs/PERF.md) are in `<data>/zeal/perf/<network>-YYYY-MM-DD.jsonl`, by the
+//! UTC day of their `at`, kept [`PERF_KEPT_SECS`] and counted against [`CAP_BYTES`].
 
 use std::{
     cmp::Reverse,
@@ -22,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{ExitClass, history::Row};
+use launcher_types::{ExitClass, Network, history::Row, perf::PerfBlock};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -41,6 +44,9 @@ pub const NODE_JSON_VERSION: u32 = 1;
 
 /// How long `runs.jsonl` keeps a run after its end: 2 years, like the coarsest tier.
 pub const RUNS_KEPT_SECS: u64 = 730 * DAY_SECS;
+
+/// How long the perf records are kept: 31 days.
+pub const PERF_KEPT_SECS: u64 = 31 * DAY_SECS;
 
 const DAY_SECS: u64 = 86_400;
 
@@ -714,8 +720,9 @@ fn prune_runs(path: &Path, runs: &[RunRecord], now: u64) -> io::Result<()> {
 
 /// `value` as one JSON line.
 fn json_line(value: &impl Serialize) -> Vec<u8> {
-    let mut line = serde_json::to_vec(value)
-        .expect("the store's records hold only numbers, booleans, options and unit enums, which serialize without error");
+    let mut line = serde_json::to_vec(value).expect(
+        "the store's records are structs and maps with string keys, which serialize without error",
+    );
     line.push(b'\n');
     line
 }
@@ -947,6 +954,97 @@ pub fn oldest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
         }
     }
     Ok(None)
+}
+
+/// The name a perf file of `network` starts with.
+fn perf_prefix(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "mainnet-",
+        Network::Testnet => "testnet-",
+    }
+}
+
+/// The perf file in `dir` of `network`'s records of the UTC day of `at_ms`.
+pub fn perf_file(dir: &Path, network: Network, at_ms: u64) -> PathBuf {
+    let day = Tier::TenSeconds.period(at_ms / 1_000);
+    dir.join(format!("{}{day}.jsonl", perf_prefix(network)))
+}
+
+/// Appends `blocks` to the files of their days in `dir`, which it creates.
+pub fn append_perf(dir: &Path, blocks: &[(Network, PerfBlock)]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    for (network, block) in blocks {
+        let lines = files
+            .entry(perf_file(dir, *network, block.at_ms))
+            .or_default();
+        lines.extend(json_line(block));
+    }
+    for (path, lines) in files {
+        append_lines(&path, &lines, false)?;
+    }
+    Ok(())
+}
+
+/// `network`'s records in `dir` from `since_ms` on, in the order they were stored, day by day.
+/// A line that does not parse, such as a torn last line, is skipped.
+pub fn read_perf(dir: &Path, network: Network, since_ms: u64) -> io::Result<Vec<PerfBlock>> {
+    let first = perf_file(dir, network, since_ms);
+    let mut paths: Vec<PathBuf> = (perf_files(dir)?.into_iter())
+        .filter(|(path, of, ..)| *of == network && *path >= first)
+        .map(|(path, ..)| path)
+        .collect();
+    // Names of one network differ only in their day, which sorts as text in time order.
+    paths.sort();
+    let mut blocks = Vec::new();
+    for path in paths {
+        let read: Vec<PerfBlock> = read_jsonl(&path)?;
+        blocks.extend(read.into_iter().filter(|block| block.at_ms >= since_ms));
+    }
+    Ok(blocks)
+}
+
+/// The perf files in `dir`, with each one's network, day and length; a missing folder has
+/// none, and other files are left out.
+fn perf_files(dir: &Path) -> io::Result<Vec<(PathBuf, Network, String, u64)>> {
+    let entries = match fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        for network in [Network::Mainnet, Network::Testnet] {
+            if let Some(day) = name.strip_prefix(perf_prefix(network))
+                && Tier::parse(&format!("10s-{day}.jsonl")).is_some()
+                && let Ok(meta) = entry.metadata()
+            {
+                files.push((entry.path(), network, day.to_owned(), meta.len()));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Deletes the perf files in `dir` older than [`PERF_KEPT_SECS`] at `now`, into `pruned`;
+/// returns the bytes of those kept, which count against the cap.
+pub fn prune_perf(dir: &Path, now: u64, pruned: &mut Pruned) -> u64 {
+    let cutoff = Tier::TenSeconds.period(now.saturating_sub(PERF_KEPT_SECS));
+    let files = perf_files(dir).unwrap_or_else(|err| {
+        pruned.failed.push((dir.to_path_buf(), err));
+        Vec::new()
+    });
+    let mut kept = 0u64;
+    for (path, _, day, len) in files {
+        if day >= cutoff || !remove(&path, pruned) {
+            kept = kept.saturating_add(len);
+        }
+    }
+    kept
 }
 
 /// Deletes a series' files: its `node.json`, which holds the base its rows count from, its

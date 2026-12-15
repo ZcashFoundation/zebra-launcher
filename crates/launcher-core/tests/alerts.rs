@@ -4,7 +4,8 @@
 //! side syncing 2,000 blocks behind; a stall of one node and of the whole chain; a first sync
 //! with its times, forgotten with the node's data and at its removal; an end-of-support halt
 //! and a give-up; and a panic, after which the task starts again from `alerts.json`, raises
-//! ZEAL ERROR and sends nothing again.
+//! ZEAL ERROR and sends nothing again. With perf on, its probe set probes the synced nodes and
+//! never a syncing one.
 
 use std::{
     ffi::OsString,
@@ -35,7 +36,7 @@ use launcher_types::{
     peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 #[path = "support/helpers.rs"]
@@ -96,6 +97,11 @@ fn ports(free: &mut impl Iterator<Item = u16>) -> Vec<NodePort> {
 /// Starts Zeal over `fakes`, the first as its first node, then starts each and waits for each
 /// that should run to answer.
 async fn start(fakes: &[Fake]) -> Zeal {
+    start_with(fakes, false).await
+}
+
+/// [`start`], measuring perf if `perf`.
+async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
     let dir = tempfile::tempdir().expect("a folder");
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("folders");
@@ -152,6 +158,8 @@ async fn start(fakes: &[Fake]) -> Zeal {
     config.recorder = Some(recorder_tx.clone());
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx);
+    let (link, ends) = launcher_core::perf::link();
+    config.perf = perf.then_some(link);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     for (i, id) in ids.iter().enumerate().skip(1) {
         let draft = NodeDraft {
@@ -205,7 +213,8 @@ async fn start(fakes: &[Fake]) -> Zeal {
         },
         ..AlertsConfig::new(paths.clone(), Mode::Headless, restarts.clone())
     };
-    let (status, alerts) = alerts::spawn(config, sources, forget_rx);
+    let perf = perf.then(|| (ends, recorder.clone()));
+    let (status, alerts) = alerts::spawn(config, sources, forget_rx, perf);
     let nodes = registry.nodes().to_vec();
     let zeal = Zeal {
         _dir: dir,
@@ -481,4 +490,45 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
         let written = events.iter().filter(|a| a.kind == kind);
         assert_eq!(written.count(), 1, "{kind:?} in {events:?}");
     }
+}
+
+/// What `node`'s fake received, by method.
+async fn call_counts(node: &NodeHandle) -> Value {
+    let client = node
+        .rpc
+        .borrow()
+        .clone()
+        .expect("a running node has a client");
+    within(client.call("fakegetcallcounts", json!([])))
+        .await
+        .expect("call counts")
+}
+
+fn count(counts: &Value, method: &str) -> u64 {
+    counts[method].as_u64().expect("a count")
+}
+
+/// With perf on, the probe set takes the two synced nodes, whose plan then measures: they are
+/// probed and asked `getblock`. The syncing node never enters it, and gets neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_probes_the_synced_nodes_and_never_a_syncing_one() {
+    let synced = fake("start=3551204,rate=1");
+    let syncing = fake("start=3549204,rate=1,headers_ahead=2000,ready_at=3600000");
+    let zeal = start_with(&[synced, synced, syncing], true).await;
+    let probed = |counts: &Value| {
+        count(counts, "getbestblockheightandhash") > 0 && count(counts, "getblock") > 0
+    };
+    within_limit(ALERT_WITHIN, "the synced nodes are probed", async {
+        while !(probed(&call_counts(&zeal.nodes[0]).await)
+            && probed(&call_counts(&zeal.nodes[1]).await))
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let counts = call_counts(&zeal.nodes[2]).await;
+    assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
+    assert_eq!(count(&counts, "getblock"), 0, "{counts}");
+    assert!(count(&counts, "getblockchaininfo") > 10, "{counts}");
 }

@@ -22,6 +22,7 @@ pub mod history;
 pub mod metrics;
 mod nodes;
 pub mod peers;
+pub mod perf;
 mod resources;
 pub mod status;
 mod tick;

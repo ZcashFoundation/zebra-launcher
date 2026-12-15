@@ -31,9 +31,11 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
+    MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
+    Status,
     history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
     peers::{COLUMNS, PeerHistory, peer_columns},
+    perf::PerfBlock,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -144,6 +146,11 @@ pub enum RecMsg {
     Series(SeriesQuery),
     /// Peer history asked for ([`RecorderHandle::peer_history`]), answered as soon as it comes.
     PeerHistory(PeerQuery),
+    /// A perf record, from the Alerts task, appended with the rows (docs/PERF.md).
+    Perf(Network, PerfBlock),
+    /// A network's perf records from a Unix ms on ([`RecorderHandle::perf_blocks`]), answered
+    /// as soon as it comes.
+    PerfBlocks(Network, u64, oneshot::Sender<Vec<PerfBlock>>),
 }
 
 /// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
@@ -420,6 +427,21 @@ impl RecorderHandle {
         self.tx.send(RecMsg::PeerHistory(query)).ok()?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
+
+    /// Stores a perf record of `network` with the next flush of the rows.
+    pub fn perf(&self, network: Network, block: PerfBlock) {
+        // A Recorder that ended stores nothing more.
+        let _ = self.tx.send(RecMsg::Perf(network, block));
+    }
+
+    /// `network`'s perf records from `since_ms` (Unix ms) on, the ones not written yet
+    /// included, answered as [`series`](Self::series) are.
+    pub async fn perf_blocks(&self, network: Network, since_ms: u64) -> Option<Vec<PerfBlock>> {
+        let (reply, answer) = oneshot::channel();
+        let query = RecMsg::PerfBlocks(network, since_ms, reply);
+        self.tx.send(query).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
+    }
 }
 
 /// Starts the Recorder's thread, `zeal-recorder`, on `channel` from [`channel`], whose sender
@@ -472,6 +494,8 @@ pub struct Recorder {
     prune_failing: bool,
     /// The sizings of the nodes' chain states that run, one per node at most.
     sizings: Vec<Sizing>,
+    /// The perf records not written yet.
+    perf: Vec<(Network, PerfBlock)>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -506,6 +530,7 @@ impl Recorder {
             ticks: 0,
             prune_failing: false,
             sizings: Vec::new(),
+            perf: Vec::new(),
         }
     }
 
@@ -609,6 +634,10 @@ impl Recorder {
                 }
                 RecMsg::Series(query) => self.answer(query),
                 RecMsg::PeerHistory(query) => self.answer_peers(query),
+                RecMsg::Perf(network, block) => self.perf.push((network, block)),
+                RecMsg::PerfBlocks(network, since, reply) => {
+                    self.answer_perf(network, since, reply)
+                }
             }
         }
 
@@ -640,6 +669,7 @@ impl Recorder {
         let flush_every = u64::from(self.config.flush_ticks.max(1));
         if self.ticks.is_multiple_of(flush_every) {
             self.for_each_series(|series| series.flush(t));
+            self.flush_perf();
         }
         if self.ticks % PRUNE_TICKS == 1 {
             self.prune(t);
@@ -658,6 +688,7 @@ impl Recorder {
         self.tick_at(now);
         let t = unix(now);
         self.for_each_series(|series| series.flush_and_sync(t));
+        self.flush_perf();
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
         }
@@ -674,6 +705,7 @@ impl Recorder {
         }
         self.zeal.finish(t);
         self.for_each_series(|series| series.close(t));
+        self.flush_perf();
         self.flushed.store(true, Ordering::Release);
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
@@ -783,6 +815,7 @@ impl Recorder {
             }
             RecMsg::Series(query) => self.answer(query),
             RecMsg::PeerHistory(query) => self.answer_peers(query),
+            RecMsg::PerfBlocks(network, since, reply) => self.answer_perf(network, since, reply),
             message => self.pending.push(message),
         }
     }
@@ -911,6 +944,38 @@ impl Recorder {
         }
     }
 
+    /// Answers a request for perf records from the files and the records not written yet,
+    /// unless its asker stopped waiting.
+    fn answer_perf(&self, network: Network, since: u64, reply: oneshot::Sender<Vec<PerfBlock>>) {
+        if reply.is_closed() {
+            return;
+        }
+        let mut blocks = store::read_perf(&self.config.paths.perf_dir(), network, since)
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not read the perf records");
+                Vec::new()
+            });
+        let buffered = self
+            .perf
+            .iter()
+            .filter(|(of, b)| *of == network && b.at_ms >= since);
+        blocks.extend(buffered.map(|(_, block)| block.clone()));
+        // The asker may stop waiting meanwhile.
+        let _ = reply.send(blocks);
+    }
+
+    /// Appends the perf records taken since the last flush; on a failure they are dropped,
+    /// so a retry never writes one twice.
+    fn flush_perf(&mut self) {
+        if self.perf.is_empty() {
+            return;
+        }
+        let perf = std::mem::take(&mut self.perf);
+        if let Err(err) = store::append_perf(&self.config.paths.perf_dir(), &perf) {
+            tracing::warn!(%err, records = perf.len(), "could not write the perf records");
+        }
+    }
+
     /// Forgets a node's history: its series, if the Recorder has it, starts again from
     /// nothing with no write ([`NodeSeries::forget`]), its rows leave [`Latest`] at once, so
     /// no reader takes their counters for the node's next run, and its files go. A tick that
@@ -998,7 +1063,11 @@ impl Recorder {
     fn prune(&mut self, now: u64) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         self.for_each_series(|series| dirs.push(series.files.dir.clone()));
-        let pruned = store::prune(&dirs, now, store::CAP_BYTES);
+        let mut perf = store::Pruned::default();
+        let kept = store::prune_perf(&self.config.paths.perf_dir(), now, &mut perf);
+        let mut pruned = store::prune(&dirs, now, store::CAP_BYTES.saturating_sub(kept));
+        pruned.removed.extend(perf.removed);
+        pruned.failed.extend(perf.failed);
         if !pruned.removed.is_empty() {
             tracing::debug!(files = pruned.removed.len(), "deleted old history files");
         }

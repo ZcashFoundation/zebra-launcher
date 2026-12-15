@@ -113,6 +113,11 @@ impl Paths {
         self.data_dir.join("zeal").join("machine")
     }
 
+    /// The perf records, a file per network and UTC day ([`crate::recorder::store::perf_file`]).
+    pub fn perf_dir(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("perf")
+    }
+
     /// What the alert rules remember, and the newest alerts ([`crate::alerts`]).
     pub fn alerts_file(&self) -> PathBuf {
         self.data_dir.join("zeal").join("alerts.json")
