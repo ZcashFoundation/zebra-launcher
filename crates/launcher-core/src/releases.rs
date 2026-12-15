@@ -1214,7 +1214,7 @@ async fn body(
         return Err(over());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = unstalled(stall, response.chunk()).await? {
+    while let Some(chunk) = fetch::unstalled(stall, response.chunk()).await? {
         if body.len().saturating_add(chunk.len()) > max {
             return Err(over());
         }
@@ -1223,22 +1223,11 @@ async fn body(
     Ok(body)
 }
 
-/// `step`, a request or a read of its answer, unless nothing arrives for `stall`.
-async fn unstalled<T>(
-    stall: Duration,
-    step: impl Future<Output = Result<T, reqwest_tls::Error>>,
-) -> Result<T, FetchError> {
-    let answer = tokio::time::timeout(stall, step)
-        .await
-        .map_err(|_| FetchError::Stalled(stall))?;
-    answer.map_err(FetchError::Http)
-}
-
 /// A release file, whose answer must start within `stall`. One that is not there is
 /// Unsupported, not tried again: the tag does not exist, or its release does not publish the
 /// file.
 async fn request(client: &Client, url: String, stall: Duration) -> Result<Response, ReleaseError> {
-    let response = unstalled(stall, client.get(&url).send()).await?;
+    let response = fetch::unstalled(stall, client.get(&url).send()).await?;
     if response.status() == StatusCode::NOT_FOUND {
         let file = url.rsplit('/').next().unwrap_or_default();
         let why = format!("there is no such release, or it has no {file}");

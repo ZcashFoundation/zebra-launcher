@@ -35,6 +35,17 @@ pub(crate) fn client(https_only: bool) -> Result<Client, String> {
         .map_err(|err| format!("HTTPS is not available: {err}"))
 }
 
+/// `step`, a request or a read of its answer, unless nothing arrives for `stall`.
+pub(crate) async fn unstalled<T>(
+    stall: Duration,
+    step: impl Future<Output = Result<T, reqwest_tls::Error>>,
+) -> Result<T, FetchError> {
+    let answer = tokio::time::timeout(stall, step)
+        .await
+        .map_err(|_| FetchError::Stalled(stall))?;
+    answer.map_err(FetchError::Http)
+}
+
 /// Streams `response` to `file`, at most `max` bytes with no wait for a byte over `stall`,
 /// giving `on_progress` the bytes done and the declared total at most once per `every`, and
 /// returns its sha256.
