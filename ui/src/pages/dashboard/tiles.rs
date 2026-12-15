@@ -47,14 +47,16 @@ pub struct Freshness {
 
 /// The freshness sentence: when the RPC, the metrics page and the log last answered, against
 /// `now`; a warning once the RPC is silent for [`STALE_AFTER`] while zebrad runs (the limit of
-/// the verdict's rule 7, so the two agree). In any other phase, that phase's note and the
-/// last answer.
+/// the verdict's rule 7, so the two agree). As rule 7's, the silence counts from the computer's
+/// last wake from a sleep, `woke_at` (`AppState::woke_at`), at the earliest: nobody polled the
+/// node across it. In any other phase, that phase's note and the last answer.
 pub fn freshness(
     phase: &Phase,
     rpc_at: Option<SystemTime>,
     metrics_at: Option<SystemTime>,
     log_at: Option<SystemTime>,
     now: SystemTime,
+    woke_at: Option<SystemTime>,
 ) -> Freshness {
     let plain = |text: String| Freshness {
         icon: None,
@@ -70,7 +72,9 @@ pub fn freshness(
     let Some(rpc_at) = rpc_at else {
         return plain("Waiting for the first answer".to_owned());
     };
-    let age = now.duration_since(rpc_at).unwrap_or(Duration::ZERO);
+    let since = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
+    let age = since(rpc_at);
+    let age = woke_at.map_or(age, |woke| age.min(since(woke)));
     if age > STALE_AFTER {
         return Freshness {
             icon: Some(Icon::Warning),
@@ -245,7 +249,14 @@ pub(super) fn RangeRow(dash: Dash) -> impl IntoView {
         let metrics_at = dash.metrics.get().map(|facts| facts.at);
         let log_at = state.node().insights.with(|insights| insights.last_at());
         state.node().status.with(|status| {
-            let mut fresh = freshness(&status.phase, rpc_at, metrics_at, log_at, now);
+            let mut fresh = freshness(
+                &status.phase,
+                rpc_at,
+                metrics_at,
+                log_at,
+                now,
+                state.woke_at.get(),
+            );
             fresh.text = named(&fresh.text, status.kind);
             fresh
         })
@@ -686,7 +697,14 @@ mod tests {
     fn freshness_sentences() {
         let now = at(1000);
         let running = Phase::Running;
-        let fresh = freshness(&running, Some(at(997)), Some(at(992)), Some(at(999)), now);
+        let fresh = freshness(
+            &running,
+            Some(at(997)),
+            Some(at(992)),
+            Some(at(999)),
+            now,
+            None,
+        );
         assert_eq!(
             fresh,
             Freshness {
@@ -697,36 +715,53 @@ mod tests {
         );
         // Sources that have not answered are left out.
         assert_eq!(
-            freshness(&running, Some(at(997)), None, None, now).text,
+            freshness(&running, Some(at(997)), None, None, now, None).text,
             "RPC answered 3 s ago"
         );
-        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now);
+        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now, None);
         assert!(stale.warning);
         assert_eq!(stale.icon, Some(Icon::Warning));
         assert_eq!(stale.text, "No RPC answer for 50 s");
         assert_eq!(
-            freshness(&running, Some(at(955)), None, None, now).text,
+            freshness(&running, Some(at(955)), None, None, now, None).text,
             "RPC answered 45 s ago",
             "exactly the limit is not stale yet"
         );
         assert_eq!(
-            freshness(&running, None, None, None, now).text,
+            freshness(&running, None, None, None, now, None).text,
             "Waiting for the first answer"
         );
-        let stopped = freshness(&Phase::Stopped, Some(at(280)), None, None, now);
+        let stopped = freshness(&Phase::Stopped, Some(at(280)), None, None, now, None);
         assert!(!stopped.warning);
         assert_eq!(stopped.text, "zebrad is stopped · last answer 12 min ago");
         assert_eq!(
-            freshness(&Phase::Stopped, None, None, None, now).text,
+            freshness(&Phase::Stopped, None, None, None, now, None).text,
             "zebrad is stopped"
         );
         assert_eq!(
-            freshness(&Phase::Starting, None, None, None, now).text,
+            freshness(&Phase::Starting, None, None, None, now, None).text,
             "zebrad is starting"
         );
         assert_eq!(
-            freshness(&Phase::Stopping, Some(at(999)), None, None, now).text,
+            freshness(&Phase::Stopping, Some(at(999)), None, None, now, None).text,
             "zebrad is stopping · last answer just now"
+        );
+        // Sweep 2 T1: after an 8 h sleep, the RPC's last answer from before it is 8 h old until
+        // the monitor's first poll after the wake. Its silence counts from the wake, as rule 7's
+        // does: no warning right after it, and one for a silence that goes on after it.
+        let woke = at(1000 + 8 * 60 * 60);
+        let after_wake = |secs: u64| {
+            let now = woke + Duration::from_secs(secs);
+            freshness(&running, Some(at(997)), None, None, now, Some(woke))
+        };
+        let said = |fresh: Freshness| (fresh.warning, fresh.text);
+        assert_eq!(
+            said(after_wake(5)),
+            (false, "RPC answered 8 h ago".to_owned())
+        );
+        assert_eq!(
+            said(after_wake(60)),
+            (true, "No RPC answer for 1 min".to_owned())
         );
     }
 

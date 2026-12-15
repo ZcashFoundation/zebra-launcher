@@ -1112,7 +1112,8 @@ count from the wake at the earliest, as the herd's timers do: nobody polled the 
 it, the statistics stay from before it until the monitor's next poll, and zebrad's tip
 estimate runs on while the height waits for its first block. A stall line of zebrad's whose
 silence began before the wake says nothing either: zebrad times it on the wall clock too.
-The sidebar's and the overview's "RPC not answering" count from the wake the same way.
+The sidebar's, the overview's and the node header's "RPC not answering", and the Dashboard's
+freshness sentence ("No RPC answer for N min"), count from the wake the same way.
 `summary_text` builds the plain-text report
 that "Copy summary" puts on the clipboard (verdict, versions, phase, sync, peers, mempool,
 disk, the node's resources and the computer's, ports, end of support, the newest problems and
