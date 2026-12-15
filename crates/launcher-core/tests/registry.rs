@@ -1270,6 +1270,37 @@ async fn a_change_the_node_list_could_not_keep_leaves_zebrad_toml_as_it_was() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A picked data folder whose name ends in whitespace (Linux and macOS allow such names;
+/// Windows strips trailing spaces) is the node's data folder as picked, not the folder of the
+/// same name without it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_whose_name_ends_in_whitespace_is_kept_as_picked() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let picked = fx.dir.path().join("zcash ");
+    fs::create_dir(&picked).expect("a folder whose name ends in a space");
+
+    let (info, _) = within(
+        fx.registry
+            .choose_data_dir(&first.id, &picked.display().to_string()),
+    )
+    .await
+    .expect("the picked folder");
+    assert_eq!(info.data_dir, picked.display().to_string());
+    assert_eq!(first.state_dir(), picked.join("state"));
+    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(
+        toml.contains(&*picked.join("state").to_string_lossy()),
+        "{toml}"
+    );
+    assert!(
+        !fx.dir.path().join("zcash").exists(),
+        "a folder the user did not pick was created"
+    );
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     let fx = fixture().await;

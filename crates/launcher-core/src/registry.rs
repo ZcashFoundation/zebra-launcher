@@ -1100,8 +1100,9 @@ impl RegistryHandle {
     }
 
     /// Makes `path` the node's data folder: its chain state then lives in
-    /// `<path>/state`. The folder is created if needed and must be writable,
-    /// and may not be another node's, also with links resolved
+    /// `<path>/state`. `path` is taken as given, not trimmed: a folder's name
+    /// may end in whitespace. The folder is created if needed and must be
+    /// writable, and may not be another node's, also with links resolved
     /// ([`nodes::check_data_dir_with`], giving up on a folder that does not
     /// answer within [`RegistryConfig::folder_read_limit`]); choosing the
     /// node's default folder restores the default. Only while the node is
@@ -1116,7 +1117,7 @@ impl RegistryHandle {
         let node = self.node(id)?;
         let _data = node.gates.data_change_permit().map_err(NodeError::Failed)?;
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
-        let dir = PathBuf::from(path.trim());
+        let dir = PathBuf::from(path);
         let check_dir = dir.clone();
         let default = node.paths.data_dir().to_path_buf();
         let check = tokio::task::spawn_blocking(move || {
@@ -1136,7 +1137,7 @@ impl RegistryHandle {
         if !is_default {
             // With links resolved, the folder may be no other node's either.
             let next = NodeSpec {
-                data_dir: Some(path.trim().to_string()),
+                data_dir: Some(path.to_string()),
                 ..node.spec()
             };
             let others = self.nodes().iter().map(NodeHandle::spec).collect();
@@ -1144,7 +1145,7 @@ impl RegistryHandle {
                 .check(next, others, node.launcher.clone())
                 .await?;
         }
-        let dir = (!is_default).then(|| path.trim().to_string());
+        let dir = (!is_default).then(|| path.to_string());
         let id = id.clone();
         let info = self.ask(|reply| Cmd::SetDataDir { id, dir, reply }).await?;
         Ok((info, free))
