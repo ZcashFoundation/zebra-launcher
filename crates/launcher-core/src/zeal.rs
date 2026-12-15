@@ -3,12 +3,14 @@
 //! instance lock first.
 
 use std::{
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
 };
 
 use launcher_types::{
-    MachineResources, NodeId, Settings,
+    MachineResources, Network, NodeId, PerfSettings, Settings,
+    alerts::AlertSettings,
     status::{Mode, StatusDoc},
 };
 use tokio::sync::{mpsc, watch};
@@ -124,6 +126,102 @@ pub struct Headless {
     pub urls: UrlOverride,
     /// Follow mode, off without a kind (Linux only).
     pub follow: FollowConfig,
+}
+
+/// The networks with their keys in the file.
+pub const NETWORKS: [(Network, &str); 2] =
+    [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet")];
+
+/// The part of the config Zeal itself takes.
+#[derive(Clone, Debug, Default)]
+pub struct Core {
+    /// The name the status document and the webhook's texts give this Zeal.
+    pub name: String,
+    /// `None`: `launcher.json`'s; `Some(None)`: no status server.
+    pub status_addr: Option<Option<SocketAddr>>,
+    pub revive: bool,
+    /// `None`: `launcher.json`'s.
+    pub alerts: Option<AlertSettings>,
+    /// `None`: `launcher.json`'s.
+    pub perf: Option<PerfSettings>,
+    /// Network crawling; `None`: `launcher.json`'s.
+    pub crawl: Option<bool>,
+    /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
+    /// and never saved.
+    pub urls: UrlOverride,
+    pub keep: usize,
+    pub follow: FollowConfig,
+    /// The file's nodes, each [`NodeSpec::from_file`].
+    pub nodes: Vec<NodeSpec>,
+}
+
+impl Core {
+    /// Puts the file's settings and nodes in `launcher.json`'s, without the environment's URLs
+    /// ([`Self::urls`]). A node the file names takes its program and the ports it gives; one it
+    /// named before and no longer names leaves the list, its data kept; one it never named stays
+    /// as it is.
+    pub fn reconcile(
+        &self,
+        settings: &mut Settings,
+        saved: &mut Vec<NodeSpec>,
+    ) -> Result<(), String> {
+        if let Some(addr) = self.status_addr {
+            settings.status_addr = addr;
+        }
+        if let Some(alerts) = &self.alerts {
+            settings.alerts = alerts.clone();
+        }
+        if let Some(perf) = &self.perf {
+            settings.perf = perf.clone();
+        }
+        if let Some(crawl) = self.crawl {
+            settings.crawl_network = crawl;
+        }
+        saved.retain(|old| !old.from_file || self.nodes.iter().any(|node| node.id == old.id));
+        for node in &self.nodes {
+            let Some(old) = saved.iter_mut().find(|old| old.id == node.id) else {
+                saved.push(node.clone());
+                continue;
+            };
+            if (old.kind, old.network, old.prune) != (node.kind, node.network, node.prune) {
+                return Err(format!(
+                    "node {}: launcher.json has it with another kind, network or prune, which \
+                     a node keeps: give it another id",
+                    node.id
+                ));
+            }
+            old.program = node.program.clone();
+            for port in &node.ports {
+                old.ports.retain(|kept| kept.role != port.role);
+                old.ports.push(*port);
+            }
+            // The file's from now on: follow mode no longer touches it.
+            (old.from_file, old.followed) = (true, false);
+        }
+        Ok(())
+    }
+}
+
+impl Core {
+    /// Refuses a `[perf]` baseline that names no node of its network in `nodes` (those of
+    /// `launcher.json`, reconciled), where follow mode makes none: a typo would compare the
+    /// network's nodes with its default baseline, and nothing would say so.
+    pub fn check_baseline(&self, nodes: &[NodeSpec]) -> Result<(), String> {
+        let Some(perf) = &self.perf else {
+            return Ok(());
+        };
+        for (network, key) in NETWORKS {
+            let follows = !self.follow.kinds.is_empty() && self.follow.network == network;
+            let on = |id: &&NodeId| nodes.iter().any(|n| n.id == **id && n.network == network);
+            if let Some(id) = perf.baseline.of(network).filter(|id| !follows && !on(id)) {
+                return Err(format!(
+                    "[perf] baseline {key} {:?} names no node on {key}",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Rolls back an interrupted config change of the first node, loads the settings and starts the
