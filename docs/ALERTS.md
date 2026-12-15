@@ -56,7 +56,7 @@ are about no one network.
 |---|---|---|
 | DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min. A volume that has held no node's folder for 5 min is forgotten: its DISK LOW closes with no alert, and a later one on it is raised again |
 | VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
-| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch or the Alerts task), the Recorder's history writes have failed for 5 min (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history writes have failed for 5 min (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
 
 ### Peer sets
 
@@ -129,16 +129,16 @@ PeerWatch's samples, the releases and the webhook's health.
 - **Every third tick**, before that, it runs the rules. When what they remember changed it
   replaces `alerts.json`, so at most once in 30 s besides the forgets below; then it appends their alerts to
   `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
-  that finds it full is not sent, with a warning. In that order: a crash in between loses an alert rather
-  than sending it twice.
+  that finds it full is not sent, with a warning, and one that finds the Notifier gone, with an
+  error. In that order: a crash in between loses an alert rather than sending it twice.
 - **Forgetting.** Deleting a node's data, or removing the node, has the registry tell the task,
   which forgets the node's sync record, or every state about the removed node
   ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
   the next step does not bring it back, for a node that may get the same id.
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
-  which the herds and PeerWatch add their restarts to as well), so the next evaluation raises
-  ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
+  which the herds, PeerWatch and the Notifier add their restarts to as well), so the next
+  evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.
 
 ### Files
 
@@ -186,6 +186,9 @@ loads without it, with a warning that does not name it either.
   waited over 30 min for the webhook: a monitor on the other end then hears of a Zeal that
   hangs or cannot deliver as well as of one that stopped. The alerts kept after the
   `webhook_url` is removed wait for nothing, so they do not stop the GETs.
+- **After a panic**, or when no HTTP client can be built, a task beside the Notifier starts it
+  again 30 s later from `outbox.json`, with the alerts that came in between, and adds the
+  restart to Zeal's count, so the next evaluation raises ZEAL ERROR `restart`.
 
 ### Digest
 

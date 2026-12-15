@@ -3,14 +3,14 @@
 //! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
 //! backoff and which only a new URL cuts short; the heartbeat GET stops while an alert is stuck
 //! at the webhook or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
-//! digest goes out; the Notifier ends with the settings. No log line, whatever its level, holds
-//! a URL.
+//! digest goes out; the Notifier ends with the settings, and after a panic starts again from
+//! its outbox and counts it. No log line, whatever its level, holds a URL.
 
 use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -156,12 +156,25 @@ impl<S: tracing::Subscriber> Layer<S> for Capture {
     }
 }
 
+/// Panics at the first event of its target, once: a bug in the Notifier.
+struct PanicOnce(&'static str, AtomicBool);
+
+impl<S: tracing::Subscriber> Layer<S> for PanicOnce {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == self.0 && !self.1.swap(true, Ordering::SeqCst) {
+            panic!("an injected panic");
+        }
+    }
+}
+
 /// A Notifier and what it reads and publishes; [`Run::end`] checks its log.
 struct Run {
     alerts: mpsc::Sender<Alert>,
     settings: watch::Sender<Settings>,
     status: watch::Sender<Arc<StatusDoc>>,
     health: watch::Receiver<NotifierHealth>,
+    /// Zeal's restart counter, which the Notifier adds to.
+    restarts: Arc<AtomicU64>,
     task: JoinHandle<()>,
     lines: std::sync::mpsc::Receiver<String>,
     _log: tracing::subscriber::DefaultGuard,
@@ -170,8 +183,21 @@ struct Run {
 /// Starts a Notifier on `outbox` with the `alerts` settings, logging to a capture on this
 /// thread: `#[tokio::test]`'s runtime runs its tasks here.
 fn start(outbox: &Path, alerts: AlertSettings, timing: Timing) -> Run {
+    start_with(outbox, alerts, timing, None)
+}
+
+/// [`start`], with a panic at the first event of `panic_at`'s target.
+fn start_with(
+    outbox: &Path,
+    alerts: AlertSettings,
+    timing: Timing,
+    panic_at: Option<&'static str>,
+) -> Run {
     let (tx, lines) = std::sync::mpsc::channel();
-    let log = tracing_subscriber::registry().with(Capture(tx));
+    let panics = panic_at.map(|target| PanicOnce(target, AtomicBool::new(false)));
+    let log = tracing_subscriber::registry()
+        .with(Capture(tx))
+        .with(panics);
     let _log = tracing::subscriber::set_default(log);
     let (alerts_tx, alerts_rx) = mpsc::channel(256);
     let (settings, settings_rx) = watch::channel(Settings {
@@ -180,10 +206,12 @@ fn start(outbox: &Path, alerts: AlertSettings, timing: Timing) -> Run {
     });
     let (status, status_rx) = watch::channel(Arc::new(doc(None)));
     let (health_tx, health) = watch::channel(NotifierHealth::default());
+    let restarts = Arc::<AtomicU64>::default();
     let config = NotifierConfig {
         outbox: outbox.to_owned(),
         name: "bench".into(),
         timing,
+        restarts: restarts.clone(),
     };
     let sources = notifier::Sources {
         status: status_rx,
@@ -196,6 +224,7 @@ fn start(outbox: &Path, alerts: AlertSettings, timing: Timing) -> Run {
         settings,
         status,
         health,
+        restarts,
         task,
         lines,
         _log,
@@ -598,4 +627,37 @@ async fn the_notifier_ends_once_the_settings_are_gone() {
     drop(settings);
     within(task).await.expect("the Notifier ends cleanly");
     drop(alerts);
+}
+
+#[tokio::test]
+async fn after_a_panic_the_notifier_starts_again_from_its_outbox_and_counts_it() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("outbox.json");
+    // The first heartbeat, at 100 ms, panics.
+    let mut run = start_with(&path, webhook(dead()), timing(), Some("zeal::heartbeat"));
+    run.send(alert("kept", AlertKind::Stalled)).await;
+    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 1))
+        .await;
+    let restarts = run.restarts.clone();
+    within(async {
+        while restarts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let (url, mut got) = sink(vec![]).await;
+    run.settings.send_modify(|s| {
+        s.alerts.webhook_url = Some(format!("{url}/hook/{SECRET}"));
+    });
+    run.send(alert("after", AlertKind::Stalled)).await;
+    let texts: Vec<_> = next(&mut got, 2)
+        .await
+        .into_iter()
+        .map(|g| g.body["text"].clone())
+        .collect();
+    assert_eq!(texts, ["[bench] kept", "[bench] after"]);
+    assert_eq!(run.restarts.load(Ordering::SeqCst), 1);
+    let lines = run.end().await;
+    let panicked = |l: &String| l.starts_with("ERROR") && l.contains("panicked");
+    assert!(lines.iter().any(panicked), "{lines:?}");
 }

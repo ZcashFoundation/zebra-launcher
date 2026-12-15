@@ -2,14 +2,19 @@
 //! webhook, in order, from an outbox of at most [`MAX_QUEUE`] kept in `outbox.json`; GETs the
 //! heartbeat URL every 5 minutes while alerts flow; and queues a digest 10 minutes after the
 //! start, then every 24 h. Its health feeds the status document. No URL is ever logged: a
-//! request's error is logged [`without_url`](reqwest_tls::Error::without_url).
+//! request's error is logged [`without_url`](reqwest_tls::Error::without_url). After a panic a
+//! task beside it starts it again from `outbox.json` and adds to Zeal's restart counter, which
+//! raises ZEAL ERROR.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -31,7 +36,11 @@ use tokio::{
     time::{Instant, MissedTickBehavior, sleep_until},
 };
 
-use super::{actor::NotifierHealth, digest, rules::unix};
+use super::{
+    actor::{NotifierHealth, caught},
+    digest,
+    rules::unix,
+};
 use crate::{fsutil::write_atomic, paths::Paths, recorder::Latest};
 
 /// The most alerts the outbox holds: a new one past it drops the oldest, which is counted.
@@ -45,7 +54,8 @@ pub struct Timing {
     /// A request's limit.
     pub timeout: Duration,
     /// The wait after a failed POST, doubling up to `retry_max`. A longer `Retry-After` replaces
-    /// it, up to `retry_max` too; a shorter one does not shorten it.
+    /// it, up to `retry_max` too; a shorter one does not shorten it. `retry_first` is the wait
+    /// before a new Notifier starts after a panic, too.
     pub retry_first: Duration,
     pub retry_max: Duration,
     pub heartbeat: Duration,
@@ -81,15 +91,18 @@ pub struct NotifierConfig {
     /// The name that starts each text: `[<name>] ...`; `zeal` when empty.
     pub name: String,
     pub timing: Timing,
+    /// The restarts of Zeal's tasks after a panic, which the rules read and the Notifier adds to.
+    pub restarts: Arc<AtomicU64>,
 }
 
 impl NotifierConfig {
-    pub fn new(paths: &Paths, name: String) -> Self {
+    pub fn new(paths: &Paths, name: String, restarts: Arc<AtomicU64>) -> Self {
         let (outbox, timing) = (paths.outbox_file(), Timing::default());
         Self {
             outbox,
             name,
             timing,
+            restarts,
         }
     }
 }
@@ -127,45 +140,62 @@ struct Item {
 /// actor ends with Zeal. Must be called inside a Tokio runtime.
 pub fn spawn(
     config: NotifierConfig,
-    mut alerts: mpsc::Receiver<Alert>,
-    mut sources: Sources,
+    alerts: mpsc::Receiver<Alert>,
+    sources: Sources,
     health: watch::Sender<NotifierHealth>,
 ) -> JoinHandle<()> {
     // reqwest's rustls comes without a provider: ring, as the updater installs it. Only the
     // first install in the process takes.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = Client::builder()
-        .user_agent("zeal")
-        .timeout(config.timing.timeout)
-        .redirect(redirect::Policy::none())
-        .build();
-    tokio::spawn(async move {
-        let client = match client {
-            Ok(client) => client,
+    tokio::spawn(supervise(config, alerts, sources, health))
+}
+
+/// Runs the Notifier, and after a panic, or without an HTTP client, `retry_first` later a new
+/// one from `outbox.json`, counting the restart.
+async fn supervise(
+    config: NotifierConfig,
+    mut alerts: mpsc::Receiver<Alert>,
+    mut sources: Sources,
+    health: watch::Sender<NotifierHealth>,
+) {
+    loop {
+        let client = Client::builder()
+            .user_agent("zeal")
+            .timeout(config.timing.timeout)
+            .redirect(redirect::Policy::none())
+            .build();
+        match client {
+            Ok(client) => {
+                let path = config.outbox.clone();
+                let outbox = tokio::task::spawn_blocking(move || load(&path)).await;
+                let now = Instant::now();
+                let url = sources.settings.borrow().alerts.webhook_url.clone();
+                let notifier = Notifier {
+                    config: &config,
+                    sources: &mut sources,
+                    health: &health,
+                    client,
+                    outbox: outbox.unwrap_or_default(),
+                    failing: false,
+                    url,
+                    backoff: config.timing.retry_first,
+                    retry_at: now,
+                    ticked: now,
+                    restarts: BTreeMap::new(),
+                };
+                if caught(notifier.run(&mut alerts)).await.is_some() {
+                    return;
+                }
+                tracing::error!("the Notifier panicked; it starts again from its outbox");
+            }
             Err(err) => {
                 let err = err.without_url();
-                return tracing::error!(%err, "no HTTP client: no alert is sent");
+                tracing::error!(%err, "no HTTP client: the Notifier starts again later");
             }
-        };
-        let path = config.outbox.clone();
-        let outbox = tokio::task::spawn_blocking(move || load(&path)).await;
-        let now = Instant::now();
-        let url = sources.settings.borrow().alerts.webhook_url.clone();
-        let notifier = Notifier {
-            config: &config,
-            sources: &mut sources,
-            health: &health,
-            client,
-            outbox: outbox.unwrap_or_default(),
-            failing: false,
-            url,
-            backoff: config.timing.retry_first,
-            retry_at: now,
-            ticked: now,
-            restarts: BTreeMap::new(),
-        };
-        notifier.run(&mut alerts).await;
-    })
+        }
+        config.restarts.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(config.timing.retry_first).await;
+    }
 }
 
 struct Notifier<'a> {

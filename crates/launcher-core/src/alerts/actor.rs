@@ -223,7 +223,7 @@ async fn supervise(
 }
 
 /// `run` to its end, or `None` once it panics. The panic hook logs the panic.
-async fn caught(run: impl Future<Output = ()>) -> Option<()> {
+pub(super) async fn caught(run: impl Future<Output = ()>) -> Option<()> {
     let mut run = pin!(run);
     std::future::poll_fn(move |cx| {
         match std::panic::catch_unwind(AssertUnwindSafe(|| run.as_mut().poll(cx))) {
@@ -350,8 +350,14 @@ impl Actor<'_> {
             tracing::warn!(%err, "could not append the alerts to events.jsonl");
         }
         for alert in raised {
-            if let Err(mpsc::error::TrySendError::Full(_)) = self.out.alerts.try_send(alert) {
-                tracing::warn!("the webhook's queue is full: an alert is not sent");
+            match self.out.alerts.try_send(alert) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("the webhook's queue is full: an alert is not sent");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::error!("the Notifier has ended: an alert is not sent");
+                }
             }
         }
     }

@@ -55,8 +55,8 @@ pub struct Zeal {
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
     pub status: watch::Receiver<Arc<StatusDoc>>,
-    /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's and the Alerts
-    /// task's), which raise ZEAL ERROR.
+    /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's, the Alerts task's
+    /// and the Notifier's), which raise ZEAL ERROR.
     pub restarts: Arc<AtomicU64>,
     pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
@@ -113,7 +113,8 @@ pub async fn start(
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // PeerWatch, the herds and the Alerts task count their restarts after a panic here.
+    // PeerWatch, the herds, the Alerts task and the Notifier count their restarts after a panic
+    // here.
     let restarts = Arc::<AtomicU64>::default();
     // Each Running node's peers, asked once a minute through its own RPC.
     let peers = peers::spawn(&registry, PEERS_EVERY, restarts.clone());
@@ -154,7 +155,8 @@ pub async fn start(
         latest: recorder.latest(),
         settings: settings.watch(),
     };
-    notifier::spawn(NotifierConfig::new(&paths, name), raised, sources, health);
+    let config = NotifierConfig::new(&paths, name, restarts.clone());
+    notifier::spawn(config, raised, sources, health);
     Ok(Zeal {
         registry,
         settings,
