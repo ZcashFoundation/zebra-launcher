@@ -642,11 +642,12 @@ pub async fn fetch_release(
     }
 }
 
-/// Fetches the release lists from GitHub now.
+/// Fetches the release lists from GitHub now, failing with each kind whose
+/// list was not fetched and why.
 #[tauri::command]
 pub async fn refresh_releases(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    state.releases.refresh().await;
+    state.releases.refresh().await.map_err(message)?;
     #[cfg(not(target_os = "linux"))]
     let _ = state;
     Ok(())

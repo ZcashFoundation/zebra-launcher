@@ -1,7 +1,8 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
 //! rejected for good, a program that does not run here unsupported, as a release not published
-//! or not signed is, failed downloads a node uses retried later, a list refresh or a retry that
+//! or not signed is, failed downloads a node uses retried later, a refresh whose list is not
+//! fetched saying why and fetched again 5 minutes later, a list refresh or a retry that
 //! came due while the computer slept run soon after it wakes, the size bound, a stalled
 //! download failing and a slow one finishing, and cleanup; `window` over random lists; and the
 //! registry's
@@ -95,12 +96,15 @@ struct Site {
     list: String,
     sums: Vec<u8>,
     archive: Archive,
+    /// How many list requests, the first ones, GitHub refuses with 403, as its rate limit does.
+    refuse_lists: AtomicUsize,
 }
 
-/// The requests for a release's files, and the list requests answered with 304.
+/// The requests for a release's files, the list requests, and those answered with 304.
 #[derive(Clone, Default)]
 struct Counts {
     downloads: Arc<AtomicUsize>,
+    lists: Arc<AtomicUsize>,
     not_modified: Arc<AtomicUsize>,
 }
 
@@ -131,7 +135,15 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
         counts.downloads.fetch_add(1, Ordering::SeqCst);
     }
     let (status, extra, body) = if path.starts_with("/repos/zakura-core/zakura/releases") {
-        if head.contains(&format!("if-none-match: {ETAG}")) {
+        counts.lists.fetch_add(1, Ordering::SeqCst);
+        let refused = (site.refuse_lists)
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            ("403 Forbidden", String::new(), Vec::new())
+        } else if head.contains(&format!("if-none-match: {ETAG}")) {
             counts.not_modified.fetch_add(1, Ordering::SeqCst);
             ("304 Not Modified", String::new(), Vec::new())
         } else {
@@ -233,6 +245,7 @@ fn site_of(dir: &'static str) -> Site {
         list: list(&[(TAG, 2), ("v1.9.0", 30)]),
         sums: fixture(dir, "SHA256SUMS.txt"),
         archive: Archive::Good,
+        refuse_lists: AtomicUsize::new(0),
     }
 }
 
@@ -301,8 +314,8 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
     assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
 
     // The second list request sends the ETag back, and the 304 keeps the list.
-    within(handle.refresh()).await;
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
+    within(handle.refresh()).await.expect("listed");
     assert!(counts.not_modified.load(Ordering::SeqCst) >= 1);
     let fetched = release(&handle, TAG).expect("listed");
     assert!(matches!(fetched.state, ReleaseState::Verified { .. }));
@@ -539,6 +552,75 @@ async fn the_lists_due_while_the_computer_slept_are_fetched_soon_after_it_wakes(
     refreshed.expect("the lists are fetched again within minutes of waking");
 }
 
+/// Sweep 3 U6: a refresh whose list was not fetched said nothing, so the program picker's
+/// "Look now" did nothing visible while GitHub refused the list. It fails, naming the kind and
+/// why, and keeps the last good list; one fetched again succeeds.
+#[tokio::test]
+async fn a_refresh_whose_list_is_not_fetched_says_why() {
+    let site = Site {
+        refuse_lists: AtomicUsize::new(2),
+        ..site(Archive::Good)
+    };
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    // The lists fetched when Zeal opens, refused, then the refresh asked for.
+    within(async {
+        while counts.lists.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let refreshed = within(handle.refresh()).await;
+    let Err(ReleaseError::Failed(why)) = refreshed else {
+        panic!("{refreshed:?}");
+    };
+    assert!(why.starts_with("Zakura: ") && why.contains("403"), "{why}");
+    assert!(handle.watch().borrow().is_empty());
+
+    assert_eq!(within(handle.refresh()).await, Ok(()));
+    assert!(release(&handle, TAG).is_some_and(|release| release.in_window));
+    assert_eq!(counts.lists.load(Ordering::SeqCst), 3);
+}
+
+/// Sweep 3 U6: a list fetch that failed (GitHub's rate limit, say, or no network yet when Zeal
+/// opened) was only logged, and the lists were fetched again 6 hours later, so the add-node
+/// dialog listed no releases for hours. A list not fetched is fetched again after 5 minutes.
+#[tokio::test]
+async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
+    let site = Site {
+        refuse_lists: AtomicUsize::new(1),
+        ..site(Archive::Good)
+    };
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    // The lists fetched when Zeal opens: refused.
+    within(async {
+        while counts.lists.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Waiting takes no time from here. The test looks every second, so the clock never jumps
+    // past a timeout while the server answers.
+    tokio::time::pause();
+    let refused = tokio::time::Instant::now();
+    let watch = handle.watch();
+    let listed = async {
+        while watch.borrow().is_empty() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let listed = tokio::time::timeout(Duration::from_secs(60 * 60), listed).await;
+    listed.expect("the lists are fetched again within the hour");
+    let waited = refused.elapsed();
+    let window = Duration::from_secs(4 * 60)..Duration::from_secs(6 * 60);
+    assert!(window.contains(&waited), "fetched again after {waited:?}");
+    assert_eq!(counts.lists.load(Ordering::SeqCst), 2);
+}
+
 /// Sweep 1 S7: a failed download was tried again 5 minutes awake after it failed, as the
 /// monotonic clock counts, so after a night asleep the picker said "tried again in 0 s" well
 /// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
@@ -599,7 +681,7 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
     let (addr, counts) = serve(site).await;
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
 
     for (tag, expected) in [
         ("v1.9.0", "v1.9.0 is not signed"),
@@ -681,7 +763,7 @@ async fn cleanup_keeps_the_window_and_what_a_node_uses() {
     let handle = releases::spawn(config(root.path(), addr));
     handle.set_in_use(InUse::from([(NodeKind::Zakura, "v1.0.0".to_owned())]));
 
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert_eq!(kept(root.path()), ["v1.0.0", "zakura"]);
     let used = release(&handle, "v1.0.0").expect("kept");
     assert!(matches!(used.state, ReleaseState::Verified { .. }));
@@ -697,7 +779,7 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
     handle.set_in_use(InUse::new());
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
 
     // A standalone fetch (like "Download now" before saving a node) survives refresh cleanup
     // until a node claims and then releases it.
@@ -705,15 +787,15 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
         .await
         .expect("verified");
     let folder = program.parent().expect("folder").to_owned();
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "unclaimed download kept across refresh");
 
     // Once a lease claims it and drops with no node in_use, cleanup removes it.
     let lease = handle.hold(NodeKind::Zakura, TAG);
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "kept while lease is held");
     drop(lease);
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(!folder.exists(), "removed once lease is dropped");
 
     // Clock-skew verification errors map to retriable Failed, never permanent Rejected.
@@ -755,7 +837,7 @@ async fn cleanup_keeps_a_data_folder_chosen_inside_programs() {
     let handle = releases::spawn(config(root.path(), addr));
     handle.set_in_use(InUse::new());
 
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     for marker in &chains {
         assert!(marker.is_file(), "{} was deleted", marker.display());
     }
@@ -1185,7 +1267,7 @@ async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
         .parent()
         .expect("its folder")
         .to_owned();
-    within(releases.refresh()).await;
+    within(releases.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "kept while a node runs it");
 
     within(registry.remove(&node.id, false))
@@ -1205,7 +1287,7 @@ async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
     let (registry, node) = registry_with_release(root.path(), &releases, "eos-halt").await;
-    within(releases.refresh()).await;
+    within(releases.refresh()).await.expect("listed");
     assert!(release(&releases, TAG).expect("listed").in_window);
 
     let _ = within(node.start(&first_run_done(), StartOptions::default())).await;

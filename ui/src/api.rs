@@ -640,7 +640,8 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
     Ok(tauri::invoke("fetch_release", &args).await?)
 }
 
-/// Fetches the release lists from GitHub now.
+/// Fetches the release lists from GitHub now, failing with each kind whose list was not fetched
+/// and why.
 pub async fn refresh_releases() -> ApiResult<()> {
     if !is_tauri() {
         mock::nodes::refresh_releases().await;

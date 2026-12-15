@@ -324,6 +324,7 @@ pub fn ProgramPicker(
         read();
     };
     let refresh = move |_| {
+        failure.set(None);
         spawn_local(async move {
             if let Err(why) = api::refresh_releases().await {
                 failure.try_set(Some(format!("Could not list the releases: {why}")));
