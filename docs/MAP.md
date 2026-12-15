@@ -165,8 +165,10 @@ memory. None of them is written to disk, and turning crawling off, or quitting Z
   `/proc/self/io` ([RESOURCES.md](RESOURCES.md#zeals-own-row)).
 
 What it does not cover: the system may write Zeal's memory to swap or to a hibernation image,
-and on macOS and Windows a crash report or a dump may hold it. Zeal neither locks its memory nor
-turns those off.
+and on macOS and Windows a crash report or a dump may hold it. The window's web view is another
+process (on Linux WebKitGTK's `WebKitWebProcess`), which the flag does not cover and which can
+dump core: it holds what the map shows, the cells, counts, block list and pool tags, never an
+IP. Zeal neither locks its memory nor turns those off.
 
 ### What Zeal sends
 
