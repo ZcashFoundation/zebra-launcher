@@ -4,6 +4,14 @@ The Peers page's map places the own nodes' peers and address books, and, while N
 is on, reachable nodes and block origins, at 1° cells (about 110 km). This page covers where
 those places come from, and what Network crawling does.
 
+**The land.** Natural Earth's 110 m land, version 5.1.2 (public domain): `ne_110m_land.geojson`
+from the `v5.1.2` tag of [natural-earth-vector](https://github.com/nvkelso/natural-earth-vector).
+[`scripts/land-path.py`](../scripts/land-path.py) projects it as the map projects a cell, in
+Equal Earth over a 1000 × 487 view, to one path in whole pixels,
+[`land.path`](../ui/src/pages/peers/land.path): 20.5 kB in the UI's wasm, 5.7 kB gzipped. The
+map draws it with the theme's colours and fetches no tiles. To redraw it, run
+`python3 -I scripts/land-path.py ne_110m_land.geojson > ui/src/pages/peers/land.path`.
+
 ## GeoIP
 
 Zeal places an IP with DB-IP's IP to City Lite database, reduced to its own table of 1° cells and

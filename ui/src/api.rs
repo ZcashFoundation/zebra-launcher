@@ -10,6 +10,7 @@ use launcher_types::{
     UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    map::GeoCmd,
     peers::{PeerHistory, PeersQuery, PeersReport},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -490,6 +491,20 @@ pub async fn get_peers(query: PeersQuery) -> ApiResult<PeersReport> {
         return Ok(wire(mock::peers::get_peers(query).await)?);
     }
     Ok(tauri::invoke("get_peers", &PeersArgs { query }).await?)
+}
+
+#[derive(Serialize)]
+struct GeoipArgs {
+    action: GeoCmd,
+}
+
+/// Starts the GeoIP download, or cancels it: the map's `geo` in [`get_peers`] shows how it goes.
+pub async fn geoip(action: GeoCmd) -> ApiResult<()> {
+    if !is_tauri() {
+        mock::peers::geoip(action);
+        return Ok(());
+    }
+    Ok(tauri::invoke("geoip", &GeoipArgs { action }).await?)
 }
 
 #[derive(Serialize)]

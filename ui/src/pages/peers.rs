@@ -4,17 +4,19 @@
 //! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
 //! backend answers without asking a node; a chip change only projects the report
 //! ([`launcher_types::peers::project`]).
-//! The cards are in `peers/`: Makeup, Churn, Overlap and Diversity.
+//! The cards are in `peers/`: the map, Makeup, Churn, Overlap and Diversity.
 
 mod churn;
 mod diversity;
 mod makeup;
+mod map;
 mod overlap;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_types::{
     Network, NodeId, NodeKind, Phase,
+    map::GeoState,
     peers::{
         BookState, COLUMNS, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerColumn, PeerGauges,
         PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource,
@@ -38,7 +40,8 @@ use crate::{
 };
 
 /// While a node's book is `Waiting`, its fetch takes seconds: the page asks again this soon,
-/// [`RETRIES`] times at most for one query.
+/// [`RETRIES`] times at most for one query. It also asks this often while the map's GeoIP table
+/// downloads or builds ([`geo_busy`]).
 const RETRY_EVERY: Duration = Duration::from_secs(5);
 const RETRIES: u8 = 6;
 /// The state row, in zebrad's words.
@@ -117,7 +120,7 @@ impl PeersPage {
         let query = move || PeersQuery {
             network: network.get(),
             set: set.get(),
-            map: false,
+            map: true,
         };
         let wanted = Memo::new(move |_| Some((query(), runs()?)));
         let wanted_history = Memo::new(move |_| Some((network.get(), range.get(), runs()?)));
@@ -224,6 +227,11 @@ impl PeersPage {
         };
         let again = move |_: &_| self.ask_report(banner, self.quick.get_value().0);
         ask_while(self.wanted, PEERS_EVERY, first, again);
+        let busy = Memo::new(move |_| {
+            let busy = self.report.with(|report| geo_busy(report.as_ref()));
+            self.wanted.get().filter(|_| busy)
+        });
+        ask_while(busy, RETRY_EVERY, |_| {}, again);
         let history = move |_: &_| {
             spawn_local(async move {
                 if let Some(text) = self.ask_history(api::get_peer_history).await {
@@ -298,6 +306,12 @@ fn state_choices(
 /// can asking again soon bring one.
 fn waits(peers: &NodePeers) -> bool {
     peers.source == SetSource::Waiting && peers.problem.is_none()
+}
+
+/// Whether the report's GeoIP table downloads or builds, so the map changes within seconds.
+fn geo_busy(report: Option<&(PeerSetKind, PeersReport)>) -> bool {
+    let map = report.and_then(|(_, report)| report.map.as_ref());
+    map.is_some_and(|map| matches!(map.geo, GeoState::Fetching { .. } | GeoState::Building))
 }
 
 /// Whether the page shows [`FIRST_SAMPLE`]: before the first report, and while every node of
@@ -591,6 +605,7 @@ pub fn Peers() -> impl IntoView {
                 </div>
                 {move || first().then(|| view! { <p class="muted">{FIRST_SAMPLE}</p> })}
                 <ul class="peers-sources">{notes}</ul>
+                <map::MapCard page banner=state.backend_error />
                 <makeup::Makeup page compared />
                 <churn::Churn page compared />
                 <overlap::Overlap page network />
@@ -707,6 +722,10 @@ mod tests {
             let asked = asks();
             let (set, range) = (asked.0.as_ref().map(|wanted| wanted.0.set), &asked.1);
             assert_eq!(set, Some(PeerSetKind::Connected));
+            assert!(
+                asked.0.as_ref().is_some_and(|wanted| wanted.0.map),
+                "with the map card's"
+            );
             assert_eq!(range.as_ref().map(|wanted| wanted.1), Some(Range::Hour4));
             tab.set(Tab::Dashboard);
             assert_eq!(asks(), (None, None), "another tab");
@@ -786,6 +805,33 @@ mod tests {
             let all = Some(PeerSetKind::Book { state: None });
             assert_eq!(held, all, "the last report stays, with the set it answered");
         });
+    }
+
+    /// While the map's GeoIP table downloads or builds, the page asks every 5 s as well.
+    #[test]
+    fn a_map_whose_table_downloads_or_builds_is_asked_for_every_5_s() {
+        let with = |geo| {
+            let map = launcher_types::map::MapLayer {
+                geo,
+                month: None,
+                peers: Vec::new(),
+                unplaced: 0,
+                trimmed: 0,
+                crawl: None,
+            };
+            let report = PeersReport {
+                map: Some(map),
+                ..PeersReport::default()
+            };
+            geo_busy(Some(&(PeerSetKind::Connected, report)))
+        };
+        let fetching = GeoState::Fetching {
+            done: 1,
+            total: None,
+        };
+        assert!(with(fetching) && with(GeoState::Building));
+        assert!(!with(GeoState::Absent) && !with(GeoState::Ready { newer: true }));
+        assert!(!geo_busy(None));
     }
 
     /// Book is refused only once a book report found every chosen node's run without

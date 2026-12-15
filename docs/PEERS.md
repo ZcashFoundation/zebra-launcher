@@ -91,6 +91,40 @@ once, from its entry with the newest `last_response` that has an agent, so a pee
 of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
 groups' prefixes and each node's 5 most common agents; never an IP.
 
+## The map card
+
+The first card under the controls draws the report's sets on a world map
+([MAP.md](MAP.md)) in the Equal Earth projection, which keeps areas true so dots compare fairly
+across latitudes: a dot per 1° cell, of radius min(2 + 1.2·√n, 10) for n entries, one SVG path
+per layer in the theme's colours, over Natural Earth's land. It fetches no map tiles.
+
+- **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
+  and older ones, or with no time, fainter outlined dots. While Network crawling is on and its
+  toggle is, reachable nodes are rings. The chips narrow each count's nodes as they narrow
+  Overlap's rows.
+- **Legend.** Each layer's entries, and those not placed: before a table, at an address that is
+  not public, or with no row in the table. Clicking an age bucket hides it until clicked again.
+- **Toggles.** Reachable nodes and Block origins. While Network crawling is off both are
+  disabled, and the card says "Turn on Network crawling in Settings".
+- **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names its countries
+  and its entries in each layer shown.
+- **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
+  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
+  and are never sent anywhere." That click is the only way the download starts. While it runs,
+  the card shows its progress with Cancel and asks for the report every 5 s until the table is
+  built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
+  installed before stays in use under it. Once a newer month is out, **Update** offers it.
+- **The crawl.** "Crawling: first pass, n found" until the first reprobes, 6 hours after
+  crawling started; "Paused: daily budget, resumes at 00:00 UTC"; and "Listening to k of E
+  eligible". A table with nothing to place says "No peers to place yet".
+- **Footer.** The attribution, whose DB-IP and CC BY 4.0 open in the browser; the month of the
+  table in use; and while crawling, its cost since it started: the P2P thread's CPU share, bytes
+  in and out against the 100 MB daily budget, probe and listener connections, dials an hour, and
+  the requests nodes sent it.
+
+While the tab is shown, every report it asks for carries the map; the nodes are asked nothing
+more.
+
 ## The map
 
 With `map` in its query, a report also places its sets on the world map

@@ -1190,7 +1190,12 @@ draws each pattern's bar as a share of the largest row's, and for connected peer
 Zakura node's v2 count (`PeerGauges::v2`). `diversity.rs` lists a node only
 when it has a set in the view (a gossiped one under All only, marked "gossiped set"), says
 what Zeal left out of its list (`dropped N`, "listed more than Zeal keeps"), labels groups by
-prefix, or by rank without one, and shows an agent's first 64 characters.
+prefix, or by rank without one, and shows an agent's first 64 characters. `map.rs`, the first
+card, asks for every report with `map` and draws its counts and the crawl's reachable nodes
+([MAP.md](MAP.md)): their cells gathered with the chips' mask as `project` narrows
+one, one `<path>` of arcs per layer over the land path, the dot nearest the pointer within
+10 px found in Rust, and the GeoIP job's state with its button, which sends `geoip`; while the
+job downloads or builds, the page asks for the report every 5 s.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near
