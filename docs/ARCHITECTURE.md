@@ -838,8 +838,8 @@ the node while it is stopped and removed.
 ```text
 tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad running"
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
-window close --(close_to_tray && tray exists)--> hide; the nodes keep running, and the
-  ticks and herd events wait until the window is shown again
+window close --(close_to_tray && tray exists && a second launch reaches Zeal)--> hide; the
+  nodes keep running, and the ticks and herd events wait until the window is shown again
             '--(otherwise)--> last window closed -> ExitRequested
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
@@ -863,6 +863,11 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
   hook leaves it out of the log, where it would read as a launcher crash) the tray is
   skipped with a warning, `AppState::tray_ready` stays false and closing the window quits.
+  The library builds the icon even where no desktop draws it, so a hidden window may come
+  back only through a second launch, which on Linux reaches Zeal over the session D-Bus.
+  `tray_ready` is therefore set only once `launcher_core::instance::relaunch_reaches_this_zeal`
+  connected to that bus (within 5 s; always on Windows and macOS): without one (WSL without
+  systemd) closing the window quits, with a warning in the log.
 - The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics
   (`launcher_core::exit::ExitGuard`): a second exit request passes through once the
   shutdown finished; `RunEvent::Exit` blocks on the shutdown as a last resort. On macOS,

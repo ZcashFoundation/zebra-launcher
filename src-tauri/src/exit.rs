@@ -19,7 +19,9 @@
 //!
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
-//! without libappindicator) closing the window quits as above. The tray's
+//! without libappindicator) closing the window quits as above, and so it does
+//! on Linux without a session D-Bus, where the desktop may draw no icon and a
+//! second launch cannot reach this Zeal to show the window. The tray's
 //! Show item, a second launch and the macOS dock icon show it again. Each
 //! hide and show is also noted for the ticks and the herd events
 //! ([`crate::window_shown`]), which wait while the window is hidden. A

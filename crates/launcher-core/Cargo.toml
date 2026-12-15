@@ -47,6 +47,8 @@ reqwest-tls = { workspace = true }
 rustls = { workspace = true }
 # A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
 tempfile = { workspace = true }
+# Whether a second launch can reach this Zeal over the session D-Bus (src/instance.rs).
+zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.
@@ -75,6 +77,10 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
 socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `p2p`: an in-process session bus for the instance module's tests. It adds no crate.
+zbus = { workspace = true, features = ["p2p"] }
 
 [[bin]]
 name = "fake-zebrad"

@@ -11,11 +11,15 @@
 //! tooltip; GNOME shows nothing without an AppIndicator extension. When the
 //! library is missing the tray cannot be created at all, which
 //! [`AppState::tray_ready`] records so closing the window quits instead of
-//! hiding it.
+//! hiding it. Closing quits too without a session D-Bus (WSL without
+//! systemd): the icon is created, but no desktop may draw it, and a second
+//! launch cannot reach this Zeal to show the window.
 
 use std::{panic::AssertUnwindSafe, sync::atomic::Ordering};
 
-use launcher_core::{firstrun::start_allowed, panics::catch_expected, registry::NodeSummary};
+use launcher_core::{
+    firstrun::start_allowed, instance, panics::catch_expected, registry::NodeSummary,
+};
 use launcher_types::Phase;
 use tauri::{
     AppHandle, Wry,
@@ -37,7 +41,18 @@ pub fn install(app: &AppHandle, state: &AppState) {
     // libappindicator panics instead of failing when its library is missing.
     match catch_expected(AssertUnwindSafe(|| build(app))) {
         Ok(Ok((tray, items))) => {
-            state.tray_ready.store(true, Ordering::SeqCst);
+            // A Linux desktop may draw no icon, and then only a second launch
+            // shows a hidden window, which needs a session D-Bus.
+            let ready = state.tray_ready.clone();
+            tauri::async_runtime::spawn(async move {
+                if instance::relaunch_reaches_this_zeal().await {
+                    ready.store(true, Ordering::SeqCst);
+                } else {
+                    tracing::warn!(
+                        "a second launch cannot show a hidden window, and the tray icon may not be drawn; closing the window quits"
+                    );
+                }
+            });
             tauri::async_runtime::spawn(follow_nodes(
                 tray,
                 items,

@@ -95,6 +95,53 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
     }
 }
 
+/// How long [`relaunch_reaches_this_zeal`] waits for the session D-Bus.
+#[cfg(target_os = "linux")]
+const SESSION_BUS_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether launching Zeal again reaches this Zeal, which then shows its
+/// window: the app's single-instance plugin hands the launch over. On Linux
+/// it does so over the session D-Bus, so without one (WSL without systemd, a
+/// session started without dbus) the second launch runs instead and [`claim`]
+/// refuses it. Elsewhere the plugin needs nothing. Gives up after 5 s.
+pub async fn relaunch_reaches_this_zeal() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        session_bus_answers(zbus::connection::Builder::session(), SESSION_BUS_WAIT).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Whether a connection made with `bus` connects, authenticates and has its
+/// Hello answered within `wait`, as the single-instance plugin's does.
+#[cfg(target_os = "linux")]
+async fn session_bus_answers(
+    bus: zbus::Result<zbus::connection::Builder<'_>>,
+    wait: Duration,
+) -> bool {
+    let answer = match bus {
+        Ok(bus) => tokio::time::timeout(wait, bus.build()).await,
+        Err(err) => Ok(Err(err)),
+    };
+    match answer {
+        Ok(Ok(_connection)) => true,
+        Ok(Err(err)) => {
+            tracing::info!(%err, "no session D-Bus: a second launch cannot reach this Zeal");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                secs = wait.as_secs(),
+                "the session D-Bus did not answer: a second launch may not reach this Zeal"
+            );
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +191,78 @@ mod tests {
             .await
             .expect("the old Zeal let go within the handoff");
         exiting.await.expect("the task only sleeps and drops");
+    }
+
+    #[test]
+    fn the_relaunch_check_can_run_in_a_task() {
+        fn spawnable(_: impl Future<Output = bool> + Send + 'static) {}
+        spawnable(relaunch_reaches_this_zeal());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod session_bus {
+        use std::os::unix::net::UnixStream;
+
+        use zbus::{Guid, connection::Builder};
+
+        use super::super::*;
+
+        /// Answers the Hello that a bus connection starts with, as a session bus does.
+        struct Bus;
+
+        #[zbus::interface(name = "org.freedesktop.DBus")]
+        impl Bus {
+            fn hello(&self) -> String {
+                ":1.1".to_owned()
+            }
+        }
+
+        #[tokio::test]
+        async fn a_relaunch_reaches_a_zeal_on_a_session_bus() {
+            let (zeal, bus) = UnixStream::pair().expect("a socket pair can be made");
+            let bus = Builder::async_io_unix_stream(bus)
+                .server(Guid::generate())
+                .expect("a generated guid is valid")
+                .p2p()
+                .serve_at("/org/freedesktop/DBus", Bus)
+                .expect("the bus's path is valid")
+                .build();
+            // The handshake needs both ends at once.
+            let (bus, answered) = tokio::join!(
+                bus,
+                session_bus_answers(Ok(Builder::async_io_unix_stream(zeal)), SESSION_BUS_WAIT)
+            );
+            let _bus = bus.expect("the client is this user");
+            assert!(answered);
+        }
+
+        /// WSL without systemd: no bus behind the address.
+        #[tokio::test]
+        async fn no_relaunch_reaches_a_zeal_without_a_session_bus() {
+            let dir = tempfile::tempdir().expect("the temporary directory can be created");
+            let address = format!("unix:path={}", dir.path().join("bus").display());
+            assert!(
+                !session_bus_answers(Builder::address(address.as_str()), SESSION_BUS_WAIT).await
+            );
+            assert!(!session_bus_answers(Builder::address("no address"), SESSION_BUS_WAIT).await);
+        }
+
+        #[tokio::test]
+        async fn a_session_bus_that_never_answers_is_given_up_on() {
+            let dir = tempfile::tempdir().expect("the temporary directory can be created");
+            let path = dir.path().join("bus");
+            // Connections wait in its backlog, unanswered.
+            let _listener = std::os::unix::net::UnixListener::bind(&path)
+                .expect("a fresh temporary directory takes a socket");
+            let address = format!("unix:path={}", path.display());
+            assert!(
+                !session_bus_answers(
+                    Builder::address(address.as_str()),
+                    Duration::from_millis(200)
+                )
+                .await
+            );
+        }
     }
 
     #[test]
