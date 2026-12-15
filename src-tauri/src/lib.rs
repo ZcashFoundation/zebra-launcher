@@ -29,6 +29,7 @@ use std::{sync::Arc, time::Duration};
 use launcher_core::releases::ReleasesConfig;
 use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
+    geo::{self, GeoConfig},
     herd::HerdConfig,
     instance::{self, ClaimError},
     peers,
@@ -357,8 +358,10 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    // GeoIP, idle until the map asks for its download; PeerWatch places peers with its table.
+    let geo = geo::spawn(GeoConfig::new(&paths));
     // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PEERS_EVERY);
+    let peers = peers::spawn(&registry, PEERS_EVERY, geo.view.clone());
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
     // peer counts from PeerWatch.
     let recorder = recorder::spawn(
@@ -377,6 +380,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         machine,
         herd,
         peers,
+        geo,
         recorder,
         instance,
         #[cfg(target_os = "linux")]

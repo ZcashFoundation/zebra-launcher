@@ -117,6 +117,7 @@ impl PeersPage {
         let query = move || PeersQuery {
             network: network.get(),
             set: set.get(),
+            map: false,
         };
         let wanted = Memo::new(move |_| Some((query(), runs()?)));
         let wanted_history = Memo::new(move |_| Some((network.get(), range.get(), runs()?)));

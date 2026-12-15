@@ -54,13 +54,13 @@ pub struct P2pCounters {
 pub type CrawlView = Option<CrawlLayer>;
 
 /// The own nodes as the crawler needs them, per network; PeerWatch publishes it after each poll.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct OwnNets(pub Vec<(Network, OwnNet)>);
 
 /// A network's Running own nodes: their highest protocol version (`None`: the network is not
 /// crawled) and tip, the IPs they are connected to, and their outbound peers with each one's
 /// implementation. Its `Debug` prints counts only.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct OwnNet {
     pub version: Option<u32>,
     pub tip: u32,

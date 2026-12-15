@@ -35,15 +35,13 @@ pub struct Place {
     pub country: Country,
 }
 
-/// `Now` if connected; else last_response, else untrusted_last_seen: ≤1 h, ≤24 h, older, no time.
+/// `Now` if connected; a book entry by its `last_response`: within 24 h, else older or no time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Seen {
     Now,
-    Hour,
     Day,
     Older,
-    Unknown,
 }
 
 /// The entries at a place, seen alike, in the sets of exactly the report's nodes in `mask`.

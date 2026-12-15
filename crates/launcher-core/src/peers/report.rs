@@ -1,6 +1,6 @@
 //! A peer report (docs/PEERS.md): the connected sets or the address books of a network's
-//! Running nodes compared by IP, each set in numbers, and the strings behind them for the
-//! desktop. A pure function over PeerWatch's lists and books, which asks no node.
+//! Running nodes compared by IP, each set in numbers, the strings behind them for the desktop,
+//! and on request its [`map`]. A pure function over PeerWatch's memory, which asks no node.
 
 use std::{
     cmp::Reverse,
@@ -10,23 +10,27 @@ use std::{
 
 use launcher_types::{
     Network, NodeId, PeerInfo,
+    map::Place,
     peers::{
         BOOK_EVERY, BookState, Groups, MAX_COMPARED, NodePeers, PeerCounts, PeerSetKind,
         PeersQuery, PeersReport, SetSource, project,
     },
 };
 
-use super::{RunPeers, Support, book::Book, unix};
+use super::{RunPeers, Support, book::Book, map, unix};
+use crate::geo::GeoView;
 
 /// The report at `at` (Unix seconds) on `nodes`, the network's Running nodes in the list's
-/// order, each with its run's peers when PeerWatch watches it. Only the first
-/// [`MAX_COMPARED`] are compared: node `i` is bit `i` of a mask.
+/// order, each with its run's peers when PeerWatch watches it; `geo` for the map. Only the
+/// first [`MAX_COMPARED`] are compared: node `i` is bit `i` of a mask.
 pub(super) fn report(
     at: u64,
     query: PeersQuery,
     nodes: &[(NodeId, Option<&RunPeers>)],
+    geo: &GeoView,
 ) -> PeersReport {
-    let mut masks: HashMap<IpAddr, u8> = HashMap::new();
+    // Each IP's mask, the newest time a set saw it, and its place.
+    let mut ips = HashMap::new();
     let mut report = PeersReport {
         at,
         ..PeersReport::default()
@@ -50,8 +54,10 @@ pub(super) fn report(
             (PeerSetKind::Connected, Some(peers)) => connected(&mut out, peers),
             (PeerSetKind::Book { state }, Some(peers)) => booked(&mut out, peers, state, at),
         };
-        for seen in &set {
-            *masks.entry(seen.addr.ip()).or_default() |= 1 << bit;
+        for entry in &set {
+            let seen = map::seen(query.set, entry.newest, at);
+            let ip = ips.entry(entry.addr.ip()).or_insert((0u8, seen, None));
+            *ip = (ip.0 | 1 << bit, ip.1.min(seen), ip.2.or(entry.place));
         }
         let (counts, labels, agents) = match out.source {
             SetSource::Waiting | SetSource::NoBook => Tally::default(),
@@ -66,8 +72,9 @@ pub(super) fn report(
         report.detail.group_labels.push(labels);
         report.detail.agents.push(agents);
     }
-    let each: Vec<(u8, u32)> = masks.values().map(|&mask| (mask, 1)).collect();
+    let each: Vec<(u8, u32)> = ips.values().map(|&(mask, ..)| (mask, 1)).collect();
     report.masks = project(&each, u8::MAX);
+    report.map = query.map.then(|| map::layer(ips, geo));
     report
 }
 
@@ -79,7 +86,9 @@ fn connected<'a>(out: &mut NodePeers, peers: &'a RunPeers) -> Vec<Seen<'a>> {
     };
     (out.dropped, out.truncated) = (peers.dropped, peers.truncated);
     out.source = SetSource::Connected { at: unix(taken) };
-    list.iter().map(Seen::from).collect()
+    (list.iter().enumerate())
+        .map(|(i, peer)| Seen::of(peer, peers.places[0].at(i)))
+        .collect()
 }
 
 /// The run's book entries in `state`, or all, with its source, drops, failure and the full
@@ -110,9 +119,9 @@ fn booked<'a>(
     if !book.full && state.is_some() {
         return Vec::new();
     }
-    (book.entries.iter())
-        .filter(|entry| state.is_none_or(|state| entry.state == state))
-        .map(|entry| Seen {
+    (book.entries.iter().enumerate())
+        .filter(|(_, entry)| state.is_none_or(|state| entry.state == state))
+        .map(|(i, entry)| Seen {
             addr: entry.addr,
             inbound: entry.inbound,
             newest: u64::from(entry.last_response),
@@ -120,22 +129,25 @@ fn booked<'a>(
                 .and_then(|slot| book.agents.get(usize::from(slot)))
                 .map(|agent| &**agent),
             implementation: entry.implementation.map(usize::from),
+            place: peers.places[1].at(i),
         })
         .collect()
 }
 
-/// One entry of a set, as a report counts it: when its last message came (Unix seconds), and
-/// its agent's [`implementation`], which a book entry keeps when its agent was not kept.
+/// One entry of a set as a report counts it: its last message (Unix seconds), its agent's
+/// [`implementation`], kept by a book entry without its agent, and its place once found.
 struct Seen<'a> {
     addr: SocketAddr,
     inbound: bool,
     newest: u64,
     agent: Option<&'a str>,
     implementation: Option<usize>,
+    place: Option<Place>,
 }
 
-impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
-    fn from((addr, peer): &'a (SocketAddr, PeerInfo)) -> Self {
+impl<'a> Seen<'a> {
+    /// A connected peer, at `place`.
+    fn of((addr, peer): &'a (SocketAddr, PeerInfo), place: Option<Place>) -> Self {
         let agent = peer.user_agent.as_deref();
         Seen {
             addr: *addr,
@@ -143,6 +155,7 @@ impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
             newest: peer.last_seen.map_or(0, unix),
             agent,
             implementation: agent.map(implementation),
+            place,
         }
     }
 }
@@ -153,7 +166,8 @@ type Tally = (PeerCounts, Vec<String>, Vec<(String, u32)>);
 
 /// A connected list's [`Tally`].
 pub(super) fn tally(list: &[(SocketAddr, PeerInfo)], network: Network) -> Tally {
-    count(&list.iter().map(Seen::from).collect::<Vec<_>>(), network)
+    let set: Vec<Seen> = list.iter().map(|peer| Seen::of(peer, None)).collect();
+    count(&set, network)
 }
 
 /// A set's [`Tally`]. The set is sorted by address, so an IP's entries are adjacent: its
@@ -303,7 +317,13 @@ mod tests {
         PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Connected,
+            map: false,
         }
+    }
+
+    /// [`report`] with no GeoIP table.
+    fn report(at: u64, query: PeersQuery, nodes: &[(NodeId, Option<&RunPeers>)]) -> PeersReport {
+        super::report(at, query, nodes, &crate::peers::tests::absent())
     }
 
     #[test]
@@ -531,6 +551,7 @@ mod tests {
         let book = |state: Option<BookState>| PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Book { state },
+            map: false,
         };
 
         let all = report(AT + 10, book(None), &ids);

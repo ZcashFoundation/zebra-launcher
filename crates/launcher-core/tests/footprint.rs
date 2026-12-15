@@ -36,6 +36,7 @@ use std::{
 };
 
 use launcher_core::{
+    geo::{self, GeoConfig},
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
@@ -268,7 +269,8 @@ async fn measure(reads: TreeReads) {
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src-tauri/src/lib.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    let peers = peers::spawn(&registry, PEERS_EVERY);
+    let geo = geo::spawn(GeoConfig::new(&paths));
+    let peers = peers::spawn(&registry, PEERS_EVERY, geo.view.clone());
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
@@ -879,6 +881,7 @@ async fn ask_for_books(ipc: &Ipc, peers: &PeerWatchHandle) -> bool {
     let query = PeersQuery {
         network: Network::Mainnet,
         set,
+        map: false,
     };
     match peers.report(query).await {
         Ok(report) => {

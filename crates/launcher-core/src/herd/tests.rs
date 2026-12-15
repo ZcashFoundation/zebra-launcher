@@ -156,6 +156,7 @@ impl Fixture {
                 spec: spec_rx,
                 status: status_rx,
                 stats: stats_rx,
+                details: watch::channel(None).1,
                 rpc: rpc_rx,
             });
             nodes.push(Node {

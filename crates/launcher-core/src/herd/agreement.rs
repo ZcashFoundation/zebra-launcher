@@ -32,7 +32,7 @@ use std::{
 
 use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
 use launcher_types::{
-    BuildId, Network, NodeId, NodeStats, Phase, Status,
+    BuildId, Network, NodeDetails, NodeId, NodeStats, Phase, Status,
     herd::{BlockRef, HerdView},
 };
 use tokio::{
@@ -85,6 +85,7 @@ pub struct MemberInput {
     pub spec: watch::Receiver<NodeSpec>,
     pub status: watch::Receiver<Status>,
     pub stats: watch::Receiver<Option<NodeStats>>,
+    pub details: watch::Receiver<Option<NodeDetails>>,
     /// The monitor's client of the node's current run, which the probes share.
     pub rpc: watch::Receiver<Option<RpcClient>>,
 }
@@ -98,6 +99,7 @@ impl MemberInput {
             spec: node.watch_spec(),
             status: node.supervisor.watch_status(),
             stats: node.stats.clone(),
+            details: node.details.clone(),
             rpc: node.rpc.clone(),
         }
     }

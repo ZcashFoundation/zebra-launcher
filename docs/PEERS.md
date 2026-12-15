@@ -91,6 +91,28 @@ once, from its entry with the newest `last_response` that has an agent, so a pee
 of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
 groups' prefixes and each node's 5 most common agents; never an IP.
 
+## The map
+
+With `map` in its query, a report also places its sets on the world map
+([MAP.md](MAP.md)), from the same sets as Overlap: the chosen network's first 8 Running nodes,
+their connected peers or their book entries in the state row's state.
+
+- **Where.** Once a GeoIP table is installed ([MAP.md](MAP.md#geoip)), PeerWatch looks up each
+  new list and book on a blocking thread, one job at a time, and keeps a 2-byte place beside
+  each entry; when the table changes, one job places them all again. Lookups read the table on
+  this computer, and an address that is not public is never looked up. Before any table, and
+  until a new list or book is placed (a few milliseconds), its IPs count as not placed.
+- **When last seen.** A connected peer is seen now. A book entry is seen within 24 hours when
+  its `last_response` is at most a day before the report, and older otherwise, also with no time
+  or one more than 10 minutes after the fetch.
+- **What it counts.** Each IP once, at its 1° cell and country, under the mask of the nodes
+  whose sets hold it and the newest age of its entries: counts per place, mask and age, the
+  2,048 largest first, with the IPs of the counts left out and those with no place. It carries
+  the GeoIP job's state and the month of the table in use. No IP, prefix or agent.
+- **Cost.** A map book view fetches books as any book view does, so the fetch cadence is the
+  same. Places take 2 bytes per entry: at most 96 KB for 8 nodes' lists (1,000 peers each) and
+  full books (5,000 entries each).
+
 ## What the data can and cannot say
 
 - **zebrad's `getpeerinfo`** lists the peers that answered within 119 s: a departure shows up
@@ -146,14 +168,18 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
 
 - **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends,
   and on the desktop its latest book, which also goes 10 minutes after a book view last asked
-  (`BOOK_KEEP`). A book never enters PeerWatch's published samples.
+  (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
+  Network crawling, PeerWatch also hands the crawler, in memory, each network's own nodes: their
+  highest protocol version and tip, the IPs their lists hold, and their outbound peers
+  ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.
 - **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
   joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
 - **Counts only for the website.** PeerWatch publishes numbers to the rest of Zeal, and the
-  planned website will serve those alone: no IP, group prefix, agent or book.
+  planned website will serve those alone: no IP, group prefix, agent or book. The map's layer
+  holds 1° cells, country codes and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
