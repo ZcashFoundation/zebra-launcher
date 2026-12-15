@@ -44,11 +44,12 @@ is asked for. Zeal makes no request in the background.
   while Zeal keeps running; Zeal never fetches it on its own.
 
 **The download.** HTTPS only, and no redirect may leave HTTPS. It is refused past 160 MiB,
-whether the server declares that size or sends it, after 60 s with no byte, or after 30 minutes
-in all. Its progress shows every second, and Cancel stops it and deletes the partial file. The
-file is then decompressed and checked row by row ([SECURITY.md](SECURITY.md#untrusted-input)), in
-a few seconds. A failure names its kind (network, not found, not yet published, too large,
-invalid file, or disk), and the table in use stays.
+whether the server declares that size or sends it, or after 60 s with no byte, however long it
+has gone on: a slow link that keeps sending finishes. Its progress shows every second, and
+Cancel stops it and deletes the partial file. The file is then decompressed and checked row by
+row ([SECURITY.md](SECURITY.md#untrusted-input)), in a few seconds. A failure names its kind
+(network, not found, not yet published, too large, invalid file, or disk), and the table in use
+stays.
 
 **On disk.** `<app_local_data_dir>/zeal/geoip/` ([UNINSTALL.md](UNINSTALL.md)) holds public data
 only, never a peer's address:

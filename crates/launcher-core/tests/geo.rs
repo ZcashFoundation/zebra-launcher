@@ -1,9 +1,11 @@
 //! The GeoIP actor against a local fake DB-IP, with the clock in December 2026: a month's file
 //! becomes the table in use and the older one goes; a 404 for this month falls back to the month
 //! before, or is "not yet published" while that one is installed; a second Fetch during the build
-//! is the first; a month the clock turns to while Zeal runs is offered; both missing; the download's caps, a stall and Cancel; a file that does not
-//! decompress or passes the uncompressed cap; cleanup at start, until which the view is
-//! `Building`, not `Absent`; and the production client, which sends no `http:` request.
+//! is the first; a month the clock turns to while Zeal runs is offered; both missing; the
+//! download's caps, a stall and Cancel; a slow download that keeps arriving finishes, however
+//! long it takes; a file that does not decompress or passes the uncompressed cap; cleanup at
+//! start, until which the view is `Building`, not `Absent`; and the production client, which
+//! sends no `http:` request.
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -64,6 +66,8 @@ enum Answer {
     Endless,
     /// A length under the cap, ten bytes, then nothing.
     Stalls,
+    /// The file, a byte every 30 s.
+    Slow(Vec<u8>),
 }
 
 /// The answer for each month's file; any other month is a 404, and `/moved` redirects to
@@ -119,6 +123,18 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, addr: SocketAddr, n: Arc
             let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789";
             let _ = stream.write_all(head.as_bytes()).await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
+            return;
+        }
+        Some(Answer::Slow(file)) => {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
+            let _ = stream.set_nodelay(true);
+            let _ = stream.write_all(head.as_bytes()).await;
+            for byte in file {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if stream.write_all(&[*byte]).await.is_err() {
+                    return;
+                }
+            }
             return;
         }
     };
@@ -336,6 +352,39 @@ async fn a_download_over_the_cap_or_stalled_fails_and_leaves_nothing() {
             "{kind:?}"
         );
     }
+}
+
+/// Merge review: the download had 30 minutes in all, as a release's had before sweep 2 T13, so
+/// below about 47 KB/s DB-IP's 84.5 MB never finished, and each Retry began again from byte 0
+/// under the same limit. Only a download that stops fails now, however long one that goes on
+/// takes.
+#[tokio::test(start_paused = true)]
+async fn a_slow_download_that_keeps_arriving_becomes_the_table_in_use() {
+    let file = gz(CSV);
+    // A byte every 30 s: over an hour in all, within the production stall limit.
+    assert!(file.len() > 2 * 60, "{} bytes", file.len());
+    let (addr, _) = serve(Site::from([("2026-12", Answer::Slow(file))])).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = GeoConfig {
+        stall: Duration::from_secs(60),
+        ..config(root.path(), addr)
+    };
+    let mut handle = geo::spawn(config);
+    let began = tokio::time::Instant::now();
+    fetch(&handle).await;
+    // The clock is paused: the hours the download takes pass at once.
+    let ended =
+        |view: &GeoView| matches!(view.state, GeoState::Ready { .. } | GeoState::Failed { .. });
+    let ended = handle.view.wait_for(ended);
+    let view = tokio::time::timeout(Duration::from_secs(4 * 3600), ended).await;
+    let view = view
+        .expect("ended within 4 hours")
+        .expect("the task runs")
+        .clone();
+    assert_eq!(view.state, GeoState::Ready { newer: false });
+    assert_eq!(month(&view), Some("2026-12"));
+    let took = began.elapsed();
+    assert!(took > Duration::from_secs(60 * 60), "{took:?}");
 }
 
 #[tokio::test]
