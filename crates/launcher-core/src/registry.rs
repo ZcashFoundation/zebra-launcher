@@ -1967,11 +1967,14 @@ impl Actor {
     }
 
     /// Adds the planned node `spec`, whose data folder was checked. `kept`: its folder may hold
-    /// a chain, so it is prepared as at a start and never removed.
+    /// a chain, so it is prepared as at a start and never removed, unless follow mode makes the
+    /// node, which it does only where no folder is ([`crate::follow::plan`]).
     async fn add(&mut self, spec: NodeSpec, kept: bool) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
+        // A folder left by a failed add would keep follow mode from ever making the node.
+        let made = !kept || spec.followed;
         let specs = self.specs();
         // The folder is new unless `kept`: a removed node's folder keeps its id from being
         // planned. Created, and the node's runtime with it, before the list
@@ -2001,7 +2004,7 @@ impl Actor {
         let runtime = match self.new_runtime(spec.clone()) {
             Ok(runtime) => runtime,
             Err(err) => {
-                if !kept {
+                if made {
                     let _ = remove_folder(folder).await;
                 }
                 return Err(NodeError::Failed(format!(
@@ -2017,7 +2020,7 @@ impl Actor {
             // files) keeps a folder with an open file: `remove_folder` retries
             // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
-            if !kept {
+            if made {
                 let _ = remove_folder(folder).await;
             }
             return Err(err);

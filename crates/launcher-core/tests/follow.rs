@@ -651,3 +651,30 @@ async fn a_folder_left_in_nodes_is_never_taken() {
     assert_eq!(ids(&made.add), [left.as_str()]);
     within(registry.shutdown()).await;
 }
+
+/// A node follow mode adds that cannot be saved leaves no folder behind, which would keep its
+/// release from ever running: the next pass makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_node_that_cannot_be_saved_leaves_no_folder() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (paths, settings, registry) = headless_registry(dir.path());
+    // launcher.json cannot be replaced while a folder holds its name.
+    let file = paths.settings_file();
+    let _ = fs::remove_file(&file);
+    fs::create_dir_all(file.join("held")).expect("a folder in launcher.json's place");
+    let made = id("zebrad-v7-3-0-mainnet");
+    let (follow, releases) = (config_free(&[NodeKind::Zebrad]), [listed("v7.3.0")]);
+    let mut state = FollowState::default();
+    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let plan = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW);
+    let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
+    assert!(registry.node(&made).is_err(), "{alerts:?}");
+    let folder = paths.node_folder(&made).data_dir().to_path_buf();
+    assert!(!folder.exists(), "{alerts:?}");
+
+    fs::remove_dir_all(&file).expect("the folder goes");
+    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let again = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW + 60);
+    assert_eq!(ids(&again.add), [made.as_str()]);
+    within(registry.shutdown()).await;
+}
