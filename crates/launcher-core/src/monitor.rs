@@ -804,6 +804,10 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
                 plan.probes(&spec.id)
                     .then(|| (plan, spec.id.clone(), &*link))
             });
+        if run.prober.is_none() {
+            // Written by an earlier prober, which no longer runs: no wake for the next one.
+            probe.mark_unchanged();
+        }
         run.probe(plan, &out.probe);
 
         let now = Instant::now();
@@ -1292,6 +1296,39 @@ mod tests {
         };
         run.follow(&unsupported, p, &out);
         assert!(run.unsupported);
+    }
+
+    /// A new run's prober forgets what its node's last prober saw: after a run without
+    /// `getbestblockheightandhash`, an upgraded node whose first probe fails shows that failure
+    /// and is still probed.
+    #[tokio::test]
+    async fn a_new_prober_forgets_the_last_runs_missing_method() {
+        let (mut run, out, _stats) = run_and_outputs();
+        out.probe.send_replace(ProbeTip {
+            unsupported: true,
+            ..ProbeTip::default()
+        });
+        let mut probe = out.probe.subscribe();
+        let (link, _ends) = perf::link();
+        let node = NodeId::new("a").expect("a valid id");
+        let plan = PerfPlan {
+            measure: true,
+            probe: Arc::new([node.clone()].into()),
+            ..PerfPlan::off()
+        };
+        let probed = || Some((plan.clone(), node.clone(), &link));
+        run.probe(probed(), &out.probe);
+        // The made-up address has no cookie: the first probe fails.
+        let woke = tokio::time::timeout(Duration::from_secs(5), probe.changed()).await;
+        woke.expect("the first probe ends")
+            .expect("the monitor holds the sender");
+        let tip = probe.borrow_and_update().clone();
+        let p = &mut None;
+        run.follow(&tip, p, &out);
+        assert!(p.is_some(), "the failure is the problem: {tip:?}");
+        assert!(!run.unsupported, "{tip:?}");
+        run.probe(probed(), &out.probe);
+        assert!(run.prober.is_some(), "still probed");
     }
 
     #[tokio::test]

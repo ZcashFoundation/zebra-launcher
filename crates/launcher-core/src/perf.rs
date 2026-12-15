@@ -223,7 +223,8 @@ pub fn wall_ms() -> u64 {
 }
 
 /// What a node's prober last saw. One per node, kept across its probers; the prober is its
-/// only writer. Its counters change silently: receivers wake only on a new hash, a finished
+/// only writer, and each new one clears `failing` and `unsupported`, which held for an earlier
+/// run. Its counters change silently: receivers wake only on a new hash, a finished
 /// `getblock`, a probe failing or answering again, a node without the method, or every
 /// [`WAKE_EVERY`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -348,8 +349,13 @@ impl Drop for Prober {
     }
 }
 
-/// Starts a prober. Must be called inside a Tokio runtime.
+/// Starts a prober, first clearing what an earlier one saw of the node's failures, silently.
+/// Must be called inside a Tokio runtime.
 pub fn spawn<P: Probe>(config: ProberConfig<P>) -> Prober {
+    config.tip.send_if_modified(|tip| {
+        (tip.failing, tip.unsupported) = (None, false);
+        false
+    });
     Prober(tokio::spawn(probe(config)))
 }
 

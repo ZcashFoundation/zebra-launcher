@@ -87,7 +87,7 @@ block, in bytes) or a parent that is not 64 hex digits fails the call, and the b
 
 | Type | Holds |
 |---|---|
-| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's tick, height and hash; whether its `getblock` is done; the failing probe's error; whether the node lacks the method; the counts of probes (answered, errors, timeouts, summed round trip) and of `getblock` errors, timeouts and skips since Zeal started |
+| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's tick, height and hash; whether its `getblock` is done; the failing probe's error and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) and of `getblock` errors, timeouts and skips since Zeal started |
 | `Sighting` | the node, its run, the tick, the wall time, whether it is timed, the height and hash, the node's peer count (from its last `getinfo`), and the block's `BlockFacts` (size, transactions, parent, `getblock` round trip) or why there are none (`RpcFail`: error, timeout, skipped) |
 
 The counts in `ProbeTip` change silently: its receivers are woken only by a new hash, a
