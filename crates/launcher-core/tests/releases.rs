@@ -8,8 +8,8 @@
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
 //! kept running when a restart's release cannot be had, given the release saved while it ran
-//! before a config apply's restart, its status naming that release while it downloads,
-//! removed with its release, and retiring
+//! before a config apply's restart, its status naming that release while it downloads, and no
+//! longer once the node stops meanwhile, removed with its release, and retiring
 //! it at their end of support. Linux only, as releases are. The server plays Zakura's v1.9.1
 //! from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
 //! program runs fake-zebrad, or from a folder beside it whose program does not.
@@ -1112,6 +1112,63 @@ async fn a_config_apply_names_the_release_it_downloads_while_the_node_runs() {
         (Phase::Running, pid, None)
     );
     within(registry.shutdown()).await;
+}
+
+/// V16 review: the status named the release a config apply downloads until the download ended,
+/// also once the node stopped meanwhile, so a stopped node read "Downloading v1.9.1" and
+/// "Starting" for the rest of the download, and the apply then started nothing. A node that
+/// leaves its active phase, by a stop or on its own (zebrad exits 0 on a SIGTERM from outside
+/// Zeal, with no stop sent), now ends the apply's wait and the status line at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_stopped_while_a_config_apply_downloads_its_release_reads_stopped() {
+    for on_its_own in [false, true] {
+        let (addr, _) = serve(site(Archive::Stalls)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        // The default stall (60 s) outlasts every wait below.
+        let releases = releases::spawn(config(root.path(), addr));
+        let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+        let picked = root.path().join("zakurad");
+        std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+        let to = |program| NodeUpdate {
+            program: Some(program),
+            ..NodeUpdate::default()
+        };
+        let file = NodeProgram::File {
+            path: picked.display().to_string(),
+        };
+        within(registry.update(&node.id, to(file)))
+            .await
+            .expect("a Zakura program");
+        within(node.start(&first_run_done(), StartOptions::default()))
+            .await
+            .expect("it runs");
+        within(registry.update(&node.id, to(on_release())))
+            .await
+            .expect("taken at the next start");
+        let apply = tokio::spawn({
+            let node = node.clone();
+            async move { node.program_for_restart().await }
+        });
+        let shows = |s: &Status| s.phase == Phase::Running && s.downloading.as_deref() == Some(TAG);
+        wait_status(&node.supervisor, LIMIT, "downloading while it runs", shows).await;
+
+        if on_its_own {
+            let pid = node.supervisor.status().pid.expect("it runs");
+            let pid =
+                nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signalled");
+        } else {
+            within(node.supervisor.stop()).await.expect("stopped");
+        }
+        let ended = |s: &Status| s.phase == Phase::Stopped && s.downloading.is_none();
+        wait_status(&node.supervisor, LIMIT, "stopped, with no download", ended).await;
+        let prepared = within(apply).await.expect("the apply's task");
+        assert!(
+            prepared.is_ok(),
+            "the apply saves without a restart: {prepared:?}"
+        );
+        within(registry.shutdown()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

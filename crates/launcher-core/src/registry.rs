@@ -578,7 +578,10 @@ impl NodeHandle {
     /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
     /// runs the one saved since it started, a release downloaded first. One that cannot be had
     /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
-    /// start permit. The status names a release it downloads, as a start's ([`Self::prepare`]).
+    /// start permit. The status names a release it downloads, as a start's ([`Self::prepare`]),
+    /// until the node leaves its active phase: a stop, an exit of its own or a failure then ends
+    /// the wait with `Ok`, as the apply restarts no such node, and the download goes on
+    /// without it.
     pub async fn program_for_restart(&self) -> Result<(), StartError> {
         if !self.supervisor.status().phase.is_active() {
             return Ok(());
@@ -587,7 +590,10 @@ impl NodeHandle {
         if downloading.is_some() {
             self.supervisor.set_downloading(downloading.clone()).await?;
         }
-        let set = self.set_program(true).await;
+        let set = tokio::select! {
+            set = self.set_program(true) => set,
+            Ok(_) = self.supervisor.wait_until(|status| !status.phase.is_active()) => Ok(()),
+        };
         if downloading.is_some() {
             self.supervisor.set_downloading(None).await?;
         }

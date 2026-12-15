@@ -212,7 +212,9 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   header turn busy; the tray counts the node as starting, so its Stop ends the start.
   A restart of a running node, the strip's or a configuration save's, downloads the release
   before it stops the node, and its status names the release the same way: the strip reads
-  "Running · downloading v1.9.2…", and the node shows as running everywhere else.
+  "Running · downloading v1.9.2…", and the node shows as running everywhere else. A stop
+  meanwhile ends the restart and the line with it; a configuration save's ends too when the
+  node exits or fails, and the save then keeps the file for the next start.
   Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
