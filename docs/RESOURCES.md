@@ -780,7 +780,8 @@ rows.
   node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
   measured).
 - **Ready.** A node's row in memory has `rd` when its run is live and the node is ready:
-  `/ready` answers 200, or without a health port its tip is at its estimate. A coarse row keeps
+  `/ready` answers 200, or without a health port its tip is at its estimate, by statistics that
+  answered within 45 s of the row (a hung node keeps its last ones). A coarse row keeps
   it only when every row of its minute or 10 minutes had it, so it means the node was ready at
   every 10 s row since its tier's row before; it is written only when set (about 15 KB a day
   per series), and rows stored without it read as not ready.

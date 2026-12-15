@@ -17,7 +17,7 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, MachineResources, NodeProgram, NodeResources, at_tip,
+    ExitClass, MachineResources, NodeProgram, NodeResources, STALE_AFTER, at_tip,
     history::{ReadyWindow, Row, Span},
     metrics::names,
 };
@@ -407,8 +407,9 @@ pub struct NodeView {
     churn: Option<(u64, [u32; 4])>,
     /// The address book's gauges on its metrics page.
     book: Option<[u16; 5]>,
-    /// Ready: `/ready` answers 200, or without a health port its tip is at its estimate.
-    ready: bool,
+    /// When its statistics, which say it is ready, answered: `/ready` answers 200, or without
+    /// a health port its tip is at its estimate.
+    ready: Option<SystemTime>,
 }
 
 impl NodeView {
@@ -468,11 +469,13 @@ impl NodeView {
             requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
             churn: sample.map(|sample| (sample.run, sample.churn)),
             book: book.map(|peers| peers.book),
-            ready: (feed.stats.borrow().as_ref()).is_some_and(|s| {
-                (s.ready).unwrap_or_else(|| {
-                    at_tip(s.height, s.estimated_height, s.verification_progress)
+            ready: (feed.stats.borrow().as_ref())
+                .filter(|s| {
+                    (s.ready).unwrap_or_else(|| {
+                        at_tip(s.height, s.estimated_height, s.verification_progress)
+                    })
                 })
-            }),
+                .map(|s| s.updated_at),
         }
     }
 
@@ -925,7 +928,9 @@ impl NodeSeries {
             estimated_height: view.estimated,
             churn: Some(total.churn),
             book: view.book,
-            rd: view.ready && view.probe.is_some(),
+            // Ready while its statistics are fresh: a hung node keeps its last ones.
+            rd: (view.ready).is_some_and(|at| unix(at).saturating_add(STALE_AFTER.as_secs()) >= t)
+                && view.probe.is_some(),
         }
     }
 }

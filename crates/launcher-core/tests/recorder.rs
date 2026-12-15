@@ -777,6 +777,34 @@ fn minute_rows_say_whether_the_node_was_ready_and_latest_has_its_ready_window() 
     assert_eq!(minutes, ready);
 }
 
+/// A node whose statistics stop coming, as when it hangs, is not ready from 45 s after their
+/// last answer (`STALE_AFTER`), though the last still says ready: its hang and the catch-up
+/// after it stay out of its ready window.
+#[test]
+fn a_node_whose_statistics_went_stale_is_not_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut rows = Vec::new();
+    for k in 1..=12 {
+        let t = T0 + 10 * k;
+        let cpu = f64::from(u32::try_from(k).expect("a few ticks"));
+        node.sample(sample(1, T0, t - 5, cpu, k, GIB));
+        // The statistics answer up to T0 + 30, then never again.
+        if k <= 3 {
+            node.stats.send_replace(Some(NodeStats {
+                ready: Some(true),
+                updated_at: at(t),
+                ..stats(3_000_000, 8)
+            }));
+        }
+        let row = tick(&mut recorder, &mut rows);
+        assert_eq!(row.rd, t <= T0 + 30 + 45, "the row at T0 + {}", 10 * k);
+    }
+}
+
 /// Rows stored before `rd` read as not ready, and give no ready time; a row with it reads back.
 #[test]
 fn rows_stored_without_rd_still_load() {
