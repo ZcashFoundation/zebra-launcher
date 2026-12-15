@@ -193,7 +193,7 @@ document reads.
 | Rule | Detail |
 |---|---|
 | Window | The 24 h up to the newest record. The 7 days are for the Performance page's tables (M6) |
-| Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, else its first zebrad node in the list. Every other node is compared with it |
+| Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, figures or not; else its first zebrad node in the list with figures (records of the build it runs in the window), else its first node with figures: a syncing or halted zebrad listed first is passed over. Every other node is compared with it |
 | Nodes shown | The network's nodes now, each with the records of the build it runs now: its figures restart at a new build, as perf.zfnd.org's history restarts at a release. A node with no such record is not shown |
 | Stale and split | Counted, and left out of every other figure |
 | Block sets | `getblock` distributions: the blocks every node measured now (the probe set) has a time for (`common_n`); a node shown but not measured now (stopped, halted or behind) uses its own. Lags: each node's own. A comparison: the blocks both nodes have a value for |

@@ -716,7 +716,7 @@ impl Default for PerfSettings {
 }
 
 /// The node each network's others are compared with; `None`, or a node not on the network,
-/// takes its first zebrad node.
+/// takes its first zebrad node with figures (docs/PERF.md, "Figures").
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Baselines {

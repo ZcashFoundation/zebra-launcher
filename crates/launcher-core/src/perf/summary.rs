@@ -72,8 +72,11 @@ struct Ob {
 
 /// What [`Store::summary`] reads besides the records.
 pub struct View<'a> {
-    /// The network's nodes now, with the build each runs: a node's figures restart at a new one.
+    /// The network's nodes now, the zebrad nodes first, each kind in the list's order, with the
+    /// build each runs: a node's figures restart at a new one.
     pub nodes: &'a [(NodeId, Option<BuildTag>)],
+    /// The settings' baseline, if it names a node of the network; else the first node of
+    /// `nodes` with figures.
     pub baseline: Option<&'a NodeId>,
     /// The nodes measured now (the probe set), whose `getblock` distributions share a block set.
     pub measured: BTreeSet<NodeId>,
@@ -210,8 +213,14 @@ impl Store {
             };
             (id.clone(), node)
         });
-        let base = v.baseline.and_then(|id| cols.get(id));
-        let others = cols.iter().filter(|(id, _)| Some(**id) != v.baseline);
+        let shown = v
+            .nodes
+            .iter()
+            .map(|(id, _)| id)
+            .find(|id| cols.contains_key(id));
+        let baseline = v.baseline.or(shown);
+        let base = baseline.and_then(|id| cols.get(id));
+        let others = cols.iter().filter(|(id, _)| Some(**id) != baseline);
         let comparisons = others.filter_map(|(&id, col)| {
             let both = base?.iter().zip(col);
             let diffs: Vec<f64> = (both.clone())
@@ -229,7 +238,7 @@ impl Store {
         Some(PerfStatus {
             measuring: v.measuring,
             tick_ms: v.tick_ms,
-            baseline: v.baseline.cloned(),
+            baseline: baseline.cloned(),
             seq: self.seq,
             blocks: day.len(),
             common_n: common.iter().filter(|&&both| both).count(),
@@ -450,6 +459,47 @@ mod tests {
         let n = |node: &str| perf.nodes[&id(node)].getblock_ms.n;
         assert_eq!(perf.common_n, 40);
         assert_eq!((n("node-a"), n("node-b"), n("node-c")), (40, 40, 15));
+    }
+
+    /// With no baseline set, the first zebrad node with figures is the baseline (`View::nodes`
+    /// lists the zebrad nodes first), else the first node with figures: one listed first that
+    /// has none, as it is syncing, is passed over. A baseline set is kept, figures or not.
+    #[test]
+    fn the_default_baseline_is_the_first_node_with_figures() {
+        let mut store = Store::default();
+        for k in 0..10 {
+            let nodes = vec![
+                ("zakura-a", seen(0, 1.0, 1)),
+                ("zebrad-b", seen(250, 2.0, 1)),
+                ("zebrad-c", seen(0, 1.0, 1)),
+            ];
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let listed = |names: &[&str]| -> Vec<_> {
+            (names.iter()).map(|n| (id(n), Some(BuildTag(1)))).collect()
+        };
+        let nodes = listed(&["zebrad-syncing", "zebrad-b", "zebrad-c", "zakura-a"]);
+        let syncing = id("zebrad-syncing");
+        let default = View {
+            baseline: None,
+            ..view(&nodes, &syncing)
+        };
+        let perf = store.summary(&default).expect("records");
+        assert_eq!(perf.baseline, Some(id("zebrad-b")));
+        assert_eq!(
+            perf.comparisons.keys().collect::<Vec<_>>(),
+            [&id("zakura-a"), &id("zebrad-c")]
+        );
+        let zakura = listed(&["zebrad-syncing", "zakura-a"]);
+        let perf = (store.summary(&View {
+            baseline: None,
+            ..view(&zakura, &syncing)
+        }))
+        .expect("records");
+        assert_eq!(perf.baseline, Some(id("zakura-a")));
+        let set = store.summary(&view(&nodes, &syncing)).expect("records");
+        assert_eq!(set.baseline, Some(syncing));
+        assert!(set.comparisons.is_empty(), "{:?}", set.comparisons);
     }
 
     /// The figures change only with a record or with what they are summed with, such as a

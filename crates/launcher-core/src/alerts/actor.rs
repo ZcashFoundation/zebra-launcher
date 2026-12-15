@@ -516,8 +516,8 @@ impl Actor<'_> {
 
     /// Each network's figures afresh, where a record finalized since or what they are summed
     /// with changed ([`Store::changed`]); `None` when neither did. The baseline is the
-    /// settings', else the network's first zebrad node, and each node's figures restart at the
-    /// build it runs now.
+    /// settings', else the network's first zebrad node with figures, else its first node with
+    /// figures, and each node's figures restart at the build it runs now.
     fn summarize(
         &mut self,
         obs: &Observation,
@@ -529,22 +529,16 @@ impl Actor<'_> {
         let mut figures = None;
         for network in NETWORKS {
             let i = index(network);
-            let on = obs
-                .nodes
-                .iter()
-                .zip(seen)
-                .filter(|(n, _)| n.network == network);
-            let builds: Vec<_> = (on.clone())
+            let on = obs.nodes.iter().zip(seen);
+            let mut on: Vec<_> = on.filter(|(n, _)| n.network == network).collect();
+            on.sort_by_key(|(_, (info, ..))| info.kind != NodeKind::Zebrad);
+            let builds: Vec<_> = (on.iter())
                 .map(|(n, (_, status, ..))| {
                     (n.id.clone(), status.build.as_ref().and_then(BuildId::tag))
                 })
                 .collect();
-            let zebrad = on
-                .clone()
-                .find(|(_, (info, ..))| info.kind == NodeKind::Zebrad);
             let baseline = (settings.baseline.of(network))
                 .filter(|id| builds.iter().any(|(n, _)| n == *id))
-                .or(zebrad.map(|(n, _)| &n.id))
                 .cloned();
             let probes = (builds.iter())
                 .filter_map(|(id, _)| Some((id, nodes.iter().find(|n| n.id == *id)?)))
