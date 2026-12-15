@@ -18,8 +18,9 @@ const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 const MAX_ENTRIES: usize = 10_000;
-/// The least time between two contacts with one IP: Zebra refuses a second one within 119 s.
-const GAP: u64 = 2 * MINUTE;
+/// The least time from the end of a contact with one IP to the next: Zebra and Zakura refuse a
+/// second one within 119 s of the first's accept, and a monotonic clock may run a few % fast.
+const GAP: u64 = 150_000;
 /// A node is probed again 6 h after its last handshake, and counts as reachable for 12 h.
 const REPROBE: u64 = 6 * HOUR;
 /// The waits after a 1st and a 2nd failed dial in a row; a 3rd rests the entry for a day.
@@ -798,26 +799,29 @@ mod tests {
         );
     }
 
+    /// Zebra and Zakura turn away an IP's connection within 119 s of its last one's accept, by
+    /// their clocks; 150 s from the end of the last contact leaves room for a monotonic clock that
+    /// runs a few % fast, as WSL2's did (2.9 %).
     #[test]
-    fn an_ip_is_contacted_again_120_s_after_its_last_contact_ends() {
-        let mut crawl = Test::default();
+    fn an_ip_is_contacted_again_150_s_after_its_last_contact_ends() {
+        let (mut crawl, gap) = (Test::default(), 150 * SECOND);
         let at = reach(&mut crawl, &[nth(1)], 0, T0);
-        assert_eq!(crawl.next(at + GAP - 1), None);
-        let Some(Dial::Listen { id, .. }) = crawl.next(at + GAP) else {
+        assert_eq!(crawl.next(at + gap - 1), None);
+        let Some(Dial::Listen { id, .. }) = crawl.next(at + gap) else {
             panic!("a listener")
         };
         assert_eq!(
-            crawl.next(at + GAP + HOUR - 1),
+            crawl.next(at + gap + HOUR - 1),
             None,
             "a listener holds the IP"
         );
         crawl.closed(id, Ok(()), at + HOUR);
-        assert_eq!(crawl.next(at + HOUR + GAP - 1), None);
+        assert_eq!(crawl.next(at + HOUR + gap - 1), None);
         let getaddr = Dial::Probe {
             addr: nth(1),
             getaddr: true,
         };
-        assert_eq!(crawl.next(at + HOUR + GAP), Some(getaddr));
+        assert_eq!(crawl.next(at + HOUR + gap), Some(getaddr));
     }
 
     // Schedule.

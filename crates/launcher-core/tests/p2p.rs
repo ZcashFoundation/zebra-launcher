@@ -627,7 +627,7 @@ mod crawler {
             "the DNS seed is probed, with no getaddr yet"
         );
 
-        // 120 s after the probe, a getaddr: C and D join and are probed; D's checksum is wrong.
+        // 150 s after the probe, a getaddr: C and D join and are probed; D's checksum is wrong.
         let layer = crawler
             .view(|layer| layer.known == 4 && layer.behind == 2)
             .await;

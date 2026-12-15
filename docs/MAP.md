@@ -110,7 +110,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Rule | Value |
 |---|---|
 | New connections | At most 1 a second, and at most 4 probes at a time |
-| One IP | One connection at a time, and none within 120 s of the last one's end: Zebra refuses a second inbound connection from an IP within 119 s |
+| One IP | One connection at a time, and none within 150 s of the last one's end: Zebra and Zakura refuse a second inbound connection from an IP within 119 s of the first, by their clocks, and Zeal's may run a few % fast |
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
 | Untried entries | At most 300 dials an hour to entries that never completed a handshake |
@@ -121,7 +121,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 
 **The listener.** It keeps k = min(8, ⌈N/8⌉, E) connections for N reachable nodes and E eligible
 /16s. A node is eligible when it is current (within 1,000 blocks of the own tip), Zeal probed it
-itself, no own node is connected to it, its last contact ended over 120 s ago and it is not
+itself, no own node is connected to it, its last contact ended over 150 s ago and it is not
 resting; the sample takes at most one node per /16, picked uniformly at random. Each connection
 lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample. A connection to an
 IP that an own node connects to closes at once.
