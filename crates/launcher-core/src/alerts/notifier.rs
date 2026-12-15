@@ -22,7 +22,7 @@ use launcher_types::{
     status::{StatusDoc, WebhookStatus},
 };
 use reqwest_tls::{
-    Client, Response, StatusCode,
+    Client, RequestBuilder, Response, StatusCode,
     header::{CONTENT_TYPE, RETRY_AFTER},
     redirect,
 };
@@ -38,6 +38,7 @@ use super::{
     actor::{NotifierHealth, caught},
     digest,
     rules::{self, unix},
+    status::url_hash,
     store,
 };
 use crate::{paths::Paths, recorder::Latest};
@@ -183,31 +184,30 @@ fn client(timeout: Duration) -> Result<Client, reqwest_tls::Error> {
 pub async fn send_test(settings: &AlertSettings, name: &str) -> [Option<Result<u16, String>>; 2] {
     let text = "from zeal-headless notify-test".into();
     let alert = rules::labelled(unix(SystemTime::now()), AlertKind::Test, text);
-    let client = client(Timing::default().timeout).map_err(|err| err.without_url().to_string());
+    let text = |err: reqwest_tls::Error| err.without_url().to_string();
+    let client = client(Timing::default().timeout).map_err(text);
     let body = payload(&alert, settings.webhook_format, name);
-    let post = |client: &Client, url: &String| {
-        let post = client.post(url).header(CONTENT_TYPE, "application/json");
-        post.body(body.clone())
-    };
-    let requests: [Option<Result<_, &String>>; 2] = [
-        (settings.webhook_url.as_ref()).map(|url| Ok(post(client.as_ref()?, url))),
-        (settings.heartbeat_url.as_ref()).map(|url| Ok(client.as_ref()?.get(url))),
-    ];
-    let mut answers = [None, None];
-    for (answer, request) in answers.iter_mut().zip(requests) {
-        *answer = match request {
-            None => None,
-            Some(Err(err)) => Some(Err(err.clone())),
-            Some(Ok(request)) => {
-                let got = request
-                    .send()
-                    .await
-                    .map_err(|err| err.without_url().to_string());
-                Some(got.map(|got| got.status().as_u16()))
-            }
+    let ask = async |url: &Option<String>, post: bool| {
+        let (url, client) = (url.as_ref()?, client.as_ref().map_err(String::clone));
+        let asked = async {
+            let request = match post {
+                true => post_json(client?, url, body.clone()),
+                false => client?.get(url),
+            };
+            Ok(request.send().await.map_err(text)?.status().as_u16())
         };
-    }
-    answers
+        Some(asked.await)
+    };
+    let webhook = ask(&settings.webhook_url, true).await;
+    [webhook, ask(&settings.heartbeat_url, false).await]
+}
+
+/// A POST of the JSON `body` to `url`.
+fn post_json(client: &Client, url: &str, body: Vec<u8>) -> RequestBuilder {
+    client
+        .post(url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
 }
 
 /// Runs the Notifier, and after a panic, or without an HTTP client, `retry_first` later a new
@@ -351,18 +351,10 @@ impl Notifier<'_> {
             return;
         };
         let body = payload(&item.alert, settings.webhook_format, &self.config.name);
-        let post = self
-            .client
-            .post(url)
-            .header(CONTENT_TYPE, "application/json");
+        let sent = post_json(&self.client, &url, body).send().await;
         // Sent (true) or refused for good (false), or to send again, after the answer's
         // `Retry-After` if it has one. The answer's body is never read.
-        let answer = match post
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| err.without_url())
-        {
+        let answer = match sent.map_err(|err| err.without_url()) {
             Ok(answer) if answer.status().is_success() => Ok(true),
             Ok(answer) if refused(answer.status()) => {
                 let status = answer.status();
@@ -460,16 +452,12 @@ impl Notifier<'_> {
 
     fn publish(&self) {
         let items = &self.outbox.items;
-        let webhook = self.settings().webhook_url.map(|url| {
-            let queue = WebhookStatus {
-                pending: u32::try_from(items.len()).unwrap_or(u32::MAX),
-                oldest_pending_at: items.front().map(|item| item.queued_at),
-                last_ok_at: self.outbox.last_ok_at,
-                dropped: self.outbox.dropped,
-                // The status document hashes the URL.
-                url_hash: String::new(),
-            };
-            (url, queue)
+        let webhook = self.settings().webhook_url.map(|url| WebhookStatus {
+            pending: u32::try_from(items.len()).unwrap_or(u32::MAX),
+            oldest_pending_at: items.front().map(|item| item.queued_at),
+            last_ok_at: self.outbox.last_ok_at,
+            dropped: self.outbox.dropped,
+            url_hash: url_hash(&url),
         });
         let failing = self.failing && webhook.is_some();
         self.health

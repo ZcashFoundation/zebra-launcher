@@ -334,7 +334,7 @@ mod headless {
             tracing::warn!("the history's last rows may not be on disk");
         }
         let mut health = zeal.notifier.clone();
-        let empty = health.wait_for(|h| h.webhook.as_ref().is_none_or(|(_, q)| q.pending == 0));
+        let empty = health.wait_for(|h| h.webhook.as_ref().is_none_or(|q| q.pending == 0));
         if tokio::time::timeout(DRAIN, empty).await.is_err() {
             tracing::warn!("the webhook's outbox still holds alerts: they go after the next start");
         }

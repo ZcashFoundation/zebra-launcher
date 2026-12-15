@@ -31,8 +31,8 @@ pub struct Inputs<'a> {
     pub mode: Mode,
     pub name: &'a str,
     pub started_at: u64,
-    /// The webhook's URL, which the document carries only as its hash, and its queue.
-    pub webhook: Option<(&'a str, WebhookStatus)>,
+    /// The webhook's queue, with its URL's hash.
+    pub webhook: Option<WebhookStatus>,
     pub nodes: Vec<(&'a NodeObs, &'a NodeIn)>,
     pub herds: &'a [HerdView],
     pub volumes: &'a [VolumeUsage],
@@ -79,10 +79,7 @@ pub fn build(i: &Inputs) -> StatusDoc {
                 .iter()
                 .filter_map(|n| n.zeal_requests_per_min)
                 .reduce(u64::saturating_add),
-            webhook: i.webhook.as_ref().map(|(url, queue)| WebhookStatus {
-                url_hash: url_hash(url),
-                ..queue.clone()
-            }),
+            webhook: i.webhook.clone(),
             p2p: i.p2p,
         },
         updated_at: i.now,
@@ -669,16 +666,13 @@ mod tests {
                 mode: Mode::Headless,
                 name: "bench-1",
                 started_at: T - 7_210,
-                webhook: Some((
-                    SECRET_URL,
-                    WebhookStatus {
-                        pending: 1,
-                        oldest_pending_at: Some(T - 30),
-                        last_ok_at: Some(T - 600),
-                        dropped: 0,
-                        url_hash: SECRET_URL.into(),
-                    },
-                )),
+                webhook: Some(WebhookStatus {
+                    pending: 1,
+                    oldest_pending_at: Some(T - 30),
+                    last_ok_at: Some(T - 600),
+                    dropped: 0,
+                    url_hash: url_hash(SECRET_URL),
+                }),
                 nodes: self.obs.iter().zip(&self.ins).collect(),
                 herds: &self.herds,
                 volumes: &self.volumes,

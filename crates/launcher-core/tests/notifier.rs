@@ -234,7 +234,7 @@ fn start_with(
 }
 
 /// A status document with no node, as the Alerts task publishes before its first tick.
-fn doc(webhook: Option<(&str, WebhookStatus)>) -> StatusDoc {
+fn doc(webhook: Option<WebhookStatus>) -> StatusDoc {
     status::build(&Inputs {
         now: 1_765_000_000,
         version: "0.1.0",
@@ -350,14 +350,17 @@ async fn alerts_reach_the_sink_in_order_as_text_and_then_as_json() {
     let expected = json!({"zeal": "bench", "alert": detailed});
     assert_eq!(posted.body, expected);
     let health = run
-        .health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0))
+        .health(|h| h.webhook.as_ref().is_some_and(|w| w.pending == 0))
         .await;
-    let (hooked, queue) = health.webhook.expect("a webhook");
+    let queue = health.webhook.expect("a webhook");
     assert!(queue.last_ok_at.is_some() && !health.failing && queue.dropped == 0);
-    // The status document carries the URL only as its hash.
-    let doc = serde_json::to_string(&doc(Some((&hooked, queue)))).expect("serializes");
+    // The Notifier gives the URL only as its hash.
+    assert_eq!(
+        queue.url_hash,
+        status::url_hash(&format!("{url}/hook/{SECRET}"))
+    );
+    let doc = serde_json::to_string(&doc(Some(queue))).expect("serializes");
     assert!(!doc.contains(SECRET), "{doc}");
-    assert!(doc.contains(&status::url_hash(&hooked)), "{doc}");
     run.end().await;
 }
 
@@ -369,8 +372,8 @@ async fn with_the_sink_down_the_outbox_survives_a_restart_and_drains_in_order() 
     for text in ["one", "two", "three"] {
         run.send(alert(text, AlertKind::Stalled)).await;
     }
-    let health = run.health(|h| h.failing && h.webhook.as_ref().is_some_and(|w| w.1.pending == 3));
-    let queue = health.await.webhook.expect("a webhook").1;
+    let health = run.health(|h| h.failing && h.webhook.as_ref().is_some_and(|w| w.pending == 3));
+    let queue = health.await.webhook.expect("a webhook");
     assert!(queue.oldest_pending_at.is_some() && queue.last_ok_at.is_none());
     let lines = run.end().await;
     assert!(
@@ -393,7 +396,7 @@ async fn with_the_sink_down_the_outbox_survives_a_restart_and_drains_in_order() 
         .collect();
     let expected = ["one", "two", "three"].map(|t| json!({"text": format!("[bench] {t}")}));
     assert_eq!(texts, expected);
-    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0))
+    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.pending == 0))
         .await;
     assert_eq!(outbox(&path), (vec![], 0));
     run.end().await;
@@ -408,8 +411,8 @@ async fn the_201st_alert_drops_the_oldest_and_counts_it() {
         run.send(alert(&format!("STALLED {i}"), AlertKind::Stalled))
             .await;
     }
-    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.dropped == 1));
-    assert_eq!(health.await.webhook.expect("a webhook").1.pending, 200);
+    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.dropped == 1));
+    assert_eq!(health.await.webhook.expect("a webhook").pending, 200);
     let (texts, dropped) = outbox(&path);
     assert_eq!((texts.len(), dropped), (200, 1));
     assert_eq!(
@@ -436,10 +439,10 @@ async fn a_400_is_dropped_and_counted_and_a_429_waits_for_its_retry_after() {
     // Retry-After's second, not the 50 ms backoff.
     let waited = got[2].at - got[1].at;
     assert!(waited >= Duration::from_millis(950), "{waited:?}");
-    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 0));
+    let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.pending == 0));
     let health = health.await;
     assert!(!health.failing);
-    assert_eq!(health.webhook.expect("a webhook").1.dropped, 1);
+    assert_eq!(health.webhook.expect("a webhook").dropped, 1);
     let lines = run.end().await;
     assert!(lines.iter().any(|l| l.contains("400")), "{lines:?}");
 }
@@ -457,7 +460,7 @@ async fn a_refused_alert_alone_leaves_the_webhook_healthy() {
     );
     run.send(alert("too big", AlertKind::Stalled)).await;
     next(&mut got, 1).await;
-    let dropped = |h: &NotifierHealth| h.webhook.as_ref().is_some_and(|w| w.1.dropped == 1);
+    let dropped = |h: &NotifierHealth| h.webhook.as_ref().is_some_and(|w| w.dropped == 1);
     let health = run.health(dropped).await;
     assert!(!health.failing);
     run.end().await;
@@ -664,7 +667,7 @@ async fn after_a_panic_the_notifier_starts_again_from_its_outbox_and_counts_it()
     // The first heartbeat, at 100 ms, panics.
     let mut run = start_with(&path, webhook(dead()), timing(), Some("zeal::heartbeat"));
     run.send(alert("kept", AlertKind::Stalled)).await;
-    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.1.pending == 1))
+    run.health(|h| h.webhook.as_ref().is_some_and(|w| w.pending == 1))
         .await;
     let restarts = run.restarts.clone();
     within(async {

@@ -76,8 +76,8 @@ pub type Perf = (PerfEnds, RecorderHandle);
 /// The webhook's health, as the Notifier publishes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NotifierHealth {
-    /// Its URL, which the status document shows only hashed, and its queue; `None` without one.
-    pub webhook: Option<(String, WebhookStatus)>,
+    /// Its queue and its URL's hash; `None` without one.
+    pub webhook: Option<WebhookStatus>,
     /// Its deliveries fail.
     pub failing: bool,
 }
@@ -378,14 +378,13 @@ impl Actor<'_> {
         let context = (herds.as_slice(), latest.as_ref());
         self.measure(&obs, &seen, &handles, context, wall).await;
         self.ticks = self.ticks.wrapping_add(1);
-        let webhook = notifier.webhook.as_ref();
         let doc = status::build(&Inputs {
             now: wall,
             version: VERSION,
             mode: self.config.mode,
             name: &self.config.name,
             started_at: self.out.started_at,
-            webhook: webhook.map(|(url, queue)| (url.as_str(), queue.clone())),
+            webhook: notifier.webhook,
             nodes: obs.nodes.iter().zip(&seen).collect(),
             herds: &herds,
             volumes: &obs.volumes,
