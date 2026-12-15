@@ -19,6 +19,7 @@ use crate::{
     api,
     app::AppState,
     charts::Range,
+    clock,
     format::{bytes, thousands},
     pages::dashboard::ask_while,
 };
@@ -39,6 +40,9 @@ const LAYERS: [(&str, &str); 5] = [
 /// The blocks the page holds, as Origins does; it asks for those added since every 10 s.
 const KEEP: usize = 1_000;
 const ORIGINS_EVERY: Duration = Duration::from_secs(10);
+/// How long after its first announcement a block still pulses when drawn: Origins adds it 10 to
+/// 20 s after that, and the page asks every 10 s.
+const FRESH: Duration = Duration::from_secs(60);
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer and are never sent anywhere.";
 const NO_CRAWL: &str = "Turn on Network crawling in Settings";
 const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
@@ -152,12 +156,14 @@ fn in_range(held: &[Origin], range: Range, now: Duration) -> Vec<Origin> {
 }
 
 /// The newest placed block's marks, keyed by its time so a new block draws new ones: a pulse
-/// that grows and fades once in 1.2 s (styles), unless motion is `reduced`, then a static ring.
-fn marks(blocks: &[Origin], reduced: bool) -> Vec<(&'static str, u64, u16)> {
+/// that grows and fades once in 1.2 s (styles) while it is [`FRESH`] at `now` (since the epoch)
+/// and motion is not `reduced`, and a static ring.
+fn marks(blocks: &[Origin], reduced: bool, now: Duration) -> Vec<(&'static str, u64, u16)> {
     let Some((at, cell)) = blocks.iter().find_map(|b| Some((b.at, b.place?.cell))) else {
         return Vec::new();
     };
-    let pulse = (!reduced).then_some(("map-pulse", at, cell));
+    let fresh = now.saturating_sub(Duration::from_millis(at)) < FRESH;
+    let pulse = (fresh && !reduced).then_some(("map-pulse", at, cell));
     pulse.into_iter().chain([("map-ring", at, cell)]).collect()
 }
 
@@ -357,7 +363,9 @@ pub(super) fn MapCard(
     let marks = move || {
         let query = window().match_media("(prefers-reduced-motion: reduce)");
         let reduced = query.ok().flatten().is_some_and(|query| query.matches());
-        let marks = shown.get()[4].then(|| blocks.with(|blocks| marks(blocks, reduced)));
+        // The wall clock: a page shown again holds its own clock for up to 2 s.
+        let now = clock::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let marks = shown.get()[4].then(|| blocks.with(|blocks| marks(blocks, reduced, now)));
         marks.unwrap_or_default()
     };
     let mark = |(class, _, cell)| {
@@ -866,7 +874,9 @@ mod tests {
     }
 
     /// The newest placed block pulses once, then keeps a ring; under reduced motion only the
-    /// static ring is drawn. A new block gives new keys, so its pulse is a new element.
+    /// static ring is drawn, as it is for a block a minute old when drawn (the tab opened, or
+    /// the layer turned on, long after it arrived). A new block gives new keys, so its pulse is
+    /// a new element.
     #[test]
     fn the_pulse_is_static_under_reduced_motion() {
         let (paris, berlin) = (place(48.9, 2.4, b"FR"), place(52.5, 13.4, b"DE"));
@@ -875,10 +885,16 @@ mod tests {
             block(20, Some(paris)),
             block(10, Some(berlin)),
         ];
+        let now = Duration::from_millis(20) + Duration::from_secs(35);
         let moving = vec![("map-pulse", 20, paris.cell), ("map-ring", 20, paris.cell)];
-        assert_eq!(marks(&blocks, false), moving);
-        assert_eq!(marks(&blocks, true), [("map-ring", 20, paris.cell)]);
-        assert!(marks(&blocks[..1], false).is_empty(), "no block placed");
-        assert!(marks(&[], true).is_empty());
+        assert_eq!(marks(&blocks, false, now), moving);
+        assert_eq!(marks(&blocks, true, now), [("map-ring", 20, paris.cell)]);
+        let ring = [("map-ring", 20, paris.cell)];
+        let old = Duration::from_millis(20) + FRESH;
+        assert_eq!(marks(&blocks, false, old), ring, "a block a minute old");
+        let hours = Duration::from_secs(3 * 3_600);
+        assert_eq!(marks(&blocks, false, hours), ring, "hours old");
+        assert!(marks(&blocks[..1], false, now).is_empty(), "none placed");
+        assert!(marks(&[], true, now).is_empty());
     }
 }
