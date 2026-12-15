@@ -83,7 +83,7 @@ mod headless {
         paths::Paths,
         policy::RevivePolicy,
         registry,
-        settings::SettingsError,
+        settings::{self, SettingsError},
         zeal::{self, Headless, StartupError, Zeal, ZealConfig},
     };
     use launcher_types::{Settings, alerts::AlertSettings, status::Mode};
@@ -178,15 +178,26 @@ mod headless {
     }
 
     /// `notify-test`: one TEST alert to the webhook and one GET of the heartbeat URL, with the
-    /// URLs of the environment and the file and the file's format, each answer printed without
-    /// its URL. 0 when each URL set answered 2xx, 1 otherwise or with neither set.
+    /// alert settings a start would use (`launcher.json`'s, the file's over them, then the
+    /// environment's URLs), each answer printed without its URL. 0 when each URL set answered
+    /// 2xx, 1 otherwise or with neither set.
     pub fn notify_test(config: &Config) -> u8 {
-        let mut settings = Settings {
-            alerts: AlertSettings::for_mode(Mode::Headless),
-            ..Settings::default()
-        };
-        (config.reconcile(&mut settings, &mut Vec::new()))
-            .expect("an empty node list has no node whose kind could change");
+        let saved = settings::peek(&paths(&config.data_dir), Mode::Headless);
+        let (mut settings, mut nodes) = saved.unwrap_or_else(|err| {
+            eprintln!("zeal-headless: launcher.json not read ({err}): only the config's URLs");
+            let alerts = AlertSettings::for_mode(Mode::Headless);
+            (
+                Settings {
+                    alerts,
+                    ..Settings::default()
+                },
+                Vec::new(),
+            )
+        });
+        if let Err(err) = config.reconcile(&mut settings, &mut nodes) {
+            eprintln!("zeal-headless: {err}");
+            return INVALID;
+        }
         let Ok(runtime) = tokio::runtime::Runtime::new() else {
             eprintln!("zeal-headless: could not start the async runtime");
             return FAILED;

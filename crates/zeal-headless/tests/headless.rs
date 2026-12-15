@@ -785,6 +785,29 @@ fn sighup_hands_a_followed_node_to_the_file() {
     );
 }
 
+/// With no [alerts] in the file, a start sends to launcher.json's webhook, and so does
+/// notify-test.
+#[test]
+fn notify_test_takes_the_webhook_launcher_json_holds() {
+    let (url, got) = sink();
+    let mut setup = Setup::new(0, "");
+    setup.webhook = String::new();
+    // A start saves the file's URL in launcher.json; then the file names none.
+    setup.write(&format!("[alerts]\nwebhook_url = \"{url}/hook\"\n"));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(60)).code(), Some(0));
+    setup.write("");
+    let output = setup.command("notify-test").output();
+    let output = output.expect("notify-test runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stdout, "webhook   200\nheartbeat not set\n");
+    let post = got.recv_timeout(Duration::from_secs(60)).expect("a POST");
+    assert_eq!(post.0, "POST");
+}
+
 #[test]
 fn notify_test_reaches_a_local_sink() {
     let (url, got) = sink();
