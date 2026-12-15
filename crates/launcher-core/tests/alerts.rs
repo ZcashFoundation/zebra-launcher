@@ -421,6 +421,8 @@ async fn a_first_sync_is_raised_with_its_times_and_forgotten_with_the_node() {
     zeal.start_node(&node, true).await;
     let again = zeal.next(AlertKind::Synced).await;
     assert_eq!(again.node.as_ref(), Some(&id));
+    // Its running time counts from this start, not from the counters of the data deleted.
+    assert!(!again.text.contains("(running 0s, "), "{}", again.text);
 
     within(zeal.registry.remove(&id, false))
         .await
