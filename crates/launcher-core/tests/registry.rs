@@ -1845,10 +1845,11 @@ async fn a_program_saved_while_a_start_resolves_the_old_one_is_the_one_it_runs()
     within(fx.registry.shutdown()).await;
 }
 
-/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
+/// Zakura renames a zebrad database it finds in its chain state (`state/v26` to `v30`) into its
 /// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
 /// moved there. A folder with Zakura 1.9's own database (`v32`) is accepted. M4 review: a zebrad
-/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it.
+/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it. Sweep
+/// 4 (V20): zebrad 1.9 to 2.3's `v26` was accepted, and Zakura 1.9.1 walks down to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1875,7 +1876,7 @@ async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     within(registry.choose_data_dir(&zakura.id, &own.display().to_string()))
         .await
         .expect("Zakura's own database");
-    for (folder, version) in [("chain-7", "v29"), ("chain-8", "v30")] {
+    for (folder, version) in [("chain-2.3", "v26"), ("chain-7", "v29"), ("chain-8", "v30")] {
         let chain = dir.path().join(folder);
         let zebrads = chain.join("state").join("state").join(version);
         fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
