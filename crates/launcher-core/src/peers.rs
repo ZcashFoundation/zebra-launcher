@@ -539,10 +539,7 @@ impl Actor<'_> {
 fn send_new<T: PartialEq>(out: &watch::Sender<Arc<T>>, value: T) {
     out.send_if_modified(|current| {
         let changed = **current != value;
-        if changed {
-            *current = Arc::new(value);
-        }
-        changed
+        changed.then(|| *current = Arc::new(value)).is_some()
     });
 }
 

@@ -159,12 +159,11 @@ pub fn start(
 /// Gives `on` the setting, then each change of it, until the settings' sender is gone; `on`'s
 /// end then ends the crawler's supervisor.
 async fn follow(mut settings: watch::Receiver<Settings>, on: watch::Sender<bool>) {
-    loop {
+    let mut open = Ok(());
+    while open.is_ok() {
         let crawl = settings.borrow_and_update().crawl_network;
         on.send_if_modified(|on| std::mem::replace(on, crawl) != crawl);
-        if settings.changed().await.is_err() {
-            return;
-        }
+        open = settings.changed().await;
     }
 }
 
@@ -256,10 +255,8 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
     let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
-    let (mut tasks, mut dials) = (
-        JoinSet::new(),
-        HashMap::<_, (Dial, task::AbortHandle)>::new(),
-    );
+    let mut tasks = JoinSet::new();
+    let mut dials = HashMap::<_, (Dial, task::AbortHandle)>::new();
     let mut tick = tokio::time::interval(config.tick);
     let (since, base) = (clock()[0] / 1_000, totals(&io.counters));
     let (mut mainnet, mut seeded, mut published, mut located) = (None, None, 0u64, None);
@@ -335,9 +332,8 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 if new || now >= published.saturating_add(PUBLISH) {
                     crawl.locate(new, |ip| table.as_ref()?.lookup(ip));
                     (located, published) = (table, now);
-                    let mut spent = totals(&io.counters);
-                    spent.iter_mut().zip(base).for_each(|(n, at)| *n = n.saturating_sub(at));
-                    let [_, _, dials, asked] = spent;
+                    // The counters as this tick read them: no connection task ran since.
+                    let [dials, asked] = [2, 3].map(|i| total[i].saturating_sub(base[i]));
                     let cpu = crate::clock::thread_cpu_time().unwrap_or_default();
                     let cpu_ms = u64::try_from(cpu.as_millis()).unwrap_or(u64::MAX);
                     let open = u16::try_from(io.counters.open.load(Relaxed)).unwrap_or(u16::MAX);

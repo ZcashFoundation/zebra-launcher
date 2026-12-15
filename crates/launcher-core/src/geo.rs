@@ -91,13 +91,9 @@ async fn run(config: GeoConfig, out: Out, mut cmds: mpsc::Receiver<GeoCmd>) {
     loop {
         let Ok(cmd) = tokio::time::timeout(RECHECK, cmds.recv()).await else {
             out.send_if_modified(|view| {
-                let ready = matches!(view.state, GeoState::Ready { .. });
                 let state = idle(view.table.clone(), config.now).state;
-                let turned = ready && state != view.state;
-                if turned {
-                    view.state = state;
-                }
-                turned
+                let turned = matches!(view.state, GeoState::Ready { .. }) && state != view.state;
+                turned.then(|| view.state = state).is_some()
             });
             continue;
         };

@@ -85,9 +85,7 @@ impl OriginsView {
         let kept = match answer {
             Some(Err(RpcError::Rpc { .. })) if !retried => return Some(sighting),
             Some(Ok(block)) if block.confirmations < 0 => Some(Err(true)),
-            Some(Ok(block)) => panics::catch_expected(AssertUnwindSafe(|| tag(&block)))
-                .ok()
-                .map(Ok),
+            Some(Ok(block)) => panics::catch_expected(AssertUnwindSafe(|| Ok(tag(&block)))).ok(),
             Some(Err(RpcError::TooLarge)) => Some(Ok((0, Some("too large to read".into()), None))),
             Some(Err(_)) => Some(Err(false)),
             None => None,
@@ -102,10 +100,8 @@ impl OriginsView {
     /// Drops every block, count and bucket at `unix`, as crawling turns off; `at` still grows.
     fn clear(&mut self, unix: u64) {
         let at = unix.max(self.at.saturating_add(1));
-        *self = OriginsView {
-            at,
-            ..OriginsView::default()
-        };
+        *self = OriginsView::default();
+        self.at = at;
     }
 
     /// Ends the asking for `sighting`'s block at `unix`, as `kept`.
