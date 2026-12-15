@@ -2312,7 +2312,7 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
 /// unplugged, its mount point not mounted) deletes nothing and says so: the
 /// chain on that disk and the node's history stay. A removal with the data
 /// takes the node off the list and names the chain state it could not
-/// delete.
+/// delete, and stops there: the node's own folder stays too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_data_of_a_node_whose_data_folder_is_missing_deletes_nothing() {
     let fx = fixture().await;
@@ -2359,6 +2359,10 @@ async fn deleting_the_data_of_a_node_whose_data_folder_is_missing_deletes_nothin
         fx.registry.node(&added.id).is_err(),
         "the node left the list"
     );
+    assert!(node.paths.data_dir().exists(), "its folder stays");
+    for kept in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(kept.exists(), "{kept:?} is kept");
+    }
     fs::rename(&away, &usb).expect("the disk is back");
     assert!(block.exists(), "the chain is still on the disk");
     within(fx.registry.shutdown()).await;

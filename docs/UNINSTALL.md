@@ -62,10 +62,12 @@ yourself is never removed by an uninstaller; delete it by hand if you no longer 
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
-later, the rest of its `nodes/<id>` folder. A chain state whose data folder is missing stays
-where it is, and the error names it. For the first node, whose files sit in the
+later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
 launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
-in the data dir); its `zebrad.toml` and logs stay.
+in the data dir); its `zebrad.toml` and logs stay. A chain state whose data folder is missing
+stays where it is, and the error names it. The removal stops there, so the node's other files
+stay too: its `nodes/<id>` folder (`zebrad.toml`, logs, RPC cookie and history), or the first
+node's stored history. Delete them by hand: while `nodes/<id>` is there, no new node gets its id.
 Kept data stays where it is; delete it by hand if you no longer want it.
 
 ## Linux

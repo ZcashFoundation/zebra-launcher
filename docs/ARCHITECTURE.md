@@ -163,7 +163,10 @@ files are brought up to date and its actors started in
   so never leaves the node listed with part of its state gone; what cannot be deleted
   stays, named in the error (`NodeError::LeftBehind`; also a chain state whose data folder
   is missing, its disk unplugged), which the UI shows in the error
-  banner since the node has gone. Kept data stays where it is. A removed node's id is held
+  banner since the node has gone. A chain state that cannot be deleted stops the removal
+  there: a folder node's own folder stays too, unnamed in the error (with the history,
+  unless the state was renamed first, as does the first node's history), for the user to
+  delete by hand, as the node is off the list. Kept data stays where it is. A removed node's id is held
   back only while `<app data>/nodes/<id>` exists: the first node keeps its files in the
   launcher's own folders, so its id can go to a new node even when its data was kept.
 - **A peer cache of its own.** zebrad's default `network.cache_dir = true` shares one peer
