@@ -1989,7 +1989,13 @@ async fn stop_is_not_starved_during_a_stderr_flood() {
 /// sits on a network share that stopped answering blocks it in `open()` for minutes. A FIFO
 /// plays that program: opening it to read waits for a writer. Another node's start on the same
 /// spawner waited behind it with no limit, and its actor answered no Stop or logs meanwhile.
-#[cfg(unix)]
+///
+/// Linux only: there the spawner opens the program before it runs it, and that open waits on
+/// the FIFO. Elsewhere exec refuses a FIFO at once (macOS's posix_spawn too), so the spawn
+/// would fail instead of hang. The dispatch is the same on every platform, but nothing tests a
+/// spawn that hangs on a Mac (in posix_spawn) or on Windows (in CreateProcessW on a dead SMB
+/// share): CI there only lints the dispatch and runs it with spawns that return.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_program_that_does_not_open_holds_up_no_other_nodes_start() {
     use launcher_core::process::Spawner;
