@@ -755,7 +755,8 @@ a save may hold a value an older Zeal cannot parse: 4 for the release and picked
 file of an older version as it was, as `launcher.json.v<version>` (replacing a copy from an
 earlier upgrade from that version), for going back to a Zeal that cannot read the new one
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
-of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
+of a development build's file still loads and is dropped by the next save. A leading UTF-8 byte order mark, which
+Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and the next save leaves it out. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep
