@@ -2,7 +2,8 @@
 //! (`support/p2p.rs`) announce three blocks to the crawler's listener; the crawler's sightings
 //! go to Origins, which asks a synced Running fake-zebrad's `getblock <hash> 2` for each (a benign
 //! coinbase, a hostile one, and an answer over 1 MiB) and keeps each block with its place, tag
-//! and template mark. The answer, serialized, holds no IP literal.
+//! and template mark. A fourth hash, which the node does not have, is asked again 20 s after its
+//! "not found", then skipped. The answer, serialized, holds no IP literal.
 
 #![cfg(target_os = "linux")]
 
@@ -16,7 +17,7 @@ mod support;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fake::Script;
 use launcher_core::geo::{GeoTable, GeoView, Limits as GeoLimits, table::build};
@@ -134,6 +135,16 @@ async fn node(dir: &tempfile::TempDir) -> registry::RegistryHandle {
     registry
 }
 
+/// The `getblock` calls fake-zebrad received; `fakegetcallcounts` itself is not counted.
+async fn getblocks(registry: &registry::RegistryHandle) -> u64 {
+    let client = registry.nodes()[0].rpc.borrow().clone();
+    let client = client.expect("a running node's client");
+    let counts: serde_json::Value = within(client.call("fakegetcallcounts", serde_json::json!([])))
+        .await
+        .expect("call counts");
+    counts["getblock"].as_u64().expect("a count")
+}
+
 /// Origins once `holds` it, moving the crawl's clock 10 s every 100 ms so sightings settle.
 async fn settled(
     origins: &OriginsHandle,
@@ -217,8 +228,10 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         .expect("a listener connection to A and one to B");
     sleep(ms(200)).await;
 
-    // A, a Zakura, announces each block first, and B 300 ms later.
-    let firsts: Vec<u8> = chain::BLOCKS.iter().map(|(first, _)| *first).collect();
+    // A, a Zakura, announces each block first, and B 300 ms later; 0xc0 is no block's.
+    let mut firsts: Vec<u8> = chain::BLOCKS.iter().map(|(first, _)| *first).collect();
+    firsts.push(0xc0);
+    let announced = Instant::now();
     for blocks in [&firsts[..2], &firsts[2..]] {
         let entries: Vec<_> = blocks.iter().map(|first| (2, hash(*first))).collect();
         let inv = fake::msg("inv", &fake::inventory(&entries));
@@ -252,6 +265,24 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         let lead = origin.lead_ms.expect("B announced it too");
         assert!((250..2_000).contains(&lead), "{lead} ms");
     }
+
+    // The unknown hash: asked, asked again 20 s after its -5, then skipped, with no third call.
+    let skipped = async {
+        while origins.view.borrow().origins(Network::Mainnet, 0).skipped == 0 {
+            sleep(ms(200)).await;
+        }
+    };
+    timeout(Duration::from_secs(40), skipped)
+        .await
+        .expect("the unknown hash is skipped");
+    assert!(announced.elapsed() >= Duration::from_secs(20), "after 20 s");
+    let now = origins.view.borrow().origins(Network::Mainnet, 0);
+    assert_eq!((now.blocks.len(), now.skipped, now.stale), (3, 1, 0));
+    assert_eq!(
+        getblocks(&registry).await,
+        3 + 2,
+        "two calls for the unknown hash"
+    );
 
     let payload = serde_json::to_string(&got).expect("JSON");
     assert_eq!(ip_literals(&payload), Vec::<&str>::new(), "{payload}");
