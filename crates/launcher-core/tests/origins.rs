@@ -27,6 +27,7 @@ use launcher_core::net::PeerAddr;
 use launcher_core::nodes::{NodeLayout, NodeSpec};
 use launcher_core::origins::{self, OriginsHandle};
 use launcher_core::p2p::conn::{LIMITS, Limits};
+use launcher_core::p2p::crawl::BUILT;
 use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pInputs};
 use launcher_core::paths::Paths;
 use launcher_core::registry::{self, RegistryConfig};
@@ -181,6 +182,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         outbound: (peers.iter())
             .map(|at| (PeerAddr::new(at.ip(), at.port()).expect("an address"), 1))
             .collect(),
+        fewest: BUILT,
     };
     let (crawling, on) = watch::channel(true);
     let (_own, own) = watch::channel(Arc::new(own));

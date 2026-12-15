@@ -110,6 +110,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Rule | Value |
 |---|---|
 | New connections | At most 1 a second, and at most 4 probes at a time |
+| First pass | No dial until each Running Mainnet node lists 25 outbound peers (Zebra's initial peer set), or for 30 minutes after the crawl first saw one. While an own node builds its peer set, its dials and Zeal's from the same IP take each other's place at remotes, whose free inbound slots are few and which turn away an IP's second connection within 119 s. The wait is once a crawl: a node that restarts later does not hold it again |
 | One IP | One connection at a time, and none within 150 s of the last one's end: Zebra and Zakura refuse a second inbound connection from an IP within 119 s of the first, by their clocks, and Zeal's may run a few % fast |
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |

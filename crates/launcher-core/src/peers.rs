@@ -472,20 +472,23 @@ impl Actor<'_> {
 
     /// The Running Mainnet nodes, the one network crawled, as the crawler follows them: their
     /// highest protocol version, `None` until each of them has a list (the crawler waits, as it
-    /// knows no peer of the others), and tip, the IPs their lists hold, and their outbound peers
-    /// with each one's implementation.
+    /// knows no peer of the others), and tip, the IPs their lists hold, their outbound peers
+    /// with each one's implementation, and the fewest outbound peers one of them lists.
     fn own_net(&self) -> OwnNet {
         let (members, mainnet) = (self.members.borrow(), Network::Mainnet);
-        let (mut net, mut listed) = (OwnNet::default(), true);
+        let (mut net, mut listed, mut fewest) = (OwnNet::default(), true, None);
         for member in (members.iter()).filter(|m| m.runs() && m.network() == mainnet) {
             let (details, stats) = (member.details.borrow(), member.stats.borrow());
             let version = details.as_ref().and_then(|d| d.protocol_version);
             let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
             net.version = net.version.max(version);
             net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
-            listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
+            let list = (self.nodes.get(&member.id)).and_then(|(.., run)| run.list.as_ref());
+            listed &= list.is_some();
+            let outbound = list.map_or(0, |list| list.iter().filter(|(_, p)| !p.inbound).count());
+            fewest = Some(fewest.map_or(outbound, |fewest: usize| fewest.min(outbound)));
         }
-        net.version = net.version.filter(|_| listed);
+        (net.version, net.fewest) = (net.version.filter(|_| listed), fewest.unwrap_or(0));
         for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == mainnet) {
             for (addr, peer) in run.list.iter().flatten() {
                 net.connected.push(addr.ip());
@@ -1313,6 +1316,7 @@ mod tests {
             (main.version, &main.outbound[..]),
             (Some(170_140), &[(zebra, 0)][..])
         );
+        assert_eq!(main.fewest, 0, "`a` lists no outbound peer");
         let printed = format!("{main:?} {main:#?}");
         assert!(!printed.contains("192.0.") && printed.contains("connected: 2, outbound: 1"));
 
@@ -1381,6 +1385,23 @@ mod tests {
             (true, false),
             "not fetched for another network"
         );
+
+        // `a` lists 2 outbound peers and an inbound one: `c`'s 1 outbound peer is the fewest.
+        let items = vec![
+            peer("192.0.2.3:8233", false, ""),
+            peer("192.0.2.4:8233", false, ""),
+            peer("192.0.2.5:8233", true, ""),
+        ];
+        actor.take(Polled {
+            node: NodeId::new("a").expect("a valid id"),
+            run: (1, 1),
+            answer: Some(Ok(Bounded {
+                items,
+                truncated: false,
+            })),
+        });
+        actor.publish();
+        assert_eq!(own.borrow().fewest, 1);
     }
 
     #[test]

@@ -416,7 +416,7 @@ mod crawler {
     use launcher_core::nodes::{NodeLayout, NodeSpec};
     use launcher_core::origins;
     use launcher_core::p2p::conn::Probe;
-    use launcher_core::p2p::crawl::Crawl;
+    use launcher_core::p2p::crawl::{BUILT, Crawl};
     use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pCounters, P2pHandle, P2pInputs};
     use launcher_core::paths::Paths;
     use launcher_core::peers;
@@ -488,13 +488,15 @@ mod crawler {
         }
     }
 
-    /// Own nodes on Mainnet at `tip`, connected to `peers` as outbound Zakuras.
+    /// Own nodes on Mainnet at `tip`, connected to `peers` as outbound Zakuras, whose peer sets
+    /// are built, so that the first pass does not wait.
     fn mainnet(tip: u32, peers: &[SocketAddr]) -> OwnNet {
         OwnNet {
             version: Some(170_200),
             tip,
             connected: peers.iter().map(SocketAddr::ip).collect(),
             outbound: peers.iter().map(|at| (peer(*at), 1)).collect(),
+            fewest: BUILT,
         }
     }
 
@@ -748,6 +750,26 @@ mod crawler {
         crawler.ahead.fetch_add(60_000, Relaxed);
         until("it is probed again", || a.accepted() == 2).await;
         crawler.view(|layer| layer.current == 1).await;
+        crawler.off().await;
+    }
+
+    /// The first pass waits while an own node builds its peer set, since its dials and Zeal's from
+    /// this IP would turn each other away from remotes: until each lists 25 outbound peers (or
+    /// for 30 minutes, which the crawl's unit tests check).
+    #[tokio::test]
+    async fn the_first_pass_waits_for_the_own_nodes_peer_sets() {
+        let a = fake::node(at(75, 0), zebra).await;
+        let building = OwnNet {
+            fewest: BUILT - 1,
+            ..mainnet(fake::HEIGHT, &[])
+        };
+        let crawler = start(&[a.at], a.at.port(), building);
+        sleep(ms(500)).await;
+        assert_eq!(a.accepted(), 0, "the seed waits");
+        crawler
+            .own
+            .send_replace(Arc::new(mainnet(fake::HEIGHT, &[])));
+        until("each own node's set is built", || a.accepted() == 1).await;
         crawler.off().await;
     }
 
@@ -1078,7 +1100,8 @@ mod crawler {
         let mut table = Crawl::<RandomState>::default();
         table.loopback = true;
         table.add(addrs.iter().map(|addr| (now, Some(*addr))), true, now);
-        table.own(fake::HEIGHT, fixtures.iter().copied(), [(addrs[0], 1)], now);
+        let ips = fixtures.iter().copied();
+        table.own(fake::HEIGHT, ips, [(addrs[0], 1)], BUILT, now);
         let probe = Probe {
             implementation: 3,
             start_height: fake::HEIGHT,

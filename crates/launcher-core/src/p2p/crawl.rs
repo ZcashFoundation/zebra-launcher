@@ -30,6 +30,11 @@ const RETRY: [u64; 2] = [HOUR, 6 * HOUR];
 const BUSY: [u64; 5] = [10 * MINUTE, 30 * MINUTE, HOUR, 3 * HOUR, 6 * HOUR];
 /// Dials an hour to entries that never completed a handshake.
 const UNTRIED_PER_HOUR: usize = 300;
+/// The first pass waits until each own node lists this many outbound peers, Zebra's initial peer
+/// set, or for [`HOLD`] after the own nodes are first seen: while one builds its set, its dials and
+/// Zeal's from the same IP turn each other away from remotes' few free slots and 119 s windows.
+pub const BUILT: usize = 25;
+const HOLD: u64 = 30 * MINUTE;
 /// Bytes in and out a UTC day.
 pub const DAILY: u64 = 100_000_000;
 /// The most distinct block hashes a listener connection times in any minute.
@@ -180,6 +185,9 @@ pub struct Crawl<S = RandomState> {
     tip: u32,
     own: HashSet<Ipv4Addr>,
     me: VecDeque<Ipv4Addr>,
+    /// Until when (ms) the first pass waits for the own nodes' peer sets: set when they are first
+    /// seen, and 0 once each lists [`BUILT`] outbound peers.
+    hold: Option<u64>,
     /// The last dial, the probes in flight, and the last hour's untried dials and `getaddr`s.
     last: u64,
     flight: u8,
@@ -225,17 +233,20 @@ impl<S: BuildHasher> Crawl<S> {
         self.own.contains(ip) || self.me.contains(ip)
     }
 
-    /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, and
-    /// their outbound peers with each one's implementation, reachable without a probe on any port
-    /// but the other coins'.
+    /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, their
+    /// outbound peers with each one's implementation, reachable without a probe on any port but
+    /// the other coins', and the fewest outbound peers one of them lists, for the first pass.
     pub fn own(
         &mut self,
         tip: u32,
         connected: impl IntoIterator<Item = IpAddr>,
         outbound: impl IntoIterator<Item = (PeerAddr, usize)>,
+        fewest: usize,
         now: u64,
     ) {
         self.tip = tip;
+        let hold = self.hold.unwrap_or(now.saturating_add(HOLD));
+        self.hold = Some(if fewest >= BUILT { 0 } else { hold });
         self.own = connected.into_iter().filter_map(ipv4).collect();
         for (addr, kind) in outbound {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
@@ -295,10 +306,11 @@ impl<S: BuildHasher> Crawl<S> {
         }
     }
 
-    /// The next connection to open, at most one a second and none while the daily budget is
-    /// spent: a listener connection while the sample is short, else a probe.
+    /// The next connection to open, at most one a second, none while the daily budget is spent
+    /// or the first pass waits: a listener connection while the sample is short, else a probe.
     pub fn next(&mut self, now: u64) -> Option<Dial> {
-        if self.paused || now < self.last.saturating_add(1_000) {
+        let held = now < self.hold.unwrap_or(0);
+        if self.paused || held || now < self.last.saturating_add(1_000) {
             return None;
         }
         let dial = self.listen(now).or_else(|| self.probe(now))?;
@@ -687,7 +699,7 @@ mod tests {
         );
 
         let outbound = [(addr("11.7.0.1:9999"), 1), (addr("11.3.0.1:8033"), 3)];
-        crawl.own(0, [], outbound, T0);
+        crawl.own(0, [], outbound, BUILT, T0);
         assert!(keys(&crawl).contains(&ip("11.7.0.1")) && !keys(&crawl).contains(&ip("11.3.0.1")));
         let own = &crawl.table[&ip("11.7.0.1")];
         assert_eq!(
@@ -701,7 +713,7 @@ mod tests {
     #[test]
     fn own_connected_ips_and_the_last_2_addr_recv_ips_are_neither_added_nor_dialed() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [ip("11.1.0.1").into()], [], T0);
+        crawl.own(100_000, [ip("11.1.0.1").into()], [], BUILT, T0);
         let mut first = answer(&["11.1.0.1:8233", "11.9.0.1:8233", "11.2.0.1:8233"], T0);
         first.addr_recv = Some(addr("11.9.0.1:8233"));
         seed(&mut crawl, [addr("11.0.0.1:8233")], T0);
@@ -711,7 +723,7 @@ mod tests {
             BTreeSet::from([ip("11.0.0.1"), ip("11.2.0.1")])
         );
 
-        crawl.own(100_000, [ip("11.2.0.1").into()], [], T0);
+        crawl.own(100_000, [ip("11.2.0.1").into()], [], BUILT, T0);
         quiet(&mut crawl, T0);
         assert_eq!(
             crawl.next(T0 + HOUR),
@@ -750,7 +762,7 @@ mod tests {
             BTreeSet::from([ip("11.0.0.1"), ip("11.2.0.1")])
         );
         assert_eq!(crawl.table[&ip("11.0.0.1")].port, 8233, "the first port");
-        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), 3)], T0);
+        crawl.own(0, [], [(addr("[2a00:1::2]:8233"), 3)], BUILT, T0);
         assert_eq!(keys(&crawl).len(), 2, "IPv6 dials are cut");
     }
 
@@ -829,7 +841,7 @@ mod tests {
     #[test]
     fn a_reachable_node_is_probed_again_6_hours_after_its_last_handshake() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let at = reach(&mut crawl, &[nth(1)], 0, T0);
         quiet(&mut crawl, at);
         assert_eq!(
@@ -957,6 +969,27 @@ mod tests {
         assert_eq!(crawl.next(at + HOUR + 10 * MINUTE), Some(reprobe));
     }
 
+    /// The first pass waits until each own node lists 25 outbound peers, or 30 minutes after the
+    /// own nodes were first seen; an own node that builds its set again later holds nothing.
+    #[test]
+    fn the_first_pass_waits_for_the_own_nodes_peer_sets_or_30_minutes() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        crawl.own(0, [], [], 0, T0);
+        crawl.own(0, [], [], BUILT - 1, T0 + MINUTE);
+        assert_eq!(crawl.next(T0 + 30 * MINUTE - 1), None);
+        assert!(crawl.next(T0 + 30 * MINUTE).is_some(), "30 minutes at most");
+
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1), nth(2)], T0);
+        crawl.own(0, [], [], BUILT - 1, T0);
+        assert_eq!(crawl.next(T0 + MINUTE), None);
+        crawl.own(0, [], [], BUILT, T0 + 2 * MINUTE);
+        assert!(crawl.next(T0 + 2 * MINUTE).is_some(), "each lists 25");
+        crawl.own(0, [], [], 0, T0 + 3 * MINUTE);
+        assert!(crawl.next(T0 + 3 * MINUTE).is_some(), "the first pass only");
+    }
+
     #[test]
     fn at_most_300_dials_an_hour_go_to_untried_or_failed_entries() {
         let mut crawl = Test::default();
@@ -979,7 +1012,7 @@ mod tests {
     #[test]
     fn reprobes_come_before_seeds_and_seeds_before_the_newest_gossip() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let at = reach(&mut crawl, &[nth(9)], 0, T0);
         quiet(&mut crawl, at);
         let now = at + REPROBE;
@@ -1001,7 +1034,7 @@ mod tests {
     #[test]
     fn getaddr_goes_to_the_node_asked_longest_ago_twice_an_hour_and_once_a_day_each() {
         let mut crawl = Test::default();
-        crawl.own(100_000, [], [], T0);
+        crawl.own(100_000, [], [], BUILT, T0);
         let nodes: Vec<PeerAddr> = (1..=5).map(nth).collect();
         let start = reach(&mut crawl, &nodes, 0, T0);
         let mut asked: Vec<(u64, PeerAddr)> = Vec::new();
@@ -1163,7 +1196,7 @@ mod tests {
             entry.probed = ip.octets()[1] < 30;
             entry.reached(!entry.probed, T0);
         }
-        crawl.own(0, (60..90).map(|i| nth(i).to_connect().ip()), [], T0);
+        crawl.own(0, (60..90).map(|i| nth(i).to_connect().ip()), [], BUILT, T0);
         let (k, eligible, free) = crawl.pool(T0 + GAP);
         assert_eq!((k, eligible, free.len()), (8, 10, 10));
         let view = crawl.view(T0 + GAP, P2pCost::default());
@@ -1223,7 +1256,7 @@ mod tests {
         let open = listen_all(&mut crawl, T0 + GAP);
         assert_eq!(open.len(), 2);
         let (id, at, _) = open[0];
-        crawl.own(0, [at.to_connect().ip()], [], T0 + HOUR);
+        crawl.own(0, [at.to_connect().ip()], [], BUILT, T0 + HOUR);
         assert_eq!(crawl.close(T0 + HOUR), [id]);
         let at = ipv4(at.to_connect().ip()).expect("IPv4");
         assert!(!crawl.pool(T0 + 2 * HOUR).2.contains(&at));
@@ -1353,6 +1386,7 @@ mod tests {
             0,
             [ip("11.200.0.1").into()],
             [(addr("11.201.0.1:8233"), 3)],
+            BUILT,
             T0,
         );
         let shown = format!("{crawl:?} {crawl:#?}");

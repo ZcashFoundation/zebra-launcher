@@ -49,6 +49,7 @@ use launcher_core::{
     p2p::{
         self, OwnNet, P2pConfig, P2pCounters, P2pInputs,
         conn::{LIMITS, Limits},
+        crawl::BUILT,
     },
     paths::Paths,
     peers::PeerWatchHandle,
@@ -457,6 +458,7 @@ async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
         tip: fake::HEIGHT,
         connected: peers.iter().map(SocketAddr::ip).collect(),
         outbound: peers.iter().map(|at| (peer(at), 1)).collect(),
+        fewest: BUILT,
     };
     let (crawling, on) = watch::channel(false);
     let (_own, own) = watch::channel(Arc::new(own));

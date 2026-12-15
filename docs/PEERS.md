@@ -253,8 +253,9 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
   after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
   Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
-  highest protocol version and tip, the IPs their lists hold, and their outbound peers
-  ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.
+  highest protocol version and tip, the IPs their lists hold, their outbound peers, and the
+  fewest outbound peers one of them lists ([MAP.md](MAP.md#network-crawling)); their `Debug`
+  prints counts only.
 - **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
   joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).

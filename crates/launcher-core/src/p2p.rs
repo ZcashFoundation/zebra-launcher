@@ -59,22 +59,25 @@ pub type CrawlView = Option<CrawlLayer>;
 
 /// The Running Mainnet own nodes as the crawler needs them, which PeerWatch publishes after each
 /// poll: their highest protocol version (`None`: Mainnet is not crawled, as while one has no peer
-/// list) and tip, the IPs they are connected to, and their outbound peers with each one's
-/// implementation. Its `Debug` prints counts only.
+/// list) and tip, the IPs they are connected to, their outbound peers with each one's
+/// implementation, and the fewest outbound peers that one of them lists. Its `Debug` prints
+/// counts only.
 #[derive(Default, PartialEq)]
 pub struct OwnNet {
     pub version: Option<u32>,
     pub tip: u32,
     pub connected: Vec<IpAddr>,
     pub outbound: Vec<(PeerAddr, usize)>,
+    pub fewest: usize,
 }
 
 impl fmt::Debug for OwnNet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (version, tip, out) = (self.version, self.tip, self.outbound.len());
-        let connected = self.connected.len();
+        let (connected, fewest) = (self.connected.len(), self.fewest);
         write!(f, "OwnNet {{ version: {version:?}, tip: {tip}, ")?;
-        write!(f, "connected: {connected}, outbound: {out} }}")
+        write!(f, "connected: {connected}, outbound: {out}, ")?;
+        write!(f, "fewest: {fewest} }}")
     }
 }
 
@@ -291,7 +294,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     mainnet = own.version.map(|version| (version, own.tip));
                     if mainnet.is_some() {
                         let (connected, outbound) = (own.connected.iter(), own.outbound.iter());
-                        crawl.own(own.tip, connected.copied(), outbound.copied(), now);
+                        crawl.own(own.tip, connected.copied(), outbound.copied(), own.fewest, now);
                     }
                 }
                 let total = totals(&io.counters);
