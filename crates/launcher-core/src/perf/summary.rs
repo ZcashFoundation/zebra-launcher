@@ -145,7 +145,8 @@ impl Store {
     }
 
     /// The figures of the 24 h up to the newest record; `None` without a record. A node is shown
-    /// with the records of the build it runs; one without such a record is not.
+    /// with the records of the build it runs, or before its first spawn in this Zeal, when that
+    /// is not known, of the build of its newest record; one without such a record is not.
     pub fn summary(&self, v: &View) -> Option<PerfStatus> {
         let newest = self.recs.iter().map(|rec| rec.at_ms).max()?;
         let from = newest.saturating_sub(DAY_MS);
@@ -154,7 +155,16 @@ impl Store {
         let cols: BTreeMap<&NodeId, Vec<Option<&Ob>>> = (v.nodes.iter())
             .filter_map(|(id, build)| {
                 let at = self.ids.iter().position(|known| known == id)?;
-                let mine = |o: &&Ob| usize::from(o.node) == at && o.build == *build;
+                let newest = || {
+                    let build = |r: &Rec| {
+                        let mine = r.obs.iter().find(|o| usize::from(o.node) == at);
+                        mine.map(|o| o.build)
+                    };
+                    let rec = self.recs.iter().filter(|r| build(r).is_some());
+                    build(rec.max_by_key(|r| r.at_ms)?)?
+                };
+                let build = build.or_else(newest);
+                let mine = |o: &&Ob| usize::from(o.node) == at && o.build == build;
                 let col: Vec<_> = kept.iter().map(|r| r.obs.iter().find(mine)).collect();
                 col.iter().any(Option::is_some).then_some((id, col))
             })
@@ -436,6 +446,27 @@ mod tests {
         assert_eq!(b.getblock.n, 4);
     }
 
+    /// After a restart of Zeal, a node that has not run yet has no build: it is shown with the
+    /// records of the build of its newest, and stays the baseline.
+    #[test]
+    fn a_node_not_run_since_a_restart_keeps_its_figures() {
+        let mut store = Store::default();
+        for k in 0..30 {
+            let a_build = if k < 10 { 1 } else { 2 };
+            let nodes = vec![
+                ("node-a", seen(0, 1.0, a_build)),
+                ("node-b", seen(500, 1.0, 1)),
+            ];
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let nodes = [(id("node-a"), None), (id("node-b"), Some(BuildTag(1)))];
+        let base = id("node-a");
+        let perf = store.summary(&view(&nodes, &base)).expect("records");
+        assert_eq!(perf.nodes[&id("node-a")].seen, 20, "build 2's records");
+        let diff = perf.comparisons[&id("node-b")].lag_diff_ms;
+        assert_eq!(diff.map(|d| (d.n, d.mean)), Some((20, 500.0)));
+    }
+
     /// A node that stops being measured (stopped, halted or behind) keeps a distribution over
     /// its own blocks, and the common block set of the nodes measured now keeps growing without
     /// it.
@@ -513,7 +544,10 @@ mod tests {
         let known = [(base.clone(), Some(BuildTag(1)))];
         assert!(store.changed(&view(&pending, &base)), "the first sum");
         let perf = store.summary(&view(&pending, &base)).expect("a record");
-        assert!(perf.nodes.is_empty(), "{perf:?}");
+        assert!(
+            perf.nodes.contains_key(&base),
+            "its newest record's: {perf:?}"
+        );
         assert!(!store.changed(&view(&pending, &base)));
         assert!(store.changed(&view(&known, &base)), "the build is known");
         let perf = store.summary(&view(&known, &base)).expect("a record");
