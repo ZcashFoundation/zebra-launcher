@@ -15,6 +15,7 @@ use leptos::prelude::*;
 
 use crate::{
     app::Tab,
+    charts::idle_note,
     components::log_insights::{RecentProblems, ThisRun},
     format::{named, relative, rough_duration},
     stats_history::{Sample, StatsHistory, is_connected, peer_split},
@@ -88,16 +89,26 @@ pub struct PeersFacts {
     /// [`NO_INBOUND_OVER`].
     pub no_inbound: bool,
     pub running: bool,
+    /// The phase's note while zebrad is stopping, stopped or failed ([`idle_note`]), which a
+    /// node with no count says: no answer is coming. `None` while it starts, runs or waits to
+    /// restart, when the caption waits for its RPC.
+    pub idle: Option<&'static str>,
     /// The node's implementation, whose program the waiting and stopped captions name.
     pub kind: NodeKind,
 }
 
 /// The Peers card's caption: `12 peers · 8 outbound · 4 inbound · 11 ready`, `No peers for
 /// 3 min`, `No inbound connections (…)` as information, or the last count once the node's
-/// program stopped. The waiting and stopped captions name the program ([`named`]).
+/// program stopped. Without a count, it waits for the RPC, or says the phase of a node that
+/// will not answer (`No peer count: zebrad failed`). The waiting and stopped captions name
+/// the program ([`named`]).
 pub fn peers_caption(facts: &PeersFacts) -> (Icon, String) {
     let Some(peers) = facts.peers else {
-        return (Icon::Clock, named("Waiting for zebrad's RPC…", facts.kind));
+        let text = match facts.idle {
+            Some(note) => format!("No peer count: {note}"),
+            None => "Waiting for zebrad's RPC…".to_owned(),
+        };
+        return (Icon::Clock, named(&text, facts.kind));
     };
     if !facts.running {
         return (
@@ -288,6 +299,7 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
             no_peers_for,
             no_inbound,
             running: dash.running(),
+            idle: state.node().status.with(|status| idle_note(&status.phase)),
             kind: state.node().status.with(|status| status.kind),
         })
     });
@@ -402,7 +414,7 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::NodeStats;
+    use launcher_types::{ExitClass, NodeStats, Phase};
 
     use super::*;
 
@@ -505,6 +517,57 @@ mod tests {
                 ..zakura
             }),
             (Icon::Clock, "9 peers when zakurad stopped".into())
+        );
+    }
+
+    /// V5: a node that is stopped, stopping or failed with no count this session (autostart
+    /// off, or a start that failed with its port in use) said "Waiting for zebrad's RPC…",
+    /// for an answer that will not come, while the hero said "zebrad failed". It says its
+    /// phase; a starting node, or one waiting to restart, still waits.
+    #[test]
+    fn a_node_that_will_not_answer_says_its_phase_not_waiting() {
+        let failed = Phase::Failed {
+            class: ExitClass::PortInUse,
+        };
+        for (phase, text) in [
+            (Phase::Stopped, "No peer count: zebrad is stopped"),
+            (Phase::Stopping, "No peer count: zebrad is stopping"),
+            (failed, "No peer count: zebrad failed"),
+        ] {
+            let facts = PeersFacts {
+                idle: idle_note(&phase),
+                ..PeersFacts::default()
+            };
+            assert_eq!(
+                peers_caption(&facts),
+                (Icon::Clock, text.into()),
+                "{phase:?}"
+            );
+        }
+        let backoff = Phase::Backoff {
+            until: UNIX_EPOCH,
+            crashes: 1,
+        };
+        for phase in [Phase::Starting, backoff] {
+            let facts = PeersFacts {
+                idle: idle_note(&phase),
+                ..PeersFacts::default()
+            };
+            assert_eq!(
+                peers_caption(&facts),
+                (Icon::Clock, "Waiting for zebrad's RPC…".into()),
+                "{phase:?}"
+            );
+        }
+        // A Zakura node's names zakurad.
+        let stopped = PeersFacts {
+            idle: idle_note(&Phase::Stopped),
+            kind: NodeKind::Zakura,
+            ..PeersFacts::default()
+        };
+        assert_eq!(
+            peers_caption(&stopped),
+            (Icon::Clock, "No peer count: zakurad is stopped".into())
         );
     }
 

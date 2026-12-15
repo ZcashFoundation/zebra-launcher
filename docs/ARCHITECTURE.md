@@ -1174,7 +1174,10 @@ six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk,
 from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
 minute from the heights; `count_change`), the statistics history, the metrics and the free space on
 the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
-warning tone while the verdict's peer or disk rules hold. The page itself
+warning tone while the verdict's peer or disk rules hold. Before a node's first answer of the
+session, the Disk tile's detail and the Peers card's caption wait for zebrad's metrics or RPC
+only while it starts, runs or waits to restart (`Phase::is_active`); a stopping, stopped or
+failed node's say its phase, as the sync hero does (`charts::idle_note`). The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
 crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
 tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table

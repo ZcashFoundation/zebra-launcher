@@ -630,6 +630,18 @@ pub fn phase_note(phase: &Phase) -> Option<&'static str> {
     }
 }
 
+/// The note of a phase after which zebrad answers only once the user starts it: stopping,
+/// stopped or failed (not [`Phase::is_active`]). A card with no data yet says it, not that it
+/// waits for an answer that will not come; `None` while zebrad starts, runs or waits to
+/// restart.
+pub fn idle_note(phase: &Phase) -> Option<&'static str> {
+    if phase.is_active() {
+        None
+    } else {
+        phase_note(phase)
+    }
+}
+
 /// What the sync hero shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyncSummary {
@@ -1281,6 +1293,20 @@ mod tests {
 
         assert_eq!(phase_note(&Phase::Running), None);
         assert_eq!(phase_note(&Phase::Stopped), Some("zebrad is stopped"));
+        // No answer comes until the user starts zebrad; a start or restart brings one.
+        assert_eq!(idle_note(&Phase::Stopped), Some("zebrad is stopped"));
+        assert_eq!(idle_note(&Phase::Stopping), Some("zebrad is stopping"));
+        let failed = Phase::Failed {
+            class: launcher_types::ExitClass::PortInUse,
+        };
+        assert_eq!(idle_note(&failed), Some("zebrad failed"));
+        assert_eq!(idle_note(&Phase::Starting), None);
+        assert_eq!(idle_note(&Phase::Running), None);
+        let backoff = Phase::Backoff {
+            until: std::time::UNIX_EPOCH,
+            crashes: 1,
+        };
+        assert_eq!(idle_note(&backoff), None);
     }
 
     #[test]

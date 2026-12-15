@@ -13,7 +13,8 @@ use leptos::prelude::*;
 
 use crate::{
     charts::{
-        MAX_POINTS, Range, compact, downsample, phase_note, signed, signed_bytes, uptime_text,
+        MAX_POINTS, Range, compact, downsample, idle_note, phase_note, signed, signed_bytes,
+        uptime_text,
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
@@ -192,12 +193,13 @@ pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>, kind: Node
 }
 
 /// The Disk tile's detail before the metrics give the database's size, naming the program of
-/// `kind`: `waiting for zakurad's metrics · 212.4 GB free`.
-pub fn disk_waiting(free: Option<u64>, kind: NodeKind) -> String {
-    let waiting = named("waiting for zebrad's metrics", kind);
+/// `kind`: `waiting for zakurad's metrics · 212.4 GB free`, or the phase's note while no
+/// metrics will come ([`idle_note`]): `zebrad is stopped · 212.4 GB free`.
+pub fn disk_waiting(free: Option<u64>, idle: Option<&str>, kind: NodeKind) -> String {
+    let why = named(idle.unwrap_or("waiting for zebrad's metrics"), kind);
     match free {
-        Some(free) => format!("{waiting} · {} free", bytes(free)),
-        None => waiting,
+        Some(free) => format!("{why} · {} free", bytes(free)),
+        None => why,
     }
 }
 
@@ -489,9 +491,12 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
     let disk_detail = Signal::derive(move || {
-        let kind = state.node().status.with(|status| status.kind);
+        let (kind, idle) = state
+            .node()
+            .status
+            .with(|status| (status.kind, idle_note(&status.phase)));
         if disk_bytes.get().is_none() {
-            return disk_waiting(free.get(), kind);
+            return disk_waiting(free.get(), idle, kind);
         }
         let now = state.now.get();
         let span = dash.span();
@@ -855,15 +860,32 @@ mod tests {
         );
         // Before the metrics give the database's size.
         assert_eq!(
-            disk_waiting(Some(212_400_000_000), zebrad),
+            disk_waiting(Some(212_400_000_000), None, zebrad),
             "waiting for zebrad's metrics · 212.4 GB free"
         );
-        assert_eq!(disk_waiting(None, zebrad), "waiting for zebrad's metrics");
+        assert_eq!(
+            disk_waiting(None, None, zebrad),
+            "waiting for zebrad's metrics"
+        );
+        // V5: a stopped or failed node gives no size until the user starts it; the tile
+        // said "waiting for zebrad's metrics" under a hero that read "zebrad failed".
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), Some("zebrad failed"), zebrad),
+            "zebrad failed · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_waiting(None, Some("zebrad is stopped"), zebrad),
+            "zebrad is stopped"
+        );
         // A Zakura node's tile names zakurad; it said zebrad.
         let zakura = NodeKind::Zakura;
         assert_eq!(
-            disk_waiting(Some(212_400_000_000), zakura),
+            disk_waiting(Some(212_400_000_000), None, zakura),
             "waiting for zakurad's metrics · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_waiting(None, Some("zebrad is stopped"), zakura),
+            "zakurad is stopped"
         );
         assert_eq!(
             disk_detail(None, hour, None, zakura),
