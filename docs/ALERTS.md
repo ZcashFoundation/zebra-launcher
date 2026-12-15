@@ -66,7 +66,9 @@ IPv6 /32, an IPv4-mapped address counted as IPv4). A sample counts while it is o
 current run, not stale (3 failed polls in a row) and at most 5 minutes old. One that does not
 count is never read as 0 peers: the counts stand still until the next one that does. A Zakura
 with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers page says so), is left
-out of these rules, as a node and as a sibling.
+out of these rules, as a node and as a sibling: its open NO OUTBOUND, CONCENTRATED and
+UNREACHABLE close at once with PEERS OK, SPREAD and REACHABLE ("has P2P v2 connections, which
+Zeal does not count"), and its counts start again when it has none.
 
 | Alert | Raised when | Cleared |
 |---|---|---|

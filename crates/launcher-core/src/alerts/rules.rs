@@ -600,10 +600,28 @@ impl Rules {
     }
 
     /// NO OUTBOUND and PEERS OK; CONCENTRATED and SPREAD, on Mainnet only. A node that is not
-    /// Running, or has P2P v2 connections, ends both counts; a sample it may not read holds them.
+    /// Running ends both counts; a sample it may not read holds them. One with P2P v2
+    /// connections, which Zeal cannot count, closes these and UNREACHABLE, and ends its counts.
     fn peer_set(&mut self, node: &NodeObs, now: Clock, out: &mut Vec<Alert>) {
         let (t, id) = (self.thresholds, &node.id);
-        let running = node.phase == Phase::Running && !node.v2_peers;
+        if node.v2_peers {
+            let closes = [
+                ("no_outbound", AlertKind::PeersOk),
+                ("concentrated", AlertKind::Spread),
+                ("unreachable", AlertKind::Reachable),
+                ("quiet", AlertKind::Reachable),
+            ];
+            for (rule, kind) in closes {
+                let key = format!("{rule}/{id}");
+                self.state.held.remove(&key);
+                if self.state.open.remove(&key) {
+                    let text = format!("{id}: has P2P v2 connections, which Zeal does not count");
+                    out.push(alert(now.wall, kind, node, text));
+                }
+            }
+            return;
+        }
+        let running = node.phase == Phase::Running;
         let sample = sample(node, now.wall);
         let seen = |raise: Option<bool>| match running {
             true => raise.map(|raise| (raise, !raise)),
@@ -2077,18 +2095,35 @@ mod tests {
     #[test]
     fn a_node_with_p2p_v2_connections_is_skipped() {
         let mut fake = Fake::new();
-        let herd = |wall| {
-            let v2 = |name, peers| NodeObs {
-                v2_peers: true,
-                ..peered(name, Network::Mainnet, peers, wall)
-            };
-            look(vec![
-                v2("alpha", peers(0, 0, 0, wall)),
-                v2("bravo", peers(0, 12, 12, wall)),
-            ])
+        let herd = |v2_peers| {
+            move |wall| {
+                let node = |name, peers| NodeObs {
+                    v2_peers,
+                    ..peered(name, Network::Mainnet, peers, wall)
+                };
+                look(vec![
+                    node("alpha", peers(0, 0, 0, wall)),
+                    node("bravo", peers(0, 12, 12, wall)),
+                ])
+            }
         };
-        assert_eq!(fake.run(7 * HOUR, herd), []);
+        assert_eq!(fake.run(7 * HOUR, herd(true)), []);
         assert!(fake.rules.state.reachable.is_empty());
+        // Without v2 connections in a network outage, then with only those: what was raised
+        // closes, and the counts start again.
+        let mut fake = Fake::new();
+        use AlertKind::*;
+        let raised = kinds(&fake.run(7 * HOUR, herd(false)));
+        assert_eq!(raised, [NoOutbound, Concentrated, Unreachable, Unreachable]);
+        let closed = fake.step(30, herd(true));
+        assert_eq!(kinds(&closed), [PeersOk, Reachable, Spread, Reachable]);
+        assert_eq!(
+            closed[0].text,
+            "PEERS OK alpha: has P2P v2 connections, which Zeal does not count"
+        );
+        assert_eq!(fake.run(7 * HOUR, herd(true)), []);
+        assert!(fake.rules.state.open.is_empty());
+        assert!(!fake.rules.state.held.keys().any(|key| key.contains('/')));
     }
 
     #[test]
