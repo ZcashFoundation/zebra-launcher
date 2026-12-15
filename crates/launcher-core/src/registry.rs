@@ -66,7 +66,7 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use {
-    crate::releases::{InUse, ReleasesHandle},
+    crate::releases::{InUse, ReleaseError, ReleasesHandle},
     launcher_types::ExitClass::EosHalt,
 };
 
@@ -549,8 +549,10 @@ impl NodeHandle {
     }
 
     /// The program of `spec`'s release, downloaded and verified first unless it is kept, or why
-    /// it does not run. The supervisor checks it against its `verified.json` before each spawn.
-    /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
+    /// it does not run: "release failed verification: <why>" for one rejected, "release not
+    /// downloaded: <why>" for the rest. The supervisor checks it against its `verified.json`
+    /// before each spawn. `None` for another program, or without [`RegistryConfig::releases`]:
+    /// the resolver's.
     #[cfg(target_os = "linux")]
     async fn release(
         &self,
@@ -566,7 +568,10 @@ impl NodeHandle {
                     let lease: Arc<dyn std::any::Any + Send + Sync> = Arc::new(lease);
                     (path, lease)
                 })
-                .map_err(|err| format!("release not downloaded: {err}")),
+                .map_err(|err| match err {
+                    ReleaseError::Rejected(why) => format!("release failed verification: {why}"),
+                    err => format!("release not downloaded: {err}"),
+                }),
         )
     }
 

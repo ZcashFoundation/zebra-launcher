@@ -1078,7 +1078,7 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("it runs");
     let pid = node.supervisor.status().pid;
-    // The server's checksums are signed for v1.9.1, so v1.9.2 does not verify.
+    // The server publishes only v1.9.1, so v1.9.2 does not download.
     let update = NodeUpdate {
         program: Some(NodeProgram::Release {
             tag: "v1.9.2".into(),
@@ -1092,12 +1092,12 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
     let not_ready = "the node's program is not ready, so nothing was stopped: \
         release not downloaded: ";
     let restarted = within(node.restart(&first_run_done())).await;
-    let why = restarted.expect_err("v1.9.2 does not verify").to_string();
+    let why = restarted.expect_err("v1.9.2 is not published").to_string();
     assert!(why.starts_with(not_ready), "{why}");
     let status = node.supervisor.status();
     assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     let applied = within(node.program_for_restart()).await;
-    let why = applied.expect_err("v1.9.2 does not verify").to_string();
+    let why = applied.expect_err("v1.9.2 is not published").to_string();
     assert!(why.starts_with(not_ready), "{why}");
     let status = node.supervisor.status();
     assert_eq!((status.phase, status.pid), (Phase::Running, pid));
@@ -1106,6 +1106,51 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("restarted on v1.9.1");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
+    within(registry.shutdown()).await;
+}
+
+/// U8 review: a restart, or a config apply, into a release that downloaded but failed its
+/// verification said "release not downloaded", as one that never downloaded does. It now says
+/// the release failed verification, and the node runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_into_a_release_that_fails_verification_says_so() {
+    let (addr, _) = serve(site(Archive::Altered)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let picked = root.path().join("zakurad");
+    std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+    let to = |program| NodeUpdate {
+        program: Some(program),
+        ..NodeUpdate::default()
+    };
+    let file = NodeProgram::File {
+        path: picked.display().to_string(),
+    };
+    within(registry.update(&node.id, to(file)))
+        .await
+        .expect("a Zakura program");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let pid = node.supervisor.status().pid;
+    within(registry.update(&node.id, to(on_release())))
+        .await
+        .expect("taken at the next start");
+
+    let rejected = "the node's program is not ready, so nothing was stopped: \
+        release failed verification: ";
+    let restarted = within(node.restart(&first_run_done())).await;
+    let why = restarted.expect_err("the archive was altered").to_string();
+    assert!(why.starts_with(rejected), "{why}");
+    assert!(why.ends_with("does not match its signed checksum"), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
+    let applied = within(node.program_for_restart()).await;
+    let why = applied.expect_err("the release stays rejected").to_string();
+    assert!(why.starts_with(rejected), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     within(registry.shutdown()).await;
 }
 

@@ -218,7 +218,8 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
-  "release not downloaded: <why>", and a program changed on disk since its verification as
+  "release not downloaded: <why>", one that failed verification as "release failed
+  verification: <why>", and a program changed on disk since its verification as
   "<tag> does not match its verification"; nothing was spawned, so the run shows as never
   ran. When Zeal opens, every release a node uses is fetched in the
   background. A node that halts at its end of support retires its release: it leaves the

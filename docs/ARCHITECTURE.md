@@ -273,7 +273,8 @@ ends the start at once and frees its permit, though the supervisor has nothing t
 every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches the
 count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`). The
 download goes on. A failure is sent to the supervisor as the program's reason, so the spawn
-fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). A restart, and
+fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>", or "release
+failed verification: <why>" for one `ReleaseError::Rejected`). A restart, and
 an update that changes the program, resolve it before anything else and do not send a failure
 (`set_program(keep)`): the restart fails with the reason before it stops the node, which runs
 on with its program, crash restarts included. A config apply does so too, while the node runs
