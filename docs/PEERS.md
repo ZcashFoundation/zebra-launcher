@@ -99,10 +99,10 @@ across latitudes: a dot per 1° cell, of radius min(2 + 1.2·√n, 10) for n ent
 per layer in the theme's colours, over Natural Earth's land. It fetches no map tiles.
 
 - **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
-  and older ones, or with no time, fainter outlined dots. While Network crawling is on and its
-  toggle is (on at first), reachable nodes are rings, and while Block origins is on too, the
-  blocks of the page's range are hatched bubbles at the place of the node that announced each
-  first, sized by the blocks there. The chips narrow each count's nodes as they narrow Overlap's
+  and older ones, or with no time, fainter outlined dots. While Network crawling is on, the
+  reachable nodes are rings while their toggle is on (as it is at first), and the blocks of the
+  page's range are hatched bubbles at the place of the node that announced each first, sized by
+  the blocks there, while Block origins is on. The chips narrow each count's nodes as they narrow Overlap's
   rows.
 - **The newest block.** The newest placed block gets a circle that grows and fades once in
   1.2 s, then a ring that stays until the next one. When the system asks for reduced motion,
@@ -258,9 +258,10 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
-- **Counts only for the website.** PeerWatch publishes numbers to the rest of Zeal, and the
-  planned website will serve those alone: no IP, group prefix, agent or book. The map's layer
-  holds 1° cells, country codes and counts only.
+- **Counts for the rest of Zeal.** PeerWatch publishes numbers to the rest of Zeal: no IP,
+  group prefix, agent or book. The planned website shows the same interface as the desktop,
+  peer IPs included, to signed-in users only. The map's layer holds 1° cells, country codes
+  and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
