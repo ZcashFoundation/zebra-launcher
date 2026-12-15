@@ -167,7 +167,8 @@ pub fn spawn(
 }
 
 /// Asks for one block at a time while crawling is on, again 20 s after an RPC error, until
-/// nobody reads the view. Crawling off drops the blocks, the counts and the retries due.
+/// nobody reads the view. Each change of the setting, off or off and on again however quickly
+/// (each a new crawl), drops the blocks, the counts and the retries due.
 async fn run(
     members: watch::Receiver<Vec<MemberInput>>,
     (mut on, mut heard): (watch::Receiver<bool>, mpsc::Receiver<Heard>),
@@ -180,11 +181,9 @@ async fn run(
             Some(sighting) = heard.recv() => (sighting, false),
             Some(Ok(sighting)) = retries.join_next() => (sighting, true),
             Ok(()) = on.changed() => {
-                if !*on.borrow_and_update() {
-                    retries = JoinSet::new();
-                    view.clear(unix());
-                    out.send_replace(Arc::new(view.clone()));
-                }
+                retries = JoinSet::new();
+                view.clear(unix());
+                out.send_replace(Arc::new(view.clone()));
                 continue;
             }
             () = out.closed() => return,

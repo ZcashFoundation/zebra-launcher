@@ -248,7 +248,7 @@ one block at a time:
 
 Origins' blocks live in Zeal's memory, never on disk or in a log. Turning crawling off, or
 quitting Zeal, drops them, with the counts and the blocks due to be asked again; turned on
-again, Origins starts empty.
+again, however quickly, Origins starts empty.
 
 **Pool tags.** A tag is the text the miner put in the block's coinbase:
 

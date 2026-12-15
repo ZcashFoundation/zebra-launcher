@@ -283,9 +283,11 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         ["198.51.100.7", "127.0.0.1", "2001:db8::1"]
     );
 
-    // Crawling off drops the blocks and the counts; `at` still grows.
+    // Crawling off drops the blocks and the counts, also when it is on again before Origins
+    // looks (a new crawl); `at` still grows.
     let mut view = origins.view.clone();
     crawling.send_replace(false);
+    crawling.send_replace(true);
     let cleared = |view: &Arc<origins::OriginsView>| view.origins(Network::Mainnet, 0).skipped == 0;
     within(view.wait_for(cleared)).await.expect("Origins runs");
     let off = origins.view.borrow().origins(Network::Mainnet, 0);
