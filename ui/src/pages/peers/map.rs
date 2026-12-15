@@ -50,11 +50,11 @@ const NOTHING: &str = "No peers to place yet";
 /// The crawl's first pass lasts until its first reprobes, 6 h after crawling started.
 const FIRST_PASS: u64 = 6 * 3_600;
 
-/// A cell's entries by layer, and the countries placed in it.
+/// A cell's entries by layer, and the countries placed in it, each with its layer.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Spot {
     cell: u16,
-    countries: Vec<Country>,
+    countries: Vec<(Country, usize)>,
     counts: [u32; 5],
 }
 
@@ -76,8 +76,8 @@ fn spots(layer: &MapLayer, chosen: u8, blocks: &[Origin]) -> Vec<Spot> {
         let spot = cells.entry(place.cell).or_default();
         spot.cell = place.cell;
         spot.counts[at] = spot.counts[at].saturating_add(count);
-        if !spot.countries.contains(&place.country) {
-            spot.countries.push(place.country);
+        if !spot.countries.contains(&(place.country, at)) {
+            spot.countries.push((place.country, at));
         }
     }
     cells.into_values().collect()
@@ -125,10 +125,13 @@ fn nearest(spots: &[Spot], shown: [bool; 5], (x, y): (f64, f64), reach: f64) -> 
         .map(|(_, cell)| cell)
 }
 
-/// A spot's tooltip: its countries, then its entries in each `shown` layer; none when it has none
-/// there, as a dot the legend or a chip hid under the resting pointer.
+/// A spot's tooltip: the countries of its `shown` layers, then its entries in each; none when it
+/// has none there, as a dot the legend or a chip hid under the resting pointer.
 fn tip(spot: &Spot, shown: [bool; 5]) -> Option<(String, Vec<String>)> {
-    let countries: Vec<String> = spot.countries.iter().map(|&code| code.into()).collect();
+    let mut countries = Vec::<String>::new();
+    for &(code, _) in spot.countries.iter().filter(|(_, at)| shown[*at]) {
+        countries.extend(Some(code.into()).filter(|code| !countries.contains(code)));
+    }
     let rows = (LAYERS.iter().zip(spot.counts).zip(shown))
         .filter(|((_, count), shown)| *count > 0 && *shown)
         .map(|(((label, _), count), _)| format!("{} {label}", thousands(count.into())));
@@ -587,7 +590,8 @@ mod tests {
         let paris = both.iter().find(|spot| spot.cell == cell(48.9, 2.4));
         let paris = paris.expect("Paris's cell");
         assert_eq!(paris.counts, [0, 1, 2, 0, 0]);
-        assert_eq!(paris.countries, [Country(*b"FR"), Country(*b"BE")]);
+        let fr_be = [(Country(*b"FR"), 1), (Country(*b"BE"), 2)];
+        assert_eq!(paris.countries, fr_be);
         let node_1 = spots(&layer, 0b10, &[]);
         let counts: Vec<_> = node_1.iter().map(|spot| (spot.cell, spot.counts)).collect();
         assert_eq!(
@@ -643,7 +647,7 @@ mod tests {
         let rows = ["1 seen within 24 h", "2 older or no time"].map(str::to_owned);
         assert_eq!(tip(paris, all), Some(("FR, BE".to_owned(), rows.to_vec())));
         let rows = vec!["1 seen within 24 h".to_owned()];
-        assert_eq!(tip(paris, older_hidden), Some(("FR, BE".to_owned(), rows)));
+        assert_eq!(tip(paris, older_hidden), Some(("FR".to_owned(), rows)));
         let berlin = spots.iter().find(|spot| spot.cell == cell(52.5, 13.4));
         let berlin = berlin.expect("Berlin's cell");
         assert_eq!(tip(berlin, older_hidden), None, "a hidden dot has no tip");

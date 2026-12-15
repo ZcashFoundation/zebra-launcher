@@ -115,8 +115,8 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
 - **Toggles.** Reachable nodes and Block origins, both on whenever the tab opens. While Network
   crawling is off both are disabled, and the card says "Turn on Network crawling in Settings";
   on Testnet, which is never crawled, it says "Network crawling covers Mainnet only".
-- **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names its countries
-  and its entries in each layer shown, a bubble's blocks among them.
+- **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names the countries of
+  its layers shown, and its entries in each, a bubble's blocks among them.
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
   "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
   and are never sent anywhere." That click is the only way the download starts. While it runs,
