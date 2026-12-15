@@ -1,7 +1,7 @@
 //! Follow mode (docs/HEADLESS.md, "Follow mode"): the plan over random release lists through
-//! `window`, the nodes it never touches, low disk, a release unavailable after two days of
-//! failures, follow mode off, and passes applied to a registry of fake-zebrad nodes, where a
-//! superseded followed node goes with its data and one the config file names stays. Linux only,
+//! `window`, the nodes and folders it never touches, low disk, a release unavailable after two
+//! days of failures, follow mode off, and passes applied to a registry of fake-zebrad nodes, where
+//! a superseded followed node goes with its data and one the config file names stays. Linux only,
 //! as releases are.
 
 #![cfg(target_os = "linux")]
@@ -298,7 +298,7 @@ fn low_disk_starts_nothing_and_raises_versions_once() {
     assert_eq!(ids(&two.add), ["zebrad-v7-3-0-mainnet"]);
 }
 
-/// [`Disk::read`] measures the folders of the followed nodes, and only theirs.
+/// [`Disk::read`] measures the folders of the followed nodes, and only theirs, and lists them all.
 #[test]
 fn the_disk_measures_each_followed_nodes_folder() {
     let dir = tempfile::tempdir().expect("a temporary folder");
@@ -317,6 +317,8 @@ fn the_disk_measures_each_followed_nodes_folder() {
     assert!(disk.free > 0, "{disk:?}");
     assert_eq!(disk.sizes.keys().collect::<Vec<_>>(), [&nodes[0].id]);
     assert!(disk.sizes[&nodes[0].id] >= 1 << 20, "{disk:?}");
+    let folders: Vec<&str> = disk.folders.iter().map(String::as_str).collect();
+    assert_eq!(folders, ["mine", "zebrad-v7-4-0-mainnet"]);
 }
 
 /// A release of the window whose download or verification has failed for 2 days is unavailable:
@@ -514,7 +516,7 @@ async fn a_superseded_followed_node_is_removed_with_its_data() {
     within(registry.shutdown()).await;
 }
 
-/// A disk with `bytes` free, and no followed node's folder measured.
+/// A disk with `bytes` free, no followed node's folder measured and no folder left.
 fn free(bytes: u64) -> Disk {
     Disk {
         free: bytes,
@@ -612,5 +614,40 @@ async fn a_followed_node_the_file_names_is_never_removed() {
     assert!(alerts.is_empty(), "{alerts:?}");
     assert_eq!(ids(&specs()), [old.id.as_str(), picked.id.as_str()]);
     assert_eq!(fs::read(&chain).expect("the chain stays"), b"blocks");
+    within(registry.shutdown()).await;
+}
+
+/// A folder left in `<data>/nodes` with the id follow mode would give (a node the file dropped
+/// keeps its chain there) is never taken: no node is made with that id, the folder stays as it
+/// is, and VERSIONS says so once; once the folder is gone, the node is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_left_in_nodes_is_never_taken() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let (paths, settings, registry) = headless_registry(dir.path());
+    let left = id("zebrad-v7-3-0-mainnet");
+    let chain = paths.node_folder(&left).data_dir().join("state/chain");
+    fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+    fs::write(&chain, "blocks").expect("a chain");
+
+    let (follow, releases) = (config_free(&[NodeKind::Zebrad]), [listed("v7.3.0")]);
+    let mut state = FollowState::default();
+    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let plan = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW);
+    let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
+    assert!(registry.node(&left).is_err(), "{alerts:?}");
+    assert_eq!(fs::read(&chain).expect("the chain stays"), b"blocks");
+    assert_eq!(
+        texts(&alerts),
+        [
+            "VERSIONS zebrad v7.3.0 on mainnet not started: nodes/zebrad-v7-3-0-mainnet holds a folder follow mode did not make"
+        ]
+    );
+    let again = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW + 60);
+    assert_eq!(again, Plan::default(), "told once");
+
+    fs::remove_dir_all(paths.node_folder(&left).data_dir()).expect("the folder goes");
+    let disk = Disk::read(&paths.nodes_dir(), &[]).expect("the disk reads");
+    let made = follow::plan(&follow, &mut state, &releases, &[], &disk, NOW + 120);
+    assert_eq!(ids(&made.add), [left.as_str()]);
     within(registry.shutdown()).await;
 }

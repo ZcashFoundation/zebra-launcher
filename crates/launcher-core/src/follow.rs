@@ -59,9 +59,10 @@ pub struct FollowState {
     /// fail (Unix seconds), and whether VERSIONS told it unavailable.
     #[serde(default)]
     pub failing: BTreeMap<String, (u64, bool)>,
-    /// The releases told "not started: low disk", told again only once one started.
+    /// The releases told "not started" (low disk, or a folder in the way), told again only once
+    /// one started.
     #[serde(skip)]
-    pub low: BTreeSet<String>,
+    pub not_started: BTreeSet<String>,
 }
 
 /// What a pass reads of `<data>/nodes`, where follow mode makes its nodes.
@@ -71,12 +72,22 @@ pub struct Disk {
     pub free: u64,
     /// The bytes each followed node's folder takes; one left out takes none.
     pub sizes: BTreeMap<NodeId, u64>,
+    /// The names of the folders in it, where follow mode never makes a node: a node the config
+    /// file dropped keeps its chain in its folder.
+    pub folders: BTreeSet<String>,
 }
 
 impl Disk {
-    /// Reads `nodes_dir`'s volume and the folders of the followed `nodes`, a folder that cannot
-    /// be read taking none. Blocking: it walks each folder.
+    /// Reads `nodes_dir`, missing before the first node, its volume and the folders of the
+    /// followed `nodes`, a folder that cannot be read taking none. Blocking: it walks each folder.
     pub fn read(nodes_dir: &Path, nodes: &[NodeSpec]) -> io::Result<Self> {
+        let folders = match fs::read_dir(nodes_dir) {
+            Ok(entries) => (entries
+                .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())))
+            .collect::<io::Result<_>>()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(err) => return Err(err),
+        };
         let size = |node: &NodeSpec| {
             let dir = nodes_dir.join(node.id.as_str());
             let size = firstrun::dir_size(&dir, firstrun::SIZE_WALK_LIMIT, Measure::Allocated);
@@ -85,6 +96,7 @@ impl Disk {
         Ok(Self {
             free: firstrun::free_space(nodes_dir)?,
             sizes: nodes.iter().filter(|n| n.followed).map(size).collect(),
+            folders,
         })
     }
 }
@@ -135,7 +147,7 @@ pub fn plan(
                 .is_some_and(|(k, tag)| k != slug || in_window(tag))
         };
         state.failing.retain(|key, _| kept(key));
-        state.low.retain(kept);
+        state.not_started.retain(kept);
         for release in window {
             let (tag, key) = (release.tag.as_str(), format!("{slug} {}", release.tag));
             match &release.state {
@@ -179,10 +191,21 @@ pub fn plan(
             let Some(id) = NodeId::new(id).filter(|id| nodes.iter().all(|n| n.id != *id)) else {
                 continue;
             };
+            let key = format!("{slug} {tag}");
+            if disk.folders.contains(id.as_str()) {
+                if state.not_started.insert(key) {
+                    let text = format!(
+                        "{slug} {tag} on {net} not started: nodes/{id} holds a folder follow mode \
+                         did not make"
+                    );
+                    plan.alerts.push(versions(now, network, None, text));
+                }
+                continue;
+            }
             match free.checked_sub(need) {
                 Some(left) => {
                     free = left;
-                    state.low.remove(&format!("{slug} {tag}"));
+                    state.not_started.remove(&key);
                     // In a folder of its own, started at launch.
                     plan.add.push(NodeSpec {
                         name: id.to_string(),
@@ -196,7 +219,7 @@ pub fn plan(
                         ..NodeSpec::first(network)
                     });
                 }
-                None if state.low.insert(format!("{slug} {tag}")) => {
+                None if state.not_started.insert(key) => {
                     let (free, need) = (free / GB, need / GB);
                     let text = format!(
                         "{slug} {tag} on {net} not started: low disk, {free} GB free, {need} GB \
@@ -301,9 +324,12 @@ pub fn spawn(
             let nodes: Vec<NodeSpec> = registry.nodes().iter().map(NodeHandle::spec).collect();
             let (dir, seen) = (dir.clone(), nodes.clone());
             let disk = tokio::task::spawn_blocking(move || Disk::read(&dir, &seen)).await;
-            let disk = (disk.map_err(io::Error::other).flatten())
-                .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read the free space"))
-                .unwrap_or_default();
+            // Without its folders, a pass might take one: it waits for the next minute.
+            let Ok(disk) = (disk.map_err(io::Error::other).flatten())
+                .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read <data>/nodes"))
+            else {
+                continue;
+            };
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
             let failing = state.failing.clone();

@@ -89,7 +89,8 @@ UNREACHABLE.
 VERSIONS is follow mode's ([HEADLESS.md](HEADLESS.md#follow-mode)), raised as it makes each
 change, outside the rules: a node made for a release new in the window, one removed with its
 data, a release unavailable after 2 days of failed downloads or verifications, and a new node
-not started for low disk (once, until there is room). The daily
+not started for low disk or for a folder in `<data>/nodes` it did not make (once, until it
+starts). The daily
 digest is the Notifier's ([Digest](#digest)). TEST is `zeal-headless notify-test`'s
 ([HEADLESS.md](HEADLESS.md#commands)), sent once to the webhook and recorded nowhere.
 

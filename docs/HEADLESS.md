@@ -181,7 +181,9 @@ start:
 
 Follow mode touches only the nodes it made. A node the config file names, one with the id it
 would give, and one it made on another network or of a kind it no longer follows are never
-changed or removed. A kind whose window is empty, as before its release list was first fetched,
+changed or removed. Nor does it make a node in a folder it finds in `<data>/nodes`, as one the
+file dropped keeps its chain there: VERSIONS says "not started" once, and the node is made once
+the folder is gone. A kind whose window is empty, as before its release list was first fetched,
 is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
 nodes it made running.
 
