@@ -695,8 +695,8 @@ mod tests {
                 "comparisons": {"zakura-b": {"lag_diff_ms": {"n": 1104, "mean": 240.0,
                     "lo": 211.0, "hi": 269.0}, "getblock": {"ratio": 1.31, "n": 1150,
                     "saving_ms": 0.5, "saving_n": 1150}}}});
-            let page = serde_json::json!({"summary": perf, "headline": {}, "points": [], "by_size": [],
-                "by_tx": [], "latest": []});
+            let page = serde_json::json!({"rev": 1, "summary": perf, "headline": {}, "ids": [],
+                "points": [], "by_size": [], "by_tx": [], "latest": []});
             let page = serde_json::from_value(page).expect("the design's example");
             let perf = [Some(Arc::new(page)), None];
             let alert = |n: u64| Alert {
