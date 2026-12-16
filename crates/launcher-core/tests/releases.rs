@@ -632,14 +632,15 @@ async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
 /// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
 #[tokio::test(start_paused = true)]
 async fn a_failed_download_due_while_the_computer_slept_is_tried_again_soon_after_it_wakes() {
-    // A port nothing listens on any more, so each try fails at once.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port");
+    // A scheme the client refuses, so each try fails at once with no connection: while the task
+    // waited on one, the paused clock could jump timer by timer to this test's deadline.
+    let nowhere = "zeal-test://nowhere".to_owned();
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(ReleasesConfig {
         wall_clock: wall::<1>,
-        ..config(root.path(), addr)
+        api: nowhere.clone(),
+        downloads: nowhere,
+        ..config(root.path(), ([127, 0, 0, 1], 0).into())
     });
     let retry_at = |state: &ReleaseState| match state {
         ReleaseState::Failed { retry_at, .. } => *retry_at,
