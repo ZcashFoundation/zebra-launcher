@@ -120,6 +120,68 @@ impl Kind {
             .find(|(line, _)| line == name)
             .map_or(&[], |(_, points)| points)
     }
+
+    /// The `since` that asks for only the points these lack, of a span read at `step`
+    /// ([`DashSeries::asks`]).
+    fn since(&self, step: u64) -> Option<u64> {
+        self.at.map(|at| {
+            if step <= TICK_SECS {
+                at
+            } else {
+                (at - at % step).saturating_sub(1)
+            }
+        })
+    }
+
+    /// Takes `reply`, an answer of `kind` over a span `reach` seconds long ([`DashSeries::apply`]),
+    /// and says whether a point changed.
+    fn take(&mut self, kind: SeriesKind, reply: SeriesReply, reach: Option<u64>) -> bool {
+        let before = self.clone();
+        match reply.since {
+            Some(since) => {
+                // Unix seconds are below 2^53, exact in an f64.
+                let since = since as f64;
+                for series in reply.series {
+                    if series.points.is_empty() {
+                        continue;
+                    }
+                    let points = match self.lines.iter_mut().find(|(n, _)| *n == series.node) {
+                        Some((_, points)) => points,
+                        None => {
+                            self.lines.push((series.node, Vec::new()));
+                            let last = self.lines.len() - 1;
+                            &mut self.lines[last].1
+                        }
+                    };
+                    points.retain(|(x, _)| *x <= since);
+                    // A value's gap halfway to a row read again here is the answer's to
+                    // give: it comes first in it when that row is still not joined.
+                    if !kind.is_rate() && points.last().is_some_and(|(_, y)| y.is_none()) {
+                        points.pop();
+                    }
+                    points.extend(series.points);
+                }
+            }
+            None => {
+                self.lines = reply
+                    .series
+                    .into_iter()
+                    .map(|series| (series.node, series.points))
+                    .collect();
+            }
+        }
+        self.at = Some(reply.at);
+        if let Some(reach) = reach {
+            // As the backend's span: the rows newer than its length before the newest.
+            // Unix seconds are below 2^53, exact in an f64.
+            let cutoff = reply.at.saturating_sub(reach) as f64;
+            for (_, points) in &mut self.lines {
+                let old = points.iter().take_while(|(x, _)| *x <= cutoff).count();
+                points.drain(..old);
+            }
+        }
+        *self != before
+    }
 }
 
 /// The series the Dashboard shows of one node over one span, as the answers gave them, and a
@@ -206,14 +268,7 @@ impl DashSeries {
                 if matches!(kind, SeriesKind::CpuCores | SeriesKind::Memory) {
                     names.push(MACHINE.to_owned());
                 }
-                let since = known.at.map(|at| {
-                    if step <= TICK_SECS {
-                        at
-                    } else {
-                        (at - at % step).saturating_sub(1)
-                    }
-                });
-                (kind, names, since)
+                (kind, names, known.since(step))
             })
             .collect()
     }
@@ -229,52 +284,7 @@ impl DashSeries {
             let Some(index) = KINDS.iter().position(|known| *known == kind) else {
                 continue;
             };
-            let known = &mut self.kinds[index];
-            let before = known.clone();
-            match reply.since {
-                Some(since) => {
-                    // Unix seconds are below 2^53, exact in an f64.
-                    let since = since as f64;
-                    for series in reply.series {
-                        if series.points.is_empty() {
-                            continue;
-                        }
-                        let points = match known.lines.iter_mut().find(|(n, _)| *n == series.node) {
-                            Some((_, points)) => points,
-                            None => {
-                                known.lines.push((series.node, Vec::new()));
-                                let last = known.lines.len() - 1;
-                                &mut known.lines[last].1
-                            }
-                        };
-                        points.retain(|(x, _)| *x <= since);
-                        // A value's gap halfway to a row read again here is the answer's to
-                        // give: it comes first in it when that row is still not joined.
-                        if !kind.is_rate() && points.last().is_some_and(|(_, y)| y.is_none()) {
-                            points.pop();
-                        }
-                        points.extend(series.points);
-                    }
-                }
-                None => {
-                    known.lines = reply
-                        .series
-                        .into_iter()
-                        .map(|series| (series.node, series.points))
-                        .collect();
-                }
-            }
-            known.at = Some(reply.at);
-            if let Some(reach) = reach {
-                // As the backend's span: the rows newer than its length before the newest.
-                // Unix seconds are below 2^53, exact in an f64.
-                let cutoff = reply.at.saturating_sub(reach) as f64;
-                for (_, points) in &mut known.lines {
-                    let old = points.iter().take_while(|(x, _)| *x <= cutoff).count();
-                    points.drain(..old);
-                }
-            }
-            changed |= *known != before;
+            changed |= self.kinds[index].take(kind, reply, reach);
         }
         if changed {
             self.version = self.version.wrapping_add(1);
