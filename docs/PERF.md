@@ -100,9 +100,10 @@ block, in bytes) or a parent that is not 64 hex digits fails the call, and the b
 
 **Failures.** A probe that fails, by an error other than `-32601`, a timeout or an answer
 Zeal cannot read, makes the prober wait: after the nth failure in a row, the next probe is 2^n
-ticks on from the first tick after it ended, at most 64 ticks. One answer starts the count
-again. So on the 1 s grid a node whose probes keep failing quickly is probed at 0, 2, 6, 14,
-30 and 62 s, then every 64 s: 5 probes in the first minute, then about one a minute, beside the
+ticks after the failed probe's tick, at most 64 ticks, or, if that probe ran past its tick (as a
+5 s timeout does), 2^n − 1 ticks after the first tick after it ended. One answer starts the
+count again. So on the 1 s grid a node whose probes keep failing quickly is probed at 0, 2, 6,
+14, 30 and 62 s, then every 64 s: 5 probes in the first minute, then about one a minute, beside the
 monitor's usual polls ([The monitor while a node is probed](#the-monitor-while-a-node-is-probed)).
 A failure leaves the next probe untimed, and a skipped tick the one after it too.
 

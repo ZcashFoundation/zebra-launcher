@@ -407,9 +407,9 @@ async fn a_node_without_the_method_is_probed_no_more() {
 }
 
 /// Failing probes back off ([`perf::backoff`]): after the nth failure in a row the next probe
-/// waits 2^n ticks, at most 64, so a node whose answers Zeal cannot read gets 5 probes in the
-/// first minute and then one about a minute, where M6's real nodes got 60 a minute. One answer
-/// starts the count again, and the probes are back on every tick.
+/// is 2^n ticks after it, at most 64, so a node whose answers Zeal cannot read gets 5 probes in
+/// the first minute and then one about a minute, where M6's real nodes got 60 a minute. One
+/// answer starts the count again, and the probes are back on every tick.
 #[tokio::test(start_paused = true)]
 async fn failing_probes_back_off_until_one_answers() {
     fn step(k: u64) -> Step {

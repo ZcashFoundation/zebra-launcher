@@ -466,11 +466,13 @@ fn finish(sighting: Sighting, tip: &watch::Sender<ProbeTip>, link: &PerfLink) {
     }
 }
 
-/// After `failures` failed probes in a row (1 or more), how many ticks of the grid the next probe
-/// waits from the first tick after the last one ended: 2, 4, 8, and so on, at most
-/// [`MAX_BACKOFF`]. On the 1 s grid a node whose probes keep failing quickly is probed at 0, 2,
-/// 6, 14, 30 and 62 s, then every 64 s: 5 probes in the first minute, then about one a minute.
-/// One answer starts the count again.
+/// After `failures` failed probes in a row (1 or more), how many ticks of the grid after the last
+/// one's tick the next probe is sent: 2, 4, 8, and so on, at most [`MAX_BACKOFF`]. That holds
+/// for a probe that ended within its tick; after one that ran past it, as a timeout does, the
+/// next probe is sent that many ticks less 1 after the first tick after it ended. On the 1 s
+/// grid a node whose probes keep failing quickly is probed at 0, 2, 6, 14, 30 and 62 s, then
+/// every 64 s: 5 probes in the first minute, then about one a minute. One answer starts the
+/// count again.
 pub fn backoff(failures: u32) -> u32 {
     (1u32.checked_shl(failures))
         .unwrap_or(MAX_BACKOFF)
