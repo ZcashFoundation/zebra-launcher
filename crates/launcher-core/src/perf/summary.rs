@@ -49,6 +49,8 @@ pub struct Store {
     /// What the figures were last summed with ([`Self::changed`]): the records kept, and the
     /// rest.
     summed: Option<(u64, Summed)>,
+    /// The last page's tables, and the records kept when they were built.
+    tables: Option<(u64, Tables)>,
 }
 
 /// The nodes with their builds, the baseline set, the probe set, and whether the network is
@@ -59,6 +61,9 @@ type Summed = (
     BTreeSet<NodeId>,
     bool,
 );
+
+/// A page's rows by size and by transactions.
+type Tables = (Vec<BinRow>, Vec<BinRow>);
 
 /// A record, whose seq is its place: the store's `seq` is its newest's.
 #[derive(Debug)]
@@ -159,11 +164,14 @@ impl Store {
 
     /// The page of `v` once its figures changed ([`Self::changed`]), pruned to `now_ms`; `None`
     /// while they did not. A store's `rev` starts at the `now_ms` of its first page, so that each
-    /// start of the task has its own, and changes when a point a client may hold is pruned.
+    /// start of the task has its own, and changes when a point a client may hold is pruned. The
+    /// tables, over the week, are built again only once at least a hundredth of the records kept
+    /// are new since they were, or when `rev` changed.
     pub fn refresh(&mut self, v: &View, now_ms: u64) -> Option<Option<PerfView>> {
         if self.summed.is_none() {
             self.rev = now_ms;
         }
+        let rev = self.rev;
         if !self.changed(v) {
             return None;
         }
@@ -174,17 +182,30 @@ impl Store {
         if kept(self) < before.min(POINTS) {
             self.rev = self.rev.wrapping_add(1);
         }
-        Some(self.page(v))
+        let (seq, same) = (self.seq, self.rev == rev);
+        let len = u64::try_from(self.recs.len()).unwrap_or(u64::MAX);
+        let fresh =
+            |&(built, _): &(u64, Tables)| seq.saturating_sub(built).saturating_mul(100) < len;
+        let tables = self.tables.take().filter(|tables| same && fresh(tables));
+        let built = tables.as_ref().map_or(seq, |&(built, _)| built);
+        let Some(page) = self.page(v, tables.map(|(_, tables)| tables)) else {
+            return Some(None);
+        };
+        self.tables = Some((built, (page.by_size.clone(), page.by_tx.clone())));
+        Some(Some(page))
     }
 
-    /// The Performance page of `v` ([`PerfView`]); `None` without a record.
-    pub fn page(&self, v: &View) -> Option<PerfView> {
+    /// The Performance page of `v` ([`PerfView`]), with `tables` when given, else its own;
+    /// `None` without a record.
+    pub fn page(&self, v: &View, tables: Option<Tables>) -> Option<PerfView> {
         let summary = self.summary(v)?;
         let len = u64::try_from(self.recs.len()).unwrap_or(u64::MAX);
         let numbered = (self.seq.saturating_sub(len).saturating_add(1)..).zip(&self.recs);
         let mut kept: Vec<(u64, &Rec)> = numbered.filter(|(_, r)| r.flag.is_none()).collect();
-        let week: Vec<&Rec> = kept.iter().map(|&(_, r)| r).collect();
-        let (by_size, by_tx) = self.bins(v.nodes, &week, summary.baseline.as_ref());
+        let (by_size, by_tx) = tables.unwrap_or_else(|| {
+            let week: Vec<&Rec> = kept.iter().map(|&(_, r)| r).collect();
+            self.bins(v.nodes, &week, summary.baseline.as_ref())
+        });
         kept.sort_by_key(|(_, r)| r.at_ms);
         let mut latest: Vec<&Rec> = self.recs.iter().collect();
         latest.sort_by_key(|r| std::cmp::Reverse(r.at_ms));
@@ -831,7 +852,9 @@ mod tests {
 
     /// `nodes`' page, against the first.
     fn page(store: &Store, nodes: &[(NodeId, Option<BuildTag>)]) -> PerfView {
-        store.page(&view(nodes, &nodes[0].0)).expect("records")
+        store
+            .page(&view(nodes, &nodes[0].0), None)
+            .expect("records")
     }
 
     /// The charts get the newest 720 records not flagged, ordered by time though each pair
@@ -1079,6 +1102,42 @@ mod tests {
         assert!(
             !small.comparisons.contains_key(&id("node-a")),
             "the baseline"
+        );
+    }
+
+    /// The tables span the week, so they are built again only once at least a hundredth of the
+    /// records kept are new since they were, and at once when `rev` changes (here, with the
+    /// baseline); the summary with each record.
+    #[test]
+    fn the_tables_wait_for_a_hundredth_of_the_records_or_a_new_rev() {
+        let push = |store: &mut Store, k: u64| {
+            let nodes = vec![("node-a", seen(0, 1.0, 1)), ("node-b", seen(250, 2.0, 1))];
+            store.push(&block(AT + k * MIN, nodes));
+        };
+        let nodes = ["node-a", "node-b"].map(|n| (id(n), Some(BuildTag(1))));
+        let (a, b) = (&nodes[0].0, &nodes[1].0);
+        let mut store = Store::default();
+        (0..200).for_each(|k| push(&mut store, k));
+        let mut built = Vec::new();
+        for k in 200..204 {
+            let page = store.refresh(&view(&nodes, a), AT + k * MIN);
+            let page = page.expect("a record came").expect("records");
+            built.push((page.summary.seq, page.summary.blocks, page.by_size[0].n));
+            push(&mut store, k);
+        }
+        let shown = [
+            (200, 200, 200),
+            (201, 201, 200),
+            (202, 202, 200),
+            (203, 203, 203),
+        ];
+        assert_eq!(built, shown);
+        let picked = store.refresh(&view(&nodes, b), AT + 204 * MIN);
+        let picked = picked.expect("another baseline").expect("records");
+        assert_eq!((picked.summary.seq, picked.by_size[0].n), (204, 204));
+        assert!(
+            picked.by_size[0].comparisons.contains_key(a),
+            "against node-b"
         );
     }
 
