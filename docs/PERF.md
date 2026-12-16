@@ -274,7 +274,7 @@ event. Its parts:
 | Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving; "No comparison yet." without one |
 | Distribution (24 h) | a column per node: arrival blocks, mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
 | Reliability (24 h) | a column per node: seen, untimed, missing, probes with their errors and timeouts and mean time, and `getblock` errors, timeouts and skips; under it the network's stale and split blocks and dropped sightings |
-| By size and by transactions (7 days) | a row per bin with a block and a figure: its blocks, each node's median `getblock` and mean lag, then for each comparator "{baseline} vs {comparator}": the ratio's words and the mean lag less the baseline's (from `min_n` blocks, else "—") |
+| By size and by transactions (7 days) | a row per bin with a block and a figure: its blocks, each node's median `getblock` and mean lag, then for each comparator "{baseline} vs {comparator}", with the baseline the subject as in the headline: the ratio's words, and how much sooner or later the baseline shows a block on average ("240 ms sooner", "no clear difference" when the 95 % interval spans 0; from `min_n` blocks, else "—") |
 | Latest 10 blocks | newest first: the height, marked "stale" or "split" for a flagged block, the size in kB to 3 decimals, and per node its lag in s and `getblock` in ms ("missing" for a block not on its chain, an error, timeout or skip by name), "—" where neither was measured |
 | Method | the measuring rules in 5 lines |
 

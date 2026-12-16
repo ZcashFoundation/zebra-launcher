@@ -16,9 +16,25 @@ fn dash() -> String {
     "—".to_owned()
 }
 
+/// A pair's mean lag difference (`diff`, the comparator's lag less the baseline's) as the
+/// headline words it, short: how much sooner or later the baseline shows a block on average,
+/// "no clear difference" when its 95 % interval spans 0, and "—" under `min_n` blocks.
+fn lag_words(diff: Option<&MeanDiff>, min_n: usize) -> String {
+    let Some(d) = diff.filter(|d| d.n >= min_n) else {
+        return dash();
+    };
+    if d.lo <= 0.0 && d.hi >= 0.0 {
+        return "no clear difference".to_owned();
+    }
+    let word = if d.mean > 0.0 { "sooner" } else { "later" };
+    // Cast: `as` saturates, and the rounded magnitude is not negative.
+    let ms = d.mean.abs().round() as u64;
+    format!("{} ms {word}", thousands(ms))
+}
+
 /// A table by size or by transactions: per bin with a block and a figure, its blocks, each
 /// node's median `getblock` and mean lag, then each of `others` against the baseline: the
-/// ratio's words, and its mean lag less the baseline's from `min_n` blocks.
+/// ratio's words, and its [`lag_words`].
 fn bins(rows: &[BinRow], ids: &[NodeId], others: &[&NodeId], min_n: usize) -> Rows {
     let shown = |row: &&BinRow| row.n > 0 && row.nodes.values().flatten().any(Option::is_some);
     let row = |row: &BinRow| {
@@ -29,10 +45,8 @@ fn bins(rows: &[BinRow], ids: &[NodeId], others: &[&NodeId], min_n: usize) -> Ro
             row.nodes.get(id).map_or_else(dash, figures)
         };
         let other = |id: &&NodeId| {
-            let words = |(ratio, diff): &(String, Option<_>)| {
-                let diff = diff.filter(|d: &MeanDiff| d.n >= min_n);
-                let diff = diff.map_or_else(dash, |d| format!("{:+.0} ms", d.mean));
-                format!("{ratio} · {diff}")
+            let words = |(ratio, diff): &(String, Option<MeanDiff>)| {
+                format!("{ratio} · {}", lag_words(diff.as_ref(), min_n))
             };
             row.comparisons.get(*id).map_or_else(dash, words)
         };
@@ -106,7 +120,7 @@ pub fn tables(state: AppState, view: &PerfView) -> AnyView {
         <section class="card overview-table" aria-labelledby="perf-bins">
             <h3 id="perf-bins">"By size and by transactions (7 days)"</h3>
             <p class="muted">
-                "Per node: median getblock · mean lag. Against the baseline: getblock's ratio · the mean lag less the baseline's."
+                "Per node: median getblock · mean lag. Baseline vs each other node, as the headline words it: getblock's ratio · how much sooner or later the baseline shows a block on average."
             </p>
             {node_table("Size", columns.clone(), bins(&view.by_size))}
             {node_table("Transactions", columns, bins(&view.by_tx))}
@@ -133,22 +147,21 @@ mod tests {
     }
 
     /// A table by size or by transactions leaves out a bin without a block or a figure, and
-    /// shows the view's words; a mean lag difference over fewer than `min_n` blocks is "—".
+    /// shows the view's words; a mean lag difference reads as the headline's, with the baseline
+    /// sooner or later, and over fewer than `min_n` blocks it is "—".
     #[test]
     fn the_bin_tables_hide_empty_rows_and_show_the_view_s_texts() {
         let (a, b, c) = (id("a"), id("b"), id("c"));
-        let diff = |n| MeanDiff {
-            n,
-            mean: 240.4,
-            lo: 200.0,
-            hi: 280.0,
-        };
+        let between = |n, mean, lo, hi| MeanDiff { n, mean, lo, hi };
+        let diff = |n| between(n, 240.4, 200.0, 280.0);
         let row = |bin: &str, n, figures: [Option<f64>; 2], d| BinRow {
             bin: bin.to_owned(),
             n,
             nodes: BTreeMap::from([(a.clone(), figures), (b.clone(), [Some(2.0), None])]),
             comparisons: BTreeMap::from([(b.clone(), ("1.31× faster".to_owned(), Some(d)))]),
         };
+        let later = between(150, -1_234.6, -1_500.0, -900.0);
+        let unclear = between(120, 35.0, -10.0, 80.0);
         let mut no_figure = row("2–10", 40, [None, None], diff(40));
         no_figure.nodes.remove(&b);
         let rows = [
@@ -156,10 +169,12 @@ mod tests {
             row("<20 kB", 0, [Some(1.0), Some(0.0)], diff(0)),
             no_figure,
             row(">300 kB", 30, [Some(3.0), None], diff(30)),
+            row("20–300 kB", 150, [Some(1.5), None], later),
+            row("11–100", 120, [Some(1.5), None], unclear),
         ];
         let table = bins(&rows, &[a.clone(), b.clone(), c], &[&b], 100);
         let labels: Vec<&str> = table.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(labels, ["All sizes", ">300 kB"]);
+        assert_eq!(labels, ["All sizes", ">300 kB", "20–300 kB", "11–100"]);
         assert_eq!(
             table[0].1,
             [
@@ -167,10 +182,15 @@ mod tests {
                 "1.23 ms · 1000 ms",
                 "2.00 ms · —",
                 "—",
-                "1.31× faster · +240 ms"
+                "1.31× faster · 240 ms sooner"
             ]
         );
         assert_eq!(table[1].1[4], "1.31× faster · —", "30 blocks, under 100");
+        assert_eq!(table[2].1[4], "1.31× faster · 1,235 ms later");
+        assert_eq!(
+            table[3].1[4], "1.31× faster · no clear difference",
+            "the interval spans 0"
+        );
     }
 
     /// The latest blocks mark the stale and split ones, and show "—" where nothing was measured.
