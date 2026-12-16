@@ -544,10 +544,17 @@ impl Actor<'_> {
                 .filter_map(|(id, _)| Some((id, nodes.iter().find(|n| n.id == *id)?)))
                 .map(|(id, n)| (id.clone(), self.health.day(id, n.probe.borrow().counts)))
                 .collect();
+            let miners = &self.miners;
+            let mines = on
+                .iter()
+                .filter(|(n, _)| miners.get(&n.id) == Some(&(n.run, true)));
             let view = View {
                 nodes: &builds,
                 baseline: baseline.as_ref(),
                 measured: self.probe[i].members().map(|(id, _)| id.clone()).collect(),
+                mines: (mines.filter(|_| network == Network::Testnet))
+                    .map(|(n, _)| n.id.clone())
+                    .collect(),
                 probes: &probes,
                 measuring: measuring[i],
                 tick_ms,

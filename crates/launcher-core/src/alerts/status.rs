@@ -849,6 +849,7 @@ mod tests {
         "networks[].perf.nodes.zebrad-a.lag.mean_ms",
         "networks[].perf.nodes.zebrad-a.lag.n",
         "networks[].perf.nodes.zebrad-a.lag.shares",
+        "networks[].perf.nodes.zebrad-a.mines",
         "networks[].perf.nodes.zebrad-a.missing",
         "networks[].perf.nodes.zebrad-a.peers_median",
         "networks[].perf.nodes.zebrad-a.probes",

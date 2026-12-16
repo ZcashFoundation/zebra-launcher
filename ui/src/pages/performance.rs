@@ -282,7 +282,14 @@ fn at_ticks(node: &PerfNode, ticks: usize) -> String {
 /// The distribution table (the 24 h window, `getblock` over the common block set): arrival,
 /// `getblock`, then the peers.
 const DISTRIBUTION: [(&str, Measure); 13] = [
-    ("Arrival: blocks", |n| count(n.lag.n)),
+    // A Testnet miner shows its own blocks at once: its arrival is never timed.
+    ("Arrival: blocks", |n| {
+        if n.mines {
+            "mines: arrival not compared".to_owned()
+        } else {
+            count(n.lag.n)
+        }
+    }),
     ("Mean lag", |n| ms(n.lag.mean_ms, 0)),
     ("At 0 ticks", |n| at_ticks(n, 0)),
     ("At 1 tick", |n| at_ticks(n, 1)),
@@ -865,6 +872,7 @@ mod tests {
     #[test]
     fn the_tables_have_a_cell_per_node_in_the_pages_order() {
         let node = PerfNode {
+            mines: false,
             seen: 1_200,
             untimed: 2,
             missing: 0,
@@ -895,7 +903,7 @@ mod tests {
             },
         };
         let mut summary = view(7, 3, &[]).summary;
-        summary.nodes.insert(id("zakura-b"), node);
+        summary.nodes.insert(id("zakura-b"), node.clone());
         let ids = [id("zebrad-a"), id("zakura-b")];
         let rows = rows(&summary, &ids, &DISTRIBUTION);
         let cells = |label: &str| {
@@ -916,5 +924,13 @@ mod tests {
         assert_eq!(rows[0].1, ["—", "1,200"]);
         assert_eq!(rows[3].1[1], "86,390");
         assert_eq!(rows[6].1[1], "1 · 2 · 3");
+        // Audit of M6: a Testnet miner's arrival is never timed, and its column says so.
+        let miner = PerfNode {
+            mines: true,
+            ..node
+        };
+        summary.nodes.insert(id("zebrad-a"), miner);
+        let rows = super::rows(&summary, &ids, &DISTRIBUTION);
+        assert_eq!(rows[0].1, ["mines: arrival not compared", "1,198"]);
     }
 }

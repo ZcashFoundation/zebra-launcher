@@ -239,6 +239,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         // Casts: counts, exact as f64s.
         let zero = lags[j].iter().filter(|&&lag| lag == 0.0).count() as f64 / n as f64;
         let node = PerfNode {
+            mines: false,
             seen: n,
             untimed: 2,
             missing: 0,

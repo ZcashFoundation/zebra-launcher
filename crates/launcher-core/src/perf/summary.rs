@@ -23,7 +23,7 @@ use super::{
     },
     tracker::index,
 };
-use crate::alerts::{digest::arrival_text, rules::thousands};
+use crate::alerts::{digest::arrival_of, rules::thousands};
 
 /// How long a [`Store`] keeps a record, in ms: 7 days.
 pub const KEEP_MS: u64 = 7 * DAY_MS;
@@ -53,12 +53,12 @@ pub struct Store {
     tables: Option<(u64, Tables)>,
 }
 
-/// The nodes with their builds, the baseline set, the probe set, and whether the network is
-/// measured.
+/// The nodes with their builds, the baseline set, the probe set, the miners, and whether the
+/// network is measured.
 type Summed = (
     Vec<(NodeId, Option<BuildTag>)>,
     Option<NodeId>,
-    BTreeSet<NodeId>,
+    [BTreeSet<NodeId>; 2],
     bool,
 );
 
@@ -98,6 +98,8 @@ pub struct View<'a> {
     pub baseline: Option<&'a NodeId>,
     /// The nodes measured now (the probe set), whose `getblock` distributions share a block set.
     pub measured: BTreeSet<NodeId>,
+    /// The Testnet nodes whose run mines, whose arrival is never compared.
+    pub mines: BTreeSet<NodeId>,
     /// Each node's probes over the last 24 h ([`Health::day`]).
     pub probes: &'a BTreeMap<NodeId, ProbeCounts>,
     pub measuring: bool,
@@ -135,13 +137,13 @@ impl Store {
 
     /// Whether `v` sums other figures than the last time this was asked, which it notes: a
     /// record came, or a node, its build (known only once its binary is hashed), the baseline
-    /// set, the probe set or whether the network is measured changed. Each but a record changes
-    /// the pages' `rev`.
+    /// set, the probe set, the miners or whether the network is measured changed. Each but a
+    /// record changes the pages' `rev`.
     pub fn changed(&mut self, v: &View) -> bool {
         let with = (
             v.nodes.to_vec(),
             v.baseline.cloned(),
-            v.measured.clone(),
+            [v.measured.clone(), v.mines.clone()],
             v.measuring,
         );
         let (records, rest) = match self.summed.take() {
@@ -362,6 +364,7 @@ impl Store {
             // Casts: counts and µs far below 2^53, exact enough as f64s for a mean.
             let rtt = (p.ok > 0).then(|| p.rtt_us as f64 / p.ok as f64 / 1_000.0);
             let node = PerfNode {
+                mines: v.mines.contains(id),
                 seen: outcome(Outcome::Seen),
                 untimed: outcome(Outcome::Untimed),
                 missing: outcome(Outcome::Missing),
@@ -465,7 +468,7 @@ fn headline(perf: &PerfStatus) -> BTreeMap<NodeId, Headline> {
     let each = perf.comparisons.iter().map(|(id, c)| {
         let n = thousands(u64::try_from(c.getblock.saving_n).unwrap_or(u64::MAX));
         let headline = Headline {
-            arrival: arrival_text(c.lag_diff_ms.as_ref(), perf.min_n),
+            arrival: arrival_of(perf, id, c),
             getblock: comparison_text(c.getblock.ratio),
             saving: format!("{} (median of {n} blocks)", saving_text(c.getblock.saving)),
         };
@@ -616,6 +619,7 @@ mod tests {
             nodes,
             baseline: Some(base),
             measured: nodes.iter().map(|(id, _)| id.clone()).collect(),
+            mines: BTreeSet::new(),
             probes: NO_PROBES,
             measuring: true,
             tick_ms: 250,
@@ -1254,7 +1258,7 @@ mod tests {
         for (id, c) in &perf.comparisons {
             let saving = format!("{} (median of 30 blocks)", saving_text(c.getblock.saving));
             let words = Headline {
-                arrival: arrival_text(c.lag_diff_ms.as_ref(), perf.min_n),
+                arrival: crate::alerts::digest::arrival_text(c.lag_diff_ms.as_ref(), perf.min_n),
                 getblock: comparison_text(c.getblock.ratio),
                 saving,
             };
@@ -1264,6 +1268,53 @@ mod tests {
         assert_eq!(
             (c.getblock.as_str(), c.saving.as_str()),
             ("20× faster", "Saves 19 ms per block (median of 30 blocks)")
+        );
+    }
+
+    /// Audit of M6: a Testnet miner gets no lag, so a pair with it, as the baseline or as the
+    /// comparator, reads "mines: arrival not compared", where "Needs 100 blocks (0 so far)"
+    /// would never move; its node carries the mark, and a new miner changes the page.
+    #[test]
+    fn a_pair_with_a_miner_says_its_arrival_is_not_compared() {
+        let mut store = Store::default();
+        for k in 0..30 {
+            let a = Obs {
+                lag_ms: None,
+                ..seen(0, 1.0, 1)
+            };
+            let nodes = vec![
+                ("node-a", a),
+                ("node-b", seen(0, 2.0, 1)),
+                ("node-c", seen(250, 2.0, 1)),
+            ];
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let nodes = ["node-a", "node-b", "node-c"].map(|n| (id(n), Some(BuildTag(1))));
+        let plain = view(&nodes, &nodes[0].0);
+        assert!(store.changed(&plain));
+        let mining = View {
+            mines: [id("node-a")].into(),
+            ..view(&nodes, &nodes[0].0)
+        };
+        assert!(store.changed(&mining), "a new miner");
+        let page = store.page(&mining, None).expect("records");
+        assert!(page.summary.nodes[&id("node-a")].mines);
+        assert!(!page.summary.nodes[&id("node-b")].mines);
+        for id in [id("node-b"), id("node-c")] {
+            assert_eq!(page.headline[&id].arrival, crate::alerts::digest::MINES);
+        }
+        let against_b = View {
+            baseline: Some(&nodes[1].0),
+            ..mining
+        };
+        let page = store.page(&against_b, None).expect("records");
+        assert_eq!(
+            page.headline[&id("node-a")].arrival,
+            crate::alerts::digest::MINES
+        );
+        assert_ne!(
+            page.headline[&id("node-c")].arrival,
+            crate::alerts::digest::MINES
         );
     }
 

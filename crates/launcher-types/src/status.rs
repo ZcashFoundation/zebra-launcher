@@ -121,6 +121,10 @@ pub struct PerfStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PerfNode {
+    /// A Testnet node whose run mines: it shows its own blocks at once, so it gets no lag and
+    /// its arrival is never compared.
+    #[serde(default)]
+    pub mines: bool,
     pub seen: usize,
     pub untimed: usize,
     pub missing: usize,

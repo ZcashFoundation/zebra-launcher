@@ -213,13 +213,14 @@ Each network's `perf` block in the status document ([ALERTS.md](ALERTS.md#status
 | `blocks`, `common_n`, `window` | the records in the window, the common block set, and the window in Unix seconds |
 | `busy_cores_median`, `stale`, `split`, `dropped` | the computer's median busy cores; the stale and split records; the sightings lost to a full queue since Zeal started |
 | `min_n` | the blocks a lag difference needs to be shown (100) |
-| `nodes.<id>` | `seen`, `untimed`, `missing`; `peers_median`; `lag` (`n`, `mean_ms`, `shares` at 0, 1, 2 and 3 or more ticks); `getblock_ms` (`n`, `mean`, `median`, `mode`, `p95`, `p99`); `getblock_fail` (`errors`, `timeouts`, `skipped`); `probes` (`ok`, `errors`, `timeouts`, `mean_rtt_ms`, over the last 24 h, or since its counts started again: a node removed and added again under its id starts at 0) |
+| `nodes.<id>` | `mines` (a Testnet node whose run mines: it gets no lag, so its arrival is never compared); `seen`, `untimed`, `missing`; `peers_median`; `lag` (`n`, `mean_ms`, `shares` at 0, 1, 2 and 3 or more ticks); `getblock_ms` (`n`, `mean`, `median`, `mode`, `p95`, `p99`); `getblock_fail` (`errors`, `timeouts`, `skipped`); `probes` (`ok`, `errors`, `timeouts`, `mean_rtt_ms`, over the last 24 h, or since its counts started again: a node removed and added again under its id starts at 0) |
 | `comparisons.<id>` | `lag_diff_ms`: the comparator's lag less the baseline's (`n`, `mean`, `lo`, `hi`, the 95 % interval); `getblock`: `ratio`, `n`, `saving_ms`, `saving_n` (`paired`) |
 
 The subject is always the baseline. The digest's line for a network reads, for each
 comparator, "{d} ms sooner (or later) on average (95 % interval lo–hi ms, n blocks)", "No clear
 difference (lo to hi ms, n blocks)" when the interval spans 0, or "Needs 100 blocks (n so
-far)", then `comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#digest)).
+far)", or "mines: arrival not compared" when the comparator or the baseline mines, then
+`comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#digest)).
 
 ## The Performance page
 
@@ -273,7 +274,7 @@ scrolls sideways inside it, its cells on one line. Its parts:
 |---|---|
 | Head | "Updated hh:mm" (the newest record) and the probes' tick; the baseline picker, which reads the settings again and writes only `perf.baseline` of the network with `set_settings`, and goes back to the baseline stored when the write fails (on the website a viewer may not write settings); a banner while nothing is measured: "off in Settings", "paused: chain split" (the herd reports a split on the network) or "needs two synced nodes" (the page's `summary.measuring` is false), and "No block measured yet" after a `null` answer, measured or not; none before the network's first answer, nor after only failed asks |
 | Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving; "No comparison yet." without one |
-| Distribution (24 h) | a column per node: arrival blocks, mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
+| Distribution (24 h) | a column per node: arrival blocks ("mines: arrival not compared" for a Testnet miner), mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
 | Reliability (24 h) | a column per node: seen, untimed, missing, probes with their errors and timeouts and mean time, and `getblock` errors, timeouts and skips; under it the network's stale and split blocks and dropped sightings |
 | By size and by transactions (7 days) | a row per bin with a figure: its blocks every measured node has a `getblock` time for, as the distribution's (which may be 0), each node's median `getblock` over them (a node not measured now, over its own) and its mean lag over its own, then for each comparator "{baseline} vs {comparator}", with the baseline the subject as in the headline: the ratio's words, and how much sooner or later the baseline shows a block on average ("240 ms sooner", "no clear difference" when the 95 % interval spans 0; from `min_n` blocks, else "—") |
 | Latest 10 blocks | newest first: the height, marked "stale" or "split" for a flagged block, the size in kB to 3 decimals, and per node its lag in s and `getblock` in ms ("missing" for a block not on its chain, an error, timeout or skip by name), "—" where neither was measured |
