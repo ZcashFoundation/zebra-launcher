@@ -148,8 +148,9 @@ pub struct BlockchainInfo {
 /// A value pool's balance: `chainSupply` and the `valuePools` entries.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PoolBalance {
-    /// The pool: `transparent`, `sprout`, `sapling`, `orchard`, `lockbox` or
-    /// `ironwood`; empty for the chain supply.
+    /// The pool: `transparent`, `sprout`, `sapling`, `orchard`, `lockbox`,
+    /// `ironwood` or, from zebrad 8.0.0, `fdldf` (the Future Dev and Legal Defense
+    /// Fund lockbox); empty for the chain supply.
     #[serde(default)]
     pub id: String,
     /// The balance in zatoshis.

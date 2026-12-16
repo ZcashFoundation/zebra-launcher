@@ -76,7 +76,7 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   are one. A node not hashed yet has the unknown tag, so its kind alone tells its family
   until then. The split's sentence names a kind the nodes run one build of by its kind
   ("Zebra and Zakura disagree"), and the builds of a kind with several by each node's
-  program ("Zebra 7.0.0 (bundled) and v7.3.0 (verified release) disagree"), with the first 8
+  program ("Zebra 8.0.0 (bundled) and v7.3.0 (verified release) disagree"), with the first 8
   hex digits of the tag where two builds share a program's name. That is the program its run
   executes (`Status.program`, set at the spawn), so a program saved while the node runs
   names it only from its next spawn; a node that never ran is named by its spec's.
@@ -607,8 +607,9 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 
 - S is the target spacing at the herd's top: 75 s below NU7 (Mainnet 3,543,405, Testnet
   4,465,026) and 25 s from it (`POST_NU7_POW_TARGET_SPACING`,
-  `zebra-chain/src/parameters/network_upgrade.rs` at v7.0.0; ZIP 218). Nothing hard-codes 25
-  or 75.
+  `zebra-chain/src/parameters/network_upgrade.rs` at v7.0.0; ZIP 218). NU8 (Mainnet
+  3,685,000, Testnet 4,726,000) keeps 25 s (`Nu7 | Nu8` in `target_spacing` at v8.0.0).
+  Nothing hard-codes 25 or 75.
 - **Every time threshold uses S_eff**: the mean gap between recent blocks at the herd's top,
   held between S and 3 S. Once Zeal has seen 30 new top blocks arrive, it takes the gaps it
   measured with its own clock over the last 100 of them; until then it reads the header times
@@ -629,7 +630,7 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 | --- | --- | --- | --- | --- |
 | Round | when a tip or phase changes, and every 10 s, while 2 nodes with a vote run | | | the monitor's tip poll, every 10 s |
 | Debounce | 10 s across 2 rounds | | | a reading taken while a block arrives must not flip a state |
-| Agreement tolerance | 2 blocks | | | zebrad's `ready_max_blocks_behind = 2` (fixture `zebrad-7.0.0-generate.toml`) |
+| Agreement tolerance | 2 blocks | | | zebrad's `ready_max_blocks_behind = 2` (fixture `zebrad-8.0.0-generate.toml`) |
 | Race | the longer side 1 block past the fork at any age; 2 blocks for less than 3 S | 75 s | 225 s | ZIP 218 puts the stale rate at 25 s at about 3.26 % in theory and 4.86 % on a 99-node devnet: a competing block every 20 to 30 blocks, settled by the next one. About 5 % of next blocks take longer than 3 S, so a single competing block never times out |
 | Lag | more than 2 behind for 4 S (attention); more than 12 for 12 S (a problem) | 100 s; 5 min | 5 min; 15 min | |
 | Node stall | 5 S unchanged while the branch gained 3 (attention); 24 S (a problem) | 2 min; 10 min | 6 min; 30 min | `STALL_ATTENTION` and `STALL_PROBLEM` in `ui/src/health.rs`, at 25 s |
@@ -1539,7 +1540,7 @@ this lands, the user downloads the archive and Zeal checks and unpacks it.
 In this repository, on `main`: [MULTI-NODE.md](MULTI-NODE.md),
 [ARCHITECTURE.md](ARCHITECTURE.md), `crates/launcher-types/src/nodes.rs` and `lib.rs`,
 `crates/launcher-core/src/config.rs`, `monitor.rs` and `rpc.rs`, `ui/src/health.rs`,
-`ui/src/format.rs`, `ui/src/mock/herd.rs`, `crates/launcher-core/tests/fixtures/zebrad-7.0.0-generate.toml`,
+`ui/src/format.rs`, `ui/src/mock/herd.rs`, `crates/launcher-core/tests/fixtures/zebrad-8.0.0-generate.toml`,
 `clippy.toml`, `ui/src/components/sidebar.rs`, `ui/src/node_summary.rs`, `src-tauri/build.rs`,
 `src-tauri/src/commands.rs`, `src-tauri/src/updater.rs`, `src-tauri/capabilities/main.json`,
 `crates/launcher-core/tests/fixtures/zebrad-7.0.0-regtest-start-shutdown.stdout.log`.

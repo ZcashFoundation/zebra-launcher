@@ -110,8 +110,9 @@ The mock starts zebrad on load; query flags such as `?firstrun`, `?stale`, `?eos
 already running and Start fails), and `?stalled`, `?nopeers`, `?rpcfail` and `?crashloop`
 put the dashboard's verdict into its warning states. `?herd` runs several nodes, including a
 Nightly Zebra on Testnet, so the network and channel warnings appear together. The add-node
-dialog demonstrates Stable, available/unavailable Beta and Nightly, and every channel's
-Book, Config and Changes docs are demoable without Tauri or network access. The table at
+dialog demonstrates Stable, and Beta and Nightly available or unavailable as their pins make
+them (`?beta=unavailable` turns Beta off whatever its pin), and every channel's Book, Config
+and Changes docs are demoable without Tauri or network access. The table at
 the top of [ui/src/mock.rs](../ui/src/mock.rs) lists every flag;
 [ui/README.md](../ui/README.md#develop-in-a-browser-mock-mode) describes the states.
 

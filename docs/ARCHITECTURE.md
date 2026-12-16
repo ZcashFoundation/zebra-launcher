@@ -219,10 +219,11 @@ with `ALL`, string and display labels, the version/commit/date metadata,
 pins. Beta uses `ZEBRAD_BETA_VERSION`, `ZEBRAD_BETA_COMMIT` and
 `ZEBRAD_BETA_DATE`; Nightly uses `ZEBRAD_NIGHTLY_VERSION`,
 `ZEBRAD_NIGHTLY_COMMIT` and `ZEBRAD_NIGHTLY_DATE`. Stable is the default and
-recommended channel. `Beta::is_available()` is true only when beta is
-semver-newer than stable, which prevents a stale beta pin from being offered
-as an upgrade. Otherwise Beta remains visible but unavailable and disabled;
-this non-fatal state does not prevent Stable or Nightly selection. Beta and
+recommended channel. `is_available()` is true for Beta or Nightly only when
+its pin is semver-newer than stable, which prevents a stale prerelease pin from
+being offered as an upgrade. Otherwise the channel remains visible but
+unavailable and disabled; this non-fatal state does not prevent Stable
+selection, and a node already on the channel keeps running it. Beta and
 Nightly expose their version, short commit, pin date and development warning
 in the add-node flow and node details.
 
@@ -241,9 +242,9 @@ its first word; its output is read up to 64 KiB, and a failed `--version` is ref
 what the program wrote to stderr. A Zakura node takes a picked file or a release.
 `channel()` gives the bundled channel, `None`
 for the other two, and `from_channel()` maps back; `label(kind)` names the
-program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
+program for people ("Zebra 8.0.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
-`update_node` may move a node to another bundled channel or a picked file, which its next
+`update_node` may move a node to another available bundled channel or a picked file, which its next
 spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
 saved. A release instead waits for the node's next start, which downloads it. Zeal does not check that it reads the database the node has. The updater's
 views count only the nodes on a bundled program, which an update replaces:
@@ -1248,9 +1249,11 @@ restart|deepfork|silent|herdstall|replaced|pair|otherchain` (see [The herd](#the
 system preference in `ui/src/theme.rs` and applied as `data-theme` on `<html>`; every
 colour in the stylesheets is a token, and the embedded Grafana follows the same theme.
 
-On Mainnet, zebrad warns 42 days and halts 56 days after its estimated release height,
-so an install that never updates stops working. The UI shows an EOS countdown, a warning
-banner, and a blocking halt card with no restart loop.
+On Mainnet, zebrad halts a number of days after its estimated release height that each
+release sets (`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for
+7.3.0, 32 for 8.0.0), and warns before that, so an install that never updates stops working.
+The UI shows an EOS countdown, a warning banner, and a blocking halt card with no restart
+loop.
 
 ## The herd
 
@@ -1285,7 +1288,7 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   two running nodes, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
-  NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
+  NU7, 25 s from it, from zebrad 8.0.0's activation heights in `herd/upgrades.rs`),
   measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
   and stalls only at attention.
   zebrad on every channel and Zakura are witnesses, so every node counts and the code has no
