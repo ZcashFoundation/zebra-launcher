@@ -17,7 +17,8 @@
 //!
 //! The supervisor is reached through [`ApplyNode`], so the flow is tested
 //! here against a scripted node (every branch, the rollback ones included)
-//! and in `tests/apply.rs` against `fake-zebrad`.
+//! and in `tests/apply.rs` against `fake-zebrad`. [`apply_gated`]'s gates,
+//! which go through a registry's node, are tested in `tests/registry.rs`.
 
 use std::{fmt::Display, future::Future};
 

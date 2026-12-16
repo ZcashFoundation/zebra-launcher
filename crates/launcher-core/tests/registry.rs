@@ -1,6 +1,6 @@
 //! The node registry against the `fake-zebrad` binary: several nodes at once,
-//! commands routed by id, adding and removing nodes, port conflicts and the
-//! node list on disk.
+//! commands routed by id, adding and removing nodes, port conflicts, the
+//! node list on disk, and the gates of a node's config apply.
 //!
 //! The nodes get ports that were free a moment before (bound and released),
 //! so the tests run beside each other and beside a real zebrad; no port is
@@ -17,7 +17,7 @@ use std::{
 };
 
 use launcher_core::{
-    config, impls,
+    apply, config, impls,
     monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
@@ -29,7 +29,7 @@ use launcher_core::{
         self, Latest, RecorderConfig, Sources,
         store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
     },
-    registry::{self, RegistryConfig, RegistryHandle, StartError},
+    registry::{self, NodeHandle, RegistryConfig, RegistryHandle, StartError},
     resources,
     settings::{SettingsHandle, SettingsStore},
     stream::pump_logs,
@@ -37,8 +37,9 @@ use launcher_core::{
     updates::EosStats,
 };
 use launcher_types::{
-    ExitClass, LogLevel, LogLine, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort,
-    NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ExitClass, LogLevel, LogLine, MAX_NODES, Network,
+    NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, PortRole, Settings,
+    ZebradChannel,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
@@ -1691,6 +1692,97 @@ async fn a_revive_resolves_the_program_again_and_holds_the_node_while_it_spawns(
     })
     .await;
     assert_eq!((running.restarts, running.revive_at), (1, None));
+    within(fx.registry.shutdown()).await;
+}
+
+/// `apply::apply_gated` on `node` with an edit of its `zebrad.toml` as it is now: the file it
+/// read, and the outcome.
+async fn apply_edit(node: &NodeHandle) -> (String, Result<ApplyOutcome, ApplyError>) {
+    let read = config::read(&node.paths).expect("the node's zebrad.toml");
+    let edited = format!("{}\n[mempool]\ntx_cost_limit = 1000\n", read.text);
+    let applied = within(apply::apply_gated(node.clone(), edited, read.token)).await;
+    (read.text, applied)
+}
+
+/// [`apply_edit`], refused (`what` says why): its error, once the file is checked to be as it
+/// was, with no change begun (no pending marker, no backup).
+async fn refused_edit(node: &NodeHandle, what: &str) -> ApplyError {
+    let (before, applied) = apply_edit(node).await;
+    let err = applied.expect_err(what);
+    let after = fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
+    assert_eq!(after, before, "{what}: {err}");
+    assert!(!node.paths.pending_apply_marker().exists(), "{what}: {err}");
+    assert!(!node.paths.zebrad_config_backup().exists(), "{what}: {err}");
+    err
+}
+
+/// M8 review: the app's `apply_config` (and the website's) is `apply::apply_gated`, whose
+/// refusals come before anything is written, in this order: another apply holding the node's
+/// config gate (`ApplyInProgress`), the node data being changed (`Busy`), and a running node
+/// whose program cannot be had (`Busy`, with the reason, saying nothing was saved). Each leaves
+/// `zebrad.toml` and zebrad as they were, and the same edit is applied once nothing refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gated_config_apply_refuses_in_order_before_it_writes() {
+    let resolves = Arc::new(AtomicBool::new(true));
+    let fx = fixture_from(true, |paths| {
+        let resolves = resolves.clone();
+        let config = RegistryConfig::with_resolver(paths.clone(), move |_| {
+            match resolves.load(Ordering::SeqCst) {
+                true => Ok(fake_zebrad()),
+                false => Err(std::io::Error::other("not there yet")),
+            }
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    let data_busy =
+        "the node data is being changed; apply the configuration when that has finished";
+
+    // Another apply runs while the data is being changed too: the config gate refuses first.
+    let config_gate = node.gates.try_config_permit().expect("no apply runs");
+    let data_change = node.gates.data_change_permit().expect("zebrad is stopped");
+    let err = refused_edit(&node, "another apply runs").await;
+    assert_eq!(err.kind, ApplyErrorKind::ApplyInProgress, "{err}");
+    drop(config_gate);
+    let err = refused_edit(&node, "the node data is being changed").await;
+    assert_eq!(err.kind, ApplyErrorKind::Busy, "{err}");
+    assert_eq!(err.message, data_busy);
+    drop(data_change);
+    let config_gate = node.gates.try_config_permit();
+    assert!(config_gate.is_ok(), "the refusal kept the config gate");
+    drop(config_gate);
+
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let running = wait_for(&fx.registry, &node.id, "running", |s| {
+        s.phase == Phase::Running
+    })
+    .await;
+    // The program saved for the restart cannot be had now, and starts are blocked too: the
+    // start permit is asked for before the program.
+    resolves.store(false, Ordering::SeqCst);
+    let blocked = node.gates.block_starts().expect("no start runs");
+    let err = refused_edit(&node, "the node data is being changed").await;
+    assert_eq!(err.kind, ApplyErrorKind::Busy, "{err}");
+    assert_eq!(err.message, data_busy);
+    drop(blocked);
+    let err = refused_edit(&node, "the program cannot be had").await;
+    assert_eq!(err.kind, ApplyErrorKind::Busy, "{err}");
+    assert_eq!(
+        err.message,
+        "the node's program is not ready, so nothing was saved: not there yet"
+    );
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, running.pid));
+
+    resolves.store(true, Ordering::SeqCst);
+    let (_, applied) = apply_edit(&node).await;
+    assert_eq!(applied, Ok(ApplyOutcome::Applied { restarted: true }));
+    let after = fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(after.contains("tx_cost_limit = 1000"), "{after}");
+    assert_ne!(node.supervisor.status().pid, running.pid, "restarted");
     within(fx.registry.shutdown()).await;
 }
 
