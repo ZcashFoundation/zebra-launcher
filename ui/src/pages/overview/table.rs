@@ -422,17 +422,12 @@ pub fn rows(group: Group, facts: &[(NodeId, Facts)]) -> Vec<Row> {
         .filter(|(_, f)| f.doc.and_then(|d| d.sync?.start_height) == Some(0))
         .filter_map(|(_, f)| f.doc?.sync?.elsewhere_cores)
         .collect();
-    let (lo, hi) = elsewhere
-        .iter()
-        .fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| {
-            (lo.min(*v), hi.max(*v))
-        });
+    let lo = elsewhere.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = elsewhere.iter().copied().fold(0.0, f64::max);
     if group == Group::Efficiency && hi - lo > 1.0 && hi - lo > 0.25 * hi {
         for row in rows.iter_mut().filter(|row| row.full) {
-            row.cells[0]
-                .0
-                .text
-                .push_str(" · synced under different load");
+            let sync_time = &mut row.cells[0].0.text;
+            sync_time.push_str(" · synced under different load");
         }
     }
     rows
