@@ -139,7 +139,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | macOS | `proc_pidinfo(PROC_PIDTASKALLINFO)` gives `pti_threadnum`, and also the name, parent, process group and start time. Open files: the bytes `proc_pidinfo(PROC_PIDLISTFDS)` fills ÷ `size_of::<proc_fdinfo>()`. |
 | Windows | The members come from the job's process list. Threads are not read, because that needs a machine-wide Toolhelp snapshot. Handles: `GetProcessHandleCount`. |
 | Cost | Linux: one directory listing per member (zebrad holds a few hundred files), on the readings that ask for it. macOS and Windows: one call per member. |
-| Caveats | Shown only, never used by a rule. zebrad manages its own file limit: when it opens its database it raises a soft limit below 1024 to 1024 and gives RocksDB (limit − 48) / 2. That can come after the run's first reading, so the limit is read anew with every listing, not once per run. macOS and Windows read no limit. |
+| Caveats | Shown only, never used by a rule. zebrad manages its own file limit: when it opens its database it raises a soft limit below 16,384 to 16,384 where the hard limit allows (Zakura to 1,024 only), and gives RocksDB (limit − 48) / 2. That can come after the run's first reading, so the limit is read anew with every listing, not once per run. macOS and Windows read no limit. |
 
 ### The computer's CPU and memory
 
