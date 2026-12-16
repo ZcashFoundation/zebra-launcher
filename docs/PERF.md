@@ -15,9 +15,9 @@ synced nodes share a network").
 
 | Request | When | Why |
 |---|---|---|
-| `getbestblockheightandhash` | once a tick (1 s), for each probed node, on one grid that every node shares | Zebra and Zakura answer it from a `watch`, with no state read. A block's time on a node is the first tick at which the node shows it |
+| `getbestblockheightandhash` | once a tick (1 s), for each probed node, on one grid that every node shares; less often after failed probes ([The prober](#the-prober), "Failures") | Zebra and Zakura answer it from a `watch`, with no state read. A block's time on a node is the first tick at which the node shows it |
 | `getblock <hash> 1` | once for each new block a node shows, beside the probes | the block's size, transaction count and parent (`size`, `nTx`, `previousblockhash`), and the call's round trip |
-| `getblockchaininfo` | once after each new block's `getblock` ends, and at least every minute | the probes replace the monitor's 10 s tip poll: the node's statistics still change once per block |
+| `getblockchaininfo` | while the probes answer, once after each new block's `getblock` ends, and at least every minute; while they fail, every 10 s | answering probes replace the monitor's 10 s tip poll: the node's statistics still change once per block |
 
 A node that is not probed (one that is syncing, on a network not measured, or measured with
 fewer than two synced nodes) gets the monitor's usual polls ([ARCHITECTURE.md](ARCHITECTURE.md#status-and-metrics))
@@ -86,29 +86,67 @@ tick. A node has at most 2 in flight; a third new block in the meantime gets no 
 (256 entries, with `try_send`; a sighting that finds it full is dropped and counted) and marks
 the block done in the node's `ProbeTip`.
 
+**The answer's hash.** zebrad (7.0.0 to 8.0.0 at least) and Zakura 1.10.0 send
+`getbestblockheightandhash`'s `hash` as a JSON array of 32 numbers: Zebra's answer holds a
+`block::Hash(pub [u8; 32])`, which serde writes as its bytes, in the hash's internal
+(serialized) order, the reverse of the display order of `getblockhash`'s and `getblock`'s hex.
+`{"height":5,"hash":[65,30,253,…,2,49]}` is the block `getblockhash 5` names
+`31020261…35fd1e41`. The prober reverses the numbers into that display order, so a probe's
+hash, `getblock`'s and its parent's are compared as one, and it reads 64 hex digits in display
+order too. Anything else fails the probe: a number over 255, fewer than 32 numbers, or a 33rd,
+at which the reading stops. `tests/fixtures` keeps a real zebrad 8.0.0's answers.
+
 `getblock`'s answer is checked: a size or transaction count over 2,000,000 (Zcash's largest
 block, in bytes) or a parent that is not 64 hex digits fails the call, and the body is capped at
 1 MiB as for every RPC answer.
 
+**Failures.** A probe that fails, by an error other than `-32601`, a timeout or an answer
+Zeal cannot read, makes the prober wait: after the nth failure in a row, the next probe is 2^n
+ticks after the failed probe's tick, at most 64 ticks, or, if that probe ran past its tick (as a
+5 s timeout does), 2^n − 1 ticks after the first tick after it ended. One answer starts the
+count again. So on the 1 s grid a node whose probes keep failing quickly is probed at 0, 2, 6,
+14, 30 and 62 s, then every 64 s: 5 probes in the first minute, then about one a minute, beside the
+monitor's usual polls ([The monitor while a node is probed](#the-monitor-while-a-node-is-probed)).
+A failure leaves the next probe untimed, and a skipped tick the one after it too.
+
 | Type | Holds |
 |---|---|
-| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's hash; whether its `getblock` is done; the failing probe's error and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) since Zeal started |
+| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's hash; whether its `getblock` is done; the failing probe's error (its kind, its text as printable ASCII cut to 200 characters, and how many probes failed in a row) and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) since Zeal started |
 | `Sighting` | the node, its run, the tick, the wall time, whether it is timed, the height and hash, and the block's `BlockFacts` (size, transactions, parent, `getblock` round trip) or why there are none (`RpcFail`: error, timeout, skipped) |
 
 The counts in `ProbeTip` change silently: its receivers are woken only by a new hash, a
-finished `getblock`, a probe failing or answering again, a node without the method, or every
-10 s.
+finished `getblock`, a probe failing or answering again, the probes' 6th failure in a row (from
+which they wait 64 ticks), a node without the method, or every 10 s.
 
 ## The monitor while a node is probed
 
 The monitor stays the only writer of the node's statistics and RPC problem. It wakes on the
-node's `ProbeTip` and:
+node's `ProbeTip`, and while the probes answer it:
 
-- refreshes `NodeStats.updated_at` on each wake while probes answer, at least every 10 s, so a
-  probed node is never stale;
-- sets the RPC problem from a failing probe, and clears it on the next answer;
+- refreshes `NodeStats.updated_at` on each wake, at least every 10 s, so a probed node is never
+  stale;
+- clears the RPC problem on each answer, as an answer of the tip does;
 - asks `getblockchaininfo` once each new block's `getblock` ended, after it and not beside it,
   and at least every minute.
+
+A probe that fails, other than with `-32601`, changes nothing the monitor publishes: not the
+statistics, not their `updated_at`, not the RPC problem. From a new prober's start until its
+first answer, and from a failed probe until the next answer, the monitor polls the tip on its
+usual cadence (every 10 s), whose answers keep the statistics fresh and whose failures are the
+RPC problem, as for a node that is not probed. The first answer of a run that Zeal cannot read
+(an invalid or oversized answer) is logged at `warn`, with what was wrong, and so, once per run,
+is the probes' 6th failure in a row, whatever the failure (an error code other than `-32601`,
+an HTTP status, an empty answer, a timeout), when they have backed off to about one a minute:
+such a node is in no record and no figure, so its probe counts are shown nowhere. Other
+failures, and those again, are logged at `debug`. So a node whose probes keep failing gets the
+monitor's usual 12 requests a minute and the backed-off probes ([The prober](#the-prober),
+"Failures"): about 17 in its first minute and 13 after, well under the about 68 a minute of a
+probed node ([Cost](#cost)).
+
+In M6's run on Testnet (2026-12) every probe of zebrad 8.0.0 and Zakura 1.10.0 failed, as Zeal
+read the answer's hash as hex only. The failures were the RPC problem, and the tip, polled once
+a minute while probed, no longer kept the statistics fresh: they went stale within each minute,
+every 1-minute row lost `rd`, chain agreement fell back to `checking`, and no record was made.
 
 ## Records
 
@@ -283,10 +321,13 @@ scrolls sideways inside it, its cells on one line. Its parts:
 ## Cost
 
 Per probed node, about 60 probes a minute, which read a `watch` in the node, one `getblock` per
-block, and `getblockchaininfo` once per block instead of 6 times a minute. A prober wakes about
-twice a second (its timer and its answer). On disk, about 500 B per record with 4 nodes: about
-0.6 MB a day per network at 75 s blocks. In the Alerts task's memory, about 230 B per record
-with 4 nodes: about 1.9 MB per network for 7 days at 75 s blocks, 5.6 MB at 25 s.
+block, and `getblockchaininfo` once per block instead of 6 times a minute: with `getinfo`,
+`getmempoolinfo`, `/ready`, `getpeerinfo` and two `/metrics` reads, about 68 requests a minute
+at 75 s blocks. While its probes fail, the usual 12 and the backed-off probes
+([The prober](#the-prober), "Failures"). A prober wakes about twice a second (its timer and
+its answer). On disk, about 500 B per record with 4 nodes: about 0.6 MB a day per network at
+75 s blocks. In the Alerts task's memory, about 230 B per record with 4 nodes: about 1.9 MB per
+network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 
 ## Testing
 
@@ -314,7 +355,19 @@ minutes: 60 ± 2 probes a minute per node and one `getblock` per block (run with
 
 `tests/perf.rs` covers the probe set's ticks, and a sighting that finds the queue full. It runs
 probers on tokio's paused clock against a scripted node: three probers on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a
-third new block skipped, and each way a probe becomes untimed. It also runs a node's monitor
-against fake-zebrad, whose chain can be put on a shared schedule with lags, jitter, skipped
-heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC_DELAY_MS`,
-`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`; [DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)).
+third new block skipped, each way a probe becomes untimed, the back-off of failing probes, and
+the wake at their 6th failure in a row.
+It also runs a node's monitor against fake-zebrad, whose chain can be put on a shared schedule
+with lags, jitter, skipped heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC_DELAY_MS`,
+`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`; [DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)), and checks that
+probes that fail leave the usual polls, the fresh statistics and `rpc_error` alone. fake-zebrad
+sends `getbestblockheightandhash`'s hash as zebrad does, as 32 numbers.
+
+The answers' shapes are checked against real nodes twice. `rpc.rs`'s tests read the answers a
+real zebrad 8.0.0 gave on Regtest (`tests/fixtures/zebrad-8.0.0-*.json`): the probe's 32
+numbers name the block that `getblockhash` and `getblock` name in hex, and `getblock` gives perf
+its size, transaction count and parent; the hex form is read too. `tests/real_zebrad.rs`, which
+CI's "Real-zebrad contract tests (Linux)" job runs against the pinned zebrad, mines blocks on
+Regtest and runs a prober against it: each block's sighting must carry `getblockhash`'s hash for
+its height and `getblock`'s facts with its parent's hash, so a node whose answers perf cannot
+read fails CI.

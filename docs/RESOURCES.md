@@ -21,9 +21,10 @@ each node's process tree:
 - **Unix:** zebrad leads its own process group (`process/unix.rs:16`,
   `cmd.process_group(0)`).
 
-Nothing reads the OS's counters for that tree today. zebrad 7.0.0 exports no process
-metrics, which is why the Grafana overview's CPU, memory and file-descriptor panels are
-empty ([observability/README.md](observability/README.md)).
+Nothing reads the OS's counters for that tree today. zebrad 8.0.0 exports `process_*`
+metrics for its own process (not its children, and none on Windows), which the Grafana
+overview's CPU, memory and file-descriptor panels show
+([observability/README.md](observability/README.md)); 7.0.0 exported none.
 
 This design measures each tree with small per-OS readers in `launcher-core`. One hub reads
 every node's tree every 5 s, from the spawn until the supervisor finalizes the run, and a
@@ -244,7 +245,9 @@ members are found in three ways.
 3. **Read** each member's `status`, `io` and `fd` directory.
 
 The scan reads each `/proc` file as bytes, so a comm with any bytes (a name cut
-mid-character at 15 bytes, a tab, a newline) never fails a read. A member's name comes from
+mid-character at 15 bytes, a tab, a newline) never fails a read. A process its parent is
+reaping reads state `X` with a group of -1: the scan leaves it out, and a member read in that
+state is gone, as one whose pid is freed. A member's name comes from
 `status`'s `Name:`, with invalid UTF-8 replaced by U+FFFD and control characters replaced,
 so a name is always one line of plain text. macOS and Windows names get the same treatment.
 

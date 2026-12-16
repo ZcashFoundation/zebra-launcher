@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launcher_core::rpc::{BlockchainInfo, RpcError};
+use launcher_core::rpc::{BestBlock, BlockchainInfo, RpcError, hash_hex};
 use serde_json::{Value, json};
 
 #[path = "support/helpers.rs"]
@@ -53,6 +53,33 @@ async fn tip_when(fake: &RunningFake, mut done: impl FnMut(u64) -> bool) -> u64 
         }
     })
     .await
+}
+
+/// `getbestblockheightandhash` answers as zebrad 8.0.0 and Zakura 1.10.0 do: the hash as 32
+/// numbers, the bytes in internal order, which reversed are `getblockhash`'s hex for the
+/// height; Zeal reads them as that hash.
+#[tokio::test]
+async fn the_best_block_comes_as_zebrads_numbers() {
+    let fake = chain_fake("start=1000,fork_at=990,fork_seed=7", None, false).await;
+    let raw: Value = within(fake.client.call("getbestblockheightandhash", json!([])))
+        .await
+        .expect("getbestblockheightandhash");
+    assert_eq!(raw["height"], json!(1000));
+    let numbers = raw["hash"].as_array().expect("an array of numbers");
+    let bytes: Vec<u8> = (numbers.iter())
+        .map(|number| u8::try_from(number.as_u64().expect("a number")).expect("a byte"))
+        .collect();
+    assert_eq!(bytes.len(), 32);
+    let display: String = bytes
+        .iter()
+        .rev()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(display, hash_at(&fake, 1000).await);
+    let best: BestBlock = within(fake.client.call("getbestblockheightandhash", json!([])))
+        .await
+        .expect("Zeal reads it");
+    assert_eq!(hash_hex(&best.hash), display);
 }
 
 /// Two fakes on seeds of their own have the same blocks up to `fork_at` and different ones

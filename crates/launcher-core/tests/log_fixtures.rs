@@ -76,25 +76,32 @@ fn config_error_is_reported_on_stderr_with_exit_code_1() {
     }
 }
 
+/// The bundled zebrad's wording, and 7.0.0's, which a node can still run as a release or a
+/// picked file.
 #[test]
 fn database_lock_conflict_is_a_deterministic_failure() {
-    let lines = parse_all(
-        LogStream::Stderr,
-        include_str!("fixtures/zebrad-7.0.0-db-locked.stderr.log"),
-    );
-    let events = detect_all(&lines);
-    assert_eq!(events.len(), 1, "{events:#?}");
-    let LogEvent::DbLocked { message } = &events[0] else {
-        panic!("expected DbLocked, got {:?}", events[0]);
-    };
-    assert!(
-        message.contains("<DATA_DIR>/state/state/v29/regtest"),
-        "{message}"
-    );
-    assert_eq!(
-        classify_exit(Some(134), cause(&events)),
-        ExitClass::DbLocked
-    );
+    for (capture, database) in [
+        (
+            include_str!("fixtures/zebrad-8.0.0-db-locked.stderr.log"),
+            "<DATA_DIR>/state/state/v30/regtest",
+        ),
+        (
+            include_str!("fixtures/zebrad-7.0.0-db-locked.stderr.log"),
+            "<DATA_DIR>/state/state/v29/regtest",
+        ),
+    ] {
+        let lines = parse_all(LogStream::Stderr, capture);
+        let events = detect_all(&lines);
+        assert_eq!(events.len(), 1, "{events:#?}");
+        let LogEvent::DbLocked { message } = &events[0] else {
+            panic!("expected DbLocked, got {:?}", events[0]);
+        };
+        assert!(message.contains(database), "{message}");
+        assert_eq!(
+            classify_exit(Some(134), cause(&events)),
+            ExitClass::DbLocked
+        );
+    }
 }
 
 #[test]

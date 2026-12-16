@@ -1,10 +1,11 @@
 //! The Notifier against a local HTTP sink: alerts reach it in order as text and as JSON; with the
 //! sink down the outbox survives a restart and drains in order; the 201st alert drops the
-//! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
-//! backoff and which only a new URL cuts short; the heartbeat GET stops while an alert is stuck
-//! at the webhook or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
-//! digest goes out; the Notifier ends with the settings, and after a panic starts again from
-//! its outbox and counts it. No log line, whatever its level, holds a URL.
+//! oldest, and alerts that come together are saved in one write; a 400 is dropped and a 429
+//! waits for its Retry-After, which never shortens the backoff and which only a new URL cuts
+//! short; the heartbeat GET stops while an alert is stuck at the webhook or the Alerts tick is
+//! stale; UNREACHABLE is not sent unless asked for; a digest goes out; the Notifier ends with
+//! the settings, and after a panic starts again from its outbox and counts it. No log line,
+//! whatever its level, holds a URL.
 
 use std::{
     path::Path,
@@ -405,14 +406,18 @@ async fn with_the_sink_down_the_outbox_survives_a_restart_and_drains_in_order() 
     run.end().await;
 }
 
+/// The alerts that wait on the channel together are saved in one write, at most 200 at a time:
+/// 201 at once, as the Alerts task's sends without a wait bring one evaluation's, take 2 writes
+/// of `outbox.json`, not 201, each a whole file flushed to the disk.
 #[tokio::test]
 async fn the_201st_alert_drops_the_oldest_and_counts_it() {
     let dir = tempfile::tempdir().expect("a folder");
     let path = dir.path().join("outbox.json");
     let mut run = start(&path, webhook(dead()), timing());
+    // Without an await, so all of them wait before the Notifier takes the first.
     for i in 1..=201 {
-        run.send(alert(&format!("STALLED {i}"), AlertKind::Stalled))
-            .await;
+        let stalled = alert(&format!("STALLED {i}"), AlertKind::Stalled);
+        run.alerts.try_send(stalled).expect("the channel holds 256");
     }
     let health = run.health(|h| h.webhook.as_ref().is_some_and(|w| w.dropped == 1));
     assert_eq!(health.await.webhook.expect("a webhook").pending, 200);
@@ -422,7 +427,11 @@ async fn the_201st_alert_drops_the_oldest_and_counts_it() {
         (texts[0].as_str(), texts[199].as_str()),
         ("STALLED 2", "STALLED 201")
     );
-    run.end().await;
+    let lines = run.end().await;
+    let saves = (lines.iter())
+        .filter(|l| l.contains("a state file is replaced") && l.contains("outbox.json"))
+        .count();
+    assert_eq!(saves, 2, "the outbox is saved per 200 alerts taken");
 }
 
 #[tokio::test]

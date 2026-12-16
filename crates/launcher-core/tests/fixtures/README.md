@@ -11,7 +11,6 @@ Captured from `zebrad 7.0.0-rc.0` (git `ad6528b`, release build with
 - `zebrad-7.0.0-db-locked.stderr.log`: second instance on the same `state.cache_dir`.
   Panic, exit code 134 (`SIGABRT`, release builds use `panic = "abort"`).
 - `zebrad-7.0.0-port-in-use.stderr.log`: metrics port already bound. Panic, exit 134.
-- `zebrad-7.0.0-generate.toml`: `zebrad generate -o` output.
 
 Captured from the same `zebrad 7.0.0-rc.0` (git `ad6528b`) on Linux, 2026-10-28:
 
@@ -36,6 +35,33 @@ release's `SHA256SUMS` by hand, without the cosign signature) on Linux,
   error=Address already in use (os error 98)` at ERROR on stdout and exits 1;
   no panic, empty stderr.
 
+Captured from `zebrad 8.0.0` (git `55fd7f7`, the bundled release: the tarball
+`zebrad-8.0.0-x86_64-unknown-linux-gnu.tar.gz`, its sha256 checked against the
+release's `SHA256SUMS`, and that file against the copy on the release page) on Linux,
+2026-12-16, on Regtest with every listener on loopback, the state in a temporary
+directory and `ZEBRA_TRACING__USE_COLOR=false`:
+
+- `zebrad-8.0.0-generate.toml`: `zebrad generate -o` output. The configuration form's
+  schema is checked against it.
+- `zebrad-8.0.0-db-locked.stderr.log`: a second instance on the same
+  `state.cache_dir`. Panic, exit code 134. Since 7.1.0 the message says the database
+  "is locked by another process" instead of "Database likely already open"; 8.0.0's
+  database is `v30`. Paths are scrubbed to `<DATA_DIR>`.
+- `zebrad-8.0.0-metrics.txt`: `GET /metrics` 20 s after `Opened RPC endpoint`, then
+  `SIGTERM`, exit code 0. 75 families, each with `# HELP` and `# TYPE` lines: the
+  57 of the 7.0.0 page and 18 more, among them two histograms with `_bucket` samples
+  (`state_block_writer_phase_duration_seconds`, `mempool_expiry_duration_seconds`),
+  the `process_*` metrics, the batch verifiers' `*_invalid` counters and the NU8
+  lockbox's `state_finalized_value_pool_fdldf`. `zebrad_build_info` has a `commit`
+  label.
+
+The 7.0.0 captures stay. A node can run an older zebrad as a release or a picked file,
+so the detectors must still read 7.0.0's wording (`zebrad-7.0.0-db-locked`), and the
+parser its summaries without `# HELP` lines (`zebrad-7.0.0-metrics.txt`, which
+`fake-zebrad` serves). For the config-error, missing-config, metrics port-in-use,
+lightwalletd port-in-use and Regtest start captures, 8.0.0 prints the same lines the
+tests pin (checked 2026-12-16), so they were not captured again.
+
 Re-capture when the pinned zebrad changes log wording; the parser tests pin
 the exact lines the supervisor relies on.
 
@@ -48,6 +74,24 @@ file and every listener on loopback, 150 s after its start:
   `zcash_net_peer_handshake_duration_seconds{result}`, which 7.2.0 exports as a histogram with
   `_bucket` samples. Their labels hold no address. The metrics poller's tests append it to the
   7.0.0 page above.
+
+Captured from `zebrad 8.0.0` (git `55fd7f7`, the release tarball
+`zebrad-8.0.0-x86_64-unknown-linux-gnu.tar.gz`, its sha256 checked against the
+release's `SHA256SUMS` by hand, without the cosign signature) on Linux,
+2026-12-16, on Regtest with an ephemeral state, RPC on loopback without a
+cookie and `mining.miner_address` set, after `generate 5`. Each file is the
+whole JSON-RPC answer as it came, and none holds an address:
+
+- `zebrad-8.0.0-getbestblockheightandhash.json`: `{"height":5,"hash":[65,30,…]}`,
+  the hash as 32 numbers, its bytes in internal order (zebrad 7.0.0 answers the
+  same way).
+- `zebrad-8.0.0-getblockhash.json`: `getblockhash 5`, the same hash in hex, in
+  display order (the numbers reversed).
+- `zebrad-8.0.0-getblock-1.json`: `getblock <that hash> 1`, with the `size`,
+  `nTx` and `previousblockhash` perf reads.
+
+`rpc.rs`'s `zebrads_best_block_matches_its_getblock` reads them as the perf
+prober does ([PERF.md](../../../../docs/PERF.md#the-prober)).
 
 Written by hand, not captured, from the metric names in the Zakura source
 (`zakura-src-main`: `zakura-state/src/service/finalized_state/disk_db.rs`,

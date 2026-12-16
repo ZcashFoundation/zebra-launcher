@@ -104,7 +104,7 @@ The picker lists the 14 dashboards the stack provisions, by uid, with its own
 sentence-case labels (`ui/src/grafana_url.rs`). Their files, uids, Grafana titles and
 contents are in [observability/README.md](observability/README.md#dashboards), and the
 panels that stay empty with the bundled zebrad in its
-[known gaps](observability/README.md#known-gaps-with-zebrad-700). When the vendored
+[known gaps](observability/README.md#known-gaps-with-zebrad-800). When the vendored
 dashboards change, the picker's list changes with them.
 
 ## Troubleshooting

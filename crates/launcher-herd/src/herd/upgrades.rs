@@ -1,5 +1,5 @@
 //! Network upgrades: their activation heights and the target block spacing they set, as
-//! zebrad 7.0.0 builds them in (zebra-chain/src/parameters/constants.rs).
+//! zebrad 8.0.0 builds them in (zebra-chain/src/parameters/constants.rs): 7.0.0's and NU8's.
 
 use launcher_types::Network;
 
@@ -18,11 +18,12 @@ pub enum Upgrade {
     /// Ironwood.
     Nu6_3,
     Nu7,
+    Nu8,
 }
 
 impl Upgrade {
     /// Every upgrade, in activation order.
-    pub const ALL: [Upgrade; 11] = [
+    pub const ALL: [Upgrade; 12] = [
         Upgrade::Overwinter,
         Upgrade::Sapling,
         Upgrade::Blossom,
@@ -34,6 +35,7 @@ impl Upgrade {
         Upgrade::Nu6_2,
         Upgrade::Nu6_3,
         Upgrade::Nu7,
+        Upgrade::Nu8,
     ];
 
     /// zebrad's name, as `getblockchaininfo` prints it.
@@ -50,6 +52,7 @@ impl Upgrade {
             Upgrade::Nu6_2 => "NU6.2",
             Upgrade::Nu6_3 => "NU6.3",
             Upgrade::Nu7 => "NU7",
+            Upgrade::Nu8 => "NU8",
         }
     }
 
@@ -62,29 +65,29 @@ impl Upgrade {
 pub const PRE_BLOSSOM_SPACING: u32 = 150;
 /// Seconds between blocks from Blossom.
 pub const POST_BLOSSOM_SPACING: u32 = 75;
-/// Seconds between blocks from NU7 (ZIP 218).
+/// Seconds between blocks from NU7 (ZIP 218); NU8 keeps it.
 pub const POST_NU7_SPACING: u32 = 25;
 
-/// zebrad 7.0.0's Mainnet activation heights, in [`Upgrade::ALL`]'s order.
-const MAINNET: [u32; 11] = [
+/// zebrad 8.0.0's Mainnet activation heights, in [`Upgrade::ALL`]'s order.
+const MAINNET: [u32; 12] = [
     347_500, 419_200, 653_600, 903_000, 1_046_400, 1_687_104, 2_726_400, 3_146_400, 3_364_600,
-    3_428_143, 3_543_405,
+    3_428_143, 3_543_405, 3_685_000,
 ];
 
-/// zebrad 7.0.0's Testnet activation heights, in [`Upgrade::ALL`]'s order.
-const TESTNET: [u32; 11] = [
+/// zebrad 8.0.0's Testnet activation heights, in [`Upgrade::ALL`]'s order.
+const TESTNET: [u32; 12] = [
     207_500, 280_000, 584_000, 903_800, 1_028_500, 1_842_420, 2_976_000, 3_536_500, 4_052_000,
-    4_134_000, 4_465_026,
+    4_134_000, 4_465_026, 4_726_000,
 ];
 
 /// Where each upgrade activates on one network; `None` for an upgrade without a height there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpgradeHeights {
-    heights: [Option<u32>; 11],
+    heights: [Option<u32>; 12],
 }
 
 impl UpgradeHeights {
-    /// The heights zebrad 7.0.0 builds in for `network`.
+    /// The heights zebrad 8.0.0 builds in for `network`.
     pub fn defaults(network: Network) -> Self {
         let table = match network {
             Network::Mainnet => MAINNET,
@@ -136,7 +139,8 @@ mod tests {
                 "NU6.1",
                 "NU6.2",
                 "NU6.3",
-                "NU7"
+                "NU7",
+                "NU8"
             ]
         );
     }
@@ -148,8 +152,12 @@ mod tests {
         assert_eq!(main.height(Upgrade::Nu7), Some(3_543_405));
         assert!(!main.is_active(Upgrade::Nu7, 3_543_404));
         assert!(main.is_active(Upgrade::Nu7, 3_543_405));
+        assert_eq!(main.height(Upgrade::Nu8), Some(3_685_000));
+        assert!(!main.is_active(Upgrade::Nu8, 3_684_999));
+        assert!(main.is_active(Upgrade::Nu8, 3_685_000));
         let test = UpgradeHeights::defaults(Network::Testnet);
         assert_eq!(test.height(Upgrade::Nu7), Some(4_465_026));
+        assert_eq!(test.height(Upgrade::Nu8), Some(4_726_000));
     }
 
     #[test]
@@ -159,8 +167,11 @@ mod tests {
         assert_eq!(main.target_spacing(653_600), 75);
         assert_eq!(main.target_spacing(3_543_404), 75);
         assert_eq!(main.target_spacing(3_543_405), 25);
+        // NU8 keeps NU7's spacing.
+        assert_eq!(main.target_spacing(3_685_000), 25);
         let test = UpgradeHeights::defaults(Network::Testnet);
         assert_eq!(test.target_spacing(3_543_405), 75);
         assert_eq!(test.target_spacing(4_465_026), 25);
+        assert_eq!(test.target_spacing(4_726_000), 25);
     }
 }

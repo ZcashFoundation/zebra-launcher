@@ -91,7 +91,7 @@ it, rebuilding on changes. Useful environment variables:
 | `FAKE_ZEBRAD_NO_TIP_ANSWERS=N` | fake-zebrad answers its first `N` `getblockchaininfo` calls as zebrad does before its state has a block (height 0, estimated height 0), and meanwhile dates its end of support from its highest checkpoint, as a new node does in its first moments. |
 | `FAKE_ZEBRAD_ESTIMATED_HEIGHT=N` | fake-zebrad's `getblockchaininfo` gives the estimated height `N` (default 2,510,000, 10,000 blocks above its tip, close enough for the monitor to date its end of support) and the tip's share of it as the verification progress. `3000000` plays a node far behind, as in a first sync, which gets no end-of-support date. |
 | `FAKE_ZEBRAD_READY_AT_MS=N` | fake-zebrad's health endpoint (served on `health.listen_addr`) answers `/ready` with 503 until `N` ms after start-up (and its tip is at the chain's `ready_at`), then 200, as a syncing zebrad does until it reaches the tip; the monitor carries it in `NodeStats.ready`. |
-| `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H"` | Scripts fake-zebrad's chain: a tip that starts at `start` and moves `rate` blocks a second, stopping at `stall_at`; `headers` and `estimatedheight` `headers_ahead` above it; above `fork_at` blocks of the seed's own, so fakes on different `fork_seed`s split there; `/ready` from `ready_at`; and `connections=N` for `getinfo`. For the perf prober ([PERF.md](PERF.md)): `epoch_ms=T` counts the tip from that Unix time in ms instead of start-up, so fakes share one schedule; `lag_ms=L` shows each block that much later, and `jitter_ms=J` up to that much more, per height; `skip=K` shows every `K`th height only through its child; `sizes=S/S/...` gives `getblock`'s sizes in turn by height. `getblockhash`, `getblockchaininfo`, `getinfo`, `getbestblockheightandhash` and `getblock <hash> 1` follow it. Defaults and details are in the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs). |
+| `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H"` | Scripts fake-zebrad's chain: a tip that starts at `start` and moves `rate` blocks a second, stopping at `stall_at`; `headers` and `estimatedheight` `headers_ahead` above it; above `fork_at` blocks of the seed's own, so fakes on different `fork_seed`s split there; `/ready` from `ready_at`; and `connections=N` for `getinfo`. For the perf prober ([PERF.md](PERF.md)): `epoch_ms=T` counts the tip from that Unix time in ms instead of start-up, so fakes share one schedule; `lag_ms=L` shows each block that much later, and `jitter_ms=J` up to that much more, per height; `skip=K` shows every `K`th height only through its child; `sizes=S/S/...` gives `getblock`'s sizes in turn by height. `getblockhash`, `getblockchaininfo`, `getinfo`, `getbestblockheightandhash` (its hash as zebrad's 32 numbers in internal order) and `getblock <hash> 1` follow it. Defaults and details are in the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs). |
 | `FAKE_ZEBRAD_CONTROL=<file>` | A file of the same entries, by commas or lines, that fake-zebrad reads again at each call that needs the chain, over `FAKE_ZEBRAD_CHAIN`'s, so a test can split, heal or stall a chain while it runs (`tests/fake_chain.rs`). A file over 4,096 bytes, one that cannot be read or a wrong entry fails those calls with `-32000`, and `/ready` with 500. |
 | `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>`, `FAKE_ZEBRAD_FAIL_METHOD=<method>` | fake-zebrad answers every call of that RPC method that much later, or fails it with the JSON-RPC error `-32000`; several methods are separated by commas. A call is counted as it arrives. |
 | `FAKE_ZEBRAD_RPC_DELAY_MS=N`, `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N` | fake-zebrad answers every counted RPC call `N` ms later, and `getblock` `N` ms more, for the perf prober's round trips ([PERF.md](PERF.md)). `fakegetcallcounts` counts `getbestblockheightandhash` and `getblock` too. |
@@ -114,8 +114,9 @@ The mock starts zebrad on load; query flags such as `?firstrun`, `?stale`, `?eos
 already running and Start fails), and `?stalled`, `?nopeers`, `?rpcfail` and `?crashloop`
 put the dashboard's verdict into its warning states. `?herd` runs several nodes, including a
 Nightly Zebra on Testnet, so the network and channel warnings appear together. The add-node
-dialog demonstrates Stable, available/unavailable Beta and Nightly, and every channel's
-Book, Config and Changes docs are demoable without Tauri or network access. The table at
+dialog demonstrates Stable, and Beta and Nightly available or unavailable as their pins make
+them (`?beta=unavailable` turns Beta off whatever its pin), and every channel's Book, Config
+and Changes docs are demoable without Tauri or network access. The table at
 the top of [ui/src/mock.rs](../ui/src/mock.rs) lists every flag;
 [ui/README.md](../ui/README.md#develop-in-a-browser-mock-mode) describes the states.
 
@@ -318,8 +319,12 @@ Re-capture them when the pinned zebrad changes its log wording, normally as part
 on Regtest, with every listener on loopback and all state in a temporary directory. It
 checks the startup events in order, the reported RPC and metrics addresses, the RPC
 cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, that a second zebrad
-on the same state fails as `DbLocked` and is not retried, and that a light wallet endpoint
-(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`.
+on the same state fails as `DbLocked` and is not retried, that a light wallet endpoint
+(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`, and that
+perf reads what zebrad answers: zebrad mines on Regtest (`generate`) while a prober asks it,
+and each block's sighting must carry the hash `getblockhash` gives for its height, from
+`getbestblockheightandhash`'s 32 numbers, and `getblock`'s size, count and parent
+([PERF.md](PERF.md#the-prober)).
 
 The tests are skipped (they pass after printing a note) unless `ZEBRAD_BIN` names a
 zebrad binary, so `cargo test` needs no zebrad and no network. Run them locally against
@@ -332,7 +337,8 @@ ZEBRAD_BIN=/path/to/zebrad cargo test -p launcher-core --test real_zebrad -- --i
 They take a few seconds. On failure they print zebrad's whole output. Run them on every
 `ZEBRAD_VERSION` bump, next to re-capturing the [log fixtures](#log-fixtures). CI runs
 them too (the `real-zebrad` job of `ci.yml`): on every push to `main`, and on pull
-requests that change `ZEBRAD_VERSION` or `ZEBRAD_COMMIT`, with the release binary
+requests that change `ZEBRAD_VERSION`, `ZEBRAD_COMMIT`, `real_zebrad.rs` itself, or the
+readers of perf's answers (`rpc.rs`, `perf.rs`), with the release binary
 fetched and verified by `scripts/fetch-zebrad-linux.sh`. Other pull requests skip them,
 so plain `cargo test` still needs no zebrad.
 
