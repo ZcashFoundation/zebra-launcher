@@ -19,34 +19,28 @@ use crate::{
     series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, span_of},
 };
 
-/// The kinds the overlay offers, each with its name and unit, and whether it starts at 0.
-const KINDS: [(SeriesKind, &str, Unit, bool); 12] = [
-    (SeriesKind::CpuCores, "CPU", Unit::Cores, true),
-    (SeriesKind::Memory, "Memory", Unit::Memory, true),
-    (SeriesKind::Height, "Height", Unit::Count, false),
-    (SeriesKind::Behind, "Blocks behind", Unit::Count, true),
-    (SeriesKind::WriteRate, "Writes", Unit::BytesPerSec, true),
-    (SeriesKind::ReadRate, "Reads", Unit::BytesPerSec, true),
-    (SeriesKind::NetInRate, "Network in", Unit::BytesPerSec, true),
-    (
-        SeriesKind::NetOutRate,
-        "Network out",
-        Unit::BytesPerSec,
-        true,
-    ),
-    (SeriesKind::DataSize, "Data size", Unit::Memory, true),
-    (SeriesKind::Peers, "Peers", Unit::Count, true),
+/// The kinds the overlay offers, each with its name and unit. Every one but the height starts
+/// at 0.
+const KINDS: [(SeriesKind, &str, Unit); 12] = [
+    (SeriesKind::CpuCores, "CPU", Unit::Cores),
+    (SeriesKind::Memory, "Memory", Unit::Memory),
+    (SeriesKind::Height, "Height", Unit::Count),
+    (SeriesKind::Behind, "Blocks behind", Unit::Count),
+    (SeriesKind::WriteRate, "Writes", Unit::BytesPerSec),
+    (SeriesKind::ReadRate, "Reads", Unit::BytesPerSec),
+    (SeriesKind::NetInRate, "Network in", Unit::BytesPerSec),
+    (SeriesKind::NetOutRate, "Network out", Unit::BytesPerSec),
+    (SeriesKind::DataSize, "Data size", Unit::Memory),
+    (SeriesKind::Peers, "Peers", Unit::Count),
     (
         SeriesKind::CpuByHeight,
         "CPU-seconds by height",
         Unit::Count,
-        true,
     ),
     (
         SeriesKind::WrittenByHeight,
         "Bytes written by height",
         Unit::Memory,
-        true,
     ),
 ];
 
@@ -190,8 +184,10 @@ pub fn Overlay() -> impl IntoView {
         view! { <option value=i.to_string() selected=move || kind.get() == option>{name}</option> }
     });
     let chart = move || {
-        let &(_, name, unit, from_zero) = KINDS.iter().find(|(k, ..)| *k == kind.get())?;
-        let subtitle = if kind.get().x_is_height() {
+        let kind = kind.get();
+        let &(_, name, unit) = KINDS.iter().find(|(k, ..)| *k == kind)?;
+        let from_zero = kind != SeriesKind::Height;
+        let subtitle = if kind.x_is_height() {
             "Each node's from the height all have reached, against the height"
         } else {
             "Each node's, and Zeal's own where it has one, dashed"
