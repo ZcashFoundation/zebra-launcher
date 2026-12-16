@@ -242,7 +242,8 @@ async fn three_probers_stay_on_one_grid() {
 
 /// A probe that stalls 2.5 s makes the next tick fire late, at once, and untimed; the one after
 /// is back on the grid but untimed too, as the late one before it was no clean predecessor;
-/// then ticks are timed again. A failed probe likewise leaves the next tick untimed.
+/// then ticks are timed again. A failed probe makes the prober skip a tick ([`perf::backoff`]),
+/// and leaves the next probe untimed likewise.
 #[tokio::test(start_paused = true)]
 async fn a_stall_gives_a_late_untimed_tick_then_the_grid_again() {
     fn step(k: u64) -> Step {
@@ -262,11 +263,14 @@ async fn a_stall_gives_a_late_untimed_tick_then_the_grid_again() {
     let (script, mut sent) = Script::new(epoch, step, Duration::from_millis(1));
     let (tx, mut rx) = mpsc::channel(SIGHTINGS);
     let (_prober, probe) = prober(&script, "a", &tx);
-    let seen = sightings_within(&mut rx, 12).await;
+    let seen = sightings_within(&mut rx, 13).await;
     let ms = |ms| Duration::from_millis(ms);
     assert_eq!(
-        sends(&mut sent)[..8],
-        [0, 1_000, 2_000, 3_000, 5_500, 6_000, 7_000, 8_000].map(ms)
+        sends(&mut sent)[..11],
+        [
+            0, 1_000, 2_000, 3_000, 5_500, 6_000, 7_000, 8_000, 9_000, 11_000, 12_000
+        ]
+        .map(ms)
     );
     assert_eq!(
         timing(&seen)[..10],
@@ -279,8 +283,8 @@ async fn a_stall_gives_a_late_untimed_tick_then_the_grid_again() {
             (6, false),
             (7, true),
             (8, true),
-            (10, false),
-            (11, true),
+            (11, false),
+            (12, true),
         ]
     );
     let counts = probe.borrow().counts;
@@ -400,6 +404,116 @@ async fn a_node_without_the_method_is_probed_no_more() {
     assert_eq!(seen.len(), 2);
     assert_eq!(sends(&mut sent).len(), 3);
     assert!(probe.borrow().unsupported);
+}
+
+/// Failing probes back off ([`perf::backoff`]): after the nth failure in a row the next probe
+/// waits 2^n ticks, at most 64, so a node whose answers Zeal cannot read gets 5 probes in the
+/// first minute and then one about a minute, where M6's real nodes got 60 a minute. One answer
+/// starts the count again, and the probes are back on every tick.
+#[tokio::test(start_paused = true)]
+async fn failing_probes_back_off_until_one_answers() {
+    fn step(k: u64) -> Step {
+        Step {
+            error: (k < 100).then_some(-32000),
+            ..quick(k)
+        }
+    }
+    let (script, mut sent) = Script::new(Instant::now(), step, Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, probe) = prober(&script, "a", &tx);
+    tokio::time::sleep(Duration::from_millis(129_500)).await;
+    let at: Vec<u64> = sends(&mut sent).iter().map(Duration::as_secs).collect();
+    assert_eq!(at, [0, 2, 6, 14, 30, 62, 126, 127, 128, 129]);
+    let first_minute = at.iter().filter(|&&secs| secs < 60).count();
+    assert_eq!(first_minute, 5);
+    assert_eq!(probe.borrow().counts.errors, 6);
+    assert_eq!(probe.borrow().failing, None, "answering again");
+    let seen: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|sighting| sighting.tick)
+        .collect();
+    assert_eq!(seen, [126, 127, 128, 129]);
+    assert_eq!(
+        (1..=8).map(perf::backoff).collect::<Vec<_>>(),
+        [2, 4, 8, 16, 32, 64, 64, 64]
+    );
+    assert_eq!(perf::backoff(u32::MAX), perf::MAX_BACKOFF);
+}
+
+/// A probe that fails, other than for a missing method, leaves the usual polls alone: the tip
+/// is polled on its own cadence and keeps the statistics fresh, `rpc_error` stays empty, and the
+/// probes back off. In M6 the probes of zebrad 8.0.0, whose answers Zeal could not read,
+/// replaced the tip's polls: the statistics went stale within each minute, every 1-minute row
+/// lost `rd`, and `rpc_error` flapped on healthy nodes.
+#[tokio::test]
+async fn a_failing_probe_leaves_the_usual_polls_alone() {
+    let fake = spawn_fake(
+        &[
+            ("FAKE_ZEBRAD_CHAIN", OsStr::new("start=100,rate=4/s")),
+            (
+                "FAKE_ZEBRAD_FAIL_METHOD",
+                OsStr::new("getbestblockheightandhash"),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let node = NodeSpec::first(Network::Mainnet).id;
+    let probed = PerfPlan {
+        measure: true,
+        probe: Arc::new(BTreeSet::from([node])),
+        tick: Duration::from_millis(100),
+        ..PerfPlan::off()
+    };
+    let (_plan, plan_rx) = watch::channel(probed);
+    let (_status, output, _received) = probed_monitor(&fake, plan_rx);
+    let mut stats = output.stats.clone();
+    within(stats.wait_for(Option::is_some))
+        .await
+        .expect("the monitor runs");
+
+    let before = call_counts(&fake).await;
+    let mut probe = output.probe.clone();
+    within(probe.wait_for(|tip| tip.failing.is_some()))
+        .await
+        .expect("the monitor runs");
+    let mut ages = Vec::new();
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let updated_at = output
+            .stats
+            .borrow()
+            .as_ref()
+            .expect("published")
+            .updated_at;
+        ages.push(
+            SystemTime::now()
+                .duration_since(updated_at)
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            *output.rpc_error.borrow(),
+            None,
+            "{:?}",
+            output.probe.borrow()
+        );
+    }
+    let after = call_counts(&fake).await;
+    let delta = |method| count(&after, method) - count(&before, method);
+    assert!(
+        ages.iter().all(|age| *age < Duration::from_secs(1)),
+        "the statistics stay fresh: {ages:?}"
+    );
+    assert!(
+        delta("getblockchaininfo") >= 10,
+        "the tip's cadence: {after}"
+    );
+    // 3 s on a 100 ms grid: the probes at ticks 0, 2, 6, 14 and 30 at most.
+    assert!(
+        count(&after, "getbestblockheightandhash") <= 5,
+        "the probes back off: {after}"
+    );
+    assert!(output.probe.borrow().failing.is_some());
+    assert_eq!(count(&after, "getblock"), 0);
 }
 
 /// While a node shows one block, its `ProbeTip` still wakes the monitor at least every 10 s:

@@ -47,6 +47,11 @@ const TIMED_LATE: Duration = Duration::from_millis(50);
 const CLOCK_SLIP: Duration = Duration::from_millis(500);
 /// The shortest tick: a grid of zero ticks has no tick to wait for.
 const MIN_TICK: Duration = Duration::from_millis(10);
+/// The most ticks a prober waits after failed probes ([`backoff`]): about a minute on the 1 s grid.
+pub const MAX_BACKOFF: u32 = 64;
+/// The most characters of a failure's text a [`ProbeFailure`] keeps: a node's error message, or
+/// the JSON error of an answer Zeal cannot read, can quote up to a whole answer (1 MiB).
+const MAX_MESSAGE: usize = 200;
 
 /// What a network's probers do. Alerts publishes one per network and is its only writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,10 +214,11 @@ pub struct ProbeTip {
     pub counts: ProbeCounts,
 }
 
-/// A failed probe, as the Monitor shows it in `rpc_error`.
+/// A failed probe, which the Monitor logs and shows nowhere else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeFailure {
     pub kind: RpcProblemKind,
+    /// What failed, as printable ASCII, cut to [`MAX_MESSAGE`] characters.
     pub message: String,
 }
 
@@ -320,7 +326,7 @@ pub fn spawn<P: Probe>(config: ProberConfig<P>) -> Prober {
 }
 
 /// The prober: one probe a tick, awaited before the next tick, until the node answers that it
-/// has no such method.
+/// has no such method. After failed probes it waits longer ([`backoff`]).
 async fn probe<P: Probe>(config: ProberConfig<P>) {
     let tick = config.tick.max(MIN_TICK);
     let epoch = config.epoch;
@@ -332,6 +338,8 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
     // last hash seen.
     let (mut clean, mut seen): (Option<(u64, Instant, u64)>, _) = (None, None);
     let mut woke = Instant::now();
+    // The probes failed in a row.
+    let mut failures = 0u32;
     loop {
         ticks.tick().await;
         while calls.try_join_next().is_some() {}
@@ -352,7 +360,7 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
             failed => {
                 clean = None;
                 let (kind, message) = match failed {
-                    Ok(Err(err)) => (err.kind(), err.to_string()),
+                    Ok(Err(err)) => (err.kind(), printable(&err.to_string())),
                     _ => (RpcProblemKind::Timeout, "the probe timed out".to_string()),
                 };
                 let woken = config.tip.send_if_modified(|tip| {
@@ -367,9 +375,13 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
                 if woken {
                     woke = Instant::now();
                 }
+                failures = failures.saturating_add(1);
+                let wait = tick.saturating_mul(backoff(failures) - 1);
+                ticks.reset_at(first_tick(epoch, tick, Instant::now()) + wait);
                 continue;
             }
         };
+        failures = 0;
         let on_time = rtt <= TIMED_RTT && late <= TIMED_LATE;
         let timed = on_time
             && clean.is_some_and(|(tick, mono, wall)| {
@@ -452,6 +464,24 @@ fn finish(sighting: Sighting, tip: &watch::Sender<ProbeTip>, link: &PerfLink) {
     if link.sightings.try_send(sighting).is_err() {
         link.dropped.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// After `failures` failed probes in a row (1 or more), how many ticks of the grid the next probe
+/// waits from the first tick after the last one ended: 2, 4, 8, and so on, at most
+/// [`MAX_BACKOFF`]. On the 1 s grid a node whose probes keep failing quickly is probed at 0, 2,
+/// 6, 14, 30 and 62 s, then every 64 s: 5 probes in the first minute, then about one a minute.
+/// One answer starts the count again.
+pub fn backoff(failures: u32) -> u32 {
+    (1u32.checked_shl(failures))
+        .unwrap_or(MAX_BACKOFF)
+        .clamp(1, MAX_BACKOFF)
+}
+
+/// `text` as printable ASCII, anything else as `?`, cut to [`MAX_MESSAGE`] characters: a log line
+/// that quotes it cannot be disguised or flooded.
+fn printable(text: &str) -> String {
+    let ascii = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
+    text.chars().map(ascii).take(MAX_MESSAGE).collect()
 }
 
 /// The tick `at` falls in, and how long after the tick's start.

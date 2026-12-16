@@ -993,9 +993,11 @@ clears. The status strip, the verdict's RPC rules, the summary and the diagnosti
 problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
 While its network's perf plan probes a `Running` node, the monitor runs a prober
 (`perf.rs`, [PERF.md](PERF.md)) that asks `getbestblockheightandhash` on a grid every node
-shares and `getblock` once per new block, and publishes `watch<ProbeTip>`; the monitor then
-asks the tip once per block (after its `getblock`) and at least every minute, refreshes
-`updated_at` from the probes, and takes the RPC problem from them.
+shares and `getblock` once per new block, and publishes `watch<ProbeTip>`. While the probes
+answer, the monitor asks the tip once per block (after its `getblock`) and at least every
+minute, and refreshes `updated_at` from them. A failing probe changes nothing it publishes: the
+tip goes back to its usual cadence until a probe answers again, and the prober backs off
+([PERF.md](PERF.md#the-monitor-while-a-node-is-probed)).
 The peer list is no tier: PeerWatch (`peers.rs`, [PEERS.md](PEERS.md)) asks every `Running`
 node for it (`getpeerinfo`) once a minute through the run's client, so the call counts on
 `NodeHandle.requests`. It keeps each node's latest list, its addresses canonical and its user
