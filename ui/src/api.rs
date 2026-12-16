@@ -624,7 +624,6 @@ struct CompareArgs<'a> {
 /// `nodes` (ids) compared over the block range they all synced, from the stored history
 /// ([`CompareReply`]); no figures over fewer than 10,000 blocks. Only on demand, never on a
 /// timer: it reads every stored row of each node's chain.
-#[expect(dead_code, reason = "the Overview's common range (M6 S10) asks for it")]
 pub async fn compare_nodes(nodes: &[String]) -> ApiResult<CompareReply> {
     if !is_tauri() {
         return Ok(wire(mock::compare_nodes(nodes).await)?);

@@ -1,9 +1,11 @@
 //! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): the network's nodes
-//! compared in one table with Zeal's own row ([`table`]) and over time ([`overlay`]), the
+//! compared in one table with Zeal's own row ([`table`]), over time ([`overlay`]) and over the
+//! blocks all of them synced ([`common`]), the
 //! network's alerts (docs/ALERTS.md),
 //! their ports and their data folders. The sidebar opens it; with a single node the shell shows
 //! that node's dashboard instead.
 
+mod common;
 mod overlay;
 mod table;
 
@@ -151,7 +153,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
             <div class="overview-tables">
                 {move || {
                     if !empty.get() {
-                        return view! { <table::NodeTable doc /><overlay::Overlay /> }.into_any();
+                        return view! { <table::NodeTable doc /><overlay::Overlay /><common::CommonRange /> }.into_any();
                     }
                     let network = state.network.get();
                     view! {

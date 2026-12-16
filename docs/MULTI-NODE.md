@@ -512,6 +512,13 @@ are read on one grid of at most 720 x values (`series::one_grid`), as their own 
 differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
 and every 30 s, each time only for the rows after those it holds, as the Dashboard does.
 
+"Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
+network's nodes only when its Compare button is pressed, as it reads every stored row of each
+node's chain ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Common range"): the block
+range all of them synced, and per node its two rows' heights, CPU-seconds per 1,000 blocks,
+bytes written and received per block, wall and running time, and the load beside it; no
+figures under 10,000 blocks in common.
+
 Start all starts the nodes side by side, since each start
 waits for its node's RPC (up to 30 s); Stop all stops them one after the other.
 
