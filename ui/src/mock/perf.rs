@@ -7,7 +7,8 @@
 //! the same reliability figures, so that no node reads as faster than another (the public PR's
 //! screenshots come from the mock); the texts follow the backend's rules for either sign. Every
 //! 97th block is stale. The tables by size and by transactions span the charted blocks, and no
-//! block is over 300 kB, so that bin is left out.
+//! block is over 300 kB, so that bin is left out. Among the latest blocks, the last node showed
+//! every 7th only untimed, so its cell reads "—" there.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -338,9 +339,16 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         height: b.height,
         size: Some(b.size),
         flag: b.flag,
-        nodes: (ids.iter().zip(&b.nodes))
-            .map(|((id, _), &(lag, ms))| {
-                (id.clone(), (Outcome::Seen, Some(lag), Some(Rtt::Ms(ms))))
+        nodes: (ids.iter().zip(&b.nodes).enumerate())
+            .map(|(j, ((id, _), &(lag, ms)))| {
+                let measured = (Outcome::Seen, Some(lag), Some(Rtt::Ms(ms)));
+                let untimed = j + 1 == ids.len() && b.seq.is_multiple_of(7);
+                let obs = if untimed {
+                    (Outcome::Untimed, None, None)
+                } else {
+                    measured
+                };
+                (id.clone(), obs)
             })
             .collect(),
     });

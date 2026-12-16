@@ -2,7 +2,10 @@
 //! network shown sees a new block and how fast it answers `getblock`, against a baseline, as
 //! perf.zfnd.org does. While on screen it asks for the network's page (`get_perf_view`) every
 //! [`ASK_EVERY`], with only the points it lacks, and takes an answer only when its `rev` or
-//! `seq` moved, so an answer repeated (the website's) re-renders nothing.
+//! `seq` moved, so an answer repeated (the website's) re-renders nothing. Its parts by block
+//! are in [`blocks`].
+
+mod blocks;
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -214,8 +217,8 @@ fn ms(value: Option<f64>, decimals: usize) -> String {
 
 /// A measure's cell for a node.
 type Measure = fn(&PerfNode) -> String;
-/// A table's rows: a label, and a cell per node.
-type Rows = Vec<(&'static str, Vec<String>)>;
+/// A table's rows: a label, and a cell per column.
+type Rows = Vec<(String, Vec<String>)>;
 
 fn count(n: usize) -> String {
     // Cast: a count of blocks fits a u64.
@@ -269,17 +272,17 @@ fn rows(summary: &PerfStatus, ids: &[NodeId], measures: &[(&'static str, Measure
         let of = |id| summary.nodes.get(id).map_or_else(|| "—".to_owned(), cell);
         ids.iter().map(of).collect()
     };
-    let row = |&(label, cell): &(&'static str, Measure)| (label, cells(cell));
+    let row = |&(label, cell): &(&'static str, Measure)| (label.to_owned(), cells(cell));
     measures.iter().map(row).collect()
 }
 
-/// A table with a column per node and a row per measure.
-fn node_table(names: Vec<String>, rows: Rows) -> impl IntoView {
+/// A table with `names` over its columns, and its rows' labels under `corner`.
+fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -> impl IntoView {
     view! {
         <table class="chart-table">
             <thead>
                 <tr>
-                    <th scope="col"></th>
+                    <th scope="col">{corner}</th>
                     {names.into_iter().map(|name| view! { <th scope="col">{name}</th> }).collect_view()}
                 </tr>
             </thead>
@@ -328,14 +331,14 @@ fn tables(state: AppState, view: &PerfView) -> AnyView {
             <p class="muted">
                 {format!("getblock over the {common} blocks every measured node has a time for; arrival over each node's own.")}
             </p>
-            {node_table(names.clone(), rows(summary, ids, &DISTRIBUTION))}
+            {node_table("", names.clone(), rows(summary, ids, &DISTRIBUTION))}
             <p class="muted">
                 "Mode is the half-sample mode: the densest half of the times, halved until 3 remain. Percentiles need at least 100 blocks."
             </p>
         </section>
         <section class="card overview-table" aria-labelledby="perf-reliability">
             <h3 id="perf-reliability">"Reliability (24 h)"</h3>
-            {node_table(names, rows(summary, ids, &RELIABILITY))}
+            {node_table("", names, rows(summary, ids, &RELIABILITY))}
             <p class="muted">{format!("Stale blocks {stale} · split {split} · sightings dropped {dropped}")}</p>
         </section>
     }
@@ -439,6 +442,9 @@ pub fn Performance() -> impl IntoView {
                 {move || page.read(state.network.get(), |view| headline(state, view))}
             </section>
             <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
+            <div class="overview-tables">
+                {move || page.read(state.network.get(), |view| blocks::tables(state, view))}
+            </div>
             <section class="card" aria-labelledby="perf-method">
                 <h3 id="perf-method">"Method"</h3>
                 <ul class="muted">
@@ -712,7 +718,8 @@ mod tests {
         assert_eq!(cells("95th percentile"), ["—", "—"]);
         assert_eq!(cells("Median peers"), ["—", "8.0"]);
         let rows = super::rows(&summary, &ids, &RELIABILITY);
-        assert_eq!(rows[0], ("Seen", vec!["—".to_owned(), "1,200".to_owned()]));
+        assert_eq!(rows[0].0, "Seen");
+        assert_eq!(rows[0].1, ["—", "1,200"]);
         assert_eq!(rows[3].1[1], "86,390");
         assert_eq!(rows[6].1[1], "1 · 2 · 3");
     }
