@@ -93,6 +93,10 @@ pub const SERIES_WAIT: Duration = Duration::from_secs(10);
 /// A day, which a ready window spans.
 const DAY_SECS: u64 = 86_400;
 
+/// The most a node's height falls between two rows of one sync ([`Recorder::compare`]): a
+/// reorganization rolls back far fewer blocks, so a larger fall is a sync started again.
+const MAX_FALL: u32 = 1_000;
+
 /// What a chart's legend calls Zeal's series.
 const ZEAL_LABEL: &str = "Zeal";
 
@@ -1039,8 +1043,11 @@ impl Recorder {
     /// as for a sync (`alerts::status::load`); each row is read from the finest tier that
     /// holds it (`Series::finest_rows`). None over fewer than [`MIN_COMPARED_BLOCKS`] blocks.
     /// A name of no node is left out, and so is a node on another network than the first node
-    /// named, whose heights are other blocks. It reads every stored row of each node's chain,
-    /// and of every series from the earliest window's start, one series at a time.
+    /// named, whose heights are other blocks. A node whose height fell by more than
+    /// [`MAX_FALL`] blocks between two rows (its state deleted, or a new state version) synced
+    /// again from there, so only its rows from its last such fall on are read. It reads every
+    /// stored row of each node's chain, and of every series from the earliest window's start,
+    /// one series at a time.
     pub fn compare(&self, names: &[String]) -> CompareReply {
         let at = self.latest.borrow().at;
         let now = if at == 0 { unix(SystemTime::now()) } else { at };
@@ -1048,14 +1055,19 @@ impl Recorder {
             .filter_map(|name| self.nodes.iter().find(|node| node.feed.id.as_str() == name))
             .peekable();
         let network = named.peek().map(|node| node.feed.network);
-        // Each node's rows of its chain that have a height, read a node at a time and kept only
-        // up to the first that was ready, as no window ends past it: a node synced months ago
-        // keeps its sync, not its months at the tip. And its height now.
+        // Each node's rows of its chain that have a height, from its last fall on, read a node
+        // at a time and kept only up to the first that was ready, as no window ends past it: a
+        // node synced months ago keeps its sync, not its months at the tip. And its height now.
+        let fell =
+            |pair: &[Row]| pair[1].height.map(|h| h.saturating_add(MAX_FALL)) < pair[0].height;
         let nodes: Vec<(&NodeSeries, Vec<Row>, Option<u32>)> = named
             .filter(|node| Some(node.feed.network) == network)
             .map(|node| {
                 let mut rows = node.series.finest_rows(node.series.chain_since(), now);
                 rows.retain(|row| row.height.is_some());
+                if let Some(at) = rows.windows(2).rposition(fell) {
+                    rows.drain(..=at);
+                }
                 let height = rows.last().and_then(|row| row.height);
                 if let Some(ready) = rows.iter().position(|row| row.rd) {
                     rows.truncate(ready + 1);

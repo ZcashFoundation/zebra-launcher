@@ -1082,7 +1082,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   (`history::CompareReply`). It compares the nodes over the block range they all synced on
   their chain now: from the highest of their first heights to the lowest of their heights
   now and of the heights at which each first turned ready (its first row with `rd`), each
-  read from the node's rows since its network last changed that have a height. So every
+  read from the node's rows since its network last changed that have a height, from its last
+  fall of more than 1,000 blocks between two rows on (`MAX_FALL`: its state deleted, or a new
+  state version, so it synced again; a window over both passes would count more blocks of
+  work than its heights span). So every
   window ends inside each node's sync: one that ran on to a synced node's height now would
   hold all its time at the tip, which grows with time rather than with blocks. Each node's
   figures run between its first rows at or above the two ends (`history::NodeRange`):

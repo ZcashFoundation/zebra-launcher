@@ -3122,6 +3122,46 @@ fn compare_leaves_out_a_node_of_another_network() {
     assert_eq!(ids(&reply), ["zakura-test"]);
 }
 
+/// Audit of M6: `zebrad-a` synced to 1,500,000, then synced again from 200 (its state deleted,
+/// or a new state version) and stands at 2,000,000. Its window starts after the fall: one over
+/// both passes would count about 3.5 million blocks of work against 2 million of heights.
+#[test]
+fn compare_reads_a_node_from_its_last_fall_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids = ["zebrad-a", "zakura-b"];
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    // 10-minute rows from a day ago at `heights`, each with 100 CPU-seconds more.
+    let rows = |heights: &[u32]| -> Vec<Row> {
+        (heights.iter().zip(0_u64..))
+            .map(|(height, k)| Row {
+                height: Some(*height),
+                ..live_row(T0 - 86_400 + 600 * k, x_of(100 * k))
+            })
+            .collect()
+    };
+    let twice = [
+        0, 500_000, 1_000_000, 1_500_000, 200, 500_000, 1_000_000, 1_500_000, 2_000_000,
+    ];
+    store_rows(&feeds[0].files.dir, Tier::TenMinutes, &rows(&twice));
+    let once = [0, 1_000_000, 2_000_000, 2_500_000];
+    store_rows(&feeds[1].files.dir, Tier::TenMinutes, &rows(&once));
+    let (recorder, _tx) = ticked(&paths, feeds);
+
+    let reply = recorder.compare(&ids.map(String::from));
+    assert_eq!(reply.range, Some((200, 2_000_000)));
+    let cost: Vec<_> = (reply.nodes.iter())
+        .map(|node| (node.heights, node.cpu_secs))
+        .collect();
+    assert_eq!(
+        cost,
+        [
+            ((200, 2_000_000), Some(400.0)),
+            ((1_000_000, 2_000_000), Some(100.0))
+        ]
+    );
+}
+
 /// Sweep S3: the Recorder's first tick, at once, often comes before the machine sampler's
 /// first sample. That row said the computer had 0 B in use, so the "Whole computer" line of
 /// every launch started at 0 B, and its CPU-seconds stood still to the next row, a rate of 0
