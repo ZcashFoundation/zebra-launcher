@@ -1105,11 +1105,12 @@ impl Recorder {
         };
         // Every series' CPU-seconds as they stood at those rows, Zeal's and each node's of any
         // network, as a sync's load takes them (`alerts::actor::load_at`), a series at a time.
+        // None without a window the computer's rows measured: no series is read then.
         let until = (loads.iter().flatten().flatten()).map(|(t, _)| *t).max();
         let series = (self.nodes.iter())
             .map(|node| (node.feed.id.as_str(), &node.series))
             .chain([(ZEAL, &self.zeal.series)]);
-        for (name, series) in series {
+        for (name, series) in series.filter(|_| until.is_some()) {
             let rows = series.finest_rows(from, until.unwrap_or(now));
             for (t, load) in loads.iter_mut().flatten().flatten() {
                 if let Some(row) = rows.iter().rev().find(|row| row.t <= *t) {
