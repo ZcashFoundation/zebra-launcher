@@ -339,22 +339,25 @@ pub struct CompareReply {
 }
 
 /// What a node used over a compared range: between its first rows at or above each end, each
-/// row from the finest tier that holds it, with nothing interpolated.
+/// row from the finest tier that holds it, with nothing interpolated. Every figure is `None`
+/// when the two rows are fewer than [`MIN_COMPARED_BLOCKS`] apart: the node passed both ends,
+/// or most of the range, within one stored row (a fast sync in the 10-minute tier). Each is
+/// `None` when it did not rise, as a counter that stood still measured nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeRange {
     /// The node's id.
     pub node: String,
     /// The heights of its two rows.
     pub heights: (u32, u32),
-    /// `None` when either row did not measure it ([`cpu`]), or it fell; so are `written`
-    /// ([`io`]) and `net_in`.
+    /// `None` also when either row did not measure it ([`cpu`]); so are `written` ([`io`])
+    /// and `net_in`.
     pub cpu_secs: Option<f64>,
     pub written: Option<u64>,
     pub net_in: Option<u64>,
     /// Seconds between the rows on the wall clock.
-    pub wall_secs: u64,
+    pub wall_secs: Option<u64>,
     /// Seconds a run of the node was live between them.
-    pub up_secs: u64,
+    pub up_secs: Option<u64>,
     /// The computer's busy CPU-seconds over its recorded seconds, between its first rows at
     /// or after the node's two: the load the node ran beside. `None` as for `cpu_secs`.
     pub machine_cores: Option<f64>,
@@ -369,23 +372,28 @@ impl NodeRange {
         to: &Row,
         machine: Option<(&Row, &Row)>,
     ) -> Option<Self> {
+        let heights = (from.height?, to.height?);
+        let apart = heights.1.checked_sub(heights.0) >= Some(MIN_COMPARED_BLOCKS);
         let cpu_rose = |a: &Row, b: &Row| {
             let rose = cpu(b)?.cpu_secs - cpu(a)?.cpu_secs;
-            (rose.is_finite() && rose >= 0.0).then_some(rose)
+            (rose.is_finite() && rose > 0.0 && apart).then_some(rose)
         };
-        let rose = |count: fn(&Row) -> Option<u64>| count(to)?.checked_sub(count(from)?);
+        let rose = |count: fn(&Row) -> Option<u64>| {
+            let rose = count(to)?.checked_sub(count(from)?);
+            rose.filter(|rose| *rose > 0 && apart)
+        };
         let machine_cores = machine.and_then(|(a, b)| {
             let secs = b.up_secs.checked_sub(a.up_secs).filter(|secs| *secs > 0)?;
             Some(cpu_rose(a, b)? / float(secs))
         });
         Some(Self {
             node,
-            heights: (from.height?, to.height?),
+            heights,
             cpu_secs: cpu_rose(from, to),
             written: rose(|row| Some(io(row)?.written)),
             net_in: rose(|row| live(row)?.net_in),
-            wall_secs: to.t.saturating_sub(from.t),
-            up_secs: to.up_secs.saturating_sub(from.up_secs),
+            wall_secs: rose(|row| Some(row.t)),
+            up_secs: rose(|row| Some(row.up_secs)),
             machine_cores,
         })
     }

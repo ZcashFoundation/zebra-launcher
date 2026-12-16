@@ -1128,8 +1128,8 @@ pub async fn compare_nodes(names: &[String]) -> CompareReply {
         cpu_secs: Some(8_400.0 * f64::from(n + 2)),
         written: Some(14_000_000_000 * u64::from(n + 2)),
         net_in: Some(11_500_000_000 + 600_000_000 * u64::from(n)),
-        wall_secs: 9_000 + 1_800 * u64::from(n),
-        up_secs: 8_800 + 1_800 * u64::from(n),
+        wall_secs: Some(9_000 + 1_800 * u64::from(n)),
+        up_secs: Some(8_800 + 1_800 * u64::from(n)),
         machine_cores: Some(3.0 + 0.5 * f64::from(n)),
     });
     CompareReply {

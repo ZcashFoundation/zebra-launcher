@@ -1084,15 +1084,19 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   now, each read from the node's rows since its network last changed that have a height.
   Each node's figures run between its first rows at or above the two ends
   (`history::NodeRange`): CPU-seconds, bytes written and received (each `null` when a row
-  did not measure it or the counter fell), wall and running seconds, and the computer's busy
-  cores over the same time, its busy CPU-seconds over its recorded seconds between its first
+  did not measure it), wall and running seconds, each `null` when it did not rise, and the
+  computer's busy cores over the same time, its busy CPU-seconds over its recorded seconds between its first
   rows at or after the node's two (the load the node ran beside). Each row comes from the
   finest tier that holds its time (`Series::finest_rows`: the 10-minute rows before the first
   minute row, the minute rows before the ring's first, then the ring), with nothing
   interpolated, so the heights of a node's two rows come with its figures. Over fewer than
-  10,000 blocks (`MIN_COMPARED_BLOCKS`) the answer gives the range and no figures; a name of
-  no node is left out. It reads every stored row of each node's chain, and holds them while
-  it answers, so it is asked only on demand, never on a timer.
+  10,000 blocks (`MIN_COMPARED_BLOCKS`) the answer gives the range and no figures. A node
+  whose own two rows are fewer than 10,000 blocks apart gets their heights and no figures: it
+  passed the range's ends, or most of it, within one stored row (a sync faster than 17 blocks
+  a second in the 10-minute tier, or 167 in the minute tier), where its figures would be 0 or
+  a cost over far fewer blocks. A name of no node is left out. It reads every stored row of
+  each node's chain, and holds them while it answers, so it is asked only on demand, never on
+  a timer.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

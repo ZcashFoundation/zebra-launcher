@@ -2815,8 +2815,8 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             cpu_secs: Some(36_300.0),
             written: Some(72_600_000),
             net_in: Some(21_780_000),
-            wall_secs: 726_000,
-            up_secs: 580_800,
+            wall_secs: Some(726_000),
+            up_secs: Some(580_800),
             machine_cores: Some(a_cores),
         },
         // It passes 172,799 4.6 hours ago, 20 s before a minute row.
@@ -2826,8 +2826,8 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             cpu_secs: Some(12_105.0),
             written: Some(24_210_000),
             net_in: Some(7_263_000),
-            wall_secs: 242_100,
-            up_secs: 193_680,
+            wall_secs: Some(242_100),
+            up_secs: Some(193_680),
             machine_cores: Some(4.0),
         },
         // It passes 100,177 on a minute row, 251 ticks in, and 172,799 between two minute
@@ -2838,10 +2838,70 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             cpu_secs: Some(181.5),
             written: Some(363_000),
             net_in: Some(108_900),
-            wall_secs: 3_630,
-            up_secs: 2_904,
+            wall_secs: Some(3_630),
+            up_secs: Some(2_904),
             machine_cores: Some(4.0),
         },
+    ];
+    assert_eq!(reply.nodes, expected);
+}
+
+/// Review of M6 S3: a node that synced faster than its stored rows passes both ends of the
+/// range, or most of it, within one row. `zebrad-a`'s 10-minute rows step 60,000 blocks, so its
+/// first row at or above each end is the same one, and `zebrad-c`'s two rows are 7,000 blocks
+/// apart: neither gets a figure, where `zebrad-a` had 0 of each and `zebrad-c` a cost over
+/// 7,000 blocks. `zakura-b`'s figures stand, but its bytes written stood still: not 0, none.
+#[test]
+fn compare_gives_no_figures_over_a_nodes_own_rows_fewer_than_10_000_blocks_apart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids = ["zebrad-a", "zakura-b", "zebrad-c"];
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    // 10-minute rows from a day ago at `heights`, each with 100 CPU-seconds, `written` bytes
+    // written, 1 MB received and 600 s live more than the one before.
+    let rows = |heights: &[u32], written: u64| -> Vec<Row> {
+        (heights.iter().zip(0_u64..))
+            .map(|(height, k)| Row {
+                height: Some(*height),
+                written: written * k,
+                net_in: Some(1_000_000 * k),
+                up_secs: 600 * k,
+                ..live_row(T0 - 86_400 + 600 * k, x_of(100 * k))
+            })
+            .collect()
+    };
+    for (feed, heights, written) in [
+        (&feeds[0], &[0, 60_000, 120_000, 180_000][..], 1_000_000),
+        (&feeds[1], &[100_000, 105_000, 110_000, 115_000], 0),
+        (&feeds[2], &[0, 109_000, 116_000], 1_000_000),
+    ] {
+        store_rows(&feed.files.dir, Tier::TenMinutes, &rows(heights, written));
+    }
+    let (recorder, _tx) = ticked(&paths, feeds);
+
+    let reply = recorder.compare(&ids.map(String::from));
+    assert_eq!(reply.range, Some((100_000, 115_000)));
+    let none = |node: &str, heights| NodeRange {
+        node: node.into(),
+        heights,
+        cpu_secs: None,
+        written: None,
+        net_in: None,
+        wall_secs: None,
+        up_secs: None,
+        machine_cores: None,
+    };
+    let b = NodeRange {
+        cpu_secs: Some(300.0),
+        net_in: Some(3_000_000),
+        wall_secs: Some(1_800),
+        up_secs: Some(1_800),
+        ..none("zakura-b", (100_000, 115_000))
+    };
+    let expected = [
+        none("zebrad-a", (120_000, 120_000)),
+        b,
+        none("zebrad-c", (109_000, 116_000)),
     ];
     assert_eq!(reply.nodes, expected);
 }
