@@ -241,14 +241,18 @@ is sent once, with its trends as they stood then.
 | `rev` | the page's revision, as above |
 | `summary` | the status document's `perf` block of the network |
 | `headline.<id>` | each comparator against the baseline in the digest's words: `arrival` (as the digest's line), `getblock` (`comparison_text` of the ratio) and `saving` (`saving_text`, then "(median of n blocks)") |
-| `points` | the newest 720 records not flagged, ordered by `at` (about 5 h at 25 s blocks): `seq`, `at_ms`, `height`, and for each node shown with a lag or a `getblock` time, four values in ms (`nodes.<id>`, `null` where none): its lag, the rolling mean of its lags, its `getblock` time and the rolling median of its `getblock` times (`rolling_means`, `rolling_medians` over its values among these points; a gap over 10 minutes starts a trend again) |
+| `ids` | the network's nodes now, zebrad first, in the order of each point's `nodes` |
+| `points` | the newest 720 records not flagged, ordered by `at` (about 5 h at 25 s blocks): `seq`, `at_ms`, `height`, and `nodes`, one entry per id: `null` where the node has neither a lag nor a `getblock` time, else four values in ms to 0.01 (`null` where none): its lag, the rolling mean of its lags, its `getblock` time and the rolling median of its `getblock` times (`rolling_means`, `rolling_medians` over its values among these points; a gap over 10 minutes starts a trend again) |
 | `by_size`, `by_tx` | over the 7 days kept, not flagged: "All sizes" and each size bin, and each transactions bin, leaving out a bin without a block. Each row has its blocks (`n`); per node its median `getblock` time and mean lag (`nodes.<id>`, in that order); per comparator `comparison_text` of the `getblock` ratio and the mean lag difference (`comparisons.<id>`, in that order) over the row's blocks both have a value for |
 | `latest` | the newest 10 records by `at`, newest first, flagged ones too: `height`, `size`, `flag` (`stale`, `split`), and each node's outcome, lag and `getblock` (`nodes.<id>`, a list of the three as a record stores them) |
 
 A node's figures on the page are those of its current build, as in the status document's;
 `latest` shows each record as it is stored.
-Building the page costs a sort of the week's records each time a record finalizes; with 4
-nodes, the first answer is about 200 KB and each answer after it a few KB.
+Building the page costs a sort of the week's records each time a record finalizes. A point names
+no node and carries f32s, so with 4 nodes the first answer's points are about 110 KB of JSON (a
+test checks under 120 KB) and each page holds about 0.15 MB in memory (0.25 MB with 8 nodes).
+Every answer also carries the summary, the headline, the tables and the latest blocks: about 10
+KB with 4 nodes, 20 KB with 8 (estimates).
 
 ## Cost
 

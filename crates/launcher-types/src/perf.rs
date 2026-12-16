@@ -142,6 +142,8 @@ pub struct PerfView {
     /// The status document's figures of the network.
     pub summary: PerfStatus,
     pub headline: BTreeMap<NodeId, Headline>,
+    /// The network's nodes, in the order of each point's `nodes`.
+    pub ids: Vec<NodeId>,
     /// The newest [`POINTS`] records not flagged, by `at`.
     pub points: Vec<Point>,
     /// Over the 7 days kept, "All sizes" and each size bin, and each transactions bin, with a
@@ -167,10 +169,11 @@ pub struct Point {
     pub seq: u64,
     pub at_ms: u64,
     pub height: u32,
-    /// Each node with a lag or a `getblock` time for it: its lag and their rolling mean, then its
-    /// `getblock` time and their rolling median, in ms. A trend spans the node's last 15 points,
-    /// and a gap over 10 minutes starts it again.
-    pub nodes: BTreeMap<NodeId, [Option<f64>; 4]>,
+    /// Each node of [`PerfView::ids`], `None` where it has neither a lag nor a `getblock` time:
+    /// its lag and their rolling mean, then its `getblock` time and their rolling median, in ms
+    /// to 0.01. A trend spans the node's last 15 points, and a gap over 10 minutes starts it
+    /// again.
+    pub nodes: Vec<Option<[Option<f32>; 4]>>,
 }
 
 /// A row of the tables by size and by transactions.

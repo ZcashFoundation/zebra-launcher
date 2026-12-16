@@ -203,6 +203,7 @@ impl Store {
             rev: self.rev,
             headline: headline(&summary),
             summary,
+            ids: v.nodes.iter().map(|(id, _)| id.clone()).collect(),
             points: self.points(v.nodes, &kept[kept.len().saturating_sub(POINTS)..]),
             by_size,
             by_tx,
@@ -210,25 +211,29 @@ impl Store {
         })
     }
 
-    /// The chart points of `newest`, each node's with its trends over them.
+    /// The chart points of `newest`, with each of `nodes`' values and trends over them.
     fn points(&self, nodes: &[(NodeId, Option<BuildTag>)], newest: &[(u64, &Rec)]) -> Vec<Point> {
         let recs: Vec<&Rec> = newest.iter().map(|&(_, r)| r).collect();
+        let cols = self.columns(nodes, &recs);
         let mut points: Vec<Point> = (newest.iter())
             .map(|&(seq, r)| Point {
                 seq,
                 at_ms: r.at_ms,
                 height: r.height,
-                nodes: BTreeMap::new(),
+                nodes: Vec::with_capacity(nodes.len()),
             })
             .collect();
-        for (id, col) in self.columns(nodes, &recs) {
-            let means = trend(&recs, &col, lag, rolling_means);
-            let medians = trend(&recs, &col, ms, rolling_medians);
+        for (id, _) in nodes {
+            let Some(col) = cols.get(id) else {
+                points.iter_mut().for_each(|point| point.nodes.push(None));
+                continue;
+            };
+            let means = trend(&recs, col, lag, rolling_means);
+            let medians = trend(&recs, col, ms, rolling_medians);
             for (k, point) in points.iter_mut().enumerate() {
                 let node = [lag(&col[k]), means[k], ms(&col[k]), medians[k]];
-                if node[0].is_some() || node[2].is_some() {
-                    point.nodes.insert(id.clone(), node);
-                }
+                let shown = node[0].is_some() || node[2].is_some();
+                point.nodes.push(shown.then(|| node.map(hundredths)));
             }
         }
         points
@@ -406,9 +411,18 @@ impl Store {
 /// `network`'s page with only the points after `since`, as `get_perf_view` answers it. A `since`
 /// of another `rev` (Zeal started again) means nothing: the client asks again without one.
 pub fn page_since(pages: &PerfPages, network: Network, since: Option<u64>) -> Option<PerfView> {
-    let mut page = PerfView::clone(pages[index(network)].as_ref()?);
-    page.points.retain(|point| point.seq > since.unwrap_or(0));
-    Some(page)
+    let page = pages[index(network)].as_ref()?;
+    let after = |point: &&Point| point.seq > since.unwrap_or(0);
+    Some(PerfView {
+        rev: page.rev,
+        summary: page.summary.clone(),
+        headline: page.headline.clone(),
+        ids: page.ids.clone(),
+        points: page.points.iter().filter(after).cloned().collect(),
+        by_size: page.by_size.clone(),
+        by_tx: page.by_tx.clone(),
+        latest: page.latest.clone(),
+    })
 }
 
 /// Each comparator's headline against the baseline, in the digest's words.
@@ -452,6 +466,13 @@ fn ms(o: &Option<&Ob>) -> Option<f64> {
 /// A node's lag in a record.
 fn lag(o: &Option<&Ob>) -> Option<f64> {
     o.and_then(|o| o.lag_ms).map(f64::from)
+}
+
+/// A value in ms to 0.01, as a point carries it.
+fn hundredths(ms: Option<f64>) -> Option<f32> {
+    // Cast: a lag (a record closes 10 min after t0) or a `getblock` time (5 s at most) is under
+    // 2^20 ms, where an f32 is within 0.07 ms; a larger stored value only loses digits.
+    ms.map(|ms| ((ms * 100.0).round() / 100.0) as f32)
 }
 
 /// A comparator against the baseline over the records of `both`: each one's part of the
@@ -835,6 +856,43 @@ mod tests {
         }
     }
 
+    /// A point names no node: its values follow the page's `ids`, each to 0.01 ms, with `None`
+    /// for a node without a value. With 4 nodes the 720 points of a first answer are under 120
+    /// KB of JSON, where an id and full f64s in each point made about 190 KB.
+    #[test]
+    fn the_points_follow_the_ids_to_a_hundredth_of_a_ms() {
+        let names = [
+            "zebrad-mainnet",
+            "zebrad-main-2",
+            "zakura-mainnet",
+            "zakura-main-2",
+        ];
+        let mut store = Store::default();
+        for k in 0..800_u32 {
+            let each = names.iter().zip(0_u32..).map(|(&name, j)| {
+                let ms = 1.0 + f64::from((k + j) % 7) / 3.0;
+                (name, seen((k * 7 + j * 3) % 4 * 250, ms, 1))
+            });
+            let mut nodes: Vec<_> = each.collect();
+            if k == 799 {
+                nodes.pop();
+            }
+            store.push(&block(AT + u64::from(k) * MIN, nodes));
+        }
+        let mut listed: Vec<_> = names.map(|n| (id(n), Some(BuildTag(1)))).into();
+        listed.push((id("zebrad-syncing"), None));
+        let page = page(&store, &listed);
+        let ids: Vec<NodeId> = listed.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(page.ids, ids);
+        let newest = &page.points[POINTS - 1].nodes;
+        assert_eq!(newest.len(), 5);
+        assert_eq!(newest[0].map(|n| n[2]), Some(Some(1.33)), "k = 799: 4/3 ms");
+        assert_eq!((newest[3], newest[4]), (None, None));
+        let json = serde_json::to_vec(&page.points).expect("points serialize");
+        println!("{} B of points", json.len());
+        assert!(json.len() < 120_000, "{} B", json.len());
+    }
+
     /// Each node's trends are `rolling_means` of its lags and `rolling_medians` of its
     /// `getblock` times over the same points, across a gap that starts them again.
     #[test]
@@ -853,28 +911,31 @@ mod tests {
             &store,
             &["node-a", "node-b"].map(|n| (id(n), Some(BuildTag(1)))),
         );
-        for node in ["node-a", "node-b"].map(id) {
-            let mine: Vec<(u64, [Option<f64>; 4])> = (page.points.iter())
-                .filter_map(|p| Some((p.at_ms, *p.nodes.get(&node)?)))
+        assert_eq!(page.ids, ["node-a", "node-b"].map(id));
+        for j in 0..2 {
+            let mine: Vec<(u64, [Option<f32>; 4])> = (page.points.iter())
+                .filter_map(|p| Some((p.at_ms, p.nodes[j]?)))
                 .collect();
+            // Whole ms and halves, which an f32 keeps exactly.
+            let value = |at: u64, v: Option<f32>| Some((at, f64::from(v?)));
             let lags: Vec<(u64, f64)> = (mine.iter())
-                .filter_map(|(at, n)| Some((*at, n[0]?)))
+                .filter_map(|(at, n)| value(*at, n[0]))
                 .collect();
             let times: Vec<(u64, f64)> = (mine.iter())
-                .filter_map(|(at, n)| Some((*at, n[2]?)))
+                .filter_map(|(at, n)| value(*at, n[2]))
                 .collect();
             let (means, medians) = (rolling_means(&lags), rolling_medians(&times));
             assert_eq!(means.len(), lags.len() + 1, "one break");
-            let values = |trend: Vec<(u64, Option<f64>)>| -> Vec<Option<f64>> {
+            let values = |trend: Vec<(u64, Option<f64>)>| -> Vec<Option<f32>> {
                 trend
                     .into_iter()
                     .filter(|(_, v)| v.is_some())
-                    .map(|(_, v)| v)
+                    .map(|(_, v)| hundredths(v))
                     .collect()
             };
-            let shown: Vec<Option<f64>> = mine.iter().map(|(_, n)| n[1]).collect();
+            let shown: Vec<Option<f32>> = mine.iter().map(|(_, n)| n[1]).collect();
             assert_eq!(shown, values(means));
-            let shown: Vec<Option<f64>> = mine.iter().map(|(_, n)| n[3]).collect();
+            let shown: Vec<Option<f32>> = mine.iter().map(|(_, n)| n[3]).collect();
             assert_eq!(shown, values(medians));
         }
     }
@@ -942,11 +1003,8 @@ mod tests {
         ];
         let page = refresh(&mut store, &view(&built, &b), AT + 12 * MIN);
         assert_ne!(page.rev, picked.rev, "node-b's build");
-        let shown = |page: &PerfView| {
-            (page.points.iter())
-                .filter(|p| p.nodes.contains_key(&b))
-                .count()
-        };
+        assert_eq!(page.ids, [a.clone(), b.clone()]);
+        let shown = |page: &PerfView| page.points.iter().filter(|p| p.nodes[1].is_some()).count();
         assert_eq!(shown(&page), 1, "only build 2's record");
         push(&mut store, 12, 2);
         let pruned = refresh(&mut store, &view(&built, &b), AT + KEEP_MS + MIN / 2);

@@ -45,6 +45,7 @@ use launcher_types::{
     history::Row,
     map::GeoState,
     peers::PEERS_EVERY,
+    perf::Point,
     status::{Mode, StatusDoc},
 };
 use serde_json::{Value, json};
@@ -992,10 +993,9 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     assert!(points.len() >= 20, "{} points", points.len());
     assert!(points.is_sorted_by_key(|p| p.at_ms), "{points:?}");
     let lags = |id: &NodeId| {
-        points
-            .iter()
-            .filter(|p| p.nodes.get(id).and_then(|n| n[0]).is_some())
-            .count()
+        let at = page.ids.iter().position(|n| n == id).expect("a node");
+        let lag = |p: &&Point| p.nodes[at].and_then(|n| n[0]).is_some();
+        points.iter().filter(lag).count()
     };
     assert!(lags(&a) >= 20 && lags(&b) >= 20, "{points:?}");
     let diff = summary.comparisons[&b].lag_diff_ms;

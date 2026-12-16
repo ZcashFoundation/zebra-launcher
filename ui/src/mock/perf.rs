@@ -143,13 +143,12 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
             seq: b.seq,
             at_ms: b.at_ms,
             height: b.height,
-            nodes: (ids.iter().enumerate())
-                .map(|(j, (id, _))| {
+            nodes: (0..ids.len())
+                .map(|j| {
                     let (lag, ms) = (f64::from(b.nodes[j].0), b.nodes[j].1);
-                    (
-                        id.clone(),
-                        [Some(lag), trends[j].0[k], Some(ms), trends[j].1[k]],
-                    )
+                    let node = [Some(lag), trends[j].0[k], Some(ms), trends[j].1[k]];
+                    // Cast: the backend's points carry ms to 0.01 as f32s.
+                    Some(node.map(|v| v.map(|v| ((v * 100.0).round() / 100.0) as f32)))
                 })
                 .collect(),
         });
@@ -320,6 +319,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         rev: 1,
         summary,
         headline,
+        ids: ids.iter().map(|(id, _)| id.clone()).collect(),
         points: points.collect(),
         by_size,
         by_tx,
