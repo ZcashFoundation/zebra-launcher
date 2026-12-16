@@ -244,7 +244,9 @@ members are found in three ways.
 3. **Read** each member's `status`, `io` and `fd` directory.
 
 The scan reads each `/proc` file as bytes, so a comm with any bytes (a name cut
-mid-character at 15 bytes, a tab, a newline) never fails a read. A member's name comes from
+mid-character at 15 bytes, a tab, a newline) never fails a read. A process its parent is
+reaping reads state `X` with a group of -1: the scan leaves it out, and a member read in that
+state is gone, as one whose pid is freed. A member's name comes from
 `status`'s `Name:`, with invalid UTF-8 replaced by U+FFFD and control characters replaced,
 so a name is always one line of plain text. macOS and Windows names get the same treatment.
 

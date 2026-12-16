@@ -8,8 +8,9 @@ pub struct Stat {
     pub pid: u32,
     /// The name between the parentheses, raw: up to 15 bytes, any of them.
     pub comm: Vec<u8>,
-    /// The state letter: `R`, `S`, `Z` for a zombie, and so on.
+    /// The state letter: `R`, `S`, `Z` for a zombie, `X` while its parent reaps it, and so on.
     pub state: u8,
+    /// The parent's pid, and the process group: 0 while it is reaped.
     pub ppid: u32,
     pub pgrp: u32,
     /// User and system time of the process's threads, live and exited (fields 14 and 15).
@@ -22,6 +23,13 @@ pub struct Stat {
     pub threads: u32,
     /// Ticks since boot (field 22).
     pub starttime: u64,
+}
+
+impl Stat {
+    /// Its parent reaps it (`X`): it is gone but for its pid, which is freed next.
+    pub fn reaped(&self) -> bool {
+        self.state == b'X'
+    }
 }
 
 /// Parses `/proc/<pid>/stat`. The fields after the name are read after the last `)`, since
@@ -50,13 +58,15 @@ pub fn parse_stat(bytes: &[u8]) -> Option<Stat> {
             .ok()
             .map(|value| value.max(0).unsigned_abs())
     };
+    // pid_t: a process its parent reaps has lost its signal struct, and its group reads -1.
+    let pid_t = |n: usize| u32::try_from(field(n)?.parse::<i64>().ok()?.max(0)).ok();
     let state = *field(3)?.as_bytes().first()?;
     Some(Stat {
         pid,
         comm,
         state,
-        ppid: u32::try_from(number(4)?).ok()?,
-        pgrp: u32::try_from(number(5)?).ok()?,
+        ppid: pid_t(4)?,
+        pgrp: pid_t(5)?,
         utime: number(14)?,
         stime: number(15)?,
         cutime: signed(16)?,
@@ -270,6 +280,18 @@ mod tests {
         // status escapes the name, as the kernel does (`\n` and `\t` become two characters).
         let status = parse_status(b"Name:\ta\\nb\\tc\xe2 d\nUmask:\t0022\nState:\tR (running)\n");
         assert_eq!(status.name.as_deref(), Some(&b"a\\nb\\tc\xe2 d"[..]));
+    }
+
+    #[test]
+    fn a_process_being_reaped_is_a_stat_line() {
+        // Read while its parent reaps it: no parent and a group of -1, as the kernel gives a
+        // process that has lost its signal struct.
+        let line = b"4243 (true) X 0 -1 -1 0 -1 4227084 85 0 0 0 0 0 0 0 20 0 0 0 1234567 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        let stat = parse_stat(line).expect("a stat line");
+        assert!(stat.reaped());
+        assert_eq!((stat.pid, stat.ppid, stat.pgrp), (4243, 0, 0));
+        assert_eq!(stat.starttime, 1_234_567);
+        assert!(!parse_stat(ZEBRAD_STAT).expect("a stat line").reaped());
     }
 
     #[test]
