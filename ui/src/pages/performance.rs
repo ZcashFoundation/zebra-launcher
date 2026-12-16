@@ -1,0 +1,719 @@
+//! The Performance page (docs/PERF.md, "The Performance page"): how soon each synced node of the
+//! network shown sees a new block and how fast it answers `getblock`, against a baseline, as
+//! perf.zfnd.org does. While on screen it asks for the network's page (`get_perf_view`) every
+//! [`ASK_EVERY`], with only the points it lacks, and takes an answer only when its `rev` or
+//! `seq` moved, so an answer repeated (the website's) re-renders nothing.
+
+use std::time::{Duration, UNIX_EPOCH};
+
+use launcher_types::{
+    Network, NodeId, Settings,
+    perf::{POINTS, PerfView, Point},
+    status::{PerfNode, PerfStatus},
+};
+use leptos::{prelude::*, task::spawn_local};
+
+use crate::{
+    api::{self, ApiResult},
+    app::{AppState, Tab},
+    components::{log_insights::local_hhmm, radio_choice::RadioChoice},
+    format::{share, thousands},
+    node_state::NodeState,
+    pages::dashboard::ask_while,
+};
+
+/// How often the page asks for the network's page while it is shown.
+const ASK_EVERY: Duration = Duration::from_secs(30);
+const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
+/// A `since` above every `seq` (a record every 25 s for 3,000 years), whose answer carries no
+/// point: it tells whether another network has records, for the network switch.
+const NO_POINTS: u64 = 4_294_967_295;
+
+/// The network of the page held, and its newest answer with the points merged.
+type Held = Option<(Network, PerfView)>;
+
+/// What an answer did to the page held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landed {
+    /// Nothing: the same `rev` and `seq`, and no new point.
+    Same,
+    Changed,
+    /// A new `rev` answered an ask with `since`: its points are partial, so ask without one.
+    AskAgain,
+}
+
+/// The `since` of an ask about `network`: the highest `seq` among the points held for it.
+fn since_of(held: &Held, network: Network) -> Option<u64> {
+    let (_, page) = held.as_ref().filter(|(on, _)| *on == network)?;
+    page.points.iter().map(|point| point.seq).max()
+}
+
+/// Takes `answer`, to an ask about `network` with `since`, into `held`. The same `rev` keeps the
+/// points held and merges the new ones by `seq`; another `rev` (or another network) replaces the
+/// page, but only when nothing was left out by `since`.
+fn land(held: &mut Held, network: Network, since: Option<u64>, answer: Option<PerfView>) -> Landed {
+    let Some(mut new) = answer else {
+        return match held.take() {
+            Some(_) => Landed::Changed,
+            None => Landed::Same,
+        };
+    };
+    let known = since_of(held, network);
+    match held {
+        Some((on, page)) if *on == network && page.rev == new.rev => {
+            let fresh = |point: &Point| known.is_none_or(|known| point.seq > known);
+            if page.summary.seq == new.summary.seq && !new.points.iter().any(fresh) {
+                return Landed::Same;
+            }
+            merge(&mut page.points, std::mem::take(&mut new.points));
+            new.points = std::mem::take(&mut page.points);
+            *page = new;
+            Landed::Changed
+        }
+        _ if since.is_some() => Landed::AskAgain,
+        _ => {
+            *held = Some((network, new));
+            Landed::Changed
+        }
+    }
+}
+
+/// Merges `new` into `points` by `seq` (a new point replaces the one held with its `seq`), in
+/// the backend's order, by time, keeping the newest [`POINTS`].
+fn merge(points: &mut Vec<Point>, new: Vec<Point>) {
+    points.retain(|point| new.iter().all(|other| other.seq != point.seq));
+    points.extend(new);
+    points.sort_by_key(|point| (point.at_ms, point.seq));
+    points.drain(..points.len().saturating_sub(POINTS));
+}
+
+/// The page apart from its view and timer, so a native test can drive it.
+#[derive(Clone, Copy)]
+struct PerfPage {
+    /// The network to ask about: the one shown, while the page is on screen in a shown window.
+    wanted: Memo<Option<Network>>,
+    held: RwSignal<Held>,
+    /// The networks whose last answer had records: the network switch's.
+    records: RwSignal<Vec<Network>>,
+    /// An ask is out: one at a time, so answers land in the order they were asked for.
+    out: StoredValue<bool>,
+    /// The last ask failed: only the first failure of a streak goes to the banner.
+    failing: StoredValue<bool>,
+}
+
+impl PerfPage {
+    fn new(tab: RwSignal<Tab>, shown: RwSignal<bool>, network: RwSignal<Network>) -> Self {
+        let on_screen = move || tab.get() == Tab::Performance && shown.get();
+        PerfPage {
+            wanted: Memo::new(move |_| on_screen().then(|| network.get())),
+            held: RwSignal::new(None),
+            records: RwSignal::new(Vec::new()),
+            out: StoredValue::new(false),
+            failing: StoredValue::new(false),
+        }
+    }
+
+    /// Notes whether `network` has records.
+    fn note(self, network: Network, has: bool) {
+        self.records.try_maybe_update(|records| {
+            let changed = records.contains(&network) != has;
+            records.retain(|known| *known != network);
+            records.extend(has.then_some(network));
+            (changed, ())
+        });
+    }
+
+    /// `read` of the page held when it is `network`'s, tracked.
+    fn read<R>(self, network: Network, read: impl FnOnce(&PerfView) -> R) -> Option<R> {
+        let page = |held: &Held| Some(read(&held.as_ref().filter(|(on, _)| *on == network)?.1));
+        self.held.with(page)
+    }
+
+    /// Asks with `call` for the wanted network's page, with the `since` of the points held, and
+    /// lands the answer: at once again without `since` when its `rev` is new, and for the
+    /// network wanted now when it changed meanwhile. Nothing is asked while an ask is out, nor
+    /// once the page went. The text for the banner, for the first failure of a streak only.
+    async fn ask(
+        self,
+        call: impl AsyncFn(Network, Option<u64>) -> ApiResult<Option<PerfView>>,
+    ) -> Option<String> {
+        if self.out.try_get_value() != Some(false) {
+            return None;
+        }
+        self.out.set_value(true);
+        let (mut banner, mut fresh) = (None, false);
+        while let Some(network) = self.wanted.try_get_untracked().flatten() {
+            let held = |held: &Held| since_of(held, network).filter(|_| !fresh);
+            let since = self.held.with_untracked(held);
+            let result = call(network, since).await;
+            let was_failing = self
+                .failing
+                .try_update_value(|f| std::mem::replace(f, result.is_err()));
+            let landed = match result {
+                Ok(answer) => {
+                    self.note(network, answer.is_some());
+                    let land = |held: &mut Held| {
+                        let landed = land(held, network, since, answer);
+                        (landed == Landed::Changed, landed)
+                    };
+                    self.held.try_maybe_update(land)
+                }
+                Err(error) => {
+                    if was_failing == Some(false) {
+                        banner = Some(format!("Reading the Performance page: {error}"));
+                    }
+                    None
+                }
+            };
+            fresh = landed == Some(Landed::AskAgain);
+            let moved = self.wanted.try_get_untracked().flatten() != Some(network);
+            if !(fresh || moved) {
+                break;
+            }
+        }
+        self.out.try_set_value(false);
+        banner
+    }
+}
+
+/// `settings` with `network`'s baseline set to `node`: the baseline picker's write, which changes
+/// nothing else.
+fn with_baseline(mut settings: Settings, network: Network, node: NodeId) -> Settings {
+    let baselines = &mut settings.perf.baseline;
+    let slot = match network {
+        Network::Mainnet => &mut baselines.mainnet,
+        Network::Testnet => &mut baselines.testnet,
+    };
+    *slot = Some(node);
+    settings
+}
+
+/// Why nothing is measured on `network` now, in the banner's words; `None` while it is.
+fn banner(enabled: bool, split: bool, measuring: bool, network: Network) -> Option<String> {
+    let why = match (enabled, split, measuring) {
+        (false, _, _) => "is off in Settings".to_owned(),
+        (true, true, _) => format!("is paused: chain split on {network}"),
+        (true, false, false) => format!("needs two synced nodes on {network}"),
+        (true, false, true) => return None,
+    };
+    Some(format!("Measuring {why}."))
+}
+
+/// "Updated 14:05 · probes every 1 s": the newest record's time and the probes' tick.
+fn updated_text(summary: &PerfStatus) -> String {
+    let newest = UNIX_EPOCH.checked_add(Duration::from_secs(summary.window[1]));
+    let tick = f64::from(summary.tick_ms) / 1_000.0;
+    let at = newest.map_or_else(|| "—".to_owned(), local_hhmm);
+    format!("Updated {at} · probes every {tick} s")
+}
+
+/// `value` in ms with `decimals`, or "—".
+fn ms(value: Option<f64>, decimals: usize) -> String {
+    value.map_or_else(|| "—".to_owned(), |v| format!("{v:.decimals$} ms"))
+}
+
+/// A measure's cell for a node.
+type Measure = fn(&PerfNode) -> String;
+/// A table's rows: a label, and a cell per node.
+type Rows = Vec<(&'static str, Vec<String>)>;
+
+fn count(n: usize) -> String {
+    // Cast: a count of blocks fits a u64.
+    thousands(n as u64)
+}
+
+/// The share of a node's lags at `ticks` (3: 3 or more).
+fn at_ticks(node: &PerfNode, ticks: usize) -> String {
+    (node.lag.shares).map_or_else(|| "—".to_owned(), |shares| share(shares[ticks]))
+}
+
+/// The distribution table (the 24 h window, `getblock` over the common block set): arrival,
+/// `getblock`, then the peers.
+const DISTRIBUTION: [(&str, Measure); 13] = [
+    ("Arrival: blocks", |n| count(n.lag.n)),
+    ("Mean lag", |n| ms(n.lag.mean_ms, 0)),
+    ("At 0 ticks", |n| at_ticks(n, 0)),
+    ("At 1 tick", |n| at_ticks(n, 1)),
+    ("At 2 ticks", |n| at_ticks(n, 2)),
+    ("At 3 ticks or more", |n| at_ticks(n, 3)),
+    ("getblock: blocks", |n| count(n.getblock_ms.n)),
+    ("Mean", |n| ms(n.getblock_ms.mean, 2)),
+    ("Median", |n| ms(n.getblock_ms.median, 2)),
+    ("Mode", |n| ms(n.getblock_ms.mode, 2)),
+    ("95th percentile", |n| ms(n.getblock_ms.p95, 2)),
+    ("99th percentile", |n| ms(n.getblock_ms.p99, 2)),
+    ("Median peers", |n| {
+        n.peers_median.map_or("—".into(), |p| format!("{p:.1}"))
+    }),
+];
+
+/// The reliability table: the node's blocks, probes and `getblock` failures.
+const RELIABILITY: [(&str, Measure); 7] = [
+    ("Seen", |n| count(n.seen)),
+    ("Untimed", |n| count(n.untimed)),
+    ("Missing", |n| count(n.missing)),
+    ("Probes", |n| thousands(n.probes.ok)),
+    ("Probe errors · timeouts", |n| {
+        format!("{} · {}", n.probes.errors, n.probes.timeouts)
+    }),
+    ("Mean probe time", |n| ms(n.probes.mean_rtt_ms, 2)),
+    ("getblock errors · timeouts · skipped", |n| {
+        let fail = n.getblock_fail;
+        format!("{} · {} · {}", fail.errors, fail.timeouts, fail.skipped)
+    }),
+];
+
+/// `measures` of `ids`' nodes, "—" for a node without figures.
+fn rows(summary: &PerfStatus, ids: &[NodeId], measures: &[(&'static str, Measure)]) -> Rows {
+    let cells = |cell: Measure| {
+        let of = |id| summary.nodes.get(id).map_or_else(|| "—".to_owned(), cell);
+        ids.iter().map(of).collect()
+    };
+    let row = |&(label, cell): &(&'static str, Measure)| (label, cells(cell));
+    measures.iter().map(row).collect()
+}
+
+/// A table with a column per node and a row per measure.
+fn node_table(names: Vec<String>, rows: Rows) -> impl IntoView {
+    view! {
+        <table class="chart-table">
+            <thead>
+                <tr>
+                    <th scope="col"></th>
+                    {names.into_iter().map(|name| view! { <th scope="col">{name}</th> }).collect_view()}
+                </tr>
+            </thead>
+            <tbody>
+                {rows.into_iter().map(|(label, cells)| view! {
+                    <tr>
+                        <th scope="row">{label}</th>
+                        {cells.into_iter().map(|cell| view! { <td>{cell}</td> }).collect_view()}
+                    </tr>
+                }).collect_view()}
+            </tbody>
+        </table>
+    }
+}
+
+/// `id`'s node's name, tracked; its id once it is gone.
+fn node_name(state: AppState, id: &NodeId) -> String {
+    let named = |nodes: &Vec<NodeState>| nodes.iter().find(|node| node.id() == *id).copied();
+    let name = |node: NodeState| node.info.with(|info| info.name.clone());
+    state.nodes.with(named).map_or_else(|| id.to_string(), name)
+}
+
+/// Each comparator against the baseline, in the digest's words.
+fn headline(state: AppState, view: &PerfView) -> Option<AnyView> {
+    let base = node_name(state, view.summary.baseline.as_ref()?);
+    let pair = |id: &NodeId| {
+        let line = view.headline.get(id)?;
+        Some(view! {
+            <h4>{format!("{base} vs {}", node_name(state, id))}</h4>
+            <p>{format!("Arrival: {}", line.arrival)}</p>
+            <p>{format!("getblock: {}. {}", line.getblock, line.saving)}</p>
+        })
+    };
+    Some(view.ids.iter().filter_map(pair).collect_view().into_any())
+}
+
+/// The distribution and reliability tables.
+fn tables(state: AppState, view: &PerfView) -> AnyView {
+    let names: Vec<String> = view.ids.iter().map(|id| node_name(state, id)).collect();
+    let (summary, ids) = (&view.summary, &view.ids);
+    let common = count(summary.common_n);
+    let (stale, split, dropped) = (summary.stale, summary.split, summary.dropped);
+    view! {
+        <section class="card overview-table" aria-labelledby="perf-distribution">
+            <h3 id="perf-distribution">"Distribution (24 h)"</h3>
+            <p class="muted">
+                {format!("getblock over the {common} blocks every measured node has a time for; arrival over each node's own.")}
+            </p>
+            {node_table(names.clone(), rows(summary, ids, &DISTRIBUTION))}
+            <p class="muted">
+                "Mode is the half-sample mode: the densest half of the times, halved until 3 remain. Percentiles need at least 100 blocks."
+            </p>
+        </section>
+        <section class="card overview-table" aria-labelledby="perf-reliability">
+            <h3 id="perf-reliability">"Reliability (24 h)"</h3>
+            {node_table(names, rows(summary, ids, &RELIABILITY))}
+            <p class="muted">{format!("Stale blocks {stale} · split {split} · sightings dropped {dropped}")}</p>
+        </section>
+    }
+    .into_any()
+}
+
+/// The baseline the picker shows: the one set for the network when it names a node of `view`,
+/// else the one the figures took.
+fn picked(set: Option<NodeId>, view: &PerfView) -> Option<NodeId> {
+    set.filter(|id| view.ids.contains(id))
+        .or_else(|| view.summary.baseline.clone())
+}
+
+#[component]
+pub fn Performance() -> impl IntoView {
+    let state = AppState::get();
+    let page = PerfPage::new(state.tab, state.shown, state.network);
+    let ask = move |_: &Network| {
+        spawn_local(async move {
+            let call = async |network, since| api::get_perf_view(network, since).await;
+            if let Some(error) = page.ask(call).await {
+                state.backend_error.set(Some(error));
+            }
+        });
+    };
+    let first = move |shown: &Network| {
+        ask(shown);
+        for other in NETWORKS.into_iter().filter(|other| other != shown) {
+            spawn_local(async move {
+                if let Ok(answer) = api::get_perf_view(other, Some(NO_POINTS)).await {
+                    page.note(other, answer.is_some());
+                }
+            });
+        }
+    };
+    ask_while(page.wanted, ASK_EVERY, first, ask);
+    let settings = state.settings;
+    let enabled = move || settings.with(|s| s.as_ref().is_none_or(|s| s.perf.enabled));
+    let pick = move |event: leptos::ev::Event| {
+        let network = state.network.get_untracked();
+        let Some(node) = NodeId::new(event_target_value(&event)) else {
+            return;
+        };
+        spawn_local(async move {
+            let saved = async {
+                let settings = with_baseline(api::get_settings().await?, network, node);
+                api::set_settings(settings).await
+            };
+            match saved.await {
+                Ok(stored) => state.settings.set(Some(stored)),
+                Err(error) => state.report("Saving the baseline", Err(error)),
+            }
+        });
+    };
+    let networks = move || {
+        let has = |n: &Network| page.records.with(|records| records.contains(n));
+        let option = |n: Network| (n, n.as_str(), "");
+        let options = NETWORKS.into_iter().filter(has).map(option).collect();
+        let selected = Signal::derive(move || Some(state.network.get()));
+        let on_select = Callback::new(move |network| state.network.set(network));
+        view! {
+            <div class="radio-row" role="radiogroup" aria-label="Network">
+                <RadioChoice name="perf-network" options selected on_select />
+            </div>
+        }
+    };
+    let warning = move || {
+        let network = state.network.get();
+        let herd = state.herd_of(network);
+        let split = herd.is_some_and(|herd| !herd.splits.is_empty());
+        let measuring = page.read(network, |view| view.summary.measuring) == Some(true);
+        banner(enabled(), split, measuring, network)
+            .map(|text| view! { <p class="banner banner-warn" role="status">{text}</p> })
+    };
+    let head = move || {
+        let network = state.network.get();
+        let set = settings.with(|s| s.as_ref()?.perf.baseline.of(network).cloned());
+        page.read(network, |view| {
+            let picked = picked(set, view);
+            let options = view.ids.iter().map(|id| {
+                let selected = picked.as_ref() == Some(id);
+                view! { <option value=id.to_string() selected=selected>{node_name(state, id)}</option> }
+            });
+            view! {
+                <p class="overview-line">{updated_text(&view.summary)}</p>
+                <label class="field">
+                    <span>"Baseline"</span>
+                    <select on:change=pick>{options.collect_view()}</select>
+                </label>
+            }
+        })
+    };
+    view! {
+        <div class="overview">
+            <div class="overview-head">
+                <div>{networks}{head}</div>
+            </div>
+            {warning}
+            <section class="card" aria-labelledby="perf-headline">
+                <h3 id="perf-headline">"Headline (24 h)"</h3>
+                {move || page.read(state.network.get(), |view| headline(state, view))}
+            </section>
+            <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
+            <section class="card" aria-labelledby="perf-method">
+                <h3 id="perf-method">"Method"</h3>
+                <ul class="muted">
+                    <li>"Each synced node is asked for its tip on one grid of ticks; a block's time on a node is the first tick that shows it, as visible over RPC."</li>
+                    <li>"Arrival is a node's lag behind the first node that showed the block, in whole ticks; getblock is the round trip of one call per new block."</li>
+                    <li>"The baseline is compared with each other node over the blocks both measured; stale and split blocks are left out."</li>
+                    <li>"A node's figures restart when its build changes."</li>
+                    <li>"The nodes share one machine, its cores and its network, and their peer counts differ."</li>
+                </ul>
+            </section>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        collections::BTreeMap,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use launcher_types::status::{Fails, LagStatus, Probes};
+
+    use super::*;
+
+    fn id(id: &str) -> NodeId {
+        NodeId::new(id).expect("the tests' ids are valid slugs")
+    }
+
+    /// A page at `rev` and `seq` with points of these `(seq, at_ms)`.
+    fn view(rev: u64, seq: u64, points: &[(u64, u64)]) -> PerfView {
+        let point = |&(seq, at_ms): &(u64, u64)| Point {
+            seq,
+            at_ms,
+            height: 1,
+            nodes: vec![],
+        };
+        PerfView {
+            rev,
+            summary: PerfStatus {
+                measuring: true,
+                tick_ms: 1_000,
+                baseline: Some(id("zebrad-a")),
+                seq,
+                blocks: 0,
+                common_n: 0,
+                window: [0, 0],
+                busy_cores_median: None,
+                stale: 0,
+                split: 0,
+                dropped: 0,
+                min_n: 100,
+                nodes: BTreeMap::new(),
+                comparisons: BTreeMap::new(),
+            },
+            headline: BTreeMap::new(),
+            ids: vec![id("zebrad-a"), id("zakura-b")],
+            points: points.iter().map(point).collect(),
+            by_size: vec![],
+            by_tx: vec![],
+            latest: vec![],
+        }
+    }
+
+    fn seqs(held: &Held) -> Vec<u64> {
+        let (_, page) = held.as_ref().expect("a page is held");
+        page.points.iter().map(|point| point.seq).collect()
+    }
+
+    /// Runs `ask`, whose fake call answers at once.
+    fn ready<T>(ask: impl Future<Output = T>) -> T {
+        match pin!(ask).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("the fake call answers at once"),
+        }
+    }
+
+    #[test]
+    fn the_points_merge_by_seq_in_time_order_keeping_the_newest_720() {
+        let mut held = None;
+        let first = Some(view(7, 3, &[(1, 100), (2, 200), (3, 300)]));
+        assert_eq!(
+            land(&mut held, Network::Mainnet, None, first),
+            Landed::Changed
+        );
+        assert_eq!(since_of(&held, Network::Mainnet), Some(3));
+        assert_eq!(since_of(&held, Network::Testnet), None, "another network's");
+        // Seq 5 finalized before seq 4 but its block came first: the time orders them.
+        let next = Some(view(7, 5, &[(5, 350), (4, 400)]));
+        assert_eq!(
+            land(&mut held, Network::Mainnet, Some(3), next),
+            Landed::Changed
+        );
+        assert_eq!(seqs(&held), [1, 2, 3, 5, 4]);
+        // A point sent again replaces the one held.
+        let mut points = vec![view(7, 5, &[(1, 100), (2, 200)]).points.remove(1)];
+        merge(&mut points, view(7, 5, &[(2, 250)]).points);
+        assert_eq!((points.len(), points[0].at_ms), (1, 250));
+        // Only the newest 720 stay.
+        let many: Vec<(u64, u64)> = (1..=800).map(|seq| (seq, seq * 10)).collect();
+        let mut points = Vec::new();
+        merge(&mut points, view(7, 800, &many).points);
+        assert_eq!(points.len(), POINTS);
+        assert_eq!(points[0].seq, 81);
+    }
+
+    /// The web case: the website's poll repeats the page every 5 s, and an answer with the same
+    /// `rev` and `seq` and no new point leaves the page held, whose readers do not run again.
+    #[test]
+    fn a_repeated_answer_re_renders_nothing() {
+        let (tab, shown) = (RwSignal::new(Tab::Performance), RwSignal::new(true));
+        let page = PerfPage::new(tab, shown, RwSignal::new(Network::Mainnet));
+        let renders = RwSignal::new(0);
+        let seq = Memo::new(move |_| {
+            renders.update_untracked(|n| *n += 1);
+            page.held
+                .with(|held| held.as_ref().map(|(_, page)| page.summary.seq))
+        });
+        let answers = RefCell::new(vec![
+            view(7, 3, &[(1, 100), (2, 200), (3, 300)]),
+            view(7, 3, &[]),
+            view(7, 3, &[]),
+        ]);
+        let call = async |_, _| Ok(Some(answers.borrow_mut().remove(0)));
+        assert_eq!(ready(page.ask(call)), None);
+        assert_eq!((seq.get(), renders.get_untracked()), (Some(3), 1));
+        assert_eq!(ready(page.ask(call)), None);
+        assert_eq!(ready(page.ask(call)), None);
+        assert_eq!(
+            (seq.get(), renders.get_untracked()),
+            (Some(3), 1),
+            "no new run"
+        );
+        assert_eq!(page.records.get_untracked(), [Network::Mainnet]);
+    }
+
+    /// A new `rev` makes the points start over: an answer to an ask with `since` is partial, so
+    /// the page asks again at once without one.
+    #[test]
+    fn a_new_rev_asks_again_without_since() {
+        let (tab, shown) = (RwSignal::new(Tab::Performance), RwSignal::new(true));
+        let page = PerfPage::new(tab, shown, RwSignal::new(Network::Mainnet));
+        page.held
+            .set(Some((Network::Mainnet, view(7, 3, &[(3, 300)]))));
+        let asked = RefCell::new(Vec::<(Network, Option<u64>)>::new());
+        let call = async |network, since| {
+            asked.borrow_mut().push((network, since));
+            let points: &[(u64, u64)] = if since.is_some() {
+                &[(4, 400)]
+            } else {
+                &[(2, 200), (4, 400)]
+            };
+            Ok(Some(view(8, 4, points)))
+        };
+        assert_eq!(ready(page.ask(call)), None);
+        assert_eq!(
+            asked.take(),
+            [(Network::Mainnet, Some(3)), (Network::Mainnet, None)]
+        );
+        page.held
+            .with_untracked(|held| assert_eq!(seqs(held), [2, 4]));
+        // No record on the network: the page held goes.
+        let none = async |_, _| Ok(None);
+        assert_eq!(ready(page.ask(none)), None);
+        assert_eq!(page.held.get_untracked(), None);
+        assert_eq!(page.records.get_untracked(), [Network::Mainnet; 0]);
+        // Only the first failure of a streak reaches the banner.
+        let failing = async |_, _| Err(api::ApiError("down".into()));
+        assert_eq!(
+            ready(page.ask(failing)),
+            Some("Reading the Performance page: down".into())
+        );
+        assert_eq!(ready(page.ask(failing)), None);
+    }
+
+    #[test]
+    fn the_baseline_picker_changes_only_the_baseline() {
+        let mut settings = Settings {
+            crawl_network: true,
+            ..Settings::default()
+        };
+        settings.perf.enabled = false;
+        settings.perf.baseline.mainnet = Some(id("zebrad-a"));
+        let sent = with_baseline(settings.clone(), Network::Testnet, id("zakura-t"));
+        let mut expected = settings.clone();
+        expected.perf.baseline.testnet = Some(id("zakura-t"));
+        assert_eq!(sent, expected);
+        let sent = with_baseline(settings.clone(), Network::Mainnet, id("zakura-b"));
+        assert_eq!(sent.perf.baseline.mainnet, Some(id("zakura-b")));
+        assert_eq!(
+            Settings {
+                perf: settings.perf.clone(),
+                ..sent
+            },
+            settings
+        );
+        // The picker shows the baseline set when it is a node of the page, else the figures'.
+        let page = view(7, 3, &[]);
+        assert_eq!(picked(Some(id("zakura-b")), &page), Some(id("zakura-b")));
+        assert_eq!(picked(Some(id("gone")), &page), Some(id("zebrad-a")));
+        assert_eq!(picked(None, &page), Some(id("zebrad-a")));
+    }
+
+    #[test]
+    fn the_banner_says_why_nothing_is_measured() {
+        let net = Network::Testnet;
+        assert_eq!(banner(true, false, true, net), None);
+        assert_eq!(
+            banner(false, true, false, net).as_deref(),
+            Some("Measuring is off in Settings.")
+        );
+        assert_eq!(
+            banner(true, true, true, net).as_deref(),
+            Some("Measuring is paused: chain split on Testnet.")
+        );
+        assert_eq!(
+            banner(true, false, false, net).as_deref(),
+            Some("Measuring needs two synced nodes on Testnet.")
+        );
+    }
+
+    #[test]
+    fn the_tables_have_a_cell_per_node_in_the_pages_order() {
+        let node = PerfNode {
+            seen: 1_200,
+            untimed: 2,
+            missing: 0,
+            peers_median: Some(8.0),
+            lag: LagStatus {
+                n: 1_198,
+                mean_ms: Some(240.4),
+                shares: Some([0.75, 0.25, 0.0, 0.0]),
+            },
+            getblock_ms: launcher_types::perf::Distribution {
+                n: 1_150,
+                mean: Some(1.624),
+                median: Some(1.5),
+                mode: Some(1.42),
+                p95: None,
+                p99: None,
+            },
+            getblock_fail: Fails {
+                errors: 1,
+                timeouts: 2,
+                skipped: 3,
+            },
+            probes: Probes {
+                ok: 86_390,
+                errors: 0,
+                timeouts: 1,
+                mean_rtt_ms: Some(0.31),
+            },
+        };
+        let mut summary = view(7, 3, &[]).summary;
+        summary.nodes.insert(id("zakura-b"), node);
+        let ids = [id("zebrad-a"), id("zakura-b")];
+        let rows = rows(&summary, &ids, &DISTRIBUTION);
+        let cells = |label: &str| {
+            rows.iter()
+                .find(|row| row.0 == label)
+                .expect("a row")
+                .1
+                .clone()
+        };
+        assert_eq!(cells("Arrival: blocks"), ["—", "1,198"]);
+        assert_eq!(cells("Mean lag"), ["—", "240 ms"]);
+        assert_eq!(cells("At 1 tick"), ["—", "25 %"]);
+        assert_eq!(cells("Mean"), ["—", "1.62 ms"]);
+        assert_eq!(cells("95th percentile"), ["—", "—"]);
+        assert_eq!(cells("Median peers"), ["—", "8.0"]);
+        let rows = super::rows(&summary, &ids, &RELIABILITY);
+        assert_eq!(rows[0], ("Seen", vec!["—".to_owned(), "1,200".to_owned()]));
+        assert_eq!(rows[3].1[1], "86,390");
+        assert_eq!(rows[6].1[1], "1 · 2 · 3");
+    }
+}

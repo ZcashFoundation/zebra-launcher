@@ -8,7 +8,8 @@ Alerts task keeps, and the records it makes of what the probers see, one per blo
 (`perf/stats.rs`), and the figures the status document and the digest show, with the
 Performance page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
-[zeal-headless](HEADLESS.md#config); the desktop's Settings page gets it in M6).
+[zeal-headless](HEADLESS.md#config); on the desktop, Settings' "Measure block arrival while 2
+synced nodes share a network").
 
 ## What a node is asked
 
@@ -248,6 +249,22 @@ is sent once, with its trends as they stood then.
 
 A node's figures on the page are those of its current build, as in the status document's;
 `latest` shows each record as it is stored.
+
+The desktop's page (`ui/src/pages/performance.rs`) is a sidebar entry under the Overview,
+offered with several nodes, outside the tab bar's eight, so Ctrl+1–8 keep their pages. It shows
+the network the window shows; its network switch lists the networks with records (it asks the
+other network once with a `since` above every `seq`, whose answer carries no point) and moves
+the window to the one picked. While it is on screen in a shown window it asks at once and every
+30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is
+new, so the website's repeated answers re-render nothing. Its parts:
+
+| Part | Shows |
+|---|---|
+| Head | "Updated hh:mm" (the newest record) and the probes' tick; the baseline picker, which reads the settings again and writes only `perf.baseline` of the network with `set_settings`; a banner while nothing is measured: "off in Settings", "paused: chain split" (the herd reports a split on the network) or "needs two synced nodes" |
+| Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving |
+| Distribution (24 h) | a column per node: arrival blocks, mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
+| Reliability (24 h) | a column per node: seen, untimed, missing, probes with their errors and timeouts and mean time, and `getblock` errors, timeouts and skips; under it the network's stale and split blocks and dropped sightings |
+| Method | the measuring rules in 5 lines |
 Each record that finalizes builds the page again: the 24 h figures, the points and the latest
 blocks, with a sort of the week's records. The tables, a median per node and two per comparator
 in each row over the week, wait for 1 % of new records: at 25 s blocks with 8 nodes (about

@@ -70,6 +70,7 @@ mod pages {
     pub mod node_settings;
     pub mod overview;
     pub mod peers;
+    pub mod performance;
     pub mod settings;
 }
 

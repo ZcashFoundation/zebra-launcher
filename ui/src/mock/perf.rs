@@ -1,6 +1,8 @@
 //! The mock's Performance page (`get_perf_view`): each network with 2 nodes or more (`?herd`)
 //! has a block every 25 s, made up from its seq alone, so that every call agrees on the blocks
-//! it shares with the one before. The zebrad node listed first is the baseline. Every node
+//! it shares with the one before. The baseline is the one Settings name for the network (the
+//! Performance page's picker), else the zebrad node listed first, and a new baseline makes a new
+//! `rev`; Settings' `perf.enabled` is whether the network is measured. Every node
 //! draws its lags and `getblock` times from one distribution, each with its own noise, and has
 //! the same reliability figures, so that no node reads as faster than another (the public PR's
 //! screenshots come from the mock); the texts follow the backend's rules for either sign. Every
@@ -20,6 +22,7 @@ use launcher_types::{
     },
     status::{Fails, LagStatus, PerfComparison, PerfNode, PerfStatus, Probes},
 };
+use leptos::prelude::WithUntracked;
 
 use super::{nodes, sleep};
 use crate::{clock, format::thousands};
@@ -160,6 +163,13 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     if ids.len() < 2 {
         return None;
     }
+    let perf = super::mock()
+        .settings
+        .with_untracked(|settings| settings.perf.clone());
+    let set = perf.baseline.of(network);
+    let picked = ids.iter().position(|(id, _)| Some(id) == set).unwrap_or(0);
+    let baseline = ids.remove(picked);
+    ids.insert(0, baseline);
     let now = clock::now().duration_since(UNIX_EPOCH).ok()?;
     // Cast: ms since 1970 fit a u64 for millions of years.
     let newest = (now.as_millis() as u64 / BLOCK_MS).saturating_sub(FIRST);
@@ -336,7 +346,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     });
     let (first, last) = (kept.first()?.at_ms / 1_000, kept.last()?.at_ms / 1_000);
     let summary = PerfStatus {
-        measuring: true,
+        measuring: perf.enabled,
         tick_ms: 1_000,
         baseline: Some(ids[0].0.clone()),
         seq: newest,
@@ -352,8 +362,9 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         comparisons,
     };
     Some(PerfView {
-        // The blocks follow from their seq alone, so the page never changes otherwise.
-        rev: 1,
+        // The blocks follow from their seq alone, so only the baseline changes the page
+        // otherwise. Cast: a place in the node list is below MAX_NODES.
+        rev: 1 + picked as u64,
         summary,
         headline,
         ids: ids.iter().map(|(id, _)| id.clone()).collect(),

@@ -45,17 +45,19 @@ use crate::{
         node_settings::NodeSettings,
         overview::Overview,
         peers::Peers,
+        performance::Performance,
         settings::SettingsPage,
     },
     theme,
     update_text::update_needs_attention,
 };
 
-/// The pages: the eight of the tab bar, and the overview of a launcher that runs several nodes,
-/// which the sidebar and the node header show instead of the tab bar.
+/// The pages: the eight of the tab bar, and the overview and the Performance page of a launcher
+/// that runs several nodes, which the sidebar and the node header show instead of the tab bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
+    Performance,
     Dashboard,
     Peers,
     Logs,
@@ -121,9 +123,16 @@ impl Tab {
         Tab::NODE.contains(&self)
     }
 
+    /// Whether the shell offers the page: the overview and the Performance page compare a
+    /// network's nodes, so only a shell with several nodes (`herd`) has them.
+    pub fn offered(self, herd: bool) -> bool {
+        herd || !matches!(self, Tab::Overview | Tab::Performance)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
+            Tab::Performance => "Performance",
             Tab::Dashboard => "Dashboard",
             Tab::Peers => "Peers",
             Tab::Logs => "Logs",
@@ -156,9 +165,13 @@ impl Tab {
     pub fn stays_mounted(self) -> bool {
         match self {
             Tab::Configure | Tab::NodeSettings | Tab::Settings => true,
-            Tab::Overview | Tab::Dashboard | Tab::Peers | Tab::Logs | Tab::Grafana | Tab::Docs => {
-                false
-            }
+            Tab::Overview
+            | Tab::Performance
+            | Tab::Dashboard
+            | Tab::Peers
+            | Tab::Logs
+            | Tab::Grafana
+            | Tab::Docs => false,
         }
     }
 
@@ -172,6 +185,7 @@ impl Tab {
     pub fn slug(self) -> &'static str {
         match self {
             Tab::Overview => "overview",
+            Tab::Performance => "performance",
             Tab::Dashboard => "dashboard",
             Tab::Peers => "peers",
             Tab::Logs => "logs",
@@ -222,6 +236,7 @@ impl Tab {
                 (unseen > 0).then_some(Badge::Count(unseen))
             }
             Tab::Overview
+            | Tab::Performance
             | Tab::Dashboard
             | Tab::Peers
             | Tab::Grafana
@@ -308,7 +323,7 @@ impl AppState {
         self.tab.set(Tab::Docs);
     }
 
-    fn report(&self, what: &str, result: api::ApiResult<()>) {
+    pub(crate) fn report(&self, what: &str, result: api::ApiResult<()>) {
         if let Err(error) = result {
             self.backend_error.set(Some(format!("{what}: {error}")));
         }
@@ -1318,11 +1333,10 @@ pub fn App() -> impl IntoView {
         }
         network
     });
-    // With one node left there is no overview and no node header: its pages are the tab
-    // bar's.
+    // With one node left there is no overview, no Performance page and no node header: its
+    // pages are the tab bar's.
     Effect::new(move |_| {
-        let tab = state.tab.get();
-        if !state.herd() && tab == Tab::Overview {
+        if !state.tab.get().offered(state.herd()) {
             state.tab.set(Tab::Dashboard);
         }
     });
@@ -1425,6 +1439,17 @@ pub fn App() -> impl IntoView {
                         hidden=hidden(Tab::Overview)
                     >
                         <Overview on_add=open_add />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Performance)>
+                    <section
+                        class="page"
+                        role="region"
+                        id=Tab::Performance.page_id()
+                        aria-label="Performance"
+                        hidden=hidden(Tab::Performance)
+                    >
+                        <Performance />
                     </section>
                 </Show>
                 <Show when=mounted(Tab::Dashboard)>
@@ -2105,6 +2130,7 @@ pub(crate) mod tests {
     fn pages_with_drafts_stay_mounted_and_others_only_when_shown() {
         let every = [
             Tab::Overview,
+            Tab::Performance,
             Tab::Dashboard,
             Tab::Peers,
             Tab::Logs,
@@ -2150,6 +2176,37 @@ pub(crate) mod tests {
         assert_eq!(Tab::from_shortcut("a", "KeyA"), None);
         assert_eq!(Tab::from_shortcut("Enter", "Enter"), None);
         assert_eq!(Tab::from_shortcut("1", "Numpad1"), Some(Tab::Dashboard));
+    }
+
+    /// M6: the Performance page sits under the overview in the sidebar, outside the tab bar's
+    /// eight, so Ctrl+1–8 keep their pages; like the overview, only a shell with several nodes
+    /// offers it.
+    #[test]
+    fn the_performance_page_needs_several_nodes_and_moves_no_shortcut() {
+        let digits = (1..=8)
+            .map(|n: u8| Tab::from_shortcut(&n.to_string(), ""))
+            .collect::<Vec<_>>();
+        assert_eq!(digits, Tab::ALL.map(Some));
+        assert_eq!(
+            Tab::ALL,
+            [
+                Tab::Dashboard,
+                Tab::Peers,
+                Tab::Logs,
+                Tab::Grafana,
+                Tab::Configure,
+                Tab::Docs,
+                Tab::NodeSettings,
+                Tab::Settings
+            ]
+        );
+        for tab in Tab::ALL {
+            assert!(tab.offered(false) && tab.offered(true), "{tab:?}");
+        }
+        for tab in [Tab::Overview, Tab::Performance] {
+            assert!(!tab.offered(false) && tab.offered(true), "{tab:?}");
+        }
+        assert_eq!(Tab::Performance.page_id(), "page-performance");
     }
 
     #[test]
