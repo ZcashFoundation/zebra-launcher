@@ -90,14 +90,26 @@ fn merge(points: &mut Vec<Point>, new: Vec<Point>) {
     points.drain(..points.len().saturating_sub(POINTS));
 }
 
+/// What the page knows of whether a network is measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Measured {
+    /// Nothing: no answer about the network yet, or only failed asks.
+    Unknown,
+    /// Its last answer was `null`: no record yet, whether or not it is measured now.
+    NoRecord,
+    /// A page is held for it: the page's `summary.measuring`.
+    Page(bool),
+}
+
 /// The page apart from its view and timer, so a native test can drive it.
 #[derive(Clone, Copy)]
 struct PerfPage {
     /// The network to ask about: the one shown, while the page is on screen in a shown window.
     wanted: Memo<Option<Network>>,
     held: RwSignal<Held>,
-    /// The networks whose last answer had records: the network switch's.
-    records: RwSignal<Vec<Network>>,
+    /// Each network's last answer: whether it had records. The network switch lists those that
+    /// had.
+    answers: RwSignal<Vec<(Network, bool)>>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
     out: StoredValue<bool>,
     /// The last ask failed: only the first failure of a streak goes to the banner.
@@ -110,7 +122,7 @@ impl PerfPage {
         PerfPage {
             wanted: Memo::new(move |_| on_screen().then(|| network.get())),
             held: RwSignal::new(None),
-            records: RwSignal::new(Vec::new()),
+            answers: RwSignal::new(Vec::new()),
             out: StoredValue::new(false),
             failing: StoredValue::new(false),
         }
@@ -118,12 +130,27 @@ impl PerfPage {
 
     /// Notes whether `network` has records.
     fn note(self, network: Network, has: bool) {
-        self.records.try_maybe_update(|records| {
-            let changed = records.contains(&network) != has;
-            records.retain(|known| *known != network);
-            records.extend(has.then_some(network));
+        self.answers.try_maybe_update(|answers| {
+            let changed = !answers.contains(&(network, has));
+            answers.retain(|(known, _)| *known != network);
+            answers.push((network, has));
             (changed, ())
         });
+    }
+
+    /// Whether `network`'s last answer had records (`has`), or was `null`, tracked.
+    fn answered(self, network: Network, has: bool) -> bool {
+        self.answers
+            .with(|answers| answers.contains(&(network, has)))
+    }
+
+    /// What the page knows of `network`'s measuring, tracked.
+    fn measured(self, network: Network) -> Measured {
+        match self.read(network, |view| view.summary.measuring) {
+            Some(measuring) => Measured::Page(measuring),
+            None if self.answered(network, false) => Measured::NoRecord,
+            None => Measured::Unknown,
+        }
     }
 
     /// `read` of the page held when it is `network`'s, tracked.
@@ -191,15 +218,19 @@ fn with_baseline(mut settings: Settings, network: Network, node: NodeId) -> Sett
     settings
 }
 
-/// Why nothing is measured on `network` now, in the banner's words; `None` while it is.
-fn banner(enabled: bool, split: bool, measuring: bool, network: Network) -> Option<String> {
-    let why = match (enabled, split, measuring) {
-        (false, _, _) => "is off in Settings".to_owned(),
-        (true, true, _) => format!("is paused: chain split on {network}"),
-        (true, false, false) => format!("needs two synced nodes on {network}"),
-        (true, false, true) => return None,
+/// Why nothing is measured on `network` now, in the banner's words; `None` while it is, and
+/// while the page knows nothing of it.
+fn banner(enabled: bool, split: bool, measured: Measured, network: Network) -> Option<String> {
+    let text = match (enabled, split, measured) {
+        (false, _, _) => "Measuring is off in Settings".to_owned(),
+        (true, true, _) => format!("Measuring is paused: chain split on {network}"),
+        (true, false, Measured::Page(false)) => {
+            format!("Measuring needs two synced nodes on {network}")
+        }
+        (true, false, Measured::NoRecord) => format!("No block measured yet on {network}"),
+        (true, false, Measured::Page(true) | Measured::Unknown) => return None,
     };
-    Some(format!("Measuring {why}."))
+    Some(format!("{text}."))
 }
 
 /// "Updated 14:05 · probes every 1 s": the newest record's time and the probes' tick.
@@ -305,7 +336,7 @@ fn node_name(state: AppState, id: &NodeId) -> String {
     state.nodes.with(named).map_or_else(|| id.to_string(), name)
 }
 
-/// Each comparator against the baseline, in the digest's words.
+/// Each comparator against the baseline, in the digest's words; `None` without one.
 fn headline(state: AppState, view: &PerfView) -> Option<AnyView> {
     let base = node_name(state, view.summary.baseline.as_ref()?);
     let pair = |id: &NodeId| {
@@ -316,7 +347,8 @@ fn headline(state: AppState, view: &PerfView) -> Option<AnyView> {
             <p>{format!("getblock: {}. {}", line.getblock, line.saving)}</p>
         })
     };
-    Some(view.ids.iter().filter_map(pair).collect_view().into_any())
+    let pairs: Vec<_> = view.ids.iter().filter_map(pair).collect();
+    (!pairs.is_empty()).then(|| pairs.collect_view().into_any())
 }
 
 /// The distribution and reliability tables.
@@ -394,7 +426,7 @@ pub fn Performance() -> impl IntoView {
         });
     };
     let networks = move || {
-        let has = |n: &Network| page.records.with(|records| records.contains(n));
+        let has = |n: &Network| page.answered(*n, true);
         let option = |n: Network| (n, n.as_str(), "");
         let options = NETWORKS.into_iter().filter(has).map(option).collect();
         let selected = Signal::derive(move || Some(state.network.get()));
@@ -409,8 +441,7 @@ pub fn Performance() -> impl IntoView {
         let network = state.network.get();
         let herd = state.herd_of(network);
         let split = herd.is_some_and(|herd| !herd.splits.is_empty());
-        let measuring = page.read(network, |view| view.summary.measuring) == Some(true);
-        banner(enabled(), split, measuring, network)
+        banner(enabled(), split, page.measured(network), network)
             .map(|text| view! { <p class="banner banner-warn" role="status">{text}</p> })
     };
     let head = move || {
@@ -439,7 +470,10 @@ pub fn Performance() -> impl IntoView {
             {warning}
             <section class="card" aria-labelledby="perf-headline">
                 <h3 id="perf-headline">"Headline (24 h)"</h3>
-                {move || page.read(state.network.get(), |view| headline(state, view))}
+                {move || {
+                    let pairs = page.read(state.network.get(), |view| headline(state, view));
+                    pairs.flatten().unwrap_or_else(|| view! { <p class="muted">"No comparison yet."</p> }.into_any())
+                }}
             </section>
             <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
             <div class="overview-tables">
@@ -580,7 +614,7 @@ mod tests {
             (Some(3), 1),
             "no new run"
         );
-        assert_eq!(page.records.get_untracked(), [Network::Mainnet]);
+        assert_eq!(page.answers.get_untracked(), [(Network::Mainnet, true)]);
     }
 
     /// A new `rev` makes the points start over: an answer to an ask with `since` is partial, so
@@ -612,7 +646,7 @@ mod tests {
         let none = async |_, _| Ok(None);
         assert_eq!(ready(page.ask(none)), None);
         assert_eq!(page.held.get_untracked(), None);
-        assert_eq!(page.records.get_untracked(), [Network::Mainnet; 0]);
+        assert_eq!(page.answers.get_untracked(), [(Network::Mainnet, false)]);
         // Only the first failure of a streak reaches the banner.
         let failing = async |_, _| Err(api::ApiError("down".into()));
         assert_eq!(
@@ -653,19 +687,61 @@ mod tests {
     #[test]
     fn the_banner_says_why_nothing_is_measured() {
         let net = Network::Testnet;
-        assert_eq!(banner(true, false, true, net), None);
+        assert_eq!(banner(true, false, Measured::Page(true), net), None);
         assert_eq!(
-            banner(false, true, false, net).as_deref(),
+            banner(false, true, Measured::Page(false), net).as_deref(),
             Some("Measuring is off in Settings.")
         );
         assert_eq!(
-            banner(true, true, true, net).as_deref(),
+            banner(true, true, Measured::Page(true), net).as_deref(),
             Some("Measuring is paused: chain split on Testnet.")
         );
         assert_eq!(
-            banner(true, false, false, net).as_deref(),
+            banner(true, false, Measured::Page(false), net).as_deref(),
             Some("Measuring needs two synced nodes on Testnet.")
         );
+        // S12 review: before any answer, and after a failed ask, the page knows nothing, and an
+        // answer of `null` (no record yet, as in the first 10 minutes of measuring) is not "not
+        // measuring".
+        assert_eq!(banner(true, false, Measured::Unknown, net), None);
+        assert_eq!(
+            banner(true, false, Measured::NoRecord, net).as_deref(),
+            Some("No block measured yet on Testnet.")
+        );
+        assert_eq!(
+            banner(false, false, Measured::Unknown, net).as_deref(),
+            Some("Measuring is off in Settings.")
+        );
+    }
+
+    /// S12 review: what the page knows of a network follows its answers: nothing before one or
+    /// after only failures, no record after `null`, and the page's `measuring` once one is held.
+    #[test]
+    fn the_page_knows_a_networks_measuring_only_from_an_answer() {
+        let (tab, shown) = (RwSignal::new(Tab::Performance), RwSignal::new(true));
+        let page = PerfPage::new(tab, shown, RwSignal::new(Network::Testnet));
+        let net = Network::Testnet;
+        assert_eq!(page.measured(net), Measured::Unknown);
+        let failing = async |_, _| Err(api::ApiError("down".into()));
+        ready(page.ask(failing));
+        assert_eq!(
+            page.measured(net),
+            Measured::Unknown,
+            "a failure tells nothing"
+        );
+        ready(page.ask(async |_, _| Ok(None)));
+        assert_eq!(page.measured(net), Measured::NoRecord);
+        assert!(!page.answered(net, true));
+        ready(page.ask(failing));
+        assert_eq!(
+            page.measured(net),
+            Measured::NoRecord,
+            "the last answer stands"
+        );
+        ready(page.ask(async |_, _| Ok(Some(view(7, 3, &[(3, 300)])))));
+        assert_eq!(page.measured(net), Measured::Page(true));
+        assert!(page.answered(net, true));
+        assert_eq!(page.measured(Network::Mainnet), Measured::Unknown);
     }
 
     #[test]

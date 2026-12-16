@@ -268,8 +268,8 @@ new, so the website's repeated answers re-render nothing. Its parts:
 
 | Part | Shows |
 |---|---|
-| Head | "Updated hh:mm" (the newest record) and the probes' tick; the baseline picker, which reads the settings again and writes only `perf.baseline` of the network with `set_settings`; a banner while nothing is measured: "off in Settings", "paused: chain split" (the herd reports a split on the network) or "needs two synced nodes" |
-| Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving |
+| Head | "Updated hh:mm" (the newest record) and the probes' tick; the baseline picker, which reads the settings again and writes only `perf.baseline` of the network with `set_settings`; a banner while nothing is measured: "off in Settings", "paused: chain split" (the herd reports a split on the network) or "needs two synced nodes" (the page's `summary.measuring` is false), and "No block measured yet" after a `null` answer, measured or not; none before the network's first answer, nor after only failed asks |
+| Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving; "No comparison yet." without one |
 | Distribution (24 h) | a column per node: arrival blocks, mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
 | Reliability (24 h) | a column per node: seen, untimed, missing, probes with their errors and timeouts and mean time, and `getblock` errors, timeouts and skips; under it the network's stale and split blocks and dropped sightings |
 | By size and by transactions (7 days) | a row per bin with a block and a figure: its blocks, each node's median `getblock` and mean lag, then for each comparator "{baseline} vs {comparator}": the ratio's words and the mean lag less the baseline's (from `min_n` blocks, else "—") |
