@@ -72,13 +72,11 @@ pub fn overlay(
     // Unix seconds are below 2^53, exact in an f64.
     let cutoff =
         (range.span().zip(lines.at)).map(|(span, at)| at.saturating_sub(span.as_secs()) as f64);
-    let kept = |points: &[Point]| -> Vec<Point> {
-        let start = cutoff
-            .filter(|_| !by_height)
-            .map_or(0, |c| points.partition_point(|(x, _)| *x <= c));
-        points[start..].to_vec()
+    // Where a line's points in the range start.
+    let start = |points: &[Point]| {
+        (cutoff.filter(|_| !by_height)).map_or(0, |c| points.partition_point(|(x, _)| *x <= c))
     };
-    let named: Vec<(String, &'static str, Vec<Point>)> = (lines.lines.iter())
+    let named: Vec<(String, &'static str, &[Point])> = (lines.lines.iter())
         .map(|(name, points)| {
             let (label, place) = label(name);
             let class = if name == ZEAL {
@@ -86,12 +84,11 @@ pub fn overlay(
             } else {
                 node_class(place)
             };
-            (label, class, kept(points))
+            (label, class, &points[start(points)..])
         })
         .collect();
-    let refs: Vec<_> = named
-        .iter()
-        .map(|(name, class, points)| (name.as_str(), *class, points.as_slice()))
+    let refs: Vec<_> = (named.iter())
+        .map(|(name, class, points)| (name.as_str(), *class, *points))
         .collect();
     let x_kind = if by_height {
         XKind::Height
