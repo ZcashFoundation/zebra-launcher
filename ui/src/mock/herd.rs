@@ -395,7 +395,7 @@ impl HerdNode {
                 Network::Mainnet => "main".into(),
                 Network::Testnet => "test".into(),
             },
-            zebrad_version: self.info.with_untracked(version).into(),
+            zebrad_version: self.info.with_untracked(version),
             warning: None,
             ready: None,
             eos: None,
@@ -550,11 +550,13 @@ fn target(kind: NodeKind) -> &'static str {
     }
 }
 
-fn version(info: &NodeInfo) -> &'static str {
-    match info.kind {
-        // The mock's zebrad nodes run bundled channels.
-        NodeKind::Zebrad => info.program.channel().unwrap_or_default().version(),
-        NodeKind::Zakura => HERD_ZAKURA.trim_start_matches('v'),
+/// The version a mock node reports: a release's tag, a bundled channel's pin, and for a picked
+/// file what the mock's `check_program` answers.
+pub(super) fn version(info: &NodeInfo) -> String {
+    match (&info.program, info.kind) {
+        (NodeProgram::Release { tag }, _) => tag.trim_start_matches('v').to_owned(),
+        (program, NodeKind::Zebrad) => program.channel().unwrap_or_default().version().to_owned(),
+        (_, NodeKind::Zakura) => HERD_ZAKURA.trim_start_matches('v').to_owned(),
     }
 }
 
@@ -733,7 +735,19 @@ mod tests {
         ] {
             let mut node = info("zebrad-testnet", NodeKind::Zebrad, Network::Testnet, &[]);
             node.program = program.clone();
-            assert_eq!(Some(version(&node)), program.channel().map(|c| c.version()));
+            assert_eq!(
+                Some(version(&node).as_str()),
+                program.channel().map(|c| c.version())
+            );
         }
+    }
+
+    #[test]
+    fn a_release_node_reports_its_tags_version() {
+        let mut node = info("zebrad-testnet", NodeKind::Zebrad, Network::Testnet, &[]);
+        node.program = NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        };
+        assert_eq!(version(&node), "7.3.0");
     }
 }

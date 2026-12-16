@@ -200,7 +200,7 @@ pub(super) fn details(
         chain_supply_zec: Some(supply),
         value_pools,
         active_upgrade: active_upgrade(network, stats.height).map(Into::into),
-        subversion: Some("/Zebra:7.0.0/".into()),
+        subversion: Some(format!("/Zebra:{}/", stats.zebrad_version)),
         protocol_version: Some(PROTOCOL_VERSION),
         mempool_bytes: Some(stats.mempool_transactions * 1_850),
         mempool_usage: Some(stats.mempool_transactions * 4_200),

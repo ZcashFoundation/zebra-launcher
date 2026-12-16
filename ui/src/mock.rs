@@ -880,7 +880,7 @@ impl Mock {
                 Network::Mainnet => "main".into(),
                 Network::Testnet => "test".into(),
             },
-            zebrad_version: "7.0.0".into(),
+            zebrad_version: self.info.with_untracked(herd::version),
             // zebrad's own warning, as `getinfo.errors` reports it.
             warning: Some(MOCK_WARNING.into()),
             ready: None,
@@ -1303,8 +1303,9 @@ pub async fn copy_diagnostics() -> String {
         .into_iter()
         .map(|node| format!("{} ({}, {})", node.name, node.id, node.network))
         .collect();
+    let stable = launcher_types::ZebradChannel::Stable.version();
     format!(
-        "Zeal 0.1.0 (zebrad 7.0.0) [mock]\n\
+        "Zeal 0.1.0 (stable zebrad {stable}) [mock]\n\
          OS: {user_agent}\n\
          Nodes: {}\n\
          Settings: {settings:?}\n\
