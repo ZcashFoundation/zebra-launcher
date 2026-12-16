@@ -264,7 +264,9 @@ the network the window shows; its network switch lists the networks with records
 other network once with a `since` above every `seq`, whose answer carries no point) and moves
 the window to the one picked. While it is on screen in a shown window it asks at once and every
 30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is
-new, so the website's repeated answers re-render nothing. Its parts:
+new, so the website's repeated answers re-render nothing. The banner and the baseline picker are
+built again only when their words or their nodes and pick change, not with each record or herd
+event. Its parts:
 
 | Part | Shows |
 |---|---|

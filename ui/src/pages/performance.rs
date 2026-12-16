@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use launcher_types::{
     Network, NodeId, Settings,
+    herd::HerdView,
     perf::{POINTS, PerfView, Point},
     status::{PerfNode, PerfStatus},
 };
@@ -233,6 +234,23 @@ fn banner(enabled: bool, split: bool, measured: Measured, network: Network) -> O
     Some(format!("{text}."))
 }
 
+/// The banner's text for the network shown: the herd's events (up to once a second) and new
+/// records leave it while its words stay, so its live region is not inserted again.
+fn warning(
+    page: PerfPage,
+    network: RwSignal<Network>,
+    settings: RwSignal<Option<Settings>>,
+    herds: RwSignal<Vec<HerdView>>,
+) -> Memo<Option<String>> {
+    Memo::new(move |_| {
+        let network = network.get();
+        let enabled = settings.with(|s| s.as_ref().is_none_or(|s| s.perf.enabled));
+        let split = |herd: &HerdView| herd.network == network && !herd.splits.is_empty();
+        let split = herds.with(|herds| herds.iter().any(split));
+        banner(enabled, split, page.measured(network), network)
+    })
+}
+
 /// "Updated 14:05 · probes every 1 s": the newest record's time and the probes' tick.
 fn updated_text(summary: &PerfStatus) -> String {
     let newest = UNIX_EPOCH.checked_add(Duration::from_secs(summary.window[1]));
@@ -384,6 +402,28 @@ fn picked(set: Option<NodeId>, view: &PerfView) -> Option<NodeId> {
         .or_else(|| view.summary.baseline.clone())
 }
 
+/// The baseline picker's nodes, each with its name, and the baseline it shows.
+type Choice = (Vec<(NodeId, String)>, Option<NodeId>);
+
+/// The baseline picker's choice while a page of the network shown is held: a new record leaves
+/// it, so the picker is built again only when its nodes or the pick change, not under a user on
+/// it.
+fn choice(
+    page: PerfPage,
+    network: RwSignal<Network>,
+    settings: RwSignal<Option<Settings>>,
+    name: impl Fn(&NodeId) -> String + Send + Sync + 'static,
+) -> Memo<Option<Choice>> {
+    Memo::new(move |_| {
+        let network = network.get();
+        let set = settings.with(|s| s.as_ref()?.perf.baseline.of(network).cloned());
+        page.read(network, |view| {
+            let named = view.ids.iter().map(|id| (id.clone(), name(id)));
+            (named.collect(), picked(set, view))
+        })
+    })
+}
+
 #[component]
 pub fn Performance() -> impl IntoView {
     let state = AppState::get();
@@ -407,8 +447,6 @@ pub fn Performance() -> impl IntoView {
         }
     };
     ask_while(page.wanted, ASK_EVERY, first, ask);
-    let settings = state.settings;
-    let enabled = move || settings.with(|s| s.as_ref().is_none_or(|s| s.perf.enabled));
     let pick = move |event: leptos::ev::Event| {
         let network = state.network.get_untracked();
         let Some(node) = NodeId::new(event_target_value(&event)) else {
@@ -437,35 +475,37 @@ pub fn Performance() -> impl IntoView {
             </div>
         }
     };
+    let warning = warning(page, state.network, state.settings, state.herds);
     let warning = move || {
-        let network = state.network.get();
-        let herd = state.herd_of(network);
-        let split = herd.is_some_and(|herd| !herd.splits.is_empty());
-        banner(enabled(), split, page.measured(network), network)
-            .map(|text| view! { <p class="banner banner-warn" role="status">{text}</p> })
+        let text = warning.get()?;
+        Some(view! { <p class="banner banner-warn" role="status">{text}</p> })
     };
+    let updated =
+        Memo::new(move |_| page.read(state.network.get(), |view| updated_text(&view.summary)));
+    let updated = move || {
+        let text = updated.get()?;
+        Some(view! { <p class="overview-line">{text}</p> })
+    };
+    let choice = choice(page, state.network, state.settings, move |id| {
+        node_name(state, id)
+    });
     let head = move || {
-        let network = state.network.get();
-        let set = settings.with(|s| s.as_ref()?.perf.baseline.of(network).cloned());
-        page.read(network, |view| {
-            let picked = picked(set, view);
-            let options = view.ids.iter().map(|id| {
-                let selected = picked.as_ref() == Some(id);
-                view! { <option value=id.to_string() selected=selected>{node_name(state, id)}</option> }
-            });
-            view! {
-                <p class="overview-line">{updated_text(&view.summary)}</p>
-                <label class="field">
-                    <span>"Baseline"</span>
-                    <select on:change=pick>{options.collect_view()}</select>
-                </label>
-            }
+        let (named, picked) = choice.get()?;
+        let options = named.into_iter().map(|(id, name)| {
+            let selected = picked.as_ref() == Some(&id);
+            view! { <option value=id.to_string() selected=selected>{name}</option> }
+        });
+        Some(view! {
+            <label class="field">
+                <span>"Baseline"</span>
+                <select on:change=pick>{options.collect_view()}</select>
+            </label>
         })
     };
     view! {
         <div class="overview">
             <div class="overview-head">
-                <div>{networks}{head}</div>
+                <div>{networks}{updated}{head}</div>
             </div>
             {warning}
             <section class="card" aria-labelledby="perf-headline">
@@ -500,6 +540,7 @@ mod tests {
         collections::BTreeMap,
         pin::pin,
         task::{Context, Poll, Waker},
+        time::SystemTime,
     };
 
     use launcher_types::status::{Fails, LagStatus, Probes};
@@ -742,6 +783,69 @@ mod tests {
         assert_eq!(page.measured(net), Measured::Page(true));
         assert!(page.answered(net, true));
         assert_eq!(page.measured(Network::Mainnet), Measured::Unknown);
+    }
+
+    /// S12 review: the banner, a live region, was inserted again with every herd event (up to
+    /// once a second); it follows only its words.
+    #[test]
+    fn the_banner_changes_only_with_its_words() {
+        let (tab, shown) = (RwSignal::new(Tab::Performance), RwSignal::new(true));
+        let network = RwSignal::new(Network::Mainnet);
+        let page = PerfPage::new(tab, shown, network);
+        let herd = HerdView::off(Network::Mainnet, SystemTime::UNIX_EPOCH);
+        let (settings, herds) = (RwSignal::new(None), RwSignal::new(vec![herd]));
+        let warning = warning(page, network, settings, herds);
+        let renders = RwSignal::new(0);
+        let text = Memo::new(move |_| {
+            renders.update_untracked(|n| *n += 1);
+            warning.get()
+        });
+        assert_eq!(text.get(), None, "nothing known yet");
+        let mut idle = view(7, 3, &[]);
+        idle.summary.measuring = false;
+        page.held.set(Some((Network::Mainnet, idle)));
+        let needs = Some("Measuring needs two synced nodes on Mainnet.".to_owned());
+        assert_eq!(text.get(), needs);
+        for secs in 1..=3 {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            herds.update(|herds| herds[0].updated_at = at);
+            assert_eq!(text.get(), needs);
+        }
+        assert_eq!(renders.get_untracked(), 2, "no run for the herd's events");
+        let mut off = Settings::default();
+        off.perf.enabled = false;
+        settings.set(Some(off));
+        assert_eq!(text.get().as_deref(), Some("Measuring is off in Settings."));
+    }
+
+    /// S12 review: the baseline picker was built again with every record, which took a user's
+    /// focus off it or closed its open list; it follows only its nodes and the pick.
+    #[test]
+    fn a_new_record_leaves_the_baseline_picker() {
+        let (tab, shown) = (RwSignal::new(Tab::Performance), RwSignal::new(true));
+        let network = RwSignal::new(Network::Mainnet);
+        let page = PerfPage::new(tab, shown, network);
+        let settings = RwSignal::new(Some(Settings::default()));
+        let choice = choice(page, network, settings, |id| id.to_string());
+        let renders = RwSignal::new(0);
+        let picked = Memo::new(move |_| {
+            renders.update_untracked(|n| *n += 1);
+            choice.get().map(|(named, picked)| (named.len(), picked))
+        });
+        page.held
+            .set(Some((Network::Mainnet, view(7, 3, &[(3, 300)]))));
+        assert_eq!(picked.get(), Some((2, Some(id("zebrad-a")))));
+        let call = async |_, _| Ok(Some(view(7, 4, &[(4, 400)])));
+        ready(page.ask(call));
+        page.held
+            .with_untracked(|held| assert_eq!(seqs(held), [3, 4]));
+        assert_eq!(picked.get(), Some((2, Some(id("zebrad-a")))));
+        assert_eq!(renders.get_untracked(), 1, "no run for a new record");
+        settings.update(|s| {
+            let s = s.as_mut().expect("the test's settings are loaded");
+            s.perf.baseline.mainnet = Some(id("zakura-b"));
+        });
+        assert_eq!(picked.get(), Some((2, Some(id("zakura-b")))));
     }
 
     #[test]
