@@ -601,6 +601,33 @@ pub fn time_ticks(
     (Vec::new(), false)
 }
 
+/// Tick heights for the x axis: the whole heights inside `first..=last` on the smallest 1, 2 or
+/// 5 × 10^k step that leaves at most four, as [`time_ticks`] has. Where that step leaves one,
+/// the step before it does instead, so the axis keeps a scale: it leaves five, since a span
+/// holding one multiple of a 5 × 10^k step is under 10^(k+1), five 2 × 10^k steps at most.
+pub fn height_ticks(first: f64, last: f64) -> Vec<f64> {
+    // At most five per step, so a step far too small for the span costs nothing.
+    let on = |step: f64| -> Vec<f64> {
+        std::iter::successors(Some((first / step).ceil() * step), |tick| Some(tick + step))
+            .take_while(|tick| *tick <= last)
+            .take(5)
+            .collect()
+    };
+    let mut before = None;
+    // Heights are below 2^32, so a step of 10^10 leaves at most one.
+    for step in (0..=10).flat_map(|k| [1.0, 2.0, 5.0].map(|factor| factor * 10f64.powi(k))) {
+        let ticks = on(step);
+        if ticks.len() <= 4 {
+            return match before {
+                Some(before) if ticks.len() == 1 => on(before),
+                _ => ticks,
+            };
+        }
+        before = Some(step);
+    }
+    Vec::new()
+}
+
 /// `about 2 h left`, `about 12 min left`, `under a minute left`.
 pub fn eta_text(eta: Duration) -> String {
     if eta < Duration::from_secs(60) {
@@ -905,7 +932,7 @@ pub struct Geometry {
 /// without a finite value. The y domain has `unit`'s ticks around the values, from zero when
 /// `from_zero`; a non-finite value is a gap. `tz_at` is the zone offset (minutes behind UTC)
 /// at an instant, so each time label reads in its own instant's zone across a daylight-saving
-/// switch. A chart by height has its ticks on whole heights, on a step of [`nice_ticks`].
+/// switch. A chart by height has its ticks on whole heights, by [`height_ticks`].
 pub fn geometry(
     data: &ChartData,
     from_zero: bool,
@@ -947,9 +974,8 @@ pub fn geometry(
         .map(|(tick, label)| (y.apply(*tick), label))
         .collect();
     let x_ticks = match data.x_kind {
-        XKind::Height => nice_ticks(first, last, 5)
+        XKind::Height => height_ticks(first, last)
             .into_iter()
-            .filter(|tick| (first..=last).contains(tick) && tick.fract() == 0.0)
             .map(|tick| (x.apply(tick), XKind::Height.text(tick, 0, &tz_at)))
             .collect(),
         XKind::Time => {
@@ -1851,6 +1877,38 @@ mod tests {
         data.series[0].values = vec![1.0, 2.0];
         let ticks: Vec<_> = labels(&data).into_iter().map(|(_, label)| label).collect();
         assert_eq!(ticks, ["3,651,100", "3,651,101"]);
+        // 9,804 blocks: a 5,000 step would leave one tick, 2,250,000, and no scale, so the axis
+        // has the five of a 2,000 step.
+        data.xs = vec![2_245_183.0, 2_254_987.0];
+        let ticks: Vec<_> = labels(&data).into_iter().map(|(_, label)| label).collect();
+        assert_eq!(
+            ticks.join(" "),
+            "2,246,000 2,248,000 2,250,000 2,252,000 2,254,000"
+        );
+    }
+
+    /// Height ticks keep a scale: over every span of up to 3,000 blocks from a few starts, two to
+    /// five whole heights inside the span on one step, and five only on a 2 × 10^k step whose
+    /// next, 5 × 10^k, would leave one.
+    #[test]
+    fn height_ticks_keep_a_scale() {
+        for first in [0.0, 6.0, 2_245_183.0, 3_651_100.0] {
+            for last in (1..=3_000u32).map(|span| first + f64::from(span)) {
+                let ticks = height_ticks(first, last);
+                let case = format!("{first}..={last}: {ticks:?}");
+                assert!((2..=5).contains(&ticks.len()), "{case}");
+                let inside = |t: &f64| t.fract() == 0.0 && (first..=last).contains(t);
+                assert!(ticks.iter().all(inside), "{case}");
+                let step = ticks[1] - ticks[0];
+                assert!(ticks.windows(2).all(|w| w[1] - w[0] == step), "{case}");
+                if ticks.len() == 5 {
+                    let next = step * 2.5;
+                    let leaves = (last / next).floor() - (first / next).ceil() + 1.0;
+                    assert_eq!(leaves, 1.0, "{case}");
+                }
+            }
+        }
+        assert_eq!(height_ticks(6.0, 14.0), [6.0, 8.0, 10.0, 12.0, 14.0]);
     }
 
     /// Monday 14 Dec 2026, 00:00 UTC.
