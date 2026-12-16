@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use launcher_types::Phase;
+use launcher_types::{MAX_NODES, Phase};
 
 use crate::{
     format::{
@@ -293,6 +293,8 @@ pub enum Unit {
     /// Bytes per second in decimal units, like the other disk figures: `45 MB/s` on the axis
     /// and the end label, `45.0 MB/s` in full.
     BytesPerSec,
+    /// Milliseconds: `1.5` or `1,234` on the axis, `1.42 ms` or `1,234 ms` in full.
+    Ms,
 }
 
 impl Unit {
@@ -301,7 +303,7 @@ impl Unit {
     pub fn ticks(self, lo: f64, hi: f64) -> Vec<f64> {
         match self {
             Unit::Count => whole_ticks(lo, hi),
-            Unit::Cores | Unit::BytesPerSec => nice_ticks(lo, hi, 3),
+            Unit::Cores | Unit::BytesPerSec | Unit::Ms => nice_ticks(lo, hi, 3),
             Unit::Memory => {
                 let unit = if lo.abs().max(hi.abs()) >= GIB {
                     GIB
@@ -321,7 +323,7 @@ impl Unit {
         let max = ticks.iter().fold(0.0f64, |max, tick| max.max(tick.abs()));
         match self {
             Unit::Count => tick_labels(ticks),
-            Unit::Cores => scaled_labels(ticks, 1.0, ""),
+            Unit::Cores | Unit::Ms => scaled_labels(ticks, 1.0, ""),
             Unit::Memory if max >= GIB => scaled_labels(ticks, GIB, " GiB"),
             Unit::Memory => scaled_labels(ticks, MIB, " MiB"),
             Unit::BytesPerSec => {
@@ -341,6 +343,7 @@ impl Unit {
         match self {
             Unit::Count => compact(value.round() as u64),
             Unit::Cores => cores_number(value),
+            Unit::Ms => ms_text(value),
             Unit::Memory => mem_bytes(value.round() as u64),
             Unit::BytesPerSec => {
                 let (unit, suffix) = rate_unit(value);
@@ -367,7 +370,18 @@ impl Unit {
             Unit::Cores => cores(value),
             Unit::Memory => mem_bytes(value.round() as u64),
             Unit::BytesPerSec => byte_rate(value),
+            Unit::Ms => format!("{} ms", ms_text(value)),
         }
+    }
+}
+
+/// A count of ms: to 0.01 below 100, whole with separators from there.
+fn ms_text(value: f64) -> String {
+    if value < 100.0 {
+        format!("{value:.2}")
+    } else {
+        // Cast: not negative here, and `as` saturates.
+        thousands(value.round() as u64)
     }
 }
 
@@ -824,10 +838,96 @@ pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub name: String,
-    /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-3`, or
-    /// `chart-series-muted`.
+    /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-8` (a node's, by
+    /// [`node_class`]) or `chart-series-muted`.
     pub class: &'static str,
     pub values: Vec<f64>,
+}
+
+/// The series classes of a network's nodes, in the order of its node list. The first three are
+/// the Dashboard's; one per node Zeal can run, so no two nodes of a network share a colour.
+pub const NODE_CLASSES: [&str; MAX_NODES] = [
+    "chart-series-1",
+    "chart-series-2",
+    "chart-series-3",
+    "chart-series-4",
+    "chart-series-5",
+    "chart-series-6",
+    "chart-series-7",
+    "chart-series-8",
+];
+
+/// The class of the node at `position` in its network's node list: its colour in every chart
+/// and table of the network.
+pub fn node_class(position: usize) -> &'static str {
+    NODE_CLASSES[position % NODE_CLASSES.len()]
+}
+
+/// A line's points as dots in one path: a zero-length segment at each `(x, y)`, which the round
+/// cap of `.chart-dots` draws as a dot. A point that cannot be drawn is left out.
+pub fn dot_path(xs: &[f64], ys: &[f64]) -> String {
+    let mut d = String::with_capacity(xs.len() * 16);
+    for (x, y) in xs.iter().zip(ys).filter(|(x, y)| drawable(&(**x, **y))) {
+        let _ = write!(d, "M{x:.1},{y:.1}h0");
+    }
+    d
+}
+
+/// How a chart's y axis spans its values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YAxis {
+    /// Around the values (heights).
+    #[default]
+    Around,
+    /// From zero (counts).
+    FromZero,
+    /// On a log scale, its ticks at 1, 2 and 5 of each decade. A value at or below zero is not
+    /// drawn.
+    Log,
+}
+
+/// A log axis's ticks around `lo..=hi`, both above zero: 1, 2 and 5 of each decade, from the
+/// last at or below `lo` to the first at or above `hi`; past 7 of them, only the 1s, of every
+/// decade or of every few, at most 9.
+pub fn log_ticks(lo: f64, hi: f64) -> Vec<f64> {
+    // 10^d as an exact quotient below 1, so 0.05 is 5 / 100 and prints as `0.05`.
+    let tick = |m: f64, d: i32| {
+        if d >= 0 {
+            m * 10f64.powi(d)
+        } else {
+            m / 10f64.powi(-d)
+        }
+    };
+    // The logs of finite values above zero lie within ±400, so the casts are exact.
+    let (first, last) = (lo.log10().floor() as i32, hi.log10().ceil() as i32);
+    let all: Vec<f64> = (first..=last)
+        .flat_map(|d| [1.0, 2.0, 5.0].map(|m| tick(m, d)))
+        .collect();
+    let start = all.iter().rposition(|t| *t <= lo).unwrap_or(0);
+    let end = all.iter().position(|t| *t >= hi).unwrap_or(all.len() - 1);
+    let end = end.max(start + 1).min(all.len() - 1);
+    if end - start < 7 {
+        return all[start..=end].to_vec();
+    }
+    let step = (last - first + 7) / 8;
+    let last = first + step * ((last - first + step - 1) / step);
+    (first..=last)
+        .step_by(usize::try_from(step).unwrap_or(1))
+        .map(|d| tick(1.0, d))
+        .collect()
+}
+
+/// A log tick's label: a count or ms as `0.05`, `20`, `5K`; any other unit as its end label
+/// writes it.
+fn log_label(unit: Unit, tick: f64) -> String {
+    match unit {
+        Unit::Count | Unit::Ms if tick < 1000.0 => tick.to_string(),
+        Unit::Count | Unit::Ms => {
+            let (scale, suffix) = unit_for(tick);
+            format!("{}{suffix}", tick / scale)
+        }
+        _ => unit.short(tick),
+    }
 }
 
 /// A line of a chart of samples, for the tests: its name, class and the field it reads.
@@ -899,6 +999,26 @@ impl ChartData {
             .map(|s| s.values.get(index).copied().unwrap_or(f64::NAN))
             .sum()
     }
+
+    /// The chart without the lines named in `hidden`, those its legend hides; with `keep`,
+    /// they keep their places without a value, so a chart of pairs keeps its pairs.
+    pub fn without(&self, hidden: &[String], keep: bool) -> ChartData {
+        let hide = |mut s: Series| {
+            if hidden.contains(&s.name) {
+                s.values.fill(f64::NAN);
+            }
+            s
+        };
+        ChartData {
+            x_kind: self.x_kind,
+            xs: self.xs.clone(),
+            series: (self.series.iter())
+                .filter(|s| keep || !hidden.contains(&s.name))
+                .cloned()
+                .map(hide)
+                .collect(),
+        }
+    }
 }
 
 /// Everything the chart view draws, in `viewBox` units.
@@ -918,7 +1038,7 @@ pub struct Geometry {
     pub y_ticks: Vec<(f64, String)>,
     /// `(x, label)` per x-axis label.
     pub x_ticks: Vec<(f64, String)>,
-    /// Where each series ends: its last finite value, `None` for a series with none. A gap at
+    /// Where each series ends: its last value drawn, `None` for a series with none. A gap at
     /// the end of a line ends it before the last sample.
     pub ends: Vec<Option<usize>>,
     /// The series the direct end label belongs to: the one that ends highest (the first of
@@ -929,13 +1049,14 @@ pub struct Geometry {
 }
 
 /// Lays out `data` for a plot `width` units wide; `None` with fewer than two samples, or
-/// without a finite value. The y domain has `unit`'s ticks around the values, from zero when
-/// `from_zero`; a non-finite value is a gap. `tz_at` is the zone offset (minutes behind UTC)
-/// at an instant, so each time label reads in its own instant's zone across a daylight-saving
-/// switch. A chart by height has its ticks on whole heights, by [`height_ticks`].
+/// without a value to draw. The y domain has `unit`'s ticks around the values, from zero by
+/// [`YAxis::FromZero`], or [`log_ticks`] around those above zero by [`YAxis::Log`]; a value
+/// not drawn is a gap. `tz_at` is the zone offset (minutes behind UTC) at an instant, so each
+/// time label reads in its own instant's zone across a daylight-saving switch. A chart by
+/// height has its ticks on whole heights, by [`height_ticks`].
 pub fn geometry(
     data: &ChartData,
-    from_zero: bool,
+    y_axis: YAxis,
     unit: Unit,
     tz_at: impl Fn(SystemTime) -> i32,
     width: f64,
@@ -954,24 +1075,44 @@ pub fn geometry(
     let x = scale((first, last), (PAD_L, width - PAD_R));
     let xs: Vec<f64> = data.xs.iter().map(|at| x.apply(*at)).collect();
 
+    let log = y_axis == YAxis::Log;
+    // Where a value sits on the axis: its log on a log axis, where one at or below zero has none.
+    let at = |value: f64| match (log, value > 0.0) {
+        (false, _) => value,
+        (true, true) => value.log10(),
+        (true, false) => f64::NAN,
+    };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for value in data.series.iter().flat_map(|s| s.values.iter()) {
-        lo = lo.min(*value);
-        hi = hi.max(*value);
+        if !log || at(*value).is_finite() {
+            lo = lo.min(*value);
+            hi = hi.max(*value);
+        }
     }
-    if from_zero {
+    if y_axis == YAxis::FromZero {
         lo = lo.min(0.0);
     }
     if !lo.is_finite() || !hi.is_finite() {
         return None;
     }
-    let ticks = unit.ticks(lo, hi);
+    let (ticks, labels) = if log {
+        let ticks = log_ticks(lo, hi);
+        let labels = ticks.iter().map(|tick| log_label(unit, *tick)).collect();
+        (ticks, labels)
+    } else {
+        let ticks = unit.ticks(lo, hi);
+        let labels = unit.tick_labels(&ticks);
+        (ticks, labels)
+    };
     let baseline = VIEW_H - PAD_B;
-    let y = scale((ticks[0], ticks[ticks.len() - 1]), (baseline, PAD_T));
+    let y = scale(
+        (at(ticks[0]), at(ticks[ticks.len() - 1])),
+        (baseline, PAD_T),
+    );
     let y_ticks = ticks
         .iter()
-        .zip(unit.tick_labels(&ticks))
-        .map(|(tick, label)| (y.apply(*tick), label))
+        .zip(labels)
+        .map(|(tick, label)| (y.apply(at(*tick)), label))
         .collect();
     let x_ticks = match data.x_kind {
         XKind::Height => height_ticks(first, last)
@@ -1014,17 +1155,16 @@ pub fn geometry(
     let ys: Vec<Vec<f64>> = data
         .series
         .iter()
-        .map(|s| s.values.iter().map(|v| y.apply(*v)).collect())
+        .map(|s| s.values.iter().map(|v| y.apply(at(*v))).collect())
         .collect();
     let points = |series: &[f64]| -> Vec<(f64, f64)> {
         xs.iter().copied().zip(series.iter().copied()).collect()
     };
     let lines = ys.iter().map(|series| line_path(&points(series))).collect();
     let area = area_path(&points(&ys[0]), baseline);
-    let ends: Vec<Option<usize>> = data
-        .series
+    let ends: Vec<Option<usize>> = ys
         .iter()
-        .map(|s| last_finite(&s.values[..s.values.len().min(n)]))
+        .map(|ys| last_finite(&ys[..ys.len().min(n)]))
         .collect();
     let (end_label_series, end_value) = data
         .series
@@ -1462,7 +1602,7 @@ mod tests {
         assert_eq!(data.len(), 4);
         assert_eq!(data.series[1].values, vec![3_120_000.0; 4]);
 
-        let g = geometry(&data, false, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&data, YAxis::Around, Unit::Count, |_| 0, VIEW_W).unwrap();
         assert_eq!(g.width, VIEW_W);
         assert_eq!(g.xs.len(), 4);
         assert_eq!(g.xs[0], PAD_L);
@@ -1484,7 +1624,7 @@ mod tests {
 
         // From zero for a count.
         let peers = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", peer_count)]);
-        let g = geometry(&peers, true, Unit::Count, |_| 0, 1000.0).unwrap();
+        let g = geometry(&peers, YAxis::FromZero, Unit::Count, |_| 0, 1000.0).unwrap();
         assert_eq!(g.y_ticks[0].1, "0");
         assert_eq!(g.y_ticks[0].0, VIEW_H - PAD_B);
         assert_eq!((g.width, g.xs[3]), (1000.0, 1000.0 - PAD_R));
@@ -1498,7 +1638,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            geometry(&twin, true, Unit::Count, |_| 0, VIEW_W)
+            geometry(&twin, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W)
                 .unwrap()
                 .end_label_series,
             0
@@ -1507,7 +1647,7 @@ mod tests {
         // wash is empty and no two gridlines read the same.
         let idle: Vec<Sample> = (0..4).map(|i| sample(i * 5, 2_950_000, 0)).collect();
         let idle = ChartData::from_samples(&idle, &[("Peers", "chart-series-1", peer_count)]);
-        let g = geometry(&idle, true, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&idle, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
         let labels: Vec<_> = g.y_ticks.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, vec!["0", "1", "2"]);
         assert_eq!(g.y_ticks[0].0, VIEW_H - PAD_B);
@@ -1519,17 +1659,17 @@ mod tests {
         assert_eq!(g.end_label, "0");
         // A count in the thousands from zero: the zero tick is plain.
         let behind = ChartData::from_samples(&samples, &[("Behind", "chart-series-1", behind)]);
-        let g = geometry(&behind, true, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&behind, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
         assert_eq!(g.y_ticks[0].1, "0");
         // A useless width falls back to the default.
         assert_eq!(
-            geometry(&peers, true, Unit::Count, |_| 0, 0.0)
+            geometry(&peers, YAxis::FromZero, Unit::Count, |_| 0, 0.0)
                 .unwrap()
                 .width,
             VIEW_W
         );
         assert_eq!(
-            geometry(&peers, true, Unit::Count, |_| 0, f64::NAN)
+            geometry(&peers, YAxis::FromZero, Unit::Count, |_| 0, f64::NAN)
                 .unwrap()
                 .width,
             VIEW_W
@@ -1539,7 +1679,7 @@ mod tests {
         assert_eq!(
             geometry(
                 &ChartData::from_samples(&samples[..1], &fields),
-                false,
+                YAxis::Around,
                 Unit::Count,
                 |_| 0,
                 VIEW_W
@@ -1547,7 +1687,13 @@ mod tests {
             None
         );
         assert_eq!(
-            geometry(&ChartData::default(), false, Unit::Count, |_| 0, VIEW_W),
+            geometry(
+                &ChartData::default(),
+                YAxis::Around,
+                Unit::Count,
+                |_| 0,
+                VIEW_W
+            ),
             None
         );
 
@@ -1601,7 +1747,7 @@ mod tests {
                 .collect()
         };
 
-        let g = geometry(&behind, true, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&behind, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
         assert_eq!(
             g.lines,
             vec!["M64.0,40.4 L194.0,40.5 L324.0,40.6 L454.0,40.7 L584.0,40.8"]
@@ -1621,7 +1767,7 @@ mod tests {
             "Blocks behind the tip: 5 samples from 00:00:00 to 00:00:20. Latest: Behind 169,520."
         );
 
-        let g = geometry(&peers, true, Unit::Count, |_| 0, 470.0).unwrap();
+        let g = geometry(&peers, YAxis::FromZero, Unit::Count, |_| 0, 470.0).unwrap();
         assert_eq!(
             g.lines,
             vec![
@@ -1719,7 +1865,7 @@ mod tests {
             .map(|(peers, i)| sample(i * 5, 2_950_000, *peers))
             .collect();
         let peers = ChartData::from_samples(&peers, &[("Peers", "chart-series-1", peer_count)]);
-        let g = geometry(&peers, true, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&peers, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
         let labels: Vec<_> = g.y_ticks.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, vec!["0", "1"]);
         // Wider ranges keep their steps.
@@ -1763,7 +1909,7 @@ mod tests {
                 },
             ],
         };
-        let g = geometry(&data, true, Unit::Cores, |_| 0, VIEW_W).unwrap();
+        let g = geometry(&data, YAxis::FromZero, Unit::Cores, |_| 0, VIEW_W).unwrap();
         assert_eq!(g.ends, vec![Some(2), Some(3)]);
         assert_eq!((g.end_label_series, g.end_label.as_str()), (0, "3.0"));
         assert!(!g.lines[0].contains("NaN"), "{}", g.lines[0]);
@@ -1782,7 +1928,10 @@ mod tests {
                 values: vec![f64::NAN; 4],
             }],
         };
-        assert_eq!(geometry(&blank, true, Unit::Cores, |_| 0, VIEW_W), None);
+        assert_eq!(
+            geometry(&blank, YAxis::FromZero, Unit::Cores, |_| 0, VIEW_W),
+            None
+        );
     }
 
     #[test]
@@ -1820,7 +1969,7 @@ mod tests {
             .map(|i| sample(1_000_000_800 - 1800 + i * 300, 2_950_000 + i, 8))
             .collect();
         let data = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", peer_count)]);
-        let g = geometry(&data, true, Unit::Count, tz_at, VIEW_W).unwrap();
+        let g = geometry(&data, YAxis::FromZero, Unit::Count, tz_at, VIEW_W).unwrap();
         let labels: Vec<_> = g.x_ticks.iter().map(|(_, label)| label.as_str()).collect();
         // The wall clock read 03:30, then 03:00 at the switch, then 03:30 again. One offset
         // for every tick would have read 03:30, 04:00, 04:30.
@@ -1847,7 +1996,7 @@ mod tests {
             }],
         };
         let labels = |data: &ChartData| -> Vec<(f64, String)> {
-            geometry(data, true, Unit::Count, |_| 0, VIEW_W)
+            geometry(data, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W)
                 .unwrap()
                 .x_ticks
         };
@@ -1931,7 +2080,7 @@ mod tests {
     #[test]
     fn a_chart_over_days_names_its_days() {
         let labels = |data: &ChartData, tz_at: &dyn Fn(SystemTime) -> i32| -> Vec<String> {
-            geometry(data, true, Unit::Count, tz_at, VIEW_W)
+            geometry(data, YAxis::FromZero, Unit::Count, tz_at, VIEW_W)
                 .unwrap()
                 .x_ticks
                 .into_iter()
@@ -2024,5 +2173,132 @@ mod tests {
                 "Peers: 433 samples from 11 Dec, 10:00:00 to 10:00:00. Latest: Peers 8.",
             ]
         );
+    }
+
+    fn line(name: &str, class: &'static str, values: Vec<f64>) -> Series {
+        Series {
+            name: name.to_owned(),
+            class,
+            values,
+        }
+    }
+
+    /// A node's colour is its place in its network's node list; the Dashboard's three keep
+    /// their classes and their colours in both themes, and each of the 8 has its own.
+    #[test]
+    fn a_node_is_coloured_by_its_place_in_the_list() {
+        assert_eq!(
+            (0..MAX_NODES).map(node_class).collect::<Vec<_>>(),
+            (1..=8)
+                .map(|i| format!("chart-series-{i}"))
+                .collect::<Vec<_>>()
+        );
+        let tokens = include_str!("../styles.css");
+        for unchanged in [
+            "--series-1: #3987e5;",
+            "--series-2: #d95926;",
+            "--series-3: #199e70;",
+            "--series-1: #2a78d6;",
+            "--series-2: #eb6834;",
+            "--series-3: #1baf7a;",
+        ] {
+            assert!(tokens.contains(unchanged), "{unchanged}");
+        }
+        let classes = include_str!("../styles/charts.css");
+        for i in 4..=8 {
+            assert_eq!(
+                tokens.matches(&format!("--series-{i}: #")).count(),
+                2,
+                "both themes"
+            );
+            assert!(classes.contains(&format!(
+                ".chart-series-{i} {{\n  --series: var(--series-{i});"
+            )));
+        }
+    }
+
+    /// A hidden line leaves the chart, and the axis spans the lines still shown.
+    #[test]
+    fn a_hidden_line_leaves_the_chart() {
+        let data = ChartData {
+            x_kind: XKind::Height,
+            xs: vec![10.0, 20.0, 30.0],
+            series: vec![
+                line("zebrad", node_class(0), vec![1.0, 2.0, 3.0]),
+                line("Zakura", node_class(1), vec![100.0, 200.0, 300.0]),
+            ],
+        };
+        let hidden = vec!["Zakura".to_owned()];
+        let shown = data.without(&hidden, false);
+        assert_eq!(shown.xs, data.xs);
+        assert_eq!(shown.series, data.series[..1]);
+        let g = geometry(&shown, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
+        assert_eq!(g.lines.len(), 1);
+        assert_eq!(g.y_ticks.last().unwrap().1, "3");
+        assert_eq!(data.without(&[], false), data);
+        let kept = data.without(&hidden, true);
+        assert_eq!(kept.series[0], data.series[0]);
+        assert!(
+            kept.series[1].values.iter().all(|v| v.is_nan()),
+            "in its place"
+        );
+    }
+
+    /// A log axis has its ticks at 1, 2 and 5 of each decade, only the decades over a wide
+    /// span, and leaves out the values at or below zero.
+    #[test]
+    fn a_log_axis_ticks_decades_and_drops_values_at_or_below_zero() {
+        assert_eq!(log_ticks(12.0, 180.0), [10.0, 20.0, 50.0, 100.0, 200.0]);
+        assert_eq!(log_ticks(0.06, 0.4), [0.05, 0.1, 0.2, 0.5]);
+        assert_eq!(log_ticks(10.0, 10.0), [10.0, 20.0]);
+        assert_eq!(log_ticks(3.0, 4000.0), [1.0, 10.0, 100.0, 1000.0, 10_000.0]);
+        let wide = log_ticks(1e-3, 1e12);
+        assert!(wide.len() <= 9, "{wide:?}");
+        assert!(wide[0] <= 1e-3 && *wide.last().unwrap() >= 1e12, "{wide:?}");
+        assert_eq!(
+            [0.05, 0.5, 20.0, 1000.0, 5000.0, 2e6].map(|tick| log_label(Unit::Count, tick)),
+            ["0.05", "0.5", "20", "1K", "5K", "2M"]
+        );
+
+        let data = ChartData {
+            x_kind: XKind::Height,
+            xs: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            series: vec![line(
+                "getblock",
+                node_class(0),
+                vec![0.0, 3.0, -1.0, 40.0, 900.0],
+            )],
+        };
+        let g = geometry(&data, YAxis::Log, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let labels: Vec<&str> = g.y_ticks.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["1", "10", "100", "1K"]);
+        assert!(g.ys[0][0].is_nan() && g.ys[0][2].is_nan(), "{:?}", g.ys[0]);
+        assert!(
+            g.ys[0][1] > g.ys[0][3] && g.ys[0][3] > g.ys[0][4],
+            "higher is up"
+        );
+        assert_eq!(g.lines[0].matches('M').count(), 2, "{}", g.lines[0]);
+        assert_eq!(g.ends, [Some(4)]);
+        // Nothing above zero: nothing to draw.
+        let flat = ChartData {
+            series: vec![line("getblock", node_class(0), vec![0.0; 5])],
+            ..data
+        };
+        assert_eq!(
+            geometry(&flat, YAxis::Log, Unit::Count, |_| 0, VIEW_W),
+            None
+        );
+    }
+
+    /// Each line's dots are one path: a zero-length segment per point, none for a gap.
+    #[test]
+    fn a_line_of_720_dots_is_one_path() {
+        let xs: Vec<f64> = (0..720u32).map(f64::from).collect();
+        let ys: Vec<f64> = (0..720u32).map(|i| f64::from(i % 50)).collect();
+        let d = dot_path(&xs, &ys);
+        assert_eq!(d.matches('M').count(), 720);
+        assert_eq!(d.matches("h0").count(), 720);
+        assert!(d.starts_with("M0.0,0.0h0M1.0,1.0h0"), "{}", &d[..40]);
+        assert_eq!(dot_path(&[1.0, 2.0], &[f64::NAN, 3.0]), "M2.0,3.0h0");
     }
 }

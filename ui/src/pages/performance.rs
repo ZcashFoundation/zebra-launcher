@@ -20,6 +20,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
+    charts::{ChartData, Series, Unit, XKind, line_chart::LineChart, node_class},
     components::log_insights::local_hhmm,
     format::{share, thousands},
     node_state::NodeState,
@@ -398,6 +399,42 @@ fn tables(state: AppState, view: &PerfView) -> AnyView {
     .into_any()
 }
 
+/// A per-block chart of the page's points: per node (`names` in the page's order) its values as
+/// dots, then their trend as a line, both in the node's colour. `[value, trend]` are their places
+/// in a point's node: the lag and its rolling mean, or the `getblock` time and its rolling
+/// median; `what` names the trend.
+fn per_block(
+    view: &PerfView,
+    names: &[String],
+    [value, trend]: [usize; 2],
+    what: &str,
+) -> ChartData {
+    let points = &view.points;
+    // Cast: Unix ms are below 2^53, exact in an f64.
+    let xs = points.iter().map(|p| p.at_ms as f64 / 1_000.0).collect();
+    let values = |j: usize, at: usize| -> Vec<f64> {
+        let of = |p: &Point| p.nodes.get(j).copied().flatten()?[at];
+        points
+            .iter()
+            .map(|p| of(p).map_or(f64::NAN, f64::from))
+            .collect()
+    };
+    let series = names.iter().enumerate().flat_map(|(j, name)| {
+        let (name, class) = (name.clone(), node_class(j));
+        let named = format!("{name} · {what}");
+        [(name, value), (named, trend)].map(|(name, at)| Series {
+            name,
+            class,
+            values: values(j, at),
+        })
+    });
+    ChartData {
+        x_kind: XKind::Time,
+        xs,
+        series: series.collect(),
+    }
+}
+
 /// The baseline the picker shows: the one set for the network when it names a node of `view`,
 /// else the one the figures took.
 fn picked(set: Option<NodeId>, view: &PerfView) -> Option<NodeId> {
@@ -476,6 +513,15 @@ pub fn Performance() -> impl IntoView {
     let choice = choice(page, state.network, state.settings, move |id| {
         node_name(state, id)
     });
+    // The per-block charts, built again with each new record and each name.
+    let chart = move |at: [usize; 2], what: &'static str| {
+        let build = move |view: &PerfView| {
+            let names: Vec<String> = view.ids.iter().map(|id| node_name(state, id)).collect();
+            per_block(view, &names, at, what)
+        };
+        Memo::new(move |_| page.read(state.network.get(), build).unwrap_or_default())
+    };
+    let (arrival, getblock) = (chart([0, 1], "mean of 15"), chart([2, 3], "median of 15"));
     let head = move || {
         let (named, picked) = choice.get()?;
         let options = named.into_iter().map(|(id, name)| {
@@ -509,6 +555,28 @@ pub fn Performance() -> impl IntoView {
                     pairs.flatten().unwrap_or_else(|| view! { <p class="muted">"No comparison yet."</p> }.into_any())
                 }}
             </section>
+            <div class="chart-grid">
+                <LineChart
+                    title="Arrival lag"
+                    subtitle="The last 720 blocks: each block's lag (dots) and the mean of its last 15 (line)"
+                    data=arrival
+                    empty="No block measured yet."
+                    unit=Unit::Ms
+                    from_zero=true
+                    separate=true
+                    dots=true
+                />
+                <LineChart
+                    title="getblock"
+                    subtitle="The last 720 blocks: each block's time (dots) and the median of its last 15 (line), log scale"
+                    data=getblock
+                    empty="No block measured yet."
+                    unit=Unit::Ms
+                    y_log=true
+                    separate=true
+                    dots=true
+                />
+            </div>
             <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
             <div class="overview-tables">
                 {move || page.read(state.network.get(), |view| blocks::tables(state, view))}
@@ -689,6 +757,44 @@ mod tests {
             Some("Reading the Performance page: down".into())
         );
         assert_eq!(ready(page.ask(failing)), None);
+    }
+
+    /// Audit of M6: the per-block charts draw the page's points, a pair of lines per node in its
+    /// colour, its values then their trend; a node without a value at a point is a gap there.
+    #[test]
+    fn the_per_block_charts_pair_each_nodes_values_with_their_trend() {
+        let mut page = view(7, 3, &[(1, 100_000), (2, 125_000)]);
+        page.points[0].nodes = vec![
+            Some([Some(1_000.0), Some(1_000.0), Some(1.5), Some(1.5)]),
+            None,
+        ];
+        page.points[1].nodes = vec![
+            Some([Some(0.0), Some(500.0), None, Some(1.5)]),
+            Some([Some(250.0), Some(250.0), Some(2.25), Some(2.25)]),
+        ];
+        let names = ["zebrad".to_owned(), "Zakura".to_owned()];
+        let lags = per_block(&page, &names, [0, 1], "mean of 15");
+        assert_eq!(
+            (lags.x_kind, lags.xs.clone()),
+            (XKind::Time, vec![100.0, 125.0])
+        );
+        let lines: Vec<(&str, &str)> = (lags.series.iter())
+            .map(|s| (s.name.as_str(), s.class))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("zebrad", "chart-series-1"),
+                ("zebrad · mean of 15", "chart-series-1"),
+                ("Zakura", "chart-series-2"),
+                ("Zakura · mean of 15", "chart-series-2")
+            ]
+        );
+        assert_eq!(lags.series[1].values, [1_000.0, 500.0]);
+        assert!(lags.series[2].values[0].is_nan() && lags.series[2].values[1] == 250.0);
+        let times = per_block(&page, &names, [2, 3], "median of 15");
+        assert!(times.series[0].values[1].is_nan(), "no time");
+        assert!(times.series[3].values[0].is_nan() && times.series[3].values[1] == 2.25);
     }
 
     #[test]

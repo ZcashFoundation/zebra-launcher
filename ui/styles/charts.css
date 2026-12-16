@@ -445,10 +445,26 @@
   font-size: 12px;
 }
 
-.chart-legend li {
+.chart-legend li,
+.chart-legend button {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* A legend item shows or hides its line. */
+.chart-legend button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chart-legend button[aria-pressed="false"] {
+  opacity: 0.5;
+  text-decoration: line-through;
 }
 
 /* Series colours: an element carries one of these classes, and `--series` does the rest. */
@@ -463,6 +479,26 @@
 
 .chart-series-3 {
   --series: var(--series-3);
+}
+
+.chart-series-4 {
+  --series: var(--series-4);
+}
+
+.chart-series-5 {
+  --series: var(--series-5);
+}
+
+.chart-series-6 {
+  --series: var(--series-6);
+}
+
+.chart-series-7 {
+  --series: var(--series-7);
+}
+
+.chart-series-8 {
+  --series: var(--series-8);
 }
 
 .chart-series-muted {
@@ -544,6 +580,15 @@
   fill: var(--series);
   fill-opacity: 0.1;
   stroke: none;
+}
+
+/* A line's values as dots: each a zero-length segment that the round cap draws. */
+.chart-dots {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-opacity: 0.55;
 }
 
 .chart-dot {
