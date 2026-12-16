@@ -576,7 +576,7 @@ pub(crate) fn behind_table(series: &DashSeries, range: Range) -> ChartData {
             .map(|(behind, height)| behind + height)
             .collect();
         data.series.push(Series {
-            name: "Estimated tip",
+            name: "Estimated tip".to_owned(),
             class: "chart-series-muted",
             values: tip,
         });
@@ -601,9 +601,9 @@ pub(crate) fn peers_table(
     metrics: &MetricsHistory,
 ) -> ChartData {
     let splits: Vec<Option<(u32, u32)>> = data
-        .times
+        .xs
         .iter()
-        .map(|at| history.peer_split_at(*at))
+        .map(|x| series::time_of(*x).and_then(|at| history.peer_split_at(at)))
         .collect();
     if splits.iter().any(Option::is_some) {
         let direction = |pick: fn((u32, u32)) -> u32| -> Vec<f64> {
@@ -613,12 +613,12 @@ pub(crate) fn peers_table(
                 .collect()
         };
         data.series.push(Series {
-            name: "Outbound",
+            name: "Outbound".to_owned(),
             class: "chart-series-muted",
             values: direction(|(_, outbound)| outbound),
         });
         data.series.push(Series {
-            name: "Inbound",
+            name: "Inbound".to_owned(),
             class: "chart-series-muted",
             values: direction(|(inbound, _)| inbound),
         });
@@ -628,13 +628,14 @@ pub(crate) fn peers_table(
         ("Unready", names::UNREADY_PEERS),
     ] {
         let values: Vec<f64> = data
-            .times
+            .xs
             .iter()
-            .map(|at| metrics.value_at(metric, *at).unwrap_or(f64::NAN))
+            .map(|x| series::time_of(*x).and_then(|at| metrics.value_at(metric, at)))
+            .map(|value| value.unwrap_or(f64::NAN))
             .collect();
         if values.iter().any(|v| v.is_finite()) {
             data.series.push(Series {
-                name,
+                name: name.to_owned(),
                 class: "chart-series-muted",
                 values,
             });
@@ -1012,12 +1013,12 @@ mod tests {
     fn behind_chart_is_the_remaining_blocks() {
         let series = heights();
         let data = behind_chart(&series, Range::Hour1);
-        assert_eq!(data.times, vec![at(1000), at(1010)]);
+        assert_eq!(data.xs, vec![1000.0, 1010.0]);
         assert_eq!(data.series.len(), 1);
         assert_eq!(data.series[0].name, "Behind");
         assert_eq!(data.series[0].values, vec![170_000.0, 169_900.0]);
         let table = behind_table(&series, Range::Hour1);
-        let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
+        let names: Vec<_> = table.series.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["Behind", "Height", "Estimated tip"]);
         assert_eq!(table.series[1].values, vec![2_950_000.0, 2_950_100.0]);
         assert_eq!(table.series[2].values, vec![3_120_000.0, 3_120_000.0]);
@@ -1037,7 +1038,11 @@ mod tests {
             answer(1010, &[(1000.0, Some(8.0)), (1010.0, Some(9.0))]),
         )]);
         let chart = peers_chart(&series, Range::Hour1);
-        let names: Vec<_> = chart.series.iter().map(|s| (s.name, s.class)).collect();
+        let names: Vec<_> = chart
+            .series
+            .iter()
+            .map(|s| (s.name.as_str(), s.class))
+            .collect();
         assert_eq!(names, vec![("Peers", "chart-series-1")]);
         assert_eq!(chart.series[0].values, vec![8.0, 9.0]);
         let plain = peers_table(
@@ -1060,7 +1065,7 @@ mod tests {
             handshake: None,
         });
         let table = peers_table(chart, &history, &metrics);
-        let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
+        let names: Vec<_> = table.series.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
             vec!["Peers", "Outbound", "Inbound", "Ready", "Unready"]

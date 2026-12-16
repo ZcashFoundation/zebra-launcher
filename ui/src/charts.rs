@@ -22,6 +22,7 @@ use crate::{
         bytes, cores, cores_number, day_month, mem_bytes, month_year, rough_duration, thousands,
     },
     pages::dashboard::tiles::rate_text,
+    series::time_of,
     stats_history::Sample,
 };
 
@@ -795,7 +796,7 @@ pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
 /// One line of a chart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
-    pub name: &'static str,
+    pub name: String,
     /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-3`, or
     /// `chart-series-muted`.
     pub class: &'static str,
@@ -806,10 +807,34 @@ pub struct Series {
 #[cfg(test)]
 pub type SampleLine = (&'static str, &'static str, fn(&Sample) -> u64);
 
-/// What a chart plots: sample times and one value per series per time.
+/// What a chart's x values are: Unix seconds or block heights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XKind {
+    #[default]
+    Time,
+    Height,
+}
+
+impl XKind {
+    /// An x value in the tooltip, the table and the summary: a time as [`sample_time`] writes
+    /// it for the local day `today`, in the zone `tz_at` gives at it, or a height in full.
+    pub fn text(self, x: f64, today: i64, tz_at: impl Fn(SystemTime) -> i32) -> String {
+        match self {
+            XKind::Time => {
+                let time = time_of(x).unwrap_or(UNIX_EPOCH);
+                sample_time(time, today, tz_at(time))
+            }
+            // Heights are whole numbers below 2^32, exact in an f64; `as` saturates the rest.
+            XKind::Height => thousands(x.round().max(0.0) as u64),
+        }
+    }
+}
+
+/// What a chart plots: its x values, ascending, and one value per series per x.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChartData {
-    pub times: Vec<SystemTime>,
+    pub x_kind: XKind,
+    pub xs: Vec<f64>,
     pub series: Vec<Series>,
 }
 
@@ -818,12 +843,14 @@ impl ChartData {
     /// sample by its function.
     #[cfg(test)]
     pub fn from_samples(samples: &[Sample], fields: &[SampleLine]) -> Self {
+        let secs = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         ChartData {
-            times: samples.iter().map(|s| s.at).collect(),
+            x_kind: XKind::Time,
+            xs: samples.iter().map(|s| secs(s.at)).collect(),
             series: fields
                 .iter()
                 .map(|&(name, class, field)| Series {
-                    name,
+                    name: name.to_owned(),
                     class,
                     // The tests' counts are far below 2^53, exact in an f64.
                     values: samples.iter().map(|s| field(s) as f64).collect(),
@@ -833,7 +860,7 @@ impl ChartData {
     }
 
     pub fn len(&self) -> usize {
-        self.times.len()
+        self.xs.len()
     }
 
     /// The sum of the lines at `index`, for the tooltip's total of two lines of one quantity
@@ -878,7 +905,7 @@ pub struct Geometry {
 /// without a finite value. The y domain has `unit`'s ticks around the values, from zero when
 /// `from_zero`; a non-finite value is a gap. `tz_at` is the zone offset (minutes behind UTC)
 /// at an instant, so each time label reads in its own instant's zone across a daylight-saving
-/// switch.
+/// switch. A chart by height has its ticks on whole heights, on a step of [`nice_ticks`].
 pub fn geometry(
     data: &ChartData,
     from_zero: bool,
@@ -892,19 +919,13 @@ pub fn geometry(
         VIEW_W
     };
     let n = data.len();
-    let (first, last) = (*data.times.first()?, *data.times.last()?);
-    let span = last.duration_since(first).ok()?.as_secs_f64();
-    if n < 2 || data.series.is_empty() || span <= 0.0 {
+    let (first, last) = (*data.xs.first()?, *data.xs.last()?);
+    let span = last - first;
+    if n < 2 || data.series.is_empty() || !span.is_finite() || span <= 0.0 {
         return None;
     }
-    let x = scale((0.0, span), (PAD_L, width - PAD_R));
-    let since_first =
-        |time: SystemTime| time.duration_since(first).map_or(0.0, |d| d.as_secs_f64());
-    let xs: Vec<f64> = data
-        .times
-        .iter()
-        .map(|t| x.apply(since_first(*t)))
-        .collect();
+    let x = scale((first, last), (PAD_L, width - PAD_R));
+    let xs: Vec<f64> = data.xs.iter().map(|at| x.apply(*at)).collect();
 
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for value in data.series.iter().flat_map(|s| s.values.iter()) {
@@ -925,33 +946,44 @@ pub fn geometry(
         .zip(unit.tick_labels(&ticks))
         .map(|(tick, label)| (y.apply(*tick), label))
         .collect();
-    // Ticks align to the clock of the newest sample's zone; each label then reads in its own.
-    let align = tz_at(last);
-    let (times, with_seconds) = time_ticks(first, last, align);
-    // A chart across a midnight names its days: a tick on a midnight reads as its date. That
-    // midnight is the aligning zone's, so a day tick keeps its date across a daylight-saving
-    // switch, where its own zone's clock reads 23:00 or 01:00. Over more than a year, where a
-    // date can come round again, the ticks are months apart and read as month and year.
-    let days = local_day(first, tz_at(first)) != local_day(last, align);
-    let years = span > 365.0 * 86_400.0;
-    let x_ticks = times
-        .iter()
-        .map(|time| {
-            let tz = tz_at(*time);
-            let label = if days && day_seconds(*time, align) == 0 {
-                if years {
-                    month_year(*time, align)
-                } else {
-                    day_month(*time, align)
-                }
-            } else if with_seconds {
-                hhmmss(*time, tz)
-            } else {
-                hhmm(*time, tz)
-            };
-            (x.apply(since_first(*time)), label)
-        })
-        .collect();
+    let x_ticks = match data.x_kind {
+        XKind::Height => nice_ticks(first, last, 5)
+            .into_iter()
+            .filter(|tick| (first..=last).contains(tick) && tick.fract() == 0.0)
+            .map(|tick| (x.apply(tick), XKind::Height.text(tick, 0, &tz_at)))
+            .collect(),
+        XKind::Time => {
+            let (first, last) = (time_of(first)?, time_of(last)?);
+            // Ticks align to the newest sample's zone; each label then reads in its own.
+            let align = tz_at(last);
+            let (times, with_seconds) = time_ticks(first, last, align);
+            // A chart across a midnight names its days: a tick on a midnight reads as its
+            // date. That midnight is the aligning zone's, so a day tick keeps its date across
+            // a daylight-saving switch, where its own zone's clock reads 23:00 or 01:00. Over
+            // more than a year, where a date can recur, the ticks read as month and year.
+            let days = local_day(first, tz_at(first)) != local_day(last, align);
+            let years = span > 365.0 * 86_400.0;
+            times
+                .iter()
+                .map(|time| {
+                    let tz = tz_at(*time);
+                    let label = if days && day_seconds(*time, align) == 0 {
+                        if years {
+                            month_year(*time, align)
+                        } else {
+                            day_month(*time, align)
+                        }
+                    } else if with_seconds {
+                        hhmmss(*time, tz)
+                    } else {
+                        hhmm(*time, tz)
+                    };
+                    // Tick times are whole seconds below 2^53, exact in an f64.
+                    (x.apply(epoch_secs(*time) as f64), label)
+                })
+                .collect()
+        }
+    };
 
     let ys: Vec<Vec<f64>> = data
         .series
@@ -996,7 +1028,7 @@ pub fn geometry(
 }
 
 /// The chart in one sentence, for its `aria-label`: each series' latest value is its last
-/// finite one, in `unit`. Its times are as [`sample_time`] writes them for the local day
+/// finite one, in `unit`. Its x values are as [`XKind::text`] writes them for the local day
 /// `today`; `tz_at` is as for [`geometry`].
 pub fn summary(
     title: &str,
@@ -1006,7 +1038,7 @@ pub fn summary(
     tz_at: impl Fn(SystemTime) -> i32,
 ) -> String {
     let n = data.len();
-    let (Some(first), Some(last)) = (data.times.first(), data.times.last()) else {
+    let (Some(first), Some(last)) = (data.xs.first(), data.xs.last()) else {
         return format!("{title}: no samples yet");
     };
     let latest: Vec<String> = data
@@ -1019,8 +1051,8 @@ pub fn summary(
         .collect();
     format!(
         "{title}: {n} samples from {} to {}. Latest: {}.",
-        sample_time(*first, today, tz_at(*first)),
-        sample_time(*last, today, tz_at(*last)),
+        data.x_kind.text(*first, today, &tz_at),
+        data.x_kind.text(*last, today, &tz_at),
         latest.join(", ")
     )
 }
@@ -1521,15 +1553,16 @@ mod tests {
         .collect();
         let behind = ChartData::from_samples(&samples, &[("Behind", "chart-series-1", behind)]);
         let peers = ChartData {
-            times: behind.times.clone(),
+            x_kind: XKind::Time,
+            xs: behind.xs.clone(),
             series: vec![
                 Series {
-                    name: "Outbound",
+                    name: "Outbound".to_owned(),
                     class: "chart-series-1",
                     values: vec![5.0, 6.0, 6.0, 7.0, 8.0],
                 },
                 Series {
-                    name: "Inbound",
+                    name: "Inbound".to_owned(),
                     class: "chart-series-2",
                     values: vec![3.0, 3.0, 3.0, 4.0, 4.0],
                 },
@@ -1689,15 +1722,16 @@ mod tests {
         // A line that ends in a gap: its dot and the end label sit on its last value, and the
         // summary reads it.
         let data = ChartData {
-            times: (0..4).map(|i| at(i * 5)).collect(),
+            x_kind: XKind::Time,
+            xs: (0..4u32).map(|i| f64::from(i * 5)).collect(),
             series: vec![
                 Series {
-                    name: "This node",
+                    name: "This node".to_owned(),
                     class: "chart-series-1",
                     values: vec![2.0, f64::NAN, 3.0, f64::NAN],
                 },
                 Series {
-                    name: "Whole computer",
+                    name: "Whole computer".to_owned(),
                     class: "chart-series-muted",
                     values: vec![1.0, 1.5, 2.5, 2.0],
                 },
@@ -1714,9 +1748,10 @@ mod tests {
         );
         // Nothing to draw at all.
         let blank = ChartData {
-            times: data.times.clone(),
+            x_kind: XKind::Time,
+            xs: data.xs.clone(),
             series: vec![Series {
-                name: "This node",
+                name: "This node".to_owned(),
                 class: "chart-series-1",
                 values: vec![f64::NAN; 4],
             }],
@@ -1727,15 +1762,16 @@ mod tests {
     #[test]
     fn a_total_needs_a_reading_of_every_line() {
         let data = ChartData {
-            times: (0..3).map(|i| at(i * 5)).collect(),
+            x_kind: XKind::Time,
+            xs: (0..3u32).map(|i| f64::from(i * 5)).collect(),
             series: vec![
                 Series {
-                    name: "Read",
+                    name: "Read".to_owned(),
                     class: "chart-series-1",
                     values: vec![1.0, f64::NAN, f64::NAN],
                 },
                 Series {
-                    name: "Written",
+                    name: "Written".to_owned(),
                     class: "chart-series-2",
                     values: vec![2.0, 4.0, f64::NAN],
                 },
@@ -1768,6 +1804,53 @@ mod tests {
             summary("Peers", &data, Unit::Count, today, tz_at),
             "Peers: 13 samples from 03:30:00 to 03:30:00. Latest: Peers 8."
         );
+    }
+
+    /// A chart by height (the overlay of nodes' costs over the same blocks) writes its x values
+    /// as heights with thousands separators: on the axis, ticks on a 1, 2 or 5 step and only
+    /// whole heights, and in the summary, the tooltip and the table.
+    #[test]
+    fn x_labels_by_height_use_thousands() {
+        let mut data = ChartData {
+            x_kind: XKind::Height,
+            xs: (0..=720u32).map(|i| f64::from(3_651_100 + i)).collect(),
+            series: vec![Series {
+                name: "zakura-a".to_owned(),
+                class: "chart-series-1",
+                values: (0..=720u32).map(f64::from).collect(),
+            }],
+        };
+        let labels = |data: &ChartData| -> Vec<(f64, String)> {
+            geometry(data, true, Unit::Count, |_| 0, VIEW_W)
+                .unwrap()
+                .x_ticks
+        };
+        let owned = |pairs: &[(f64, &str)]| -> Vec<(f64, String)> {
+            pairs
+                .iter()
+                .map(|(at, label)| (*at, (*label).to_owned()))
+                .collect()
+        };
+        let x = scale((3_651_100.0, 3_651_820.0), (PAD_L, VIEW_W - PAD_R));
+        assert_eq!(
+            labels(&data),
+            owned(&[
+                (x.apply(3_651_200.0), "3,651,200"),
+                (x.apply(3_651_400.0), "3,651,400"),
+                (x.apply(3_651_600.0), "3,651,600"),
+                (x.apply(3_651_800.0), "3,651,800"),
+            ])
+        );
+        assert_eq!(
+            summary("CPU-s", &data, Unit::Count, 0, |_| 0),
+            "CPU-s: 721 samples from 3,651,100 to 3,651,820. Latest: zakura-a 720."
+        );
+        assert_eq!(XKind::Height.text(3_651_100.0, 0, |_| 0), "3,651,100");
+        // Two blocks: a tick between them would read as one of theirs.
+        data.xs = vec![3_651_100.0, 3_651_101.0];
+        data.series[0].values = vec![1.0, 2.0];
+        let ticks: Vec<_> = labels(&data).into_iter().map(|(_, label)| label).collect();
+        assert_eq!(ticks, ["3,651,100", "3,651,101"]);
     }
 
     /// Monday 14 Dec 2026, 00:00 UTC.

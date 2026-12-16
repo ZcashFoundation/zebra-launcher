@@ -1,13 +1,13 @@
-//! A chart card: one or more lines over time, with a hover crosshair, keyboard navigation and
-//! a table view. The geometry comes from [`crate::charts::geometry`]; a non-finite value is a
-//! gap in its line, and a dash in the tooltip and the table.
+//! A chart card: one or more lines over time or height, with a hover crosshair, keyboard
+//! navigation and a table view. The geometry comes from [`crate::charts::geometry`]; a
+//! non-finite value is a gap in its line, and a dash in the tooltip and the table.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::charts::{
-    ChartData, Geometry, MAX_POINTS, PAD_B, PAD_L, PAD_R, PAD_T, Unit, VIEW_H, VIEW_W,
-    downsample_indices, geometry, local_day, nearest_index, sample_time, summary, tz_offset_min_at,
+    ChartData, Geometry, MAX_POINTS, PAD_B, PAD_L, PAD_R, PAD_T, Unit, VIEW_H, VIEW_W, XKind,
+    downsample_indices, geometry, local_day, nearest_index, summary, tz_offset_min_at,
 };
 
 /// A coordinate in `viewBox` units, as an attribute value.
@@ -112,7 +112,7 @@ pub fn LineChart(
                                     view! {
                                         <li>
                                             <span class=format!("chart-key {}", s.class) aria-hidden="true"></span>
-                                            {s.name}
+                                            {s.name.clone()}
                                         </li>
                                     }
                                 })
@@ -339,14 +339,14 @@ fn Plot(
     let tooltip = move || {
         let index = highlighted()?;
         let (x, width) = layout.with(|l| l.as_ref().map(|g| (g.xs[index], g.width)))?;
-        let (time, rows) = data.with(|d| {
+        let (x_kind, at, rows) = data.with(|d| {
             let mut rows: Vec<_> = d
                 .series
                 .iter()
                 .map(|s| {
                     (
                         s.class,
-                        s.name,
+                        s.name.clone(),
                         s.values
                             .get(index)
                             .map_or_else(|| "—".to_owned(), |v| unit.full(*v)),
@@ -356,11 +356,12 @@ fn Plot(
             // Two lines of one quantity (bytes read and written): their sum too, a dash unless
             // both have a reading.
             if d.series.len() >= 2 && sums {
-                rows.push(("chart-series-muted", "Total", unit.full(d.total_at(index))));
+                let total = unit.full(d.total_at(index));
+                rows.push(("chart-series-muted", "Total".to_owned(), total));
             }
-            (d.times.get(index).copied(), rows)
+            (d.x_kind, d.xs.get(index).copied(), rows)
         });
-        let time = time?;
+        let at = at?;
         let class = if x > width * 0.6 {
             "chart-tooltip chart-tooltip-left"
         } else {
@@ -369,7 +370,7 @@ fn Plot(
         Some(view! {
             <div class=class style:left=format!("{:.2}%", x / width * 100.0)>
                 <div class="chart-tooltip-time">
-                    {sample_time(time, today.get(), tz_offset_min_at(time))}
+                    {x_kind.text(at, today.get(), tz_offset_min_at)}
                 </div>
                 {rows
                     .into_iter()
@@ -430,12 +431,12 @@ fn DataTable(
             <table class="chart-table" aria-label=format!("{title} samples")>
                 <thead>
                     <tr>
-                        <th scope="col">"Time"</th>
+                        <th scope="col">{move || data.with(|d| if d.x_kind == XKind::Height { "Height" } else { "Time" })}</th>
                         {move || {
                             data.with(|d| {
                                 d.series
                                     .iter()
-                                    .map(|s| view! { <th scope="col">{s.name}</th> })
+                                    .map(|s| view! { <th scope="col">{s.name.clone()}</th> })
                                     .collect_view()
                             })
                         }}
@@ -450,7 +451,7 @@ fn DataTable(
                                 .map(|index| {
                                     view! {
                                         <tr>
-                                            <td>{sample_time(d.times[index], today, tz_offset_min_at(d.times[index]))}</td>
+                                            <td>{d.x_kind.text(d.xs[index], today, tz_offset_min_at)}</td>
                                             {d
                                                 .series
                                                 .iter()

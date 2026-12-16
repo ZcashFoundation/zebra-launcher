@@ -1192,9 +1192,10 @@ mod tests {
         assert_eq!(text(ChartKind::Cpu, &sample, &empty), "CPU not available");
         // The computer's line alone, still gathering its second point: it is coming.
         let computer = ChartData {
-            times: vec![at(1000)],
+            x_kind: crate::charts::XKind::Time,
+            xs: vec![1000.0],
             series: vec![crate::charts::Series {
-                name: "Whole computer",
+                name: "Whole computer".to_owned(),
                 class: "chart-series-muted",
                 values: vec![2.5],
             }],

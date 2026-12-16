@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use launcher_types::history::{MACHINE, SeriesKind, SeriesReply, Span};
 use leptos::prelude::*;
 
-use crate::charts::{ChartData, MAX_POINTS, Range, Series, downsample};
+use crate::charts::{ChartData, MAX_POINTS, Range, Series, XKind, downsample};
 
 /// How often the Dashboard asks for its series again while it is on screen.
 pub const SERIES_INTERVAL: Duration = Duration::from_secs(30);
@@ -96,7 +96,7 @@ impl Change {
 }
 
 /// `secs` since the Unix epoch as a time; `None` when it is not one (negative or not finite).
-fn time_of(secs: f64) -> Option<SystemTime> {
+pub(crate) fn time_of(secs: f64) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::try_from_secs_f64(secs).ok()?)
 }
 
@@ -361,16 +361,18 @@ impl DashSeries {
         if windows.is_empty() {
             return ChartData::default();
         }
+        let series = windows
+            .into_iter()
+            .map(|(line, points)| Series {
+                name: line.label.to_owned(),
+                class: line.class,
+                values: xs.iter().map(|x| value_at(points, *x)).collect(),
+            })
+            .collect();
         ChartData {
-            times: xs.iter().filter_map(|x| time_of(*x)).collect(),
-            series: windows
-                .into_iter()
-                .map(|(line, points)| Series {
-                    name: line.label,
-                    class: line.class,
-                    values: xs.iter().map(|x| value_at(points, *x)).collect(),
-                })
-                .collect(),
+            x_kind: XKind::Time,
+            xs,
+            series,
         }
     }
 
@@ -619,8 +621,7 @@ mod tests {
         // All reaches the first stored rows: 10 h, not the 4 h the page kept. The first row
         // has no row before it in reach, so its rate is a gap: the second is the first drawn.
         let all = fetched(&rows, Span::All).chart(Range::All, &CPU);
-        let first = all.times[0].duration_since(UNIX_EPOCH).unwrap();
-        assert_eq!(first.as_secs(), T0 + 1_190);
+        assert_eq!(all.xs[0], (T0 + 1_190) as f64);
     }
 
     /// Bugs-deferred row 14: the CPU and Written sparklines of a run older than the history
@@ -672,13 +673,8 @@ mod tests {
                 ..CPU[0]
             }],
         );
-        let span = chart
-            .times
-            .last()
-            .unwrap()
-            .duration_since(chart.times[0])
-            .unwrap();
-        assert!(span > Duration::from_secs(70 * 3_600), "{span:?}");
+        let span = chart.xs.last().unwrap() - chart.xs[0];
+        assert!(span > 70.0 * 3_600.0, "{span:?}");
         for range in Range::ALL {
             for first in [None, Some("9 Dec, 12:09")] {
                 let words = range.phrase(first);
@@ -867,7 +863,7 @@ mod tests {
             },
         ];
         let chart = series.chart(Range::Hour1, &lines);
-        let names: Vec<_> = chart.series.iter().map(|s| s.name).collect();
+        let names: Vec<_> = chart.series.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["This node", "Whole computer"]);
         assert_eq!(
             chart.len(),

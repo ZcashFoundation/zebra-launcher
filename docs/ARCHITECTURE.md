@@ -1269,7 +1269,10 @@ value is a gap in its line. The x axis has at most four times on a clean step, f
 52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
 across a midnight a tick on a midnight reads as its date (`15 Dec`), or over more than a year
 as its month and year (`Oct 2025`), and the tooltip, the table and the summary date a sample
-from an earlier day than today (`9 Dec, 03:10:00`, `charts::sample_time`). `resources.rs` is
+from an earlier day than today (`9 Dec, 03:10:00`, `charts::sample_time`). A chart's x values
+are numbers (`ChartData.xs`), Unix seconds or, by its `XKind`, block heights: a chart by height
+has whole heights on its axis, on a 1, 2 or 5 step (`charts::nice_ticks`), and writes every
+height with thousands separators (`3,651,200`). `resources.rs` is
 the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
 over the last minute and sparklines and three charts of the stored history on the range
