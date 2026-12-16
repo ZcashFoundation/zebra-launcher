@@ -1103,8 +1103,14 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   it passed the range's ends, or most of it, within one stored row (a sync faster than 17
   blocks a second in the 10-minute tier, or 167 in the minute tier), where its figures would
   be 0 or a cost over far fewer blocks. A name of no node is left out. It reads every stored
-  row of each node's chain, and holds them while it answers, so it is asked only on demand,
-  never on a timer.
+  row of each node's chain, a node at a time, and keeps a node's rows only up to its first
+  ready one, as no window ends past it: a node synced months ago keeps its sync, not its
+  months at the tip. Then it reads every series from the earliest window's start, a series
+  at a time, and keeps only its CPU-seconds at the windows' ends. So it is asked only on
+  demand, never on a timer, and the same names asked again within a minute of ticks
+  (`COMPARED_FOR`) are answered as they were (the newest 4 answers kept, all dropped when a
+  node's history is forgotten), so viewers asking again and again do not keep the thread
+  from its ticks.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

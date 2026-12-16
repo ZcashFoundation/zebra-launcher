@@ -169,6 +169,15 @@ pub enum RecMsg {
 /// computer's.
 pub const MAX_NAMES: usize = MAX_NODES + 2;
 
+/// How long a comparison is answered again as it was, in seconds of the ticks' clock: it reads
+/// every stored row of the nodes' chains, and a minute barely moves the figures of a sync, so
+/// viewers asking for it again and again do not keep the Recorder's thread from its ticks.
+const COMPARED_FOR: u64 = 60;
+
+/// The most comparisons kept to answer again, each of other names: the nodes of each network,
+/// and a few more.
+const COMPARED_KEPT: usize = 4;
+
 /// The first [`MAX_NAMES`] of `names`, each once.
 fn bounded(names: Vec<String>) -> Vec<String> {
     let mut kept = Vec::with_capacity(MAX_NAMES);
@@ -605,6 +614,9 @@ pub struct Recorder {
     perf: Vec<(Network, PerfBlock)>,
     /// Since when their writes have failed, as a series' `failing_since`.
     perf_failing_since: Option<u64>,
+    /// The comparisons answered in the last [`COMPARED_FOR`] seconds, oldest first, each with
+    /// the names asked and the time of the tick it was of ([`Recorder::answer_compare`]).
+    compared: Vec<(Vec<String>, u64, CompareReply)>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -641,6 +653,7 @@ impl Recorder {
             sizings: Vec::new(),
             perf: Vec::new(),
             perf_failing_since: None,
+            compared: Vec::new(),
         }
     }
 
@@ -750,7 +763,7 @@ impl Recorder {
                 RecMsg::PerfBlocks(network, since, reply) => {
                     self.answer_perf(network, since, reply)
                 }
-                RecMsg::Compare(names, reply) => self.answer_compare(&names, reply),
+                RecMsg::Compare(names, reply) => self.answer_compare(names, reply),
             }
         }
 
@@ -946,7 +959,7 @@ impl Recorder {
             RecMsg::Series(query) => self.answer(query),
             RecMsg::PeerHistory(query) => self.answer_peers(query),
             RecMsg::PerfBlocks(network, since, reply) => self.answer_perf(network, since, reply),
-            RecMsg::Compare(names, reply) => self.answer_compare(&names, reply),
+            RecMsg::Compare(names, reply) => self.answer_compare(names, reply),
             message => self.pending.push(message),
         }
     }
@@ -1025,25 +1038,30 @@ impl Recorder {
     /// first rows at or after their times, with every series' CPU-seconds as they stood then,
     /// as for a sync (`alerts::status::load`); each row is read from the finest tier that
     /// holds it (`Series::finest_rows`). None over fewer than [`MIN_COMPARED_BLOCKS`] blocks.
-    /// A name of no node is left out. It reads every stored row of each node's chain.
+    /// A name of no node is left out. It reads every stored row of each node's chain, and of
+    /// every series from the earliest window's start, one series at a time.
     pub fn compare(&self, names: &[String]) -> CompareReply {
         let at = self.latest.borrow().at;
         let now = if at == 0 { unix(SystemTime::now()) } else { at };
-        let nodes: Vec<(&NodeSeries, Vec<Row>)> = (names.iter())
+        // Each node's rows of its chain that have a height, read a node at a time and kept only
+        // up to the first that was ready, as no window ends past it: a node synced months ago
+        // keeps its sync, not its months at the tip. And its height now.
+        let nodes: Vec<(&NodeSeries, Vec<Row>, Option<u32>)> = (names.iter())
             .filter_map(|name| self.nodes.iter().find(|node| node.feed.id.as_str() == name))
             .map(|node| {
                 let mut rows = node.series.finest_rows(node.series.chain_since(), now);
                 rows.retain(|row| row.height.is_some());
-                (node, rows)
+                let height = rows.last().and_then(|row| row.height);
+                if let Some(ready) = rows.iter().position(|row| row.rd) {
+                    rows.truncate(ready + 1);
+                }
+                rows.shrink_to_fit();
+                (node, rows, height)
             })
             .collect();
+        // Its first height, and the lower of the one it first turned ready at and its height now.
         let ends: Option<Vec<(u32, u32)>> = (nodes.iter())
-            .map(|(_, rows)| {
-                let first = rows.first()?.height?;
-                let now = rows.last()?.height?;
-                let ready = rows.iter().find(|row| row.rd).and_then(|row| row.height);
-                Some((first, ready.map_or(now, |ready| ready.min(now))))
-            })
+            .map(|(_, rows, now)| Some((rows.first()?.height?, rows.last()?.height?.min((*now)?))))
             .collect();
         let range = ends.and_then(|ends| {
             let lo = ends.iter().map(|(first, _)| *first).max()?;
@@ -1060,8 +1078,9 @@ impl Recorder {
         let reached =
             |rows: &[Row], height| rows.iter().copied().find(|row| row.height >= Some(height));
         let windows: Vec<(&NodeSeries, Row, Row)> = (nodes.iter())
-            .filter_map(|(node, rows)| Some((*node, reached(rows, lo)?, reached(rows, hi)?)))
+            .filter_map(|(node, rows, _)| Some((*node, reached(rows, lo)?, reached(rows, hi)?)))
             .collect();
+        drop(nodes);
         let from = windows
             .iter()
             .map(|(_, first, _)| first.t)
@@ -1112,12 +1131,28 @@ impl Recorder {
         reply
     }
 
-    /// Answers a comparison, unless its asker stopped waiting.
-    fn answer_compare(&self, names: &[String], reply: oneshot::Sender<CompareReply>) {
-        if !reply.is_closed() {
-            // The asker may stop waiting meanwhile.
-            let _ = reply.send(self.compare(names));
+    /// Answers a comparison, unless its asker stopped waiting: as it was answered for the same
+    /// names within [`COMPARED_FOR`] seconds of the last tick, or afresh.
+    fn answer_compare(&mut self, names: Vec<String>, reply: oneshot::Sender<CompareReply>) {
+        if reply.is_closed() {
+            return;
         }
+        let at = self.latest.borrow().at;
+        // One of a later tick is from before a backward step of the clock.
+        (self.compared).retain(|(_, of, _)| *of <= at && at.saturating_sub(*of) < COMPARED_FOR);
+        let answer = match self.compared.iter().find(|(asked, ..)| *asked == names) {
+            Some((.., answer)) => answer.clone(),
+            None => {
+                let answer = self.compare(&names);
+                if self.compared.len() == COMPARED_KEPT {
+                    self.compared.remove(0);
+                }
+                self.compared.push((names, at, answer.clone()));
+                answer
+            }
+        };
+        // The asker may stop waiting meanwhile.
+        let _ = reply.send(answer);
     }
 
     /// Answers a request for series, unless its asker stopped waiting.
@@ -1236,6 +1271,8 @@ impl Recorder {
     /// already, which the next tick follows, and a node still listed gets its row.
     fn forget(&mut self, files: &SeriesFiles, borrowed: bool) -> Result<(), (PathBuf, io::Error)> {
         let mut forgotten_id: Option<NodeId> = None;
+        // A comparison kept may hold the node's figures.
+        self.compared.clear();
         if let Some(node) = self
             .nodes
             .iter_mut()

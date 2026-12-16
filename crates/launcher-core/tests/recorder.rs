@@ -2978,6 +2978,44 @@ fn compare_ends_the_range_where_the_first_node_turned_ready() {
     assert_eq!(alone.range, Some((300, 151_266)));
 }
 
+/// Review of M6 S3: viewers asking for a comparison again and again kept the Recorder's thread
+/// reading every stored row, and its ticks waited. The same names asked within a minute of
+/// ticks are answered as they were; other names, or a minute later, afresh.
+#[test]
+fn a_comparison_asked_again_within_a_minute_is_answered_as_it_was() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let feed = quiet_feed(&paths, "zebrad-a");
+    let history = feed.files.dir.clone();
+    let at_height = |t: u64, height: u32| Row {
+        height: Some(height),
+        ..live_row(t, 0.0)
+    };
+    let rows = [at_height(T0 - 1_200, 0), at_height(T0 - 600, 5_000)];
+    store_rows(&history, Tier::TenMinutes, &rows);
+    let (mut recorder, tx) = ticked(&paths, vec![feed]);
+    let ask = |recorder: &mut Recorder, names: &[&str]| {
+        let (reply, mut answer) = oneshot::channel();
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        tx.send(RecMsg::Compare(names, reply))
+            .expect("the recorder listens");
+        recorder.receive_between_ticks();
+        answer.try_recv().expect("answered between the ticks").range
+    };
+
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    store_rows(&history, Tier::TenMinutes, &[at_height(T0 - 60, 9_000)]);
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    assert_eq!(
+        ask(&mut recorder, &["zebrad-a", "zebrad-b"]),
+        Some((0, 9_000))
+    );
+    recorder.tick_at(at(T0 + 50));
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    recorder.tick_at(at(T0 + 60));
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 9_000)));
+}
+
 /// `zebrad-a` moved from Mainnet to Testnet: its rows before are another chain's, whose
 /// heights would put the range's start past every node's height now. Over 9,999 blocks the
 /// answer gives the range and no figures; one block more gives them.
