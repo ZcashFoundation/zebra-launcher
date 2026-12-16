@@ -156,7 +156,7 @@ pub fn AddNode(
 ) -> impl IntoView {
     let state = AppState::get();
     // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
-    let beta_unavailable = !crate::tauri::is_tauri() && crate::mock::force_beta_unavailable();
+    let beta_unavailable = crate::backend::is_mock() && crate::mock::force_beta_unavailable();
     let step = RwSignal::new(Step::Kind);
     let kind = RwSignal::new(NodeKind::Zebrad);
     let network = RwSignal::new(Network::Testnet);

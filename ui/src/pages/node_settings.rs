@@ -155,7 +155,7 @@ pub fn NodeSettings() -> impl IntoView {
     let on_screen = Memo::new(move |_| state.tab.get() == Tab::NodeSettings && state.shown.get());
     let downloading = Memo::new(move |_| node().status.with(|status| status.downloading.clone()));
     // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
-    let beta_unavailable = !crate::tauri::is_tauri() && crate::mock::force_beta_unavailable();
+    let beta_unavailable = crate::backend::is_mock() && crate::mock::force_beta_unavailable();
     let fields = RwSignal::new(None::<Fields>);
     let choice = ProgramChoice::new();
     let saving = RwSignal::new(false);

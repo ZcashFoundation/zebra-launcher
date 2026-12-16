@@ -11,6 +11,7 @@
 
 mod api;
 mod app;
+mod backend;
 mod charts;
 mod clipboard;
 mod clock;
