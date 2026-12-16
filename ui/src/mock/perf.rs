@@ -1,8 +1,10 @@
 //! The mock's Performance page (`get_perf_view`): each network with 2 nodes or more (`?herd`)
 //! has a block every 25 s, made up from its seq alone, so that every call agrees on the blocks
-//! it shares with the one before. The zebrad node listed first is the baseline; each other
-//! node shows blocks a little later and answers `getblock` a little more slowly. Every 97th
-//! block is stale. The tables by size and by transactions span the charted blocks, and no
+//! it shares with the one before. The zebrad node listed first is the baseline. Every node
+//! draws its lags and `getblock` times from one distribution, each with its own noise, and has
+//! the same reliability figures, so that no node reads as faster than another (the public PR's
+//! screenshots come from the mock); the texts follow the backend's rules for either sign. Every
+//! 97th block is stale. The tables by size and by transactions span the charted blocks, and no
 //! block is over 300 kB, so that bin is left out.
 
 use std::{
@@ -60,10 +62,8 @@ fn block(seq: u64, nodes: usize) -> Block {
     };
     let nodes = (0..nodes).map(|j| {
         // Casts: `j` is below MAX_NODES, and the products are small and not negative.
-        let late = noise(seq, 10 + j as u64) * (0.6 + 0.5 * j as f64);
-        let lag = 1_000 * late.floor() as u32;
-        let ms =
-            (1.2 + 0.45 * j as f64) * (0.8 + 0.6 * noise(seq, 20 + j as u64)) + size / 200_000.0;
+        let lag = 1_000 * (noise(seq, 10 + j as u64) * 1.15).floor() as u32;
+        let ms = 1.4 * (0.8 + 0.6 * noise(seq, 20 + j as u64)) + size / 200_000.0;
         (lag, ms)
     });
     Block {
@@ -91,6 +91,47 @@ fn median(values: &[f64]) -> Option<f64> {
         0 => None,
         n if n % 2 == 1 => Some(sorted[mid]),
         _ => Some((sorted[mid - 1] + sorted[mid]) / 2.0),
+    }
+}
+
+/// The backend's arrival words (`alerts::digest::arrival_text`) for `d`, the comparator's lag
+/// less the baseline's: the baseline is "sooner" when it is above 0.
+fn arrival(d: &MeanDiff) -> String {
+    // Cast: a length fits a u64.
+    let n = thousands(d.n as u64);
+    if d.lo <= 0.0 && d.hi >= 0.0 {
+        return format!(
+            "No clear difference ({:.0} to {:.0} ms, {n} blocks)",
+            d.lo, d.hi
+        );
+    }
+    let (word, near, far) = if d.mean > 0.0 {
+        ("sooner", d.lo, d.hi)
+    } else {
+        ("later", d.hi, d.lo)
+    };
+    let (mean, near, far) = (d.mean.abs(), near.abs(), far.abs());
+    format!("{mean:.0} ms {word} on average (95 % interval {near:.0}–{far:.0} ms, {n} blocks)")
+}
+
+/// The backend's words for a `getblock` ratio, comparator over baseline (`comparison_text`).
+fn ratio_text(ratio: Option<f64>) -> String {
+    match ratio {
+        None => "—".into(),
+        Some(r) if r >= 1.1 => format!("{r:.2}× faster"),
+        Some(r) if r > 0.0 && r <= 1.0 / 1.1 => format!("{:.2}× slower", 1.0 / r),
+        Some(_) => "Within 10%".into(),
+    }
+}
+
+/// The backend's words for a median saving, comparator less baseline (`saving_text`).
+fn saving_text(saving: f64) -> String {
+    match saving.abs() {
+        m if m < 0.05 => "Median difference < 0.05 ms per block".into(),
+        m => format!(
+            "{} {m:.2} ms per block",
+            if saving > 0.0 { "Saves" } else { "Adds" }
+        ),
     }
 }
 
@@ -172,13 +213,13 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         }
     };
     let nodes = ids.iter().enumerate().map(|(j, (id, _))| {
-        // Casts: counts and node places, exact as f64s and u64s.
+        // Casts: counts, exact as f64s.
         let zero = lags[j].iter().filter(|&&lag| lag == 0.0).count() as f64 / n as f64;
         let node = PerfNode {
             seen: n,
-            untimed: j,
+            untimed: 2,
             missing: 0,
-            peers_median: Some(8.0 - j as f64),
+            peers_median: Some(8.0),
             lag: LagStatus {
                 n,
                 mean_ms: mean(&lags[j]),
@@ -189,7 +230,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
             probes: Probes {
                 ok: 86_390,
                 errors: 0,
-                timeouts: j as u64,
+                timeouts: 1,
                 mean_rtt_ms: Some(0.31),
             },
         };
@@ -199,8 +240,10 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     let compare = |j: usize, at: &[usize]| {
         let diffs: Vec<f64> = at.iter().map(|&k| lags[j][k] - lags[0][k]).collect();
         let mean = mean(&diffs).unwrap_or_default();
-        // Cast: a length exact as an f64.
-        let half = 1.96 * 380.0 / (at.len().max(1) as f64).sqrt();
+        let squares: f64 = diffs.iter().map(|d| (d - mean).powi(2)).sum();
+        // Casts: lengths exact as f64s.
+        let sd = (squares / (at.len().max(2) - 1) as f64).sqrt();
+        let half = 1.96 * sd / (at.len().max(1) as f64).sqrt();
         let ratios: Vec<f64> = at.iter().map(|&k| times[j][k] / times[0][k]).collect();
         let savings: Vec<f64> = at.iter().map(|&k| times[j][k] - times[0][k]).collect();
         let diff = MeanDiff {
@@ -230,16 +273,11 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
             let (d, p) = (c.lag_diff_ms.expect("hundreds of blocks"), c.getblock);
             // Cast: a length fits a u64.
             let blocks = thousands(d.n as u64);
+            let saving = saving_text(p.saving.unwrap_or_default());
             let headline = Headline {
-                arrival: format!(
-                    "{:.0} ms sooner on average (95 % interval {:.0}–{:.0} ms, {blocks} blocks)",
-                    d.mean, d.lo, d.hi
-                ),
-                getblock: format!("{:.2}× faster", p.ratio.unwrap_or(1.0)),
-                saving: format!(
-                    "Saves {:.2} ms per block (median of {blocks} blocks)",
-                    p.saving.unwrap_or_default()
-                ),
+                arrival: arrival(&d),
+                getblock: ratio_text(p.ratio),
+                saving: format!("{saving} (median of {blocks} blocks)"),
             };
             (id.clone(), headline)
         })
@@ -254,8 +292,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         });
         let comparisons = (ids.iter().enumerate().skip(1)).map(|(j, (id, _))| {
             let c = compare(j, &at);
-            let getblock = format!("{:.2}× faster", c.getblock.ratio.unwrap_or(1.0));
-            (id.clone(), (getblock, c.lag_diff_ms))
+            (id.clone(), (ratio_text(c.getblock.ratio), c.lag_diff_ms))
         });
         (!at.is_empty()).then(|| BinRow {
             bin: bin.to_owned(),
@@ -325,4 +362,62 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         by_tx,
         latest: latest.collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No node of the mock is faster than another: over 10,000 blocks, each node's mean lag and
+    /// mean `getblock` time are the first node's within a few percent.
+    #[test]
+    fn every_node_draws_from_one_distribution() {
+        let blocks: Vec<Block> = (1..=10_000).map(|seq| block(seq, 4)).collect();
+        let means = |j: usize| {
+            let lags: Vec<f64> = blocks.iter().map(|b| f64::from(b.nodes[j].0)).collect();
+            let times: Vec<f64> = blocks.iter().map(|b| b.nodes[j].1).collect();
+            (mean(&lags).expect("blocks"), mean(&times).expect("blocks"))
+        };
+        let (lag, ms) = means(0);
+        for j in 1..4 {
+            let (other_lag, other_ms) = means(j);
+            assert!(
+                (other_lag - lag).abs() < 0.15 * lag,
+                "{j}: {other_lag} ms, not {lag}"
+            );
+            assert!(
+                (other_ms - ms).abs() < 0.02 * ms,
+                "{j}: {other_ms} ms, not {ms}"
+            );
+        }
+    }
+
+    /// The texts follow the backend's rules for either sign.
+    #[test]
+    fn the_texts_word_either_sign_as_the_backend() {
+        let diff = |mean: f64| MeanDiff {
+            n: 700,
+            mean,
+            lo: mean - 30.0,
+            hi: mean + 30.0,
+        };
+        assert_eq!(
+            arrival(&diff(5.0)),
+            "No clear difference (-25 to 35 ms, 700 blocks)"
+        );
+        assert_eq!(
+            arrival(&diff(90.0)),
+            "90 ms sooner on average (95 % interval 60–120 ms, 700 blocks)"
+        );
+        assert_eq!(
+            arrival(&diff(-90.0)),
+            "90 ms later on average (95 % interval 60–120 ms, 700 blocks)"
+        );
+        assert_eq!(ratio_text(Some(1.25)), "1.25× faster");
+        assert_eq!(ratio_text(Some(0.8)), "1.25× slower");
+        assert_eq!(ratio_text(Some(1.05)), "Within 10%");
+        assert_eq!(saving_text(0.5), "Saves 0.50 ms per block");
+        assert_eq!(saving_text(-0.5), "Adds 0.50 ms per block");
+        assert_eq!(saving_text(0.01), "Median difference < 0.05 ms per block");
+    }
 }
