@@ -195,8 +195,9 @@ that gives other users access 0600 and logs that once, with its path, not the UR
   that drops the oldest, and the drop is counted. The Notifier takes the alerts waiting on its
   channel together, up to 200 at a time (an evaluation's come at once), and saves them in one
   write, so a burst costs one replacement of the file and one flush to the disk, not one per
-  alert. Until that write ends they are only in memory, as the alerts still on the channel
-  are: a crash, a power loss or a panic of the Notifier before it ends loses them.
+  alert. Until that write ends the alerts taken are only in memory: a crash, a power loss or a
+  panic of the Notifier before it ends loses them, up to 200. The alerts still on the channel
+  survive a panic, as the restarted Notifier takes them, but not a crash or a power loss.
 - **Delivery.** POSTs go out one at a time, oldest first, each with a 10 s limit and no
   redirect followed. A 2xx takes the alert out. A 4xx other than 408 and 429 is permanent: the
   alert is dropped, counted and logged with the status only. Anything else, and a failure to
