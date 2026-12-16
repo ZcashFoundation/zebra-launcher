@@ -813,6 +813,18 @@ mod tests {
         }
     }
 
+    /// Lets the held and hung reads go when the test ends, however it ends: a runtime waits
+    /// for its blocking threads when it drops, so a check that fails while a read is held
+    /// would leave the test hanging instead of failing.
+    struct Release(Arc<Volumes>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.hold.store(false, Ordering::SeqCst);
+            self.0.hung.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn dir(node: &str, path: &str) -> DataDir {
         DataDir {
             node: NodeId::new(node).expect("an id"),
@@ -905,6 +917,7 @@ mod tests {
     #[tokio::test]
     async fn a_hung_volume_read_does_not_hold_up_the_computers_readings() {
         let reader = Volumes::new(true);
+        let _release = Release(reader.clone());
         let (dirs_tx, dirs) = watch::channel(vec![dir("zebrad-mainnet", "/a/x")]);
         let mut rx = MachineSampler::spawn_with(
             dirs,
@@ -971,6 +984,7 @@ mod tests {
     #[tokio::test]
     async fn a_hung_folder_holds_up_only_its_own_volume() {
         let reader = Volumes::new(false);
+        let _release = Release(reader.clone());
         let (dirs_tx, dirs) = watch::channel(vec![
             dir("zebrad-mainnet", "/a/x"),
             dir("zebrad-testnet", "/hung/z"),
@@ -981,6 +995,16 @@ mod tests {
             Duration::from_millis(20),
             reader.clone(),
         );
+        // The read of `/hung` hangs once its blocking thread runs it, which may be after the
+        // other folder's first reads.
+        let hung = async {
+            while reader.hung_reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, hung)
+            .await
+            .expect("the read of `/hung` begins");
         // While the read of `/hung` waits, the other folder's volume fills up, and the samples
         // say so.
         let first = volume_until(&mut rx, "zebrad-mainnet", |_| true).await;
