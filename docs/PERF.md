@@ -249,6 +249,14 @@ is sent once, with its trends as they stood then.
 
 A node's figures on the page are those of its current build, as in the status document's;
 `latest` shows each record as it is stored.
+Each record that finalizes builds the page again: the 24 h figures, the points and the latest
+blocks, with a sort of the week's records. The tables, a median per node and two per comparator
+in each row over the week, wait for 1 % of new records: at 25 s blocks with 8 nodes (about
+24,000 records) a build is an estimated 60–70 ms, once in about 240 blocks. A point names
+no node and carries f32s, so with 4 nodes the first answer's points are about 110 KB of JSON (a
+test checks under 120 KB) and each page holds about 0.15 MB in memory (0.25 MB with 8 nodes).
+Every answer also carries the summary, the headline, the tables and the latest blocks: about 10
+KB with 4 nodes, 20 KB with 8 (estimates).
 
 The desktop's page (`ui/src/pages/performance.rs`) is a sidebar entry under the Overview,
 offered with several nodes, outside the tab bar's eight, so Ctrl+1–8 keep their pages. It shows
@@ -267,15 +275,6 @@ new, so the website's repeated answers re-render nothing. Its parts:
 | By size and by transactions (7 days) | a row per bin with a block and a figure: its blocks, each node's median `getblock` and mean lag, then for each comparator "{baseline} vs {comparator}": the ratio's words and the mean lag less the baseline's (from `min_n` blocks, else "—") |
 | Latest 10 blocks | newest first: the height, marked "stale" or "split" for a flagged block, the size in kB to 3 decimals, and per node its lag in s and `getblock` in ms ("missing" for a block not on its chain, an error, timeout or skip by name), "—" where neither was measured |
 | Method | the measuring rules in 5 lines |
-
-Each record that finalizes builds the page again: the 24 h figures, the points and the latest
-blocks, with a sort of the week's records. The tables, a median per node and two per comparator
-in each row over the week, wait for 1 % of new records: at 25 s blocks with 8 nodes (about
-24,000 records) a build is an estimated 60–70 ms, once in about 240 blocks. A point names
-no node and carries f32s, so with 4 nodes the first answer's points are about 110 KB of JSON (a
-test checks under 120 KB) and each page holds about 0.15 MB in memory (0.25 MB with 8 nodes).
-Every answer also carries the summary, the headline, the tables and the latest blocks: about 10
-KB with 4 nodes, 20 KB with 8 (estimates).
 
 ## Cost
 
