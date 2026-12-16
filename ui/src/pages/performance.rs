@@ -447,6 +447,9 @@ pub fn Performance() -> impl IntoView {
         }
     };
     ask_while(page.wanted, ASK_EVERY, first, ask);
+    // A pick that was not stored (a viewer of the website, who may not write the settings): the
+    // picker goes back to the baseline stored, which no signal it follows changed.
+    let unsaved = Trigger::new();
     let pick = move |event: leptos::ev::Event| {
         let network = state.network.get_untracked();
         let Some(node) = NodeId::new(event_target_value(&event)) else {
@@ -459,7 +462,10 @@ pub fn Performance() -> impl IntoView {
             };
             match saved.await {
                 Ok(stored) => state.settings.set(Some(stored)),
-                Err(error) => state.report("Saving the baseline", Err(error)),
+                Err(error) => {
+                    unsaved.notify();
+                    state.report("Saving the baseline", Err(error));
+                }
             }
         });
     };
@@ -495,10 +501,17 @@ pub fn Performance() -> impl IntoView {
             let selected = picked.as_ref() == Some(&id);
             view! { <option value=id.to_string() selected=selected>{name}</option> }
         });
+        let stored = picked
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
+        let value = move || {
+            unsaved.track();
+            stored.clone()
+        };
         Some(view! {
             <label class="field">
                 <span>"Baseline"</span>
-                <select on:change=pick>{options.collect_view()}</select>
+                <select on:change=pick prop:value=value>{options.collect_view()}</select>
             </label>
         })
     };
