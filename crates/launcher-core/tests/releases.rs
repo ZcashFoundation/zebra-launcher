@@ -632,8 +632,9 @@ async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
 /// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
 #[tokio::test(start_paused = true)]
 async fn a_failed_download_due_while_the_computer_slept_is_tried_again_soon_after_it_wakes() {
-    // A scheme the client refuses, so each try fails at once with no connection: while the task
-    // waited on one, the paused clock could jump timer by timer to this test's deadline.
+    // A scheme the client refuses, so each try fails at once with no connection. A try that
+    // waited on a real connection, even for a millisecond, let the paused clock jump past the
+    // try's 60 s limits and on to this test's deadline.
     let nowhere = "zeal-test://nowhere".to_owned();
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(ReleasesConfig {
