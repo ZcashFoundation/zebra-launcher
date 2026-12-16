@@ -192,8 +192,9 @@ async fn blocking<T: Send + 'static>(
 /// ([`config::recover_leftover`]).
 ///
 /// The caller holds the node's config permit across the call, so no other
-/// change is in flight, and keeps zebrad's data from changing underneath the
-/// restart (the Tauri app holds its start permit too).
+/// change is in flight, and its start permit, so zebrad's data cannot change
+/// underneath the restart. [`apply_gated`] takes both: outside tests, call it
+/// instead.
 pub async fn apply_and_restart<N: ApplyNode>(
     paths: &NodePaths,
     node: &N,
