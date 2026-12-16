@@ -1113,25 +1113,26 @@ fn log_lines(mock: Mock) {
     );
 }
 
-/// `names`' mock nodes compared over a made-up 120,000 blocks they all synced, each a little
-/// dearer than the one before; a name of no node is left out, as the backend leaves it.
+/// `names`' mock nodes compared over a made-up 100,000 blocks they all synced, every one with
+/// the same round figures, so the mock (and a screenshot of it) compares no node, nor any
+/// implementation, with another; a name of no node is left out, as the backend leaves it.
 pub async fn compare_nodes(names: &[String]) -> CompareReply {
     sleep(50).await;
     let ids: Vec<NodeId> = nodes::list().into_iter().map(|info| info.id).collect();
     let known = names
         .iter()
         .filter(|name| ids.iter().any(|id| id.as_str() == *name));
-    let (lo, hi) = (2_950_000, 3_070_000);
-    let nodes = known.zip(1_u32..).map(|(name, n)| NodeRange {
+    let (lo, hi) = (1_000_000, 1_100_000);
+    let nodes = known.map(|name| NodeRange {
         node: name.clone(),
-        heights: (lo + n, hi + 2 * n),
-        cpu_secs: Some(8_400.0 * f64::from(n + 2)),
-        written: Some(14_000_000_000 * u64::from(n + 2)),
-        net_in: Some(11_500_000_000 + 600_000_000 * u64::from(n)),
-        wall_secs: Some(9_000 + 1_800 * u64::from(n)),
-        up_secs: Some(8_800 + 1_800 * u64::from(n)),
-        sibling_cores: Some(0.4),
-        elsewhere_cores: Some(0.2 + 0.1 * f64::from(n)),
+        heights: (lo, hi),
+        cpu_secs: Some(10_000.0),
+        written: Some(10_000_000_000),
+        net_in: Some(10_000_000_000),
+        wall_secs: Some(10_000),
+        up_secs: Some(10_000),
+        sibling_cores: Some(1.0),
+        elsewhere_cores: Some(0.5),
     });
     CompareReply {
         range: Some((lo, hi)),
