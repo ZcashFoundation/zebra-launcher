@@ -1084,13 +1084,10 @@ impl Recorder {
             let lo = ends.iter().map(|(first, _)| *first).max()?;
             Some((lo, ends.iter().map(|(_, last)| *last).min()?))
         });
-        let mut reply = CompareReply {
-            range,
-            nodes: Vec::new(),
-        };
         let enough = |(lo, hi): &(u32, u32)| hi.checked_sub(*lo) >= Some(MIN_COMPARED_BLOCKS);
         let Some((lo, hi)) = range.filter(enough) else {
-            return reply;
+            let nodes = Vec::new();
+            return CompareReply { range, nodes };
         };
         let reached =
             |rows: &[Row], height| rows.iter().copied().find(|row| row.height >= Some(height));
@@ -1145,8 +1142,8 @@ impl Recorder {
                 });
                 NodeRange::between(id, first, last, cores)
             });
-        reply.nodes = nodes.collect();
-        reply
+        let nodes = nodes.collect();
+        CompareReply { range, nodes }
     }
 
     /// Answers a comparison, unless its asker stopped waiting: as it was answered for the same
