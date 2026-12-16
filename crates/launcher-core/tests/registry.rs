@@ -37,8 +37,8 @@ use launcher_core::{
     updates::EosStats,
 };
 use launcher_types::{
-    ExitClass, LogLevel, LogLine, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort,
-    NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    ExitClass, LogLevel, LogLine, LogStream, MAX_NODES, Network, NodeDraft, NodeId, NodeKind,
+    NodePort, NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
@@ -516,19 +516,26 @@ async fn a_stop_during_a_start_ends_the_start_without_an_error() {
                 .command
                 .env
                 .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+            // A stop on Windows ends zebrad's job at once, unless it closes zebrad's stdin,
+            // which the fake ignores as it ignores SIGTERM.
+            supervisor.command.shutdown_on_stdin_close = cfg!(windows);
         }));
         config
     })
     .await;
     let node = fx.registry.first().expect("the first node");
+    let mut logs = within(node.supervisor.subscribe())
+        .await
+        .expect("the supervisor runs");
     let start = tokio::spawn({
         let node = node.clone();
         async move { node.start(&done(), StartOptions::default()).await }
     });
-    wait_for(&fx.registry, &node.id, "starting", |s| {
-        s.phase == Phase::Starting
-    })
-    .await;
+    // The stop waits for the fake's first line, as its signal handlers are up before it: a
+    // SIGTERM sent sooner ends it at once, and the stop could then end before the start's return
+    // is seen here.
+    while within(logs.live.recv()).await.expect("a live line").stream == LogStream::Launcher {}
+    assert_eq!(node.supervisor.status().phase, Phase::Starting);
     let stop = tokio::spawn({
         let node = node.clone();
         async move { node.supervisor.stop().await }
