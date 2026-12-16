@@ -29,8 +29,9 @@ From a checkout: `cargo build --release -p zeal-headless`.
 | Command | What it does |
 |---|---|
 | `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT; SIGHUP applies the config again ([Reloading](#reloading)) |
-| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
+| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, with the [warnings](#warnings) on stderr, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
 | `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It uses the alert settings a start would: `launcher.json`'s, the file's `[alerts]` over them, then the environment's URLs |
+| `zeal-headless token admin\|viewer` | Prints a new random token for the website, `zeal_a_` (or `zeal_v_`) and 43 characters, once, and under it the line for `[web]`: `admin_token = "sha256:<64 hex>"`, the token's sha256. Only that line goes in the file: the token is for the browser's sign-in, and is shown nowhere else. It reads and writes no file, and needs no running Zeal |
 | `zeal-headless --version` | Prints the version |
 
 The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
@@ -77,6 +78,11 @@ crawl = false                        # Network crawling: every reachable Zcash n
 geoip = false                        # true downloads DB-IP's GeoIP table when it is missing and
                                      # each month: 84.5 MB a month, about 1 GB a year
 
+[web]
+listen = "127.0.0.1:9901"            # the website; "" turns it off
+admin_token = ""                     # "sha256:<64 hex>", from `zeal-headless token admin`
+viewer_token = ""                    # optional read-only token, from `zeal-headless token viewer`
+
 [[node]]
 id = "zebrad-v7-3-0"
 kind = "zebrad"                      # "zebrad" or "zakura"
@@ -103,6 +109,7 @@ prune = true                         # Zakura only
 | `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there |
 | `[map]` | `crawl`: [Network crawling](MAP.md#network-crawling), as the desktop's setting, off by default. `geoip`: keep [DB-IP's GeoIP table](MAP.md#geoip) current, off by default; on, Zeal downloads it when it has none and once the month has turned, and after a failure, as before DB-IP publishes the month, tries again a day later, a day that passes while the computer sleeps included (within a minute of the wake). Setting it on is the consent to those downloads |
 | `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
+| `[web]` | The website. `listen`: an address and port, not `status_addr`'s (exit 2). The website stays off until `admin_token` is set. `admin_token` and `viewer_token`: `sha256:` and 64 lowercase hex digits, as `zeal-headless token` prints them, the viewer's not the admin's (exit 2); `""` or left out is not set. `check` prints `web http://127.0.0.1:9901/, admin token set, viewer token not set`, or `web off`, and never a hash |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
@@ -110,6 +117,19 @@ and `launcher.json`'s while Zeal runs. They are never saved: unset one and resta
 is gone. They are checked as the file's are: one that does not parse as a URL with a host
 (`http://:8080/hook`, a port over 65535) makes `check` and a start exit 2. The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
 digits of their sha256), and a mistake in the file is shown by its line and column, not its text. Every `ZEAL_*` variable is removed from the nodes' environment.
+
+### Warnings
+
+`check` prints these on stderr, and a start logs them, without exiting:
+
+- The file or its folder can be written by group or others (`chmod go-w`): whoever can write it
+  names the programs Zeal runs and the website's tokens.
+- `[web] listen` is not a loopback address: the hop from the proxy to Zeal is plain HTTP, so
+  only the proxy's address may reach it through the firewall.
+- `[web] listen` is `launcher.json`'s `status_addr` too, when the file sets none: the website
+  cannot listen there.
+- No `admin_token`, unless `listen = ""`: the website is off until one is set with
+  `zeal-headless token admin`.
 
 ### The file and launcher.json
 
@@ -145,8 +165,8 @@ nodes in the same way:
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's. `[perf]` applies at the Alerts task's next tick, and `[map] crawl` at
   once: the crawler starts or stops.
-- A new `name`, `status_addr`, `revive`, `[releases]` or `[map] geoip` key waits for a restart,
-  which the log says.
+- A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key
+  waits for a restart, which the log says.
 
 A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
 `prune` changed are logged as an error, and change nothing: the running config stays. A node

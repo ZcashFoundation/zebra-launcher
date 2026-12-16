@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::net::UnixDatagram,
+    os::unix::{fs::PermissionsExt, net::UnixDatagram},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zeal-headless");
 /// The webhook in the file, and the one in the environment, which wins. Nothing listens there.
@@ -364,6 +365,188 @@ fn check_refuses_what_launcher_json_would_refuse() {
     );
 }
 
+/// `sha256:` and the 64 lowercase hex digits of `token`'s sha256, as `headless.toml` holds it.
+fn token_hash(token: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(token))
+}
+
+/// The `stdout` and `stderr` of `output`, as text.
+fn texts(output: &Output) -> (String, String) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (text(&output.stdout), text(&output.stderr))
+}
+
+#[test]
+fn check_prints_the_web_line_and_refuses_a_bad_web_table() {
+    let off = "web: off until admin_token is set: run `zeal-headless token admin`";
+    let setup = Setup::new(0, "");
+    let plan = setup.check();
+    let (stdout, stderr) = texts(&plan);
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "web           http://127.0.0.1:9901/, admin token not set, viewer token not set";
+    assert!(stdout.contains(line), "{stdout}");
+    assert!(stderr.contains(off), "{stderr}");
+
+    // Both tokens set: the line says so, and shows neither hash.
+    let (admin, viewer) = (token_hash("zeal_a_x"), token_hash("zeal_v_y"));
+    let web = format!(
+        "[web]\nlisten = \"[::1]:9911\"\nadmin_token = \"{admin}\"\nviewer_token = \"{viewer}\""
+    );
+    setup.write(&web);
+    let plan = setup.check();
+    let (stdout, stderr) = texts(&plan);
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "web           http://[::1]:9911/, admin token set, viewer token set";
+    assert!(stdout.contains(line), "{stdout}");
+    assert!(!stderr.contains(off), "{stderr}");
+    for hash in [&admin, &viewer] {
+        let hex = &hash[7..15];
+        assert!(
+            !stdout.contains(hex) && !stderr.contains(hex),
+            "{stdout}{stderr}"
+        );
+    }
+    setup.write("[web]\nlisten = \"\"");
+    let plan = setup.check();
+    let (stdout, stderr) = texts(&plan);
+    assert!(stdout.contains("web           off\n"), "{stdout}");
+    assert!(!stderr.contains(off), "{stderr}");
+
+    let port = setup.port;
+    for (web, said) in [
+        (
+            format!("listen = \"127.0.0.1:{port}\""),
+            "[web] listen must differ from status_addr",
+        ),
+        (
+            "listen = \"9901\"".into(),
+            "[web] listen \"9901\" is not an address and port",
+        ),
+        (
+            format!("admin_token = \"sha256:{}\"", admin[7..].to_uppercase()),
+            "[web] admin_token and viewer_token must be",
+        ),
+        // The token itself, where its hash goes, is refused without being shown.
+        (
+            "viewer_token = \"zeal_v_y\"".into(),
+            "[web] admin_token and viewer_token must be",
+        ),
+        (
+            format!("admin_token = \"{}\"", &admin[..70]),
+            "[web] admin_token and viewer_token must be",
+        ),
+        (
+            format!("admin_token = \"{admin}\"\nviewer_token = \"{admin}\""),
+            "[web] viewer_token must differ from admin_token",
+        ),
+        ("token = \"x\"".into(), "unknown field `token`"),
+    ] {
+        setup.write(&format!("[web]\n{web}\n"));
+        let refused = setup.check();
+        let (_, stderr) = texts(&refused);
+        assert_eq!(refused.status.code(), Some(2), "{web}: {stderr}");
+        assert!(stderr.contains(said), "{web}: {stderr}");
+        assert!(!stderr.contains(&admin[7..15]), "{web}: {stderr}");
+        assert!(!stderr.contains("zeal_v_y"), "{web}: {stderr}");
+    }
+}
+
+/// launcher.json's status address is state, not config: `check` only warns when `listen` is
+/// the same. So it does for a plain-HTTP `listen` beyond loopback, and for a config that group
+/// or others may write.
+#[test]
+fn check_warns_of_a_shared_address_a_public_listen_and_a_loose_config() {
+    let setup = Setup::new(0, "");
+    // No status_addr in the file: a fresh data folder's launcher.json serves at 127.0.0.1:9900.
+    let data = setup.dir.path().join("data");
+    let text = format!("data_dir = {data:?}\n[web]\nlisten = \"127.0.0.1:9900\"\n");
+    fs::write(&setup.config, text).expect("the config can be written");
+    let plan = setup.check();
+    let (_, stderr) = texts(&plan);
+    assert!(plan.status.success(), "{plan:?}");
+    let shared = "web: [web] listen is launcher.json's status_addr too";
+    assert!(stderr.contains(shared), "{stderr}");
+
+    setup.write("[web]\nlisten = \"0.0.0.0:9901\"\n");
+    let plan = setup.check();
+    let (_, stderr) = texts(&plan);
+    assert!(plan.status.success(), "{plan:?}");
+    let firewall = "web: plain HTTP between the proxy and Zeal: let only the proxy's address \
+                    reach [web] listen in the firewall";
+    assert!(stderr.contains(firewall), "{stderr}");
+    assert!(!stderr.contains(shared), "{stderr}");
+
+    setup.write("");
+    let loose = "or its folder can be written by group or others";
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("the mode is set");
+    };
+    for (file, folder, warned) in [
+        (0o644, 0o700, false),
+        (0o664, 0o700, true),
+        (0o600, 0o775, true),
+        (0o600, 0o755, false),
+    ] {
+        mode(&setup.config, file);
+        mode(setup.dir.path(), folder);
+        let plan = setup.check();
+        let (_, stderr) = texts(&plan);
+        assert!(plan.status.success(), "{plan:?}");
+        assert_eq!(
+            stderr.contains(loose),
+            warned,
+            "{file:o} {folder:o}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn token_prints_a_new_token_and_its_hash_line_and_writes_no_file() {
+    let dir = tempfile::tempdir().expect("the temporary directory can be created");
+    let token = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("ZEAL_CONFIG", dir.path().join("headless.toml"))
+            .output()
+            .expect("token runs")
+    };
+    let mut seen = Vec::new();
+    for (role, prefix, key) in [
+        ("admin", "zeal_a_", "admin_token"),
+        ("viewer", "zeal_v_", "viewer_token"),
+        ("admin", "zeal_a_", "admin_token"),
+    ] {
+        let made = token(&["token", role]);
+        let (stdout, stderr) = texts(&made);
+        assert!(made.status.success(), "{stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        let [token, line] = lines[..] else {
+            panic!("a token and a line: {stdout}");
+        };
+        assert_eq!(token.len(), 50, "{token}");
+        let url_safe = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+        let random = token.strip_prefix(prefix).expect("the role's prefix");
+        assert!(random.chars().all(url_safe), "{token}");
+        assert_eq!(line, format!("{key} = \"{}\"", token_hash(token)));
+        assert!(!seen.contains(&token.to_string()), "a new token each time");
+        seen.push(token.to_string());
+    }
+    let files = fs::read_dir(dir.path()).expect("the folder can be read");
+    assert_eq!(files.count(), 0, "token writes no file");
+    for args in [
+        &["token"][..],
+        &["token", "root"],
+        &["token", "admin", "viewer"],
+    ] {
+        let refused = token(args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(refused.stdout.is_empty(), "{args:?}");
+    }
+}
+
 /// A launcher.json from a newer Zeal is no failure a restart mends: exit 2, which the unit's
 /// `RestartPreventExitStatus` names, not 1 every 30 s.
 #[test]
@@ -501,6 +684,9 @@ fn an_empty_node_list_starts_and_stops() {
     assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
     let doc = setup.status_until(|doc| doc["nodes"].is_array());
     assert_eq!(doc["nodes"], serde_json::json!([]));
+    // The warnings `check` prints are logged at the start too.
+    let off = "web: off until admin_token is set: run `zeal-headless token admin`";
+    assert!(setup.stderr().contains(off), "{}", setup.stderr());
     sigterm(&child);
     assert_eq!(
         wait(&mut child, Duration::from_secs(60)).code(),
@@ -690,10 +876,15 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
     }
     assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
 
-    // A file with no node left removes them all, their folders kept.
-    setup.write("");
+    // A file with no node left removes them all, their folders kept. Its new `[web] listen`
+    // waits for a restart.
+    assert!(!setup.stderr().contains("waits for a restart"));
+    setup.write("[web]\nlisten = \"\"\n");
     sighup(&child);
     setup.status_until(|doc| states(doc).is_empty());
+    let later = "a new name, status_addr, revive, [releases], [map] geoip or [web] listen waits \
+                 for a restart";
+    assert!(setup.stderr().contains(later), "{}", setup.stderr());
     for id in ["fake-0", "fake-2", "fake-3"] {
         assert!(
             setup.dir.path().join("data/nodes").join(id).is_dir(),

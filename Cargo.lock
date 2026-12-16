@@ -6816,12 +6816,15 @@ dependencies = [
 name = "zeal-headless"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "dirs",
+ "getrandom 0.3.4",
  "launcher-core",
  "launcher-types",
  "nix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
