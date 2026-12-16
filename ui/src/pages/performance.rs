@@ -20,7 +20,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
-    components::{log_insights::local_hhmm, radio_choice::RadioChoice},
+    components::log_insights::local_hhmm,
     format::{share, thousands},
     node_state::NodeState,
     pages::dashboard::ask_while,
@@ -28,10 +28,6 @@ use crate::{
 
 /// How often the page asks for the network's page while it is shown.
 const ASK_EVERY: Duration = Duration::from_secs(30);
-const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
-/// A `since` above every `seq` (a record every 25 s for 3,000 years), whose answer carries no
-/// point: it tells whether another network has records, for the network switch.
-const NO_POINTS: u64 = 4_294_967_295;
 
 /// The network of the page held, and its newest answer with the points merged.
 type Held = Option<(Network, PerfView)>;
@@ -108,8 +104,7 @@ struct PerfPage {
     /// The network to ask about: the one shown, while the page is on screen in a shown window.
     wanted: Memo<Option<Network>>,
     held: RwSignal<Held>,
-    /// Each network's last answer: whether it had records. The network switch lists those that
-    /// had.
+    /// Each network's last answer: whether it had records, for the banner.
     answers: RwSignal<Vec<(Network, bool)>>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
     out: StoredValue<bool>,
@@ -139,17 +134,12 @@ impl PerfPage {
         });
     }
 
-    /// Whether `network`'s last answer had records (`has`), or was `null`, tracked.
-    fn answered(self, network: Network, has: bool) -> bool {
-        self.answers
-            .with(|answers| answers.contains(&(network, has)))
-    }
-
     /// What the page knows of `network`'s measuring, tracked.
     fn measured(self, network: Network) -> Measured {
+        let no_record = |answers: &Vec<_>| answers.contains(&(network, false));
         match self.read(network, |view| view.summary.measuring) {
             Some(measuring) => Measured::Page(measuring),
-            None if self.answered(network, false) => Measured::NoRecord,
+            None if self.answers.with(no_record) => Measured::NoRecord,
             None => Measured::Unknown,
         }
     }
@@ -449,17 +439,7 @@ pub fn Performance() -> impl IntoView {
             }
         });
     };
-    let first = move |shown: &Network| {
-        ask(shown);
-        for other in NETWORKS.into_iter().filter(|other| other != shown) {
-            spawn_local(async move {
-                if let Ok(answer) = api::get_perf_view(other, Some(NO_POINTS)).await {
-                    page.note(other, answer.is_some());
-                }
-            });
-        }
-    };
-    ask_while(page.wanted, ASK_EVERY, first, ask);
+    ask_while(page.wanted, ASK_EVERY, ask, ask);
     // A pick that was not stored (a viewer of the website, who may not write the settings): the
     // picker goes back to the baseline stored, which no signal it follows changed.
     let unsaved = Trigger::new();
@@ -481,18 +461,6 @@ pub fn Performance() -> impl IntoView {
                 }
             }
         });
-    };
-    let networks = move || {
-        let has = |n: &Network| page.answered(*n, true);
-        let option = |n: Network| (n, n.as_str(), "");
-        let options = NETWORKS.into_iter().filter(has).map(option).collect();
-        let selected = Signal::derive(move || Some(state.network.get()));
-        let on_select = Callback::new(move |network| state.network.set(network));
-        view! {
-            <div class="radio-row" role="radiogroup" aria-label="Network">
-                <RadioChoice name="perf-network" options selected on_select />
-            </div>
-        }
     };
     let warning = warning(page, state.network, state.settings, state.herds);
     let warning = move || {
@@ -531,7 +499,7 @@ pub fn Performance() -> impl IntoView {
     view! {
         <div class="overview">
             <div class="overview-head">
-                <div>{networks}{updated}{head}</div>
+                <div>{updated}{head}</div>
             </div>
             {warning}
             <section class="card" aria-labelledby="perf-headline">
@@ -798,7 +766,6 @@ mod tests {
         );
         ready(page.ask(async |_, _| Ok(None)));
         assert_eq!(page.measured(net), Measured::NoRecord);
-        assert!(!page.answered(net, true));
         ready(page.ask(failing));
         assert_eq!(
             page.measured(net),
@@ -807,7 +774,6 @@ mod tests {
         );
         ready(page.ask(async |_, _| Ok(Some(view(7, 3, &[(3, 300)])))));
         assert_eq!(page.measured(net), Measured::Page(true));
-        assert!(page.answered(net, true));
         assert_eq!(page.measured(Network::Mainnet), Measured::Unknown);
     }
 
