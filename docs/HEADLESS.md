@@ -22,7 +22,8 @@ gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --
 tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-From a checkout: `cargo build --release -p zeal-headless`.
+From a checkout: `cd ui && trunk build --release`, then `cargo build --release -p zeal-headless`,
+which embeds the UI for [the website](#the-website).
 
 ## Commands
 
@@ -32,7 +33,7 @@ From a checkout: `cargo build --release -p zeal-headless`.
 | `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, with the [warnings](#warnings) on stderr, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
 | `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It uses the alert settings a start would: `launcher.json`'s, the file's `[alerts]` over them, then the environment's URLs |
 | `zeal-headless token admin\|viewer` | Prints a new random token for the website, `zeal_a_` (or `zeal_v_`) and 43 characters, once, and under it the line for `[web]`: `admin_token = "sha256:<64 hex>"`, the token's sha256. Only that line goes in the file: the token is for the browser's sign-in, and is shown nowhere else. It reads and writes no file, and needs no running Zeal |
-| `zeal-headless --version` | Prints the version |
+| `zeal-headless --version` | Prints the version, and on a second line the UI the website serves: `ui <16 hex>`, or `ui: placeholder` for a build without one ([The website](#the-website)) |
 
 The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
 `~/.config/zeal/headless.toml` (`$XDG_CONFIG_HOME`).
@@ -180,15 +181,56 @@ stopped for new ports fails as a start does.
 
 ## Running
 
-At the start `zeal-headless` takes the data folder's lock, applies the config, starts the nodes
-set to start at launch (every node the file names), and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
+At the start `zeal-headless` takes the data folder's lock, applies the config, starts
+[the website](#the-website) and the nodes set to start at launch (every node the file names),
+and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
 (`info` by default, the `RUST_LOG` syntax); an event about a node goes to that node's log in its
 folder too. The nodes' own output stays in their folders (`nodes/<id>/zebrad.log`).
 
-On SIGTERM or SIGINT it stops every node, side by side, each within its stop grace (60 s, then it
+On SIGTERM or SIGINT it stops taking the website's connections, stops every node, side by side, each within its stop grace (60 s, then it
 is killed), writes the history's last rows, and waits up to 10 s for the webhook's outbox to
 empty; then it exits 0. An alert left in the outbox is sent after the next start. A second
 SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
+
+## The website
+
+The website serves the desktop's interface to a browser, at `[web] listen` (`127.0.0.1:9901` by
+default). It listens only once `admin_token` is set, from the start after the config is applied.
+An address it cannot bind, one another program holds say, is logged as a warning, and Zeal runs
+without the website, as with the status server. Serve it to other computers through a reverse
+proxy that does TLS, on a hostname of its own.
+
+This version serves the interface's files; the routes under `/api/` answer 404 until sign-in
+comes.
+
+| Request | Answer |
+|---|---|
+| `GET /` or a file of the UI | 200 with the file, or 304 when `If-None-Match` names its ETag. The JavaScript, wasm and CSS are sent as gzip only, with `Content-Encoding: gzip` and `Vary: Accept-Encoding`: a request whose `Accept-Encoding` lacks `gzip` gets 406 |
+| Another path | 404 |
+| Another method than GET (OPTIONS included) | 405, with `Allow: GET` |
+| No `Host`, two, or one that is not a name or an IP with an optional port | 400, before any of the below |
+| A path over 256 bytes or a query over 512 | 414 |
+
+- **Caching.** A file whose name holds trunk's content hash (`ui-<hash>_bg.wasm`, `styles-<hash>.css`)
+  is cached for a year as `immutable`. The page itself is `no-cache`, checked again at each load
+  by its ETag, and the icon is kept for a day.
+- **Headers.** Every answer the website makes carries a `Content-Security-Policy` that allows
+  only the website's own files, its one inline loader script by its sha256, and no framing,
+  with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy` of `same-origin`. No CORS
+  header: no other site may read it.
+- **Bounds.** At most 64 connections at once; HTTP/1.1 only, no h2c; a request head of at most
+  8 KiB and 32 header lines (431 past them) that arrives within 5 s, which also closes a
+  kept-alive connection that sends nothing; a client that takes nothing of its answer for 30 s
+  is dropped (the status server's bounds, [ALERTS.md](ALERTS.md#status-server)).
+
+The UI is embedded at build time: `cargo build -p zeal-headless` embeds `ui/dist`, or the folder
+`$ZEAL_WEB_DIST` names (absolute, or relative to the checkout's root), as `trunk build --release`
+left it. A file whose name starts with a dot is
+skipped; a symlink, another kind of file, or a type other than html, js, wasm, css and png fails
+the build, as does an index without exactly one inline script. Without `ui/dist` the build warns
+and the website serves a page that says so, and `--version` says `ui: placeholder`. Release
+builds embed the release's UI.
 
 ## Follow mode
 

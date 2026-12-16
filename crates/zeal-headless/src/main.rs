@@ -44,7 +44,9 @@ fn main() -> ExitCode {
         }
     };
     if cmd == "--version" {
-        println!("zeal-headless {}", env!("CARGO_PKG_VERSION"));
+        let ui = web::assets::EMBEDDED.build;
+        let ui = ui.map_or("ui: placeholder".into(), |build| format!("ui {build}"));
+        println!("zeal-headless {}\n{ui}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let config = match config::load(&headless::config_path(path)) {
@@ -307,6 +309,7 @@ mod headless {
         for warning in config.warnings(zeal.settings.current().status_addr) {
             tracing::warn!("{warning}");
         }
+        let site = crate::web::spawn(&config.web).await;
         // `[map] geoip`: DB-IP's table, fetched when absent and each month.
         if config.geoip {
             geo::keep_current(zeal.geo.clone(), geo::RETRY, std::time::SystemTime::now);
@@ -330,6 +333,9 @@ mod headless {
         tracing::info!("{name}: stopping the nodes");
         notify("STOPPING=1");
         reloads.abort();
+        if let Some(site) = site {
+            site.abort();
+        }
         tokio::select! {
             () = stop(&zeal) => 0,
             _ = term.recv() => kill_nodes(&zeal),

@@ -35,8 +35,9 @@ use tokio::{
 pub const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9900);
 /// The status server's connections at once. A new one past them is closed until one ends.
 pub const CONNECTIONS: usize = 16;
-/// The largest request head, in bytes: hyper answers 431 past it.
+/// The largest request head, in bytes, and its most header lines: hyper answers 431 past them.
 pub const MAX_HEAD: usize = 8 * 1024;
+pub const MAX_HEADERS: usize = 32;
 /// The time a request head has to arrive in, which also closes an idle kept-alive connection.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest a write to a client may make no progress: a client too slow to take its answer
@@ -63,7 +64,7 @@ where
             Ok((socket, _)) => socket,
             Err(err) => {
                 // Out of file descriptors, say: wait rather than spin.
-                tracing::warn!(%err, "the status server could not accept a connection");
+                tracing::warn!(%err, "could not accept a connection");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -81,6 +82,7 @@ where
             .timer(TokioTimer::new())
             .header_read_timeout(HEAD_TIMEOUT)
             .max_buf_size(MAX_HEAD)
+            .max_headers(MAX_HEADERS)
             .serve_connection(TokioIo::new(WriteGuard::new(socket, WRITE_STALL)), service);
         tokio::spawn(async move {
             // A connection's error is its client's (a refused head, a reset, a stalled write):

@@ -314,8 +314,8 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
 
 - **Connections.** At most 16 at once: a 17th is closed as soon as it is accepted. HTTP/1.1
   only, no h2c.
-- **Heads.** A request head of at most 8 KiB (431 past it) that arrives within 5 s; a kept-alive
-  connection that sends no new request closes after 5 s too.
+- **Heads.** A request head of at most 8 KiB and 32 header lines (431 past them) that arrives
+  within 5 s; a kept-alive connection that sends no new request closes after 5 s too.
 - **Slow readers.** A connection whose client takes nothing of its answer for 30 s is dropped,
   which frees its slot. A connection has no other age limit: one that keeps asking stays.
 - **No authentication.** Whoever reaches the address reads the document. It is loopback unless
@@ -328,4 +328,5 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
   beyond this computer answers any `Host`.
 
 The listener's bounds are in `http::serve`, which takes the number of connections and any
-router: the website's listener (M8) is to serve its own routes through it.
+router: `zeal-headless`'s website serves its own routes through it
+([HEADLESS.md](HEADLESS.md#the-website)).

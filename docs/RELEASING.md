@@ -58,7 +58,8 @@ Windows Zebra builds can dominate it. Record timings from the first three-channe
 
 2. **Wait for the unprivileged jobs.** `verify`, `draft` (creates the draft release),
    `sidecars`, `sidecars-beta`, `sidecars-nightly`, `build`, `headless` (the `zeal-headless`
-   tarballs for Linux x86_64 and aarch64, [HEADLESS.md](HEADLESS.md)) and the offline
+   tarballs for Linux x86_64 and aarch64, [HEADLESS.md](HEADLESS.md), after `build`, whose
+   x86_64 Linux leg gives it the UI for the website) and the offline
    documentation job run without secrets. Each sidecar matrix must pass its version/commit checks on all
    five targets, every Linux sidecar must pass the glibc check, and documentation
    generation must finish for all three exact pinned commits. The docs job needs all three
@@ -152,8 +153,9 @@ Windows Zebra builds can dominate it. Record timings from the first three-channe
 - [ ] **Updater** (releases that ship it): every `.sig` names this version (see below), and
       the [update rehearsal](#update-rehearsal) from the previous rc to this release
       works on every target; the `.deb` shows the release link instead of installing.
-- [ ] **zeal-headless** (both Linux tarballs): `zeal-headless --version` prints this version,
-      and `zeal-headless check` accepts the config in [HEADLESS.md](HEADLESS.md#config).
+- [ ] **zeal-headless** (both Linux tarballs): `zeal-headless --version` prints this version
+      and a `ui` line that is not `ui: placeholder`, and `zeal-headless check` accepts the
+      config in [HEADLESS.md](HEADLESS.md#config).
 <!-- smoke-checklist:end -->
 
 ## The updater gate (`UPDATER_ENABLED`)

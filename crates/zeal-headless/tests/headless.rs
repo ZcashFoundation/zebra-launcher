@@ -1066,3 +1066,74 @@ fn notify_test_reaches_a_local_sink() {
     );
     assert_eq!(get.0, "GET");
 }
+
+/// `GET /` on the website at `port`: its status line and its `Content-Security-Policy`.
+fn website(port: u16) -> (String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
+    let request = format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let mut lines = answer.lines();
+    let status = lines.next().unwrap_or_default().to_string();
+    let csp = lines.find_map(|line| line.strip_prefix("content-security-policy: "));
+    (status, csp.unwrap_or_default().to_string())
+}
+
+#[test]
+fn the_website_listens_once_an_admin_token_is_set_and_a_taken_port_only_warns() {
+    let setup = Setup::new(0, "");
+    let [port] = free_ports(1)[..] else {
+        unreachable!("one port")
+    };
+    let admin = token_hash("zeal_a_x");
+    let web = |port: u16, token: &str| {
+        let rest = format!("[web]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{token}\"\n");
+        setup.write(&rest);
+        let _ = fs::remove_file(setup.dir.path().join("notify.sock"));
+        let (child, notify) = setup.run("ok");
+        assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+        child
+    };
+    let stop = |mut child: Running| {
+        sigterm(&child);
+        let status = wait(&mut child, Duration::from_secs(60));
+        assert_eq!(status.code(), Some(0), "{}", setup.stderr());
+    };
+
+    // Without an admin token, nothing listens.
+    let child = web(port, "");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    stop(child);
+
+    // With one, the website serves the UI, and stops with Zeal.
+    let child = web(port, &admin);
+    let (status, csp) = website(port);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{}", setup.stderr());
+    assert!(
+        csp.starts_with("default-src 'none'; script-src 'self'"),
+        "{csp}"
+    );
+    stop(child);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    // On a port another program holds: a warning, and Zeal runs without the website.
+    let taken = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = taken.local_addr().expect("bound").port();
+    let child = web(port, &admin);
+    let doc = setup.status_until(|doc| doc["nodes"].is_array());
+    assert_eq!(doc["nodes"], serde_json::json!([]));
+    let warning = format!("addr=127.0.0.1:{port}");
+    let logged = setup.stderr();
+    assert!(
+        logged.contains("the website could not listen: Zeal runs without it"),
+        "{logged}"
+    );
+    assert!(
+        logged.contains(&warning) && logged.contains(" WARN "),
+        "{logged}"
+    );
+    stop(child);
+}
