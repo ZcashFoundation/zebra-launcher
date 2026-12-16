@@ -5,7 +5,7 @@ works without a runtime download:
 
 | Channel | Sidecar in `src-tauri/binaries/` | Version | Pinned Zebra commit | Release/snapshot date |
 | --- | --- | --- | --- | --- |
-| Stable | `zeal-zebrad-<target triple>[.exe]` | [`ZEBRAD_VERSION`](../ZEBRAD_VERSION) | [`ZEBRAD_COMMIT`](../ZEBRAD_COMMIT) | [`ZEBRAD_DATE`](../ZEBRAD_DATE): 2026-10-22 |
+| Stable | `zeal-zebrad-<target triple>[.exe]` | [`ZEBRAD_VERSION`](../ZEBRAD_VERSION) | [`ZEBRAD_COMMIT`](../ZEBRAD_COMMIT) | [`ZEBRAD_DATE`](../ZEBRAD_DATE): 2026-12-15 |
 | Beta | `zeal-zebrad-beta-<target triple>[.exe]` | `7.1.0-alpha.0` | `9889683b9abecd5d28f2de1a49d1a359be11b8eb` | `ZEBRAD_BETA_DATE`: 2026-10-30 |
 | Nightly | `zeal-zebrad-nightly-<target triple>[.exe]` | `7.1.0-alpha.0` | `7ae1a827471235e8d14204e2aaa77dc9b61ca25c` | `ZEBRAD_NIGHTLY_DATE`: 2026-11-02 |
 
@@ -15,11 +15,30 @@ The beta values live in `ZEBRAD_BETA_VERSION`, `ZEBRAD_BETA_COMMIT` and
 40-character lowercase SHAs, and dates are ISO `YYYY-MM-DD`. Beta and nightly
 can have the same base version while identifying different commits, so the
 commit, not the version alone, identifies the binary. Stable remains the
-default and recommended channel. Beta is selectable only while its semantic
-version is newer than stable's; otherwise it stays visible as unavailable and
-disabled without blocking Stable or Nightly. Nightly is the next pinned
-development commit. The UI shows the beta and nightly version, short commit,
-pin date and a clear warning before either is chosen.
+default and recommended channel. Beta and Nightly are each selectable only
+while their semantic version is newer than stable's; otherwise the channel stays
+visible as unavailable and disabled without blocking Stable, and a node already
+on it keeps running it. Nightly is a pinned development commit. The UI shows the
+beta and nightly version, short commit, pin date and a clear warning before
+either is chosen.
+
+Both prerelease pins, 7.1.0-alpha.0, are older than stable 8.0.0, so neither is
+offered. Like 7.0.0, they halt once the Mainnet tip passes block 3,684,728
+(about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been off Testnet
+since block 4,726,000. Stable 8.0.0 reads their `state/v29` database and moves
+it to `state/v30`, which they do not read: a node on Beta or Nightly can be
+switched to Stable, but not back. The channel warnings say that the newer of a
+prerelease and Stable can move a node's database to a format the older one does
+not read, which holds in either order. A re-pin makes a channel available again,
+with no Zeal code change, only once the pinned commit's zebrad version is newer
+than 8.0.0. Nightly has no such commit yet:
+[`scripts/bump-zebrad-nightly.sh`](../scripts/bump-zebrad-nightly.sh) pins the
+tip of Zebra's `next` branch, which is `feeb68fe` (24 Nov 2026) at zebrad
+7.2.0-beta.3, before v8.0.0, so a re-pin with the script today stays
+unavailable. Nightly is offered again once `next` moves past 8.0.0, or once the
+script's `ZEBRA_BRANCH` is changed to `main`, a script change. `main` reads
+8.0.0 until Zebra's next release, so a pin from `main` also stays unavailable
+for now.
 
 Bundling all three binaries on all five targets makes installers larger. That
 is deliberate: channel selection and the accompanying documentation work
@@ -246,8 +265,8 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
 and, for step 3, `gh` 2.68.0 or newer.
 
 ```sh
-VER=7.0.0
-COMMIT=e8db87eb69254e0d4eedd058eadd48bdfa09065a   # ZEBRAD_COMMIT
+VER=8.0.0
+COMMIT=55fd7f7536649fa1dda1fb5dd61523ceb9c306cc   # ZEBRAD_COMMIT
 TARGET=x86_64-unknown-linux-gnu
 BASE=https://github.com/ZcashFoundation/zebra/releases/download/v$VER
 curl -fLO "$BASE/zebrad-$VER-$TARGET.tar.gz"
@@ -277,7 +296,7 @@ gh attestation verify "zebrad-$VER-$TARGET.tar.gz" \
 # 4. The binary is the expected version.
 tar -xzf "zebrad-$VER-$TARGET.tar.gz" zebrad
 ./zebrad --version
-# Expect: zebrad 7.0.0+git.<commit>
+# Expect: zebrad 8.0.0+git.<commit>
 ```
 
 If you already downloaded the three files, the script runs the same checks on
@@ -305,16 +324,17 @@ published prerelease and refuses to replace the pin unless it is semver-newer
 than Stable. Nightly reads zebrad's package version at the exact resolved
 development commit. None of these scripts commits or pushes.
 
-A Stable bump can make the existing Beta equal to or older than Stable; Beta
-then remains visible as unavailable and disabled until a newer prerelease is
-available. This is not a fatal state, and Stable and Nightly remain selectable.
-Nightly remains a separate, explicitly warned development pin even when its
-base version equals Beta's.
+A Stable bump can make the existing Beta or Nightly equal to or older than
+Stable; that channel then remains visible as unavailable and disabled until a
+newer pin is available, and nodes already on it keep running it. This is not a
+fatal state, and Stable remains selectable. Nightly remains a separate,
+explicitly warned development pin even when its base version equals Beta's.
 
 After any channel bump:
 
 1. Run `scripts/check-versions.sh` and inspect the complete pin diff, including
-   the date. Confirm that Beta's availability rule has the expected result.
+   the date. Confirm that Beta's and Nightly's availability have the expected
+   result.
 2. Run that channel's **zebrad sidecars** workflow on all five targets. Every
    binary must pass the version/commit check, and every Linux binary must pass
    the glibc check.
@@ -377,7 +397,7 @@ To bump by hand, or to finish the watcher's pull request:
      with either of these:
 
      ```sh
-     VER=7.0.0
+     VER=8.0.0
      git ls-remote https://github.com/ZcashFoundation/zebra "refs/tags/v$VER^{}"
      # or, in a Zebra checkout that has the tag:
      git rev-parse "v$VER^{commit}"

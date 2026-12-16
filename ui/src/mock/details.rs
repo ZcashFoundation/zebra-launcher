@@ -85,7 +85,7 @@ const PEERS: [(&str, bool, &str, u32, f64); 12] = [
     ("192.0.2.77:8233", true, "/Zebra:7.0.0/", 170_120, 0.152),
 ];
 
-/// The upgrade zebrad 7.0.0 runs at `height` on `network`: the latest one active there.
+/// The upgrade zebrad 8.0.0 runs at `height` on `network`: the latest one active there.
 fn active_upgrade(network: Network, height: u64) -> Option<&'static str> {
     let heights = UpgradeHeights::defaults(network);
     Upgrade::ALL

@@ -133,17 +133,20 @@ Node settings and add it again.
 
 ## Channel or database version is incompatible
 
-A newer Zebra can upgrade a node's database, after which Stable cannot safely
+A newer Zebra can upgrade a node's database, after which an older one cannot
 reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
-warns about this: a Beta or Nightly node switched back to Stable may fail to
-start. Switch it back to the channel it had to reopen its existing state. Do not
-work around this by renaming sidecars or pointing a Stable node at a Beta or
-Nightly node's data folder.
+warns about this. At the current pins Beta and Nightly are older than Stable,
+so neither is offered: Stable 8.0.0 moves a node's database from `state/v29` to
+`state/v30`, which they do not read. A node already on either keeps running it
+and can be switched to Stable, which reads its state, but not back. Do not work
+around this by renaming sidecars or pointing one node at another node's data
+folder.
 
 To try another channel without that risk, add a separate Zebra node with its own
-empty data folder and ports. Stable is the recommended channel. Beta is selectable
-only when its semantic version is newer than Stable; otherwise it appears
-unavailable and disabled without blocking the other channels. Both prerelease
+empty data folder and ports. Stable is the recommended channel. Beta and Nightly
+are each selectable only when their semantic version is newer than Stable;
+otherwise the channel appears unavailable and disabled without blocking the
+others. Both prerelease
 channels carry a warning with their version, short commit and pin date.
 
 After a launcher update, each previously running node must also report its own
@@ -213,7 +216,8 @@ System Settings → Network → Firewall → Options.
 
 ## Node stopped: release too old
 
-On Mainnet, zebrad warns about 42 days and refuses to run about 56 days after its release.
+On Mainnet, zebrad refuses to run a number of days after its release that each release
+sets (56 for 7.0.0, 7 for 7.3.0, 32 for 8.0.0), and warns before that.
 The launcher shows a countdown, then a blocking card. A node more than 4 weeks behind, such
 as one in its first sync, shows no countdown until it is within 4 weeks of the network: until
 then its own estimate of the network's height can be well off, by about 0.5 % of how far
@@ -246,7 +250,7 @@ whose path the Configure page shows; copy what you need from it into Configure.
 ## Peers: "no getnodeaddresses"
 
 The Peers page lists address books with `getnodeaddresses`, which Zebra PR #12847 adds and no
-release has yet. A node without it (every zebrad release so far, or Zakura) says "zebrad 7.3.0
+release has yet. A node without it (every zebrad release so far, or Zakura) says "zebrad 8.0.0
 has no getnodeaddresses: its address book cannot be listed" or "Zakura has no getnodeaddresses"
 under Address book, which cannot be picked once no chosen node has the method. Its connected
 peers, churn and makeup still show. To compare books, run a zebrad built with the method as the
@@ -316,8 +320,8 @@ site; log in from a browser instead.
 
 Open <http://127.0.0.1:9090/targets> and look at the `zebrad` job.
 
-**UP, but a panel is empty.** The panel may query a metric zebrad 7.0.0 does not export
-([known gaps](observability/README.md#known-gaps-with-zebrad-700)), or one zebrad has
+**UP, but a panel is empty.** The panel may query a metric zebrad 8.0.0 does not export
+([known gaps](observability/README.md#known-gaps-with-zebrad-800)), or one zebrad has
 not recorded yet: checkpoint metrics exist only during the checkpoint phase of the
 initial sync, RPC metrics after the first request. If the dashboard's job picker (top
 left) shows a job other than `zebrad`, pick `All` or `zebrad`. Prometheus keeps 15 days

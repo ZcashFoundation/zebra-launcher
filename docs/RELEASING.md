@@ -139,9 +139,9 @@ Windows Zebra builds can dominate it. Record timings from the first three-channe
       `Get-AuthenticodeSignature` is `Valid` for `zeal-app.exe`, `zeal-zebrad.exe`,
       `zeal-zebrad-beta.exe` and `zeal-zebrad-nightly.exe` in `%LOCALAPPDATA%\Zeal`;
       a Stable node reaches Running.
-- [ ] **Every OS**: create and start a node on each available channel. Beta is selectable
-      only when semver-newer than Stable; otherwise it remains visible as unavailable and
-      disabled without blocking the other channels. Beta and Nightly show their full
+- [ ] **Every OS**: create and start a node on each available channel. Beta and Nightly
+      are each selectable only when semver-newer than Stable; otherwise the channel remains
+      visible as unavailable and disabled without blocking the others. Beta and Nightly show their full
       channel metadata and warnings, also when Node settings switches a node's channel. With
       networking disabled, open Book, Config and Changes for each channel and confirm that
       their content matches the release's pinned Zebra commits. Every page must retain its
@@ -327,8 +327,11 @@ of the [release-day runbook](#release-day-runbook)).
 ## zebrad bump SLA
 
 A launcher release with the new Stable zebrad ships **within 14 days of each Stable zebrad
-release**. On Mainnet, zebrad halts 56 days after its estimated release height, so a
-slipped Stable bump eventually stops every user's Stable node.
+release, and before the bundled zebrad halts if that is sooner**. On Mainnet, zebrad halts
+a number of days after its estimated release height that each release sets
+(`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for 7.3.0, which
+leaves no room for 14, and 32 for 8.0.0), so a slipped Stable bump stops every user's
+Stable node.
 
 Triggers:
 
@@ -360,14 +363,15 @@ Stable bump PR checklist (the steps are in
 - [ ] `zebra-docs` contains Book, Config and Changes generated from all three exact
       channel commits, and the packaged Docs tabs work with networking disabled.
 
-After the Stable bump merges, cut a patch release with this runbook within the 14 days.
+After the Stable bump merges, cut a patch release with this runbook within the SLA above:
+within 14 days of the zebrad release, and before the bundled zebrad halts if that is sooner.
 
 Beta and Nightly pins are maintained separately with `scripts/bump-zebrad-beta.sh` and
 `scripts/bump-zebrad-nightly.sh`. These manual scripts discover the next prerelease or
 development commit, write its version/full commit/date files and run the pin checks; they
-do not commit or push. Beta is offered only while semver-newer than Stable. There is no
-new Beta/Nightly watcher or automatic bumping bot. Any channel bump still requires the
-full three-channel bundle and offline-docs checks above before release.
+do not commit or push. Beta and Nightly are each offered only while semver-newer than
+Stable. There is no new Beta/Nightly watcher or automatic bumping bot. Any channel bump
+still requires the full three-channel bundle and offline-docs checks above before release.
 
 ## Secrets inventory
 

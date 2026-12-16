@@ -1137,6 +1137,9 @@ mod tests {
         // reaches this test's book line on a thread without a subscriber, which would leave it
         // out. With a second dispatcher, idle, it asks every one registered.
         let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        // Another test can register a callsite of these lines while this subscriber is being
+        // set, which leaves it cached as unwanted; asking again before each call hears it.
+        let listen = tracing::callsite::rebuild_interest_cache;
         let outs = outs();
         let (_cmds, mut cmds) = mpsc::channel(1);
         let node = NodeId::new("a").expect("a valid id");
@@ -1151,10 +1154,12 @@ mod tests {
             peer("198.51.100.9:8233", true, agent),
             peer("198.51.100.10:0", false, agent),
         ];
+        listen();
         actor.take(polled(Some(Ok(Bounded {
             items,
             truncated: true,
         }))));
+        listen();
         actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
         let kept = |actor: &Actor| {
             let peers = &actor.nodes[&node].2;
@@ -1164,6 +1169,7 @@ mod tests {
         let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
         let answer = expected(decode).await;
         assert!(answer.is_none(), "the panic is caught");
+        listen();
         actor.take(polled(answer));
         assert_eq!(kept(&actor).2, Some(RpcProblemKind::Invalid));
 
@@ -1193,6 +1199,7 @@ mod tests {
         (*current, peers.book_asked) = (client, Some(Instant::now()));
         actor.fetch_book();
         let fetch = actor.books.join_next().await.expect("a fetch started");
+        listen();
         actor.take_book(fetch.expect("it does not panic"));
         assert_eq!(
             actor.nodes[&node].2.book_problem,
@@ -1202,6 +1209,7 @@ mod tests {
         actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
         let panics = json!({"address": PANICS_AT, "port": 8233, "connection_state": "failed",
                             "subver": agent});
+        listen();
         actor.take_book(fetched(Some(book_answer(&[entry, panics]))));
         let peers = &actor.nodes[&node].2;
         assert_eq!(peers.book_problem, Some(RpcProblemKind::Invalid));

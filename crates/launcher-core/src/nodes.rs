@@ -1130,17 +1130,33 @@ mod tests {
         })
         .expect("update");
         assert_eq!(kept.program, node.program, "kept unless asked");
-        let nightly = NodeProgram::from_channel(ZebradChannel::Nightly);
-        let moved = plan(NodeUpdate {
-            program: Some(nightly.clone()),
-            ..NodeUpdate::default()
-        })
-        .expect("another bundled channel");
-        assert_eq!(moved.program, nightly);
         let to = |program: NodeProgram| NodeUpdate {
             program: Some(program),
             ..NodeUpdate::default()
         };
+        for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
+            let program = NodeProgram::from_channel(channel);
+            let moved = plan(to(program.clone())).map(|node| node.program);
+            if channel.is_available() {
+                assert_eq!(moved, Ok(program.clone()), "another bundled channel");
+            } else {
+                assert_eq!(moved, Err(NodeError::ProgramUnavailable(channel)));
+            }
+            // A node on a channel the pins no longer offer keeps it through other changes.
+            let holder = NodeSpec {
+                program: program.clone(),
+                ..node.clone()
+            };
+            let renamed = NodeUpdate {
+                name: Some("Archive".into()),
+                ..to(program.clone())
+            };
+            assert_eq!(
+                plan_update(&holder, &renamed, &[], false, &nothing_in_use)
+                    .map(|node| node.program),
+                Ok(program)
+            );
+        }
         assert_eq!(plan(to(picked())).map(|node| node.program), Ok(picked()));
         #[cfg(target_os = "linux")]
         assert_eq!(plan(to(release())).map(|node| node.program), Ok(release()));
