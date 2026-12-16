@@ -49,6 +49,11 @@ const CLOCK_SLIP: Duration = Duration::from_millis(500);
 const MIN_TICK: Duration = Duration::from_millis(10);
 /// The most ticks a prober waits after failed probes ([`backoff`]): about a minute on the 1 s grid.
 pub const MAX_BACKOFF: u32 = 64;
+/// The failed probes in a row after which the next waits [`MAX_BACKOFF`] ticks: 6, about a minute
+/// in on the 1 s grid. The prober wakes the [`ProbeTip`]'s receivers when its probes reach it,
+/// and the Monitor warns, once per run, of probes that fail this many times in a row, whatever
+/// the failure.
+pub const KEPT_FAILING: u32 = MAX_BACKOFF.ilog2();
 /// The most characters of a failure's text a [`ProbeFailure`] keeps: a node's error message, or
 /// the JSON error of an answer Zeal cannot read, can quote up to a whole answer (1 MiB).
 const MAX_MESSAGE: usize = 200;
@@ -220,6 +225,9 @@ pub struct ProbeFailure {
     pub kind: RpcProblemKind,
     /// What failed, as printable ASCII, cut to [`MAX_MESSAGE`] characters.
     pub message: String,
+    /// The probes that failed in a row, this one included: [`KEPT_FAILING`] or more once they
+    /// have backed off to [`MAX_BACKOFF`].
+    pub in_a_row: u32,
 }
 
 /// A node's probes since Zeal started.
@@ -363,19 +371,23 @@ async fn probe<P: Probe>(config: ProberConfig<P>) {
                     Ok(Err(err)) => (err.kind(), printable(&err.to_string())),
                     _ => (RpcProblemKind::Timeout, "the probe timed out".to_string()),
                 };
+                failures = failures.saturating_add(1);
                 let woken = config.tip.send_if_modified(|tip| {
                     match kind {
                         RpcProblemKind::Timeout => tip.counts.timeouts += 1,
                         _ => tip.counts.errors += 1,
                     }
                     let new = tip.failing.is_none();
-                    tip.failing = Some(ProbeFailure { kind, message });
-                    new || due
+                    tip.failing = Some(ProbeFailure {
+                        kind,
+                        message,
+                        in_a_row: failures,
+                    });
+                    new || due || failures == KEPT_FAILING
                 });
                 if woken {
                     woke = Instant::now();
                 }
-                failures = failures.saturating_add(1);
                 let wait = tick.saturating_mul(backoff(failures) - 1);
                 ticks.reset_at(first_tick(epoch, tick, Instant::now()) + wait);
                 continue;

@@ -437,6 +437,56 @@ async fn failing_probes_back_off_until_one_answers() {
         [2, 4, 8, 16, 32, 64, 64, 64]
     );
     assert_eq!(perf::backoff(u32::MAX), perf::MAX_BACKOFF);
+    // The monitor warns of probes that keep failing once they wait the most.
+    assert_eq!(perf::backoff(perf::KEPT_FAILING), perf::MAX_BACKOFF);
+    assert!(perf::backoff(perf::KEPT_FAILING - 1) < perf::MAX_BACKOFF);
+}
+
+/// The probes' [`perf::KEPT_FAILING`]th failure in a row wakes the [`ProbeTip`]'s receivers at
+/// once, with the count, though the last wake was under 10 s before: the monitor warns of probes
+/// that keep failing. The failures between, on a 100 ms grid, change the count silently.
+#[tokio::test(start_paused = true)]
+async fn probes_that_keep_failing_wake_the_monitor() {
+    fn step(k: u64) -> Step {
+        Step {
+            error: Some(-32000),
+            ..quick(k)
+        }
+    }
+    let epoch = Instant::now();
+    let (script, _sent) = Script::new(epoch, step, Duration::from_millis(1));
+    let (tx, _rx) = mpsc::channel(SIGHTINGS);
+    let (tip, mut probe) = watch::channel(ProbeTip::default());
+    let _prober = perf::spawn(ProberConfig {
+        rpc: script.clone(),
+        node: NodeId::new("a").expect("a valid id"),
+        run: 1,
+        tick: Duration::from_millis(100),
+        epoch,
+        link: PerfLink {
+            plans: no_plans(),
+            sightings: tx,
+            dropped: Arc::default(),
+            wall: test_wall,
+        },
+        tip: Arc::new(tip),
+    });
+    let end = epoch + Duration::from_secs(12);
+    let mut wakes = Vec::new();
+    while let Ok(Ok(())) = tokio::time::timeout_at(end, probe.changed()).await {
+        let in_a_row = probe
+            .borrow_and_update()
+            .failing
+            .as_ref()
+            .map(|f| f.in_a_row);
+        wakes.push((Instant::now() - epoch, in_a_row));
+    }
+    // Probes at 0, 0.2, 0.6, 1.4, 3.0, 6.2 and 12.6 s, each failing in 2 ms.
+    let ms = Duration::from_millis;
+    assert_eq!(
+        wakes,
+        [(ms(2), Some(1)), (ms(6_202), Some(perf::KEPT_FAILING))]
+    );
 }
 
 /// A probe that fails, other than for a missing method, leaves the usual polls alone: the tip

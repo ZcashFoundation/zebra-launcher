@@ -21,8 +21,9 @@
 //! while the probes answer, each answer refreshes `updated_at` and ends the RPC problem, and the
 //! tip tier is asked once each new block's `getblock` ended, and at least every
 //! [`TIP_WHILE_PROBED`]. A failing probe, other than a missing method, changes nothing the
-//! monitor publishes: the tip tier goes back to its cadence until a probe answers again, and an
-//! answer the monitor cannot read is logged once per run.
+//! monitor publishes: the tip tier goes back to its cadence until a probe answers again. An
+//! answer the monitor cannot read is logged once per run, and so are probes that keep failing,
+//! whatever the failure ([`perf::KEPT_FAILING`]).
 
 use std::{
     future::Future,
@@ -441,6 +442,8 @@ struct Run {
     unsupported: bool,
     /// The run logged an answer to a probe that it cannot read.
     told_unreadable: bool,
+    /// The run logged that its probes kept failing ([`perf::KEPT_FAILING`]).
+    told_failing: bool,
     /// The block whose `getblock` the tip tier last followed.
     followed: Option<[u8; 32]>,
 }
@@ -464,6 +467,7 @@ impl Run {
             probe_answers: false,
             unsupported: false,
             told_unreadable: false,
+            told_failing: false,
             followed: None,
         }
     }
@@ -499,7 +503,9 @@ impl Run {
     /// ended makes the tip due, so `getblockchaininfo` comes after the `getblock`, not beside it.
     /// A failure changes nothing it publishes: the tip tier goes back to its cadence, and its
     /// answers keep the statistics fresh and its failures are the RPC problem. The first answer of
-    /// the run that cannot be read is logged, with what was wrong.
+    /// the run that cannot be read is logged at `warn`, with what was wrong, and so are the run's
+    /// probes once they kept failing, whatever the failure ([`perf::KEPT_FAILING`] in a row): no
+    /// record or figure shows a node whose probes never answer.
     fn follow(&mut self, tip: &ProbeTip, problem: &mut Option<RpcProblem>, out: &Outputs) {
         if tip.unsupported {
             tracing::info!("zebrad has no getbestblockheightandhash: it is left out of perf");
@@ -515,6 +521,7 @@ impl Run {
                     failure.kind,
                     RpcProblemKind::Invalid | RpcProblemKind::TooLarge
                 );
+                let kept_failing = failure.in_a_row >= perf::KEPT_FAILING;
                 if unreadable && !self.told_unreadable {
                     self.told_unreadable = true;
                     tracing::warn!(
@@ -522,6 +529,14 @@ impl Run {
                         "zebrad's answer to getbestblockheightandhash cannot be read: perf has \
                          none of its blocks while the probes back off, and its tip is polled as \
                          usual"
+                    );
+                } else if kept_failing && !self.told_failing {
+                    self.told_failing = true;
+                    tracing::warn!(
+                        what = %failure.message,
+                        in_a_row = failure.in_a_row,
+                        "zebrad's getbestblockheightandhash keeps failing: perf has none of its \
+                         blocks while the probes back off, and its tip is polled as usual"
                     );
                 } else {
                     tracing::debug!(failure.message, "probing zebrad's tip failed");
@@ -1312,15 +1327,21 @@ mod tests {
         run.publish(&out);
         let published = stats.borrow().clone();
 
-        let failing = |kind| ProbeTip {
+        let failing = |kind, in_a_row| ProbeTip {
             failing: Some(crate::perf::ProbeFailure {
                 kind,
                 message: "unexpected RPC response: invalid type: sequence".into(),
+                in_a_row,
             }),
             ..answering.clone()
         };
-        for kind in [RpcProblemKind::Invalid, RpcProblemKind::Timeout] {
-            run.follow(&failing(kind), p, &out);
+        // The last has kept failing, which is logged once and changes nothing more.
+        for (kind, in_a_row) in [
+            (RpcProblemKind::Invalid, 1),
+            (RpcProblemKind::Timeout, 2),
+            (RpcProblemKind::Rpc(-32603), perf::KEPT_FAILING),
+        ] {
+            run.follow(&failing(kind, in_a_row), p, &out);
             assert_eq!(*p, None, "a failing probe is no RPC problem: {kind:?}");
             assert_eq!(*out.rpc_error.borrow(), None, "{kind:?}");
             assert_eq!(
@@ -1350,7 +1371,7 @@ mod tests {
             problem.as_ref().map(|p| p.kind),
             Some(RpcProblemKind::Rpc(-32000))
         );
-        run.follow(&failing(RpcProblemKind::Invalid), p, &out);
+        run.follow(&failing(RpcProblemKind::Invalid, 1), p, &out);
         assert_eq!(*p, problem, "a failing probe leaves the problem as it is");
         assert_eq!(*out.rpc_error.borrow(), problem);
         come_back(&mut run, mempool(), p, &out);
@@ -1458,25 +1479,55 @@ mod tests {
         lines.iter().filter(warn).cloned().collect()
     }
 
-    /// An answer to a probe that the monitor cannot read is logged at `warn` once per run, with
-    /// what was wrong; the same again, and any other failure, at `debug` only. In M6 zebrad
-    /// 8.0.0's answers failed 64 times a minute with nothing logged at `info`.
-    #[test]
-    fn an_unreadable_probe_answer_is_logged_once_per_run() {
-        let failing = |kind, message: &str| ProbeTip {
+    /// A failed probe's [`ProbeTip`], the `in_a_row`th failure in a row.
+    fn failing(kind: RpcProblemKind, message: &str, in_a_row: u32) -> ProbeTip {
+        ProbeTip {
             failing: Some(crate::perf::ProbeFailure {
                 kind,
                 message: message.into(),
+                in_a_row,
             }),
             ..ProbeTip::default()
-        };
+        }
+    }
+
+    /// An answer to a probe that the monitor cannot read is logged at `warn` once per run, with
+    /// what was wrong; the same again, and any other failure, at `debug` only, until the probes
+    /// have kept failing ([`perf::KEPT_FAILING`]). In M6 zebrad 8.0.0's answers failed 64 times
+    /// a minute with nothing logged at `info`.
+    #[test]
+    fn an_unreadable_probe_answer_is_logged_once_per_run() {
         let wrong = "unexpected RPC response: invalid type: sequence, expected a borrowed string";
-        let unreadable = failing(RpcProblemKind::Invalid, wrong);
-        let timeout = failing(RpcProblemKind::Timeout, "the probe timed out");
-        let runs = follow_logs(&[&unreadable, &timeout, &unreadable, &unreadable]);
+        let unreadable = |in_a_row| failing(RpcProblemKind::Invalid, wrong, in_a_row);
+        let timeout = failing(RpcProblemKind::Timeout, "the probe timed out", 2);
+        let runs = follow_logs(&[&unreadable(1), &timeout, &unreadable(3), &unreadable(4)]);
         let last = warns(runs.last().expect("a run"));
         assert_eq!(last.len(), 2, "once per run: {runs:?}");
         assert!(last.iter().all(|line| line.contains(wrong)), "{last:?}");
+        assert!(runs.iter().all(|lines| warns(lines).len() <= 2), "{runs:?}");
+    }
+
+    /// Probes that keep failing, whatever the failure, are logged at `warn` once per run, at the
+    /// [`perf::KEPT_FAILING`]th failure in a row, when they have backed off to about one a
+    /// minute; the ones before and after at `debug` only. Before, a node that answered every
+    /// probe with an error code other than `-32601` (say `-32603`, from a later zebrad or
+    /// Zakura), an HTTP status or an empty answer, or let every probe time out, logged nothing
+    /// at `info` or above, and perf had none of its blocks, as in M6.
+    #[test]
+    fn probes_that_keep_failing_are_logged_once_per_run() {
+        let message = "RPC error -32000: not ready";
+        let tips: Vec<ProbeTip> = (1..=perf::KEPT_FAILING + 2)
+            .map(|in_a_row| failing(RpcProblemKind::Rpc(-32000), message, in_a_row))
+            .collect();
+        let runs = follow_logs(&tips.iter().collect::<Vec<_>>());
+        let last = warns(runs.last().expect("a run"));
+        assert_eq!(last.len(), 2, "once per run: {runs:?}");
+        let at = format!("in_a_row={}", perf::KEPT_FAILING);
+        assert!(
+            last.iter()
+                .all(|line| line.contains(message) && line.contains(&at)),
+            "{last:?}"
+        );
         assert!(runs.iter().all(|lines| warns(lines).len() <= 2), "{runs:?}");
     }
 

@@ -109,12 +109,12 @@ A failure leaves the next probe untimed, and a skipped tick the one after it too
 
 | Type | Holds |
 |---|---|
-| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's hash; whether its `getblock` is done; the failing probe's error (its kind, and its text as printable ASCII cut to 200 characters) and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) since Zeal started |
+| `ProbeTip` (one `watch` per node, kept across its runs) | the last answer's hash; whether its `getblock` is done; the failing probe's error (its kind, its text as printable ASCII cut to 200 characters, and how many probes failed in a row) and whether the node lacks the method, both cleared by each new prober, as they held for an earlier run; the counts of probes (answered, errors, timeouts, summed round trip) since Zeal started |
 | `Sighting` | the node, its run, the tick, the wall time, whether it is timed, the height and hash, and the block's `BlockFacts` (size, transactions, parent, `getblock` round trip) or why there are none (`RpcFail`: error, timeout, skipped) |
 
 The counts in `ProbeTip` change silently: its receivers are woken only by a new hash, a
-finished `getblock`, a probe failing or answering again, a node without the method, or every
-10 s.
+finished `getblock`, a probe failing or answering again, the probes' 6th failure in a row (from
+which they wait 64 ticks), a node without the method, or every 10 s.
 
 ## The monitor while a node is probed
 
@@ -132,11 +132,14 @@ statistics, not their `updated_at`, not the RPC problem. From a new prober's sta
 first answer, and from a failed probe until the next answer, the monitor polls the tip on its
 usual cadence (every 10 s), whose answers keep the statistics fresh and whose failures are the
 RPC problem, as for a node that is not probed. The first answer of a run that Zeal cannot read
-(an invalid or oversized answer) is logged at `warn`, with what was wrong; other failures, and
-that one again, at `debug`. So a node whose probes keep failing gets the monitor's usual 12
-requests a minute and the backed-off probes ([The prober](#the-prober), "Failures"): about 17
-in its first minute and 13 after, well under the about 68 a minute of a probed node
-([Cost](#cost)).
+(an invalid or oversized answer) is logged at `warn`, with what was wrong, and so, once per run,
+is the probes' 6th failure in a row, whatever the failure (an error code other than `-32601`,
+an HTTP status, an empty answer, a timeout), when they have backed off to about one a minute:
+such a node is in no record and no figure, so its probe counts are shown nowhere. Other
+failures, and those again, are logged at `debug`. So a node whose probes keep failing gets the
+monitor's usual 12 requests a minute and the backed-off probes ([The prober](#the-prober),
+"Failures"): about 17 in its first minute and 13 after, well under the about 68 a minute of a
+probed node ([Cost](#cost)).
 
 In M6's run on Testnet (2026-12) every probe of zebrad 8.0.0 and Zakura 1.10.0 failed, as Zeal
 read the answer's hash as hex only. The failures were the RPC problem, and the tip, polled once
@@ -284,7 +287,8 @@ minutes: 60 ± 2 probes a minute per node and one `getblock` per block (run with
 
 `tests/perf.rs` covers the probe set's ticks, and a sighting that finds the queue full. It runs
 probers on tokio's paused clock against a scripted node: three probers on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a
-third new block skipped, each way a probe becomes untimed, and the back-off of failing probes.
+third new block skipped, each way a probe becomes untimed, the back-off of failing probes, and
+the wake at their 6th failure in a row.
 It also runs a node's monitor against fake-zebrad, whose chain can be put on a shared schedule
 with lags, jitter, skipped heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC_DELAY_MS`,
 `FAKE_ZEBRAD_GETBLOCK_DELAY_MS`; [DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)), and checks that
