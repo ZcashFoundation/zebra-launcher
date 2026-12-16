@@ -204,7 +204,7 @@ impl Store {
         let mut kept: Vec<(u64, &Rec)> = numbered.filter(|(_, r)| r.flag.is_none()).collect();
         let (by_size, by_tx) = tables.unwrap_or_else(|| {
             let week: Vec<&Rec> = kept.iter().map(|&(_, r)| r).collect();
-            self.bins(v.nodes, &week, summary.baseline.as_ref())
+            self.bins(v, &week, summary.baseline.as_ref())
         });
         kept.sort_by_key(|(_, r)| r.at_ms);
         let mut latest: Vec<&Rec> = self.recs.iter().collect();
@@ -261,24 +261,38 @@ impl Store {
     }
 
     /// The rows by size, "All sizes" first, and by transactions of `week`, each with a block.
+    /// As in the distribution ([`Self::summary`]), a node measured now has its median `getblock`
+    /// over the row's blocks every node measured now has a time for, which the row's `n` counts,
+    /// and another over its own; lags are each node's own.
     fn bins(
         &self,
-        nodes: &[(NodeId, Option<BuildTag>)],
+        v: &View,
         week: &[&Rec],
         baseline: Option<&NodeId>,
     ) -> (Vec<BinRow>, Vec<BinRow>) {
-        let cols = self.columns(nodes, week);
+        let cols = self.columns(v.nodes, week);
+        let measured: Vec<_> = (cols.iter())
+            .filter_map(|(id, col)| v.measured.contains(*id).then_some(col))
+            .collect();
         // A bin's records: those `key` puts in it, or all of them for "All sizes".
         let row = |bin: &str, key: fn(&Rec) -> Option<&'static str>| {
             let mine = |r: &Rec| bin == ALL_SIZES || key(r) == Some(bin);
             let at: Vec<usize> = (0..week.len()).filter(|&k| mine(week[k])).collect();
-            let pick = |col: &[Option<&Ob>], value: Value| {
+            let both =
+                |k: &&usize| !measured.is_empty() && measured.iter().all(|c| ms(&c[**k]).is_some());
+            let common: Vec<usize> = at.iter().filter(both).copied().collect();
+            let pick = |col: &[Option<&Ob>], value: Value, at: &[usize]| {
                 at.iter()
                     .filter_map(|&k| value(&col[k]))
                     .collect::<Vec<f64>>()
             };
             let each = cols.iter().map(|(&id, col)| {
-                let figures = [median(&pick(col, ms)), mean(&pick(col, lag))];
+                let times = if v.measured.contains(id) {
+                    &common
+                } else {
+                    &at
+                };
+                let figures = [median(&pick(col, ms, times)), mean(&pick(col, lag, &at))];
                 (id.clone(), figures)
             });
             let base = baseline.and_then(|id| cols.get(id));
@@ -291,7 +305,7 @@ impl Store {
             });
             (!at.is_empty()).then(|| BinRow {
                 bin: bin.to_owned(),
-                n: at.len(),
+                n: common.len(),
                 nodes: each.collect(),
                 comparisons: comparisons.collect(),
             })
@@ -1139,6 +1153,41 @@ mod tests {
             picked.by_size[0].comparisons.contains_key(a),
             "against node-b"
         );
+    }
+
+    /// Audit of M6: a bin's medians follow the distribution's block set. node-b timed out on
+    /// the first 20 blocks, so node-a's median is over the 20 both have a time for, which `n`
+    /// counts, not over its 40; node-c, not measured now, keeps its own blocks, and lags are
+    /// each node's own.
+    #[test]
+    fn a_bins_medians_span_the_blocks_every_measured_node_has_a_time_for() {
+        let mut store = Store::default();
+        for k in 0..40 {
+            let b = Obs {
+                getblock: Some(Rtt::Timeout),
+                ..seen(500, 0.0, 1)
+            };
+            let mut nodes = vec![
+                ("node-a", seen(0, if k < 20 { 1.0 } else { 3.0 }, 1)),
+                ("node-b", if k < 20 { b } else { seen(500, 2.0, 1) }),
+            ];
+            if k < 10 {
+                nodes.push(("node-c", seen(0, 5.0, 1)));
+            }
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let nodes = ["node-a", "node-b", "node-c"].map(|n| (id(n), Some(BuildTag(1))));
+        let view = View {
+            measured: [id("node-a"), id("node-b")].into(),
+            ..view(&nodes, &nodes[0].0)
+        };
+        let page = store.page(&view, None).expect("records");
+        let all = &page.by_size[0];
+        assert_eq!(all.n, 20);
+        assert_eq!(all.nodes[&id("node-a")], [Some(3.0), Some(0.0)]);
+        assert_eq!(all.nodes[&id("node-b")], [Some(2.0), Some(500.0)]);
+        assert_eq!(all.nodes[&id("node-c")], [Some(5.0), Some(0.0)]);
+        assert_eq!(page.summary.common_n, all.n, "the distribution's block set");
     }
 
     /// The latest 10 are the newest records by time, newest first, with stale and split ones

@@ -180,9 +180,10 @@ pub struct Point {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BinRow {
     pub bin: String,
-    /// Its blocks.
+    /// Its blocks every node measured now has a `getblock` time for, as the distribution's.
     pub n: usize,
-    /// Each node's median `getblock` time and mean lag over them.
+    /// Each node's median `getblock` time over those blocks (a node not measured now, over its
+    /// own), and its mean lag over its own.
     pub nodes: BTreeMap<NodeId, [Option<f64>; 2]>,
     /// Each comparator: `getblock`'s ratio as the headline words it, and its lag less the
     /// baseline's.
