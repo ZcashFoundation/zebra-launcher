@@ -511,8 +511,8 @@ pub fn get_status_doc(state: State<'_, AppState>, alerts: bool) -> StatusDoc {
 }
 
 /// `network`'s Performance page (docs/PERF.md) with only the chart points
-/// after `since` (a point's `seq`), or all of them when `since` is past the
-/// newest (Zeal started again); `None` while the network has no perf record.
+/// after `since` (a point's `seq`, which counts within the page's `rev`);
+/// `None` while the network has no perf record.
 #[tauri::command]
 pub fn get_perf_view(
     state: State<'_, AppState>,

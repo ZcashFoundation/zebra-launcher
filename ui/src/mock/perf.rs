@@ -107,8 +107,8 @@ fn rolling(values: &[f64], stat: fn(&[f64]) -> Option<f64>) -> Vec<Option<f64>> 
     each.collect()
 }
 
-/// `network`'s page at the mock's clock, with only the points after `since`, or all of them
-/// when `since` is past the newest; `None` with fewer than 2 nodes on it.
+/// `network`'s page at the mock's clock, with only the points after `since`; `None` with fewer
+/// than 2 nodes on it.
 pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfView> {
     sleep(50).await;
     let mut ids: Vec<(NodeId, NodeKind)> = (nodes::list().into_iter())
@@ -136,7 +136,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     let trends: Vec<_> = (0..ids.len())
         .map(|j| (rolling(&lags[j], mean), rolling(&times[j], median)))
         .collect();
-    let since = since.filter(|&since| since <= newest).unwrap_or(0);
+    let since = since.unwrap_or(0);
     let points = (kept.iter().enumerate())
         .filter(|(_, b)| b.seq > since)
         .map(|(k, b)| Point {
@@ -316,6 +316,8 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         comparisons,
     };
     Some(PerfView {
+        // The blocks follow from their seq alone, so the page never changes otherwise.
+        rev: 1,
         summary,
         headline,
         points: points.collect(),

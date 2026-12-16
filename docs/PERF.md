@@ -225,12 +225,20 @@ far)", then `comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#dig
 With the figures the task builds each network's page (`PerfView`), and publishes both
 networks' in a `watch` (`PerfPages`, which `Zeal` holds as `perf`). The `get_perf_view(network,
 since)` command, which the desktop's page and the website poll while the page is shown, borrows
-it and clones the page, keeping only the chart points whose `seq` is above `since`, or all of
-them when `since` is past the newest (Zeal started again). It answers `null` while the network
-has no record, and at most 720 points with the rest.
+it and clones the page, keeping only the chart points whose `seq` is above `since`. It answers
+`null` while the network has no record, and at most 720 points with the rest.
+
+A client keeps the points it has, asks with `since` set to the highest `seq` among them, and
+memoizes the page on `rev` and `summary.seq`. `rev` starts from the wall clock in ms at each
+start of the task, and changes whenever the page changes other than by a new record: a node
+added or removed, a node's build (whose old values the points then leave out), the baseline, the
+probe set, whether the network is measured, or a point pruned (only while fewer than 720 are
+kept). When `rev` changes, the client drops its points and asks again with no `since`. A point
+is sent once, with its trends as they stood then.
 
 | Field | Holds |
 |---|---|
+| `rev` | the page's revision, as above |
 | `summary` | the status document's `perf` block of the network |
 | `headline.<id>` | each comparator against the baseline in the digest's words: `arrival` (as the digest's line), `getblock` (`comparison_text` of the ratio) and `saving` (`saving_text`, then "(median of n blocks)") |
 | `points` | the newest 720 records not flagged, ordered by `at` (about 5 h at 25 s blocks): `seq`, `at_ms`, `height`, and for each node shown with a lag or a `getblock` time, four values in ms (`nodes.<id>`, `null` where none): its lag, the rolling mean of its lags, its `getblock` time and the rolling median of its `getblock` times (`rolling_means`, `rolling_medians` over its values among these points; a gap over 10 minutes starts a trend again) |

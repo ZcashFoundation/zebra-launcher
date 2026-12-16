@@ -135,6 +135,10 @@ pub struct MeanDiff {
 /// A network's Performance page (docs/PERF.md, "The Performance page"), for `get_perf_view`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PerfView {
+    /// New at each start of the Alerts task, and whenever the page changes other than by a new
+    /// record. A client memoizes the page on `rev` and `summary.seq`, and when `rev` changes
+    /// drops its points and asks again with no `since`.
+    pub rev: u64,
     /// The status document's figures of the network.
     pub summary: PerfStatus,
     pub headline: BTreeMap<NodeId, Headline>,

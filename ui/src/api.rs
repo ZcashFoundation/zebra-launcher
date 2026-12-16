@@ -314,7 +314,7 @@ struct PerfViewArgs {
 }
 
 /// `network`'s Performance page ([`PerfView`]) with only the chart points after `since` (a
-/// point's `seq`), or all of them when `since` is past the newest; `None` without a record.
+/// point's `seq`; when the page's `rev` changes, ask again without one); `None` without a record.
 #[expect(dead_code, reason = "the Performance page (M6 S12) asks for it")]
 pub async fn get_perf_view(network: Network, since: Option<u64>) -> ApiResult<Option<PerfView>> {
     if !is_tauri() {

@@ -431,7 +431,7 @@ herd](#the-herd). `get_status_doc {alerts}` returns the Alerts task's newest sta
 without its alert list unless `alerts` ([ALERTS.md](ALERTS.md#status-document)).
 `get_perf_view {network, since}` returns the network's Performance page (`perf::PerfView`),
 with only the chart points whose `seq` is above `since`, or `null` while the network has no
-perf record ([PERF.md](PERF.md#the-performance-page)).
+perf record; a new `rev` voids the points a client holds ([PERF.md](PERF.md#the-performance-page)).
 `set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
 Zeal (`zeal`) or of the computer (`machine`) from the stored history

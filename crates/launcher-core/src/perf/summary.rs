@@ -44,14 +44,16 @@ pub struct Store {
     recs: VecDeque<Rec>,
     /// The records kept since the store was made.
     seq: u64,
-    /// What the figures were last summed with ([`Self::changed`]).
-    summed: Option<Summed>,
+    /// The pages' [`PerfView::rev`].
+    rev: u64,
+    /// What the figures were last summed with ([`Self::changed`]): the records kept, and the
+    /// rest.
+    summed: Option<(u64, Summed)>,
 }
 
-/// The records kept, the nodes with their builds, the baseline set, the probe set, and whether
-/// the network is measured.
+/// The nodes with their builds, the baseline set, the probe set, and whether the network is
+/// measured.
 type Summed = (
-    u64,
     Vec<(NodeId, Option<BuildTag>)>,
     Option<NodeId>,
     BTreeSet<NodeId>,
@@ -128,13 +130,22 @@ impl Store {
 
     /// Whether `v` sums other figures than the last time this was asked, which it notes: a
     /// record came, or a node, its build (known only once its binary is hashed), the baseline
-    /// set, the probe set or whether the network is measured changed.
+    /// set, the probe set or whether the network is measured changed. Each but a record changes
+    /// the pages' `rev`.
     pub fn changed(&mut self, v: &View) -> bool {
-        let (nodes, baseline) = (v.nodes.to_vec(), v.baseline.cloned());
-        let now = Some((self.seq, nodes, baseline, v.measured.clone(), v.measuring));
-        let changed = self.summed != now;
-        self.summed = now;
-        changed
+        let with = (
+            v.nodes.to_vec(),
+            v.baseline.cloned(),
+            v.measured.clone(),
+            v.measuring,
+        );
+        let (records, rest) = match self.summed.take() {
+            Some((seq, last)) => (seq != self.seq, last != with),
+            None => (true, true),
+        };
+        self.rev = self.rev.wrapping_add(u64::from(rest));
+        self.summed = Some((self.seq, with));
+        records || rest
     }
 
     /// Drops the records older than [`KEEP_MS`] before `now_ms`, from the oldest kept on, so
@@ -147,12 +158,22 @@ impl Store {
     }
 
     /// The page of `v` once its figures changed ([`Self::changed`]), pruned to `now_ms`; `None`
-    /// while they did not.
+    /// while they did not. A store's `rev` starts at the `now_ms` of its first page, so that each
+    /// start of the task has its own, and changes when a point a client may hold is pruned.
     pub fn refresh(&mut self, v: &View, now_ms: u64) -> Option<Option<PerfView>> {
+        if self.summed.is_none() {
+            self.rev = now_ms;
+        }
         if !self.changed(v) {
             return None;
         }
+        let kept = |store: &Self| store.recs.iter().filter(|r| r.flag.is_none()).count();
+        let before = kept(self);
         self.prune(now_ms);
+        // The points are the newest POINTS kept: fewer are left, so a pruned one was a point.
+        if kept(self) < before.min(POINTS) {
+            self.rev = self.rev.wrapping_add(1);
+        }
         Some(self.page(v))
     }
 
@@ -179,6 +200,7 @@ impl Store {
                 .collect(),
         });
         Some(PerfView {
+            rev: self.rev,
             headline: headline(&summary),
             summary,
             points: self.points(v.nodes, &kept[kept.len().saturating_sub(POINTS)..]),
@@ -381,11 +403,10 @@ impl Store {
     }
 }
 
-/// `network`'s page with only the points after `since`, as `get_perf_view` answers it; a
-/// `since` past its newest record's seq (Zeal started again) keeps them all.
+/// `network`'s page with only the points after `since`, as `get_perf_view` answers it. A `since`
+/// of another `rev` (Zeal started again) means nothing: the client asks again without one.
 pub fn page_since(pages: &PerfPages, network: Network, since: Option<u64>) -> Option<PerfView> {
     let mut page = PerfView::clone(pages[index(network)].as_ref()?);
-    let since = since.filter(|&since| since <= page.summary.seq);
     page.points.retain(|point| point.seq > since.unwrap_or(0));
     Some(page)
 }
@@ -858,9 +879,9 @@ mod tests {
         }
     }
 
-    /// `get_perf_view` keeps the points after `since`; one past the newest seq (Zeal started
-    /// again) keeps them all, a network without records has no page, and a record keeps its seq
-    /// when older ones are dropped.
+    /// `get_perf_view` keeps the points after `since`; one past the newest seq (of another
+    /// start, which `rev` tells) keeps none, a network without records has no page, and a record
+    /// keeps its seq when older ones are dropped.
     #[test]
     fn since_keeps_the_points_after_it() {
         let mut store = Store::default();
@@ -876,11 +897,79 @@ mod tests {
         assert_eq!(seqs(None), Some((1..=30).collect()));
         assert_eq!(seqs(Some(27)), Some(vec![28, 29, 30]));
         assert_eq!(seqs(Some(30)), Some(vec![]));
-        assert_eq!(seqs(Some(31)), seqs(None), "Zeal started again");
+        assert_eq!(seqs(Some(31)), Some(vec![]));
         assert_eq!(page_since(&pages, Network::Testnet, None), None);
         store.prune(AT + KEEP_MS + 10 * MIN);
         let first = page(&store, &nodes).points.first().map(|p| p.seq);
         assert_eq!(first, Some(11), "k = 10, after 10 dropped");
+    }
+
+    /// `rev` starts at the first page's clock and stays with a new record. It changes with the
+    /// baseline, with a node's build (whose old values the points then leave out), and with a
+    /// point pruned, which only happens while fewer than 720 are kept; a store made later (a
+    /// start of the task) has another.
+    #[test]
+    fn rev_changes_with_all_but_a_new_record() {
+        let push = |store: &mut Store, k: u64, b_build: u64| {
+            let b = seen(500, 2.0, b_build);
+            store.push(&block(
+                AT + k * MIN,
+                vec![("node-a", seen(0, 1.0, 1)), ("node-b", b)],
+            ));
+        };
+        let refresh = |store: &mut Store, v: &View, now: u64| {
+            let page = store.refresh(v, now).expect("changed");
+            page.expect("records")
+        };
+        let mut store = Store::default();
+        (0..10).for_each(|k| push(&mut store, k, 1));
+        let (a, b) = (id("node-a"), id("node-b"));
+        let nodes = [
+            (a.clone(), Some(BuildTag(1))),
+            (b.clone(), Some(BuildTag(1))),
+        ];
+        let first = refresh(&mut store, &view(&nodes, &a), AT + 10 * MIN).rev;
+        push(&mut store, 10, 1);
+        let page = refresh(&mut store, &view(&nodes, &a), AT + 11 * MIN);
+        assert_eq!((page.rev, page.summary.seq), (first, 11), "a new record");
+        let picked = refresh(&mut store, &view(&nodes, &b), AT + 11 * MIN);
+        assert_ne!(picked.rev, first, "another baseline");
+        assert_eq!(picked.summary.seq, 11);
+        push(&mut store, 11, 2);
+        let built = [
+            (a.clone(), Some(BuildTag(1))),
+            (b.clone(), Some(BuildTag(2))),
+        ];
+        let page = refresh(&mut store, &view(&built, &b), AT + 12 * MIN);
+        assert_ne!(page.rev, picked.rev, "node-b's build");
+        let shown = |page: &PerfView| {
+            (page.points.iter())
+                .filter(|p| p.nodes.contains_key(&b))
+                .count()
+        };
+        assert_eq!(shown(&page), 1, "only build 2's record");
+        push(&mut store, 12, 2);
+        let pruned = refresh(&mut store, &view(&built, &b), AT + KEEP_MS + MIN / 2);
+        assert_eq!(pruned.points.first().map(|p| p.seq), Some(2));
+        assert_ne!(
+            pruned.rev, page.rev,
+            "the record at AT, a point, was pruned"
+        );
+        let mut later = Store::default();
+        push(&mut later, 0, 1);
+        let other = refresh(&mut later, &view(&nodes, &a), AT + 13 * MIN).rev;
+        assert!(![first, picked.rev, page.rev, pruned.rev].contains(&other));
+        // Of 731 kept, pruning the oldest 5 leaves 726, so no point a client holds goes.
+        let mut full = Store::default();
+        (0..730).for_each(|k| push(&mut full, k, 1));
+        let rev = refresh(&mut full, &view(&nodes, &a), AT).rev;
+        push(&mut full, 730, 1);
+        let page = refresh(
+            &mut full,
+            &view(&nodes, &a),
+            AT + KEEP_MS + 4 * MIN + MIN / 2,
+        );
+        assert_eq!((page.rev, page.points.len()), (rev, POINTS));
     }
 
     /// The tables by size and by transactions span the 7 days kept, not the day, and leave out
