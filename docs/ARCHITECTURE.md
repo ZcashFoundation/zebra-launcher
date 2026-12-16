@@ -1506,9 +1506,11 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   watch as the `herd` event and answers `get_herd` (`src-tauri/src/bridge.rs`,
   `commands.rs`).
 - **The UI** keeps each network's view (`AppState.herds`). For the network the window shows,
-  the overview starts with the herd's sentence, each counted node's card says where it stands
-  ("In the herd: agrees"), the network's tab in the sidebar has a check while the nodes agree,
-  a warning mark or a cross for a problem, and a node's sidebar item has its state in its title
+  the overview starts with the herd's sentence and a line per split (sides, tips, the last
+  common block and both first divergent hashes, cut, and whole in its tooltip and Copy), each
+  counted node's card says where it stands ("In the herd: agrees"), the network's tab in the
+  sidebar has a check while the nodes agree, a warning mark or a cross for a problem, and a
+  node's sidebar item has its state in its title
   (`ui/src/herd_view.rs`, pure and tested natively). The sentence names the top block, so a
   screen reader hears it only when the herd's state or level changes (`announcement`), and
   the tab's accessible name carries the state without heights (`tab_state`); the tooltip has

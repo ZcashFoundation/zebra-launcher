@@ -11,7 +11,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
-    components::zebrad_channel::ProgramChip,
+    components::{outcome_note::OutcomeNote, transient::Transient, zebrad_channel::ProgramChip},
     format::{controls, local_datetime_short, thousands},
     herd_view,
     node_state::NodeState,
@@ -165,7 +165,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
 }
 
 /// The network's herd in one sentence (docs/HERD.md): whether its nodes agree, or who is
-/// behind, stuck or on another chain. Nothing for a network without a herd.
+/// behind, stuck or on another chain, and its splits. Nothing for a network without a herd.
 #[component]
 fn HerdLine() -> impl IntoView {
     let state = AppState::get();
@@ -175,6 +175,7 @@ fn HerdLine() -> impl IntoView {
     let announced = Memo::new(move |previous: Option<&Option<herd_view::Announcement>>| {
         herd_view::announcement(previous.and_then(Option::as_ref), herd().as_ref())
     });
+    let splits = Memo::new(move |_| herd().as_ref().map_or(vec![], herd_view::split_lines));
     view! {
         <span class="visually-hidden" role="status">
             {move || announced.with(|said| said.as_ref().map(|said| said.text.clone()))}
@@ -190,6 +191,28 @@ fn HerdLine() -> impl IntoView {
                 </p>
             })
         }}
+        {move || splits.get().into_iter().map(|(cut, whole)| view! { <SplitLine cut whole /> }).collect_view()}
+    }
+}
+
+/// A split's line, its hashes whole in its title and in what its Copy button copies.
+#[component]
+fn SplitLine(cut: String, whole: String) -> impl IntoView {
+    let copied = Transient::new();
+    let copy = move |text: String| {
+        spawn_local(async move {
+            copied.report(match crate::clipboard::copy_to_clipboard(&text).await {
+                Ok(()) => Ok("Copied".to_owned()),
+                Err(error) => Err(format!("Copy failed: {error}")),
+            });
+        })
+    };
+    view! {
+        <p class="herd-line herd-tone-problem">
+            <span title=whole.clone()>{cut}</span>
+            <button class="link" type="button" on:click=move |_| copy(whole.clone())>"Copy"</button>
+            <OutcomeNote outcome=copied.signal() />
+        </p>
     }
 }
 

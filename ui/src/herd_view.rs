@@ -1,13 +1,15 @@
 //! The herd as the window shows it (docs/HERD.md, UI): the overview's sentence for the
-//! network shown, each node's state on its card, the glyph on the network's tab and the words
-//! a sidebar item's title gains. Pure Rust, tested natively. The views come from the
-//! backend's `herd` event, or from the mock's engine; a network without a herd (one node)
-//! shows nothing, so one node looks as it always did.
+//! network shown and a line per split under it, each node's state on its card, the glyph on
+//! the network's tab and the words a sidebar item's title gains. Pure Rust, tested natively.
+//! The views come from the backend's `herd` event, or from the mock's engine; a network
+//! without a herd (one node) shows nothing, so one node looks as it always did.
 
 use launcher_types::{
     Level, Network, NodeId,
-    herd::{HerdState, HerdView},
+    herd::{BlockRef, HerdState, HerdView, Split},
 };
+
+use crate::format::{short_hash, thousands};
 
 /// How the herd's words read, as a colour beside the word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,34 @@ pub fn node_state(view: Option<&HerdView>, node: &NodeId) -> Option<(String, Str
     ))
 }
 
+/// A line per split of the herd's chains (docs/HERD.md, Splits): its hashes cut by
+/// [`short_hash`], and whole for its title and its Copy button.
+pub fn split_lines(view: &HerdView) -> Vec<(String, String)> {
+    let name = |id: &NodeId| view.node(id).map_or(id.to_string(), |n| n.name.clone());
+    let names = |ids: &[NodeId]| ids.iter().map(name).collect::<Vec<_>>().join(", ");
+    let line = |split: &Split, hash: fn(&str) -> String| {
+        let at = |b: &BlockRef| format!("{} {}", thousands(b.height.into()), hash(&b.hash));
+        let side = |ids: &[NodeId], tip: &BlockRef| format!("{} (tip {})", names(ids), at(tip));
+        let common = match &split.last_common {
+            Some(block) => format!("split after block {}", at(block)),
+            None => "have no common block".into(),
+        };
+        let (height, a, b) = &split.first_divergent;
+        let window = "; past the 1,000-block rollback window";
+        format!(
+            "{} and {} {common}; first divergent block {}: {} against {}{}",
+            side(&split.a, &split.tip_a),
+            side(&split.b, &split.tip_b),
+            thousands((*height).into()),
+            hash(a),
+            hash(b),
+            if split.past_rollback { window } else { "" },
+        )
+    };
+    let both = |split| (line(split, short_hash), line(split, str::to_owned));
+    view.splits.iter().map(both).collect()
+}
+
 /// What a node's sidebar item adds to its title: "in the herd: 6 blocks behind".
 pub fn title_part(view: Option<&HerdView>, node: &NodeId) -> Option<String> {
     let (word, _, _) = node_state(view, node)?;
@@ -180,7 +210,7 @@ mod tests {
 
     use launcher_types::{
         Network,
-        herd::{BuildTag, Family, NodeInHerd, Relation},
+        herd::{BlockRef, BuildTag, Family, NodeInHerd, Relation, Split},
     };
 
     use super::*;
@@ -297,6 +327,89 @@ mod tests {
         assert_eq!(
             announcement(Some(&said), Some(&testnet)).map(|said| said.text),
             Some(testnet.headline.clone())
+        );
+    }
+
+    /// A hash of zeros that ends in `end`, as a Mainnet block's starts with about 8 zeros.
+    fn hash(end: &str) -> String {
+        format!("{end:0>64}")
+    }
+
+    /// `zakura-a` and `zakura-c` on one chain, `zebrad-b` on another, apart since `common`.
+    fn split(common: Option<u32>, past_rollback: bool) -> HerdView {
+        let node = |id: &str, name: &str| NodeInHerd {
+            id: NodeId::new(id).expect("a valid slug"),
+            name: name.into(),
+            ..view(HerdState::Split, Level::Problem).nodes[0].clone()
+        };
+        let block = |height, end| BlockRef {
+            height,
+            hash: hash(end),
+        };
+        let id = |id| NodeId::new(id).expect("a valid slug");
+        HerdView {
+            nodes: vec![
+                node("zakura-a", "Zakura · A"),
+                node("zebrad-b", "Zebra · B"),
+                node("zakura-c", "Zakura · C"),
+            ],
+            splits: vec![Split {
+                a: vec![id("zakura-a"), id("zakura-c")],
+                b: vec![id("zebrad-b")],
+                tip_a: block(3_651_210, "3c4d"),
+                tip_b: block(3_651_190, "7d6c"),
+                last_common: common.map(|height| block(height, "a1b2")),
+                first_divergent: (
+                    common.map_or(0, |height| height + 1),
+                    hash("5c6d"),
+                    hash("7e8f"),
+                ),
+                past_rollback,
+            }],
+            ..view(HerdState::Split, Level::Problem)
+        }
+    }
+
+    /// The line of the view's one split, with its hashes cut.
+    fn split_line(view: &HerdView) -> String {
+        let lines = split_lines(view);
+        assert_eq!(lines.len(), 1);
+        lines[0].0.clone()
+    }
+
+    #[test]
+    fn a_split_names_every_node_of_each_side_and_cuts_its_hashes_at_both_ends() {
+        let view = split(Some(3_651_100), false);
+        assert_eq!(
+            split_line(&view),
+            "Zakura · A, Zakura · C (tip 3,651,210 0000…3c4d) and Zebra · B (tip 3,651,190 \
+             0000…7d6c) split after block 3,651,100 0000…a1b2; first divergent block 3,651,101: \
+             0000…5c6d against 0000…7e8f"
+        );
+        // The line's title and its Copy button have the hashes whole.
+        let whole = &split_lines(&view)[0].1;
+        for end in ["3c4d", "7d6c", "a1b2", "5c6d", "7e8f"] {
+            assert!(whole.contains(&hash(end)), "{whole}");
+        }
+        // No herd, no split lines.
+        assert!(split_lines(&HerdView::off(Network::Mainnet, SystemTime::UNIX_EPOCH)).is_empty());
+    }
+
+    #[test]
+    fn a_split_from_genesis_has_no_common_block_and_one_past_the_window_says_so() {
+        assert_eq!(
+            split_line(&split(None, false)),
+            "Zakura · A, Zakura · C (tip 3,651,210 0000…3c4d) and Zebra · B (tip 3,651,190 \
+             0000…7d6c) have no common block; first divergent block 0: 0000…5c6d against \
+             0000…7e8f"
+        );
+        let line = split_line(&split(Some(3_649_000), true));
+        assert!(
+            line.ends_with(
+                "first divergent block 3,649,001: 0000…5c6d against 0000…7e8f; past the 1,000-block \
+                 rollback window"
+            ),
+            "{line}"
         );
     }
 

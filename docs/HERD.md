@@ -161,6 +161,20 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   can't finish (a failed probe, a node set aside or restarting) stays in the view. The actor
   tests run the same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
 
+**M6, the split lines.**
+
+- Under the herd's sentence, the overview shows a line per split: "Zakura · A, Zakura · C
+  (tip 3,651,210 0000…3c4d) and Zebra · B (tip 3,651,190 0000…7d6c) split after block
+  3,651,100 0000…a1b2; first divergent block 3,651,101: 0000…5c6d against 0000…7e8f". It
+  says "have no common block" when even the genesis blocks differ, and ends "; past the
+  1,000-block rollback window" when neither side can switch to the other by itself.
+- Each side names all its nodes, the one at its top first. Each hash is cut to its ends
+  (`format::short_hash`), as Mainnet hashes start with about 8 zeros; the line's tooltip has
+  them whole, and its Copy button copies the line with them whole.
+- The lines come from `HerdView.splits`, which the `herd` event already carries, as will the
+  herds the website's `web_poll` returns (M8). Nothing new is asked. The mock shows them with
+  `?herd&agree=deepfork` and `otherchain`.
+
 ## Goals and non-goals
 
 ### Goals
