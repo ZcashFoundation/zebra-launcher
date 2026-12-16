@@ -1421,22 +1421,10 @@ mod tests {
         }
     }
 
-    /// An answer to a probe that the monitor cannot read is logged at `warn` once per run, with
-    /// what was wrong; the same again, and any other failure, at `debug` only. In M6 zebrad
-    /// 8.0.0's answers failed 64 times a minute with nothing logged at `info`.
-    #[test]
-    fn an_unreadable_probe_answer_is_logged_once_per_run() {
+    /// The lines logged while two [`Run`]s each follow `tips`, one list per try, the last list a
+    /// try with a warning in it, or the third.
+    fn follow_logs(tips: &[&ProbeTip]) -> Vec<Vec<String>> {
         use tracing_subscriber::layer::SubscriberExt;
-        let failing = |kind, message: &str| ProbeTip {
-            failing: Some(crate::perf::ProbeFailure {
-                kind,
-                message: message.into(),
-            }),
-            ..ProbeTip::default()
-        };
-        let wrong = "unexpected RPC response: invalid type: sequence, expected a borrowed string";
-        let unreadable = failing(RpcProblemKind::Invalid, wrong);
-        let timeout = failing(RpcProblemKind::Timeout, "the probe timed out");
         let (tx, rx) = std::sync::mpsc::channel();
         let guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
@@ -1449,7 +1437,7 @@ mod tests {
             tracing::callsite::rebuild_interest_cache();
             for _ in 0..2 {
                 let (mut run, out, _stats) = run_and_outputs();
-                for tip in [&unreadable, &timeout, &unreadable, &unreadable] {
+                for tip in tips {
                     run.follow(tip, &mut None, &out);
                 }
             }
@@ -1461,10 +1449,31 @@ mod tests {
             }
         }
         drop(guard);
-        let warns = |lines: &Vec<String>| -> Vec<String> {
-            let warn = |line: &&String| line.starts_with("WARN");
-            lines.iter().filter(warn).cloned().collect()
+        runs
+    }
+
+    /// The warnings among `lines`.
+    fn warns(lines: &[String]) -> Vec<String> {
+        let warn = |line: &&String| line.starts_with("WARN");
+        lines.iter().filter(warn).cloned().collect()
+    }
+
+    /// An answer to a probe that the monitor cannot read is logged at `warn` once per run, with
+    /// what was wrong; the same again, and any other failure, at `debug` only. In M6 zebrad
+    /// 8.0.0's answers failed 64 times a minute with nothing logged at `info`.
+    #[test]
+    fn an_unreadable_probe_answer_is_logged_once_per_run() {
+        let failing = |kind, message: &str| ProbeTip {
+            failing: Some(crate::perf::ProbeFailure {
+                kind,
+                message: message.into(),
+            }),
+            ..ProbeTip::default()
         };
+        let wrong = "unexpected RPC response: invalid type: sequence, expected a borrowed string";
+        let unreadable = failing(RpcProblemKind::Invalid, wrong);
+        let timeout = failing(RpcProblemKind::Timeout, "the probe timed out");
+        let runs = follow_logs(&[&unreadable, &timeout, &unreadable, &unreadable]);
         let last = warns(runs.last().expect("a run"));
         assert_eq!(last.len(), 2, "once per run: {runs:?}");
         assert!(last.iter().all(|line| line.contains(wrong)), "{last:?}");
