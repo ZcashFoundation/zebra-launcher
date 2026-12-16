@@ -128,16 +128,27 @@ async fn fixture_from(
     first_run_done: bool,
     config: impl FnOnce(&Paths) -> RegistryConfig,
 ) -> Fixture {
+    fixture_stored(first_run_done, Vec::new(), config).await
+}
+
+/// [`fixture_from`], with `stored` in `launcher.json` after the first node before the registry
+/// starts: nodes an earlier run added.
+async fn fixture_stored(
+    first_run_done: bool,
+    stored: Vec<NodeSpec>,
+    config: impl FnOnce(&Paths) -> RegistryConfig,
+) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("dirs");
     let settings = SettingsStore::open(&paths).expect("settings");
-    within(settings.save_nodes(vec![NodeSpec {
+    let first = NodeSpec {
         ports: zebrad_ports(),
         ..NodeSpec::first(Network::Mainnet)
-    }]))
-    .await
-    .expect("the first node");
+    };
+    within(settings.save_nodes(std::iter::once(first).chain(stored).collect()))
+        .await
+        .expect("the first node");
     within(settings.update(move |s| s.first_run_done = first_run_done))
         .await
         .expect("first run");
@@ -192,7 +203,27 @@ async fn wait_for(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
-    let fx = fixture_from(true, |paths| {
+    let others = [
+        (ZebradChannel::Beta, Network::Testnet, "Zebra Beta"),
+        (ZebradChannel::Nightly, Network::Mainnet, "Zebra Nightly"),
+    ];
+    // A channel the pins make unavailable (Beta or Nightly, while its pin is not newer than
+    // stable) is not offered to a new node, but a node added while it was offered still runs it:
+    // such a node is stored before the registry starts.
+    let stored_id = |channel: ZebradChannel| id(&format!("zebrad-{}", channel.as_str()));
+    let stored = others
+        .iter()
+        .filter(|(channel, ..)| !channel.is_available())
+        .map(|&(channel, network, name)| NodeSpec {
+            id: stored_id(channel),
+            name: name.into(),
+            program: NodeProgram::from_channel(channel),
+            ports: zebrad_ports(),
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(network)
+        })
+        .collect();
+    let fx = fixture_stored(true, stored, |paths| {
         let source = fake_zebrad();
         let file_name = source
             .file_name()
@@ -234,23 +265,21 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
 
     let first = fx.registry.first().expect("the stable node");
     let mut nodes = vec![(ZebradChannel::Stable, first)];
-    for (channel, network, name) in [
-        (ZebradChannel::Beta, Network::Testnet, "Zebra Beta"),
-        (ZebradChannel::Nightly, Network::Mainnet, "Zebra Nightly"),
-    ] {
-        assert!(
-            channel.is_available(),
-            "{} must be testable",
-            channel.as_str()
-        );
+    for (channel, network, name) in others {
         let requested = NodeDraft {
             program: NodeProgram::from_channel(channel),
             ..draft(network, name)
         };
-        let info = within(fx.registry.add(requested))
-            .await
-            .expect("add channel node");
-        let node = fx.registry.node(&info.id).expect("channel node handle");
+        let added = within(fx.registry.add(requested)).await;
+        let node = if channel.is_available() {
+            let info = added.expect("add channel node");
+            fx.registry.node(&info.id).expect("channel node handle")
+        } else {
+            assert_eq!(added, Err(NodeError::ProgramUnavailable(channel)));
+            fx.registry
+                .node(&stored_id(channel))
+                .expect("the stored channel node")
+        };
         nodes.push((channel, node));
     }
 

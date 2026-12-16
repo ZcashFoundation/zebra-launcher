@@ -1,6 +1,7 @@
 //! Zebra's bundled release channels: the choice in the add-node dialog and Node settings, and
-//! the compact channel labels used wherever a node is named. A newer channel may upgrade a
-//! node's database to a format Stable cannot open, which the choice warns about.
+//! the compact channel labels used wherever a node is named. A prerelease channel's database
+//! format can differ from Stable's, so switching a node's channel can cost it its chain state,
+//! which the choice warns about.
 
 use launcher_types::{NodeKind, NodeProgram, ZebradChannel};
 use leptos::prelude::*;
@@ -43,27 +44,30 @@ fn availability_note_if(channel: ZebradChannel, available: bool) -> Option<Strin
         return None;
     }
     Some(match channel {
-        ZebradChannel::Beta => format!(
-            "Beta {} is not newer than Stable {}, so Beta cannot be selected.",
-            channel.version(),
-            ZebradChannel::Stable.version()
-        ),
-        _ => format!(
+        ZebradChannel::Stable => format!(
             "{} is not available in this build of Zeal.",
             channel.label()
+        ),
+        ZebradChannel::Beta | ZebradChannel::Nightly => format!(
+            "{label} {} is not newer than Stable {}, so {label} cannot be selected.",
+            channel.version(),
+            ZebradChannel::Stable.version(),
+            label = channel.label()
         ),
     })
 }
 
-/// The database and maturity warning for a prerelease channel.
+/// The database and maturity warning for a prerelease channel. Its words hold whichever of the
+/// channel and Stable is newer: the pins offer the channel only while it is newer, but a node
+/// may already run an older one, and a re-pin changes no words.
 pub fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Experimental preview. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
+            "Experimental preview. A node switched between Beta and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
         ZebradChannel::Nightly => Some(
-            "Experimental development build; expect breaking changes. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
+            "Experimental development build; expect breaking changes. A node switched between Nightly and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
     }
 }
@@ -233,20 +237,33 @@ mod tests {
                 current,
                 "forced-unavailable Beta must preserve {current:?}"
             );
+            let nightly = ZebradChannel::Nightly;
             assert_eq!(
-                select_channel(current, ZebradChannel::Nightly, true),
-                ZebradChannel::Nightly
+                select_channel(current, nightly, true),
+                if nightly.is_available() {
+                    nightly
+                } else {
+                    current
+                }
             );
         }
     }
 
     #[test]
-    fn an_unavailable_beta_explains_the_stable_version_rule() {
-        let note = availability_note_if(ZebradChannel::Beta, false).expect("Beta is unavailable");
-        assert!(note.contains(ZebradChannel::Beta.version()), "{note}");
-        assert!(note.contains(ZebradChannel::Stable.version()), "{note}");
-        assert!(note.contains("not newer"), "{note}");
-        assert_eq!(availability_note(ZebradChannel::Beta, true), Some(note));
+    fn an_unavailable_prerelease_explains_the_stable_version_rule() {
+        for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
+            let note = availability_note_if(channel, false).expect("the channel is unavailable");
+            assert!(note.starts_with(channel.label()), "{note}");
+            assert!(note.contains(channel.version()), "{note}");
+            assert!(note.contains(ZebradChannel::Stable.version()), "{note}");
+            assert!(note.contains("is not newer than Stable"), "{note}");
+            assert!(
+                note.contains(&format!("so {} cannot be selected", channel.label())),
+                "{note}"
+            );
+        }
+        let beta = availability_note_if(ZebradChannel::Beta, false);
+        assert_eq!(availability_note(ZebradChannel::Beta, true), beta);
         for channel in ZebradChannel::ALL {
             assert_eq!(availability_note_if(channel, true), None);
             assert_eq!(
@@ -270,16 +287,27 @@ mod tests {
     }
 
     #[test]
-    fn prereleases_warn_about_experimental_databases_and_switching_back() {
+    fn prereleases_warn_that_a_switch_with_stable_can_cost_a_node_its_state() {
         assert_eq!(channel_warning(ZebradChannel::Stable), None);
         for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
             let warning = channel_warning(channel)
                 .expect("a prerelease warning")
                 .to_lowercase();
             assert!(warning.contains("experimental"), "{warning}");
-            assert!(warning.contains("database"), "{warning}");
-            assert!(warning.contains("stable cannot open"), "{warning}");
-            assert!(warning.contains("switched back to stable"), "{warning}");
+            assert!(
+                warning.contains(&format!(
+                    "a node switched between {} and stable may sync again from the start",
+                    channel.as_str()
+                )),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("the newer of the two can move its database to a format"),
+                "{warning}"
+            );
+            // The pins set which is newer, and a re-pin changes no words.
+            assert!(!warning.contains("older than stable"), "{warning}");
+            assert!(!warning.contains("newer than stable"), "{warning}");
             let build = channel_build(channel);
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");

@@ -1,5 +1,5 @@
-//! The schema of `zebrad.toml` for the bundled zebrad (7.0.0, commit
-//! `e8db87eb69254e0d4eedd058eadd48bdfa09065a`): every section and key its config structs accept,
+//! The schema of `zebrad.toml` for the bundled zebrad (8.0.0, commit
+//! `55fd7f7536649fa1dda1fb5dd61523ceb9c306cc`): every section and key its config structs accept,
 //! with zebrad's default and a plain-words explanation taken from the doc comment at that commit.
 //!
 //! Every zebrad config struct is `deny_unknown_fields`, so only keys that exist at that commit
@@ -7,17 +7,18 @@
 //! - `zcashd_compat`: the launcher does not support zcashd compatibility mode.
 //! - `network.testnet_parameters` and a `network.network` table: they define custom test
 //!   networks, which the launcher does not support (it runs Mainnet or the default Testnet).
-//! - `state.elasticsearch_url`, `state.elasticsearch_username`, `state.elasticsearch_password`:
-//!   only exist when zebrad is built with the `elasticsearch` feature, which the bundled zebrad
-//!   is not, so zebrad would reject them.
 //! - `consensus.debug_skip_parameter_preload`: accepted only so old files still load; zebrad
 //!   ignores it.
+//! - `consensus.shielded_pool_freeze_heights`: a table of heights from which a shielded pool
+//!   (`sapling`, `orchard` or `ironwood`) is frozen, set only when an emergency freeze
+//!   announcement asks for it. The form shows one level of keys, so the table is listed among
+//!   the keys it does not show and kept as written; it is edited as text.
 //! - Deserialization aliases (`sync.max_concurrent_block_requests`, `sync.lookahead_limit`,
 //!   `network.new_peer_interval`): old spellings of keys that are listed under their current
 //!   name. [`ALIASES`] maps them, so a file using the old spelling shows its value in the form
 //!   and a change is written under that spelling.
 //!
-//! Defaults match `crates/launcher-core/tests/fixtures/zebrad-7.0.0-generate.toml` (checked by a
+//! Defaults match `crates/launcher-core/tests/fixtures/zebrad-8.0.0-generate.toml` (checked by a
 //! test). `rpc.cookie_dir` and `state.cache_dir` default to a per-user path there, so they are
 //! `None` here: zebrad uses its cache directory when they are unset, and the launcher writes
 //! them on every start anyway.
@@ -76,6 +77,8 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
 const COLOUR_NOTE: &str = "The launcher turns colour off so the Logs page can parse the output.";
 const OUTPUT_NOTE: &str = "The launcher refuses a file that sets it: zebrad's output stays on the \
                            Logs page and in the launcher's log file. Saving removes it.";
+const CREDENTIALS_NOTE: &str = "The launcher refuses a file that sets it: static credentials turn \
+                                off the RPC cookie the launcher signs in with. Saving removes it.";
 
 /// The sections, in display order.
 pub const SECTIONS: &[Section] = &[
@@ -259,6 +262,18 @@ pub const FIELDS: &[Field] = &[
               peers.",
         control: Control::User,
     },
+    Field {
+        section: "network",
+        key: "compact_block_relay",
+        label: "Compact block relay",
+        kind: Kind::Bool,
+        default: Some("false"),
+        doc: "When true the node and peers that also turn it on send each other new blocks as a \
+              header and short transaction IDs, and rebuild each block from their mempools \
+              instead of downloading its transactions again. Every rebuilt block is still \
+              verified. Off by default.",
+        control: Control::User,
+    },
     // [state]
     Field {
         section: "state",
@@ -439,6 +454,19 @@ pub const FIELDS: &[Field] = &[
               zcashd.",
         control: Control::User,
     },
+    Field {
+        section: "mempool",
+        key: "reject_shielded_pools",
+        label: "Rejected shielded pools",
+        kind: Kind::StringList,
+        default: None,
+        doc: "The shielded pools whose transactions the node refuses to accept into its mempool, \
+              relay or mine, one per line: sapling, orchard or ironwood. Empty by default. This \
+              is the node's own policy: blocks with these transactions stay valid. Blocks the \
+              node builds skip the miner address receivers that would pay into a listed pool, \
+              and zebrad refuses to start when none is left.",
+        control: Control::User,
+    },
     // [rpc]
     Field {
         section: "rpc",
@@ -523,6 +551,43 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         section: "rpc",
+        key: "rpc_user",
+        label: "RPC user",
+        kind: Kind::Text,
+        default: None,
+        doc: "The user name for static HTTP Basic authentication of the RPC, set together with a \
+              password. While it is set, zebrad writes no cookie and every request needs these \
+              credentials. Unset by default.",
+        control: Control::Forbidden {
+            note: CREDENTIALS_NOTE,
+        },
+    },
+    Field {
+        section: "rpc",
+        key: "rpc_password",
+        label: "RPC password",
+        kind: Kind::Text,
+        default: None,
+        doc: "The password for static HTTP Basic authentication of the RPC, written in the \
+              config file. Unset by default.",
+        control: Control::Forbidden {
+            note: CREDENTIALS_NOTE,
+        },
+    },
+    Field {
+        section: "rpc",
+        key: "rpc_password_file",
+        label: "RPC password file",
+        kind: Kind::Path,
+        default: None,
+        doc: "A file holding the password for static HTTP Basic authentication of the RPC, read \
+              once at startup; it takes precedence over the password. Unset by default.",
+        control: Control::Forbidden {
+            note: CREDENTIALS_NOTE,
+        },
+    },
+    Field {
+        section: "rpc",
         key: "max_response_body_size",
         label: "Max response size",
         kind: U32,
@@ -540,7 +605,10 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         default: None,
         doc: "The Zcash address that receives the block reward and fees in blocks built by the \
-              getblocktemplate RPC. Unset by default; set it to mine through this node.",
+              getblocktemplate RPC. Unset by default; set it to mine through this node. A \
+              post-quantum receiver of a unified address is paid only from NU8, and only when \
+              the address has no Orchard receiver the coinbase can pay. zebrad refuses to \
+              start with an address that has only a Sapling receiver.",
         control: Control::User,
     },
     Field {
@@ -549,8 +617,8 @@ pub const FIELDS: &[Field] = &[
         label: "Extra coinbase data",
         kind: Kind::Text,
         default: None,
-        doc: "A short tag added to the coinbase input of every block this node builds, after \
-              zebrad's own marker. Unset by default. Keep it short: the coinbase input has \
+        doc: "A short tag added to the coinbase data of every block this node builds, after \
+              zebrad's own marker. Unset by default. Keep it short: the coinbase data has \
               under 100 bytes for the height, the marker and this tag, and zebrad refuses to \
               start when the tag does not fit.",
         control: Control::User,
@@ -685,6 +753,16 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         section: "tracing",
+        key: "log_format",
+        label: "Log format",
+        kind: Kind::Choice(&["text"]),
+        default: Some("text"),
+        doc: "The format of the node's log lines. zebrad can also write json, one JSON object \
+              per line, but the launcher refuses it: the Logs page reads text lines.",
+        control: Control::User,
+    },
+    Field {
+        section: "tracing",
         key: "use_journald",
         label: "Log to journald",
         kind: Kind::Bool,
@@ -720,8 +798,10 @@ pub const FIELDS: &[Field] = &[
         label: "Trace sample percentage",
         kind: PERCENT,
         default: None,
-        doc: "The percentage of traces exported to OpenTelemetry, from 0 to 100. Unset means \
-              100; lower it on a busy node to reduce collector traffic.",
+        doc: "The percentage of traces exported to OpenTelemetry, from 0 to 100; lower it on a \
+              busy node to reduce collector traffic. Unset, the standard OTEL_TRACES_SAMPLER \
+              environment variables choose, and every trace is exported when they are unset \
+              too.",
         control: Control::User,
     },
     // [health]
@@ -758,8 +838,8 @@ pub const FIELDS: &[Field] = &[
             max: None,
         },
         default: Some("2"),
-        doc: "How many blocks behind the network tip the node may be while /ready still \
-              reports it as ready.",
+        doc: "How many blocks behind the network tip the node may be, as estimated when it \
+              started waiting for its latest block, while /ready still reports it as ready.",
         control: Control::User,
     },
     Field {
@@ -780,8 +860,8 @@ pub const FIELDS: &[Field] = &[
         label: "Ready max tip age",
         kind: Kind::Duration,
         default: Some("5m"),
-        doc: "How old the latest block may be, written as a duration such as 5m, before /ready \
-              reports the node as not ready.",
+        doc: "How long since the node last added a block, written as a duration such as 5m, \
+              before /ready reports it as not ready. Lower it to notice a stalled node sooner.",
         control: Control::User,
     },
     // [notify]

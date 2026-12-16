@@ -125,16 +125,16 @@ fn channel_summary(channel: ZebradChannel) -> String {
     }
 }
 
-/// Prerelease channels warn next to their documentation too: an older stable binary may not open
-/// a database a newer one upgraded, should the node be switched back to Stable.
+/// Prerelease channels warn next to their documentation too, in words that hold whichever of the
+/// channel and Stable is newer.
 fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Beta software: expect changes before the stable release. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
+            "Beta software: expect changes. A node switched between Beta and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
         ZebradChannel::Nightly => Some(
-            "Nightly software: experimental and not recommended for a primary node. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
+            "Nightly software: experimental and not recommended for a primary node. A node switched between Nightly and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
     }
 }
@@ -393,7 +393,15 @@ mod tests {
             assert!(summary.contains(channel.version()));
             assert!(summary.contains(channel.short_commit()));
             assert!(summary.contains(channel.date()));
-            assert!(channel_warning(channel).unwrap().contains("switched back"));
+            let warning = channel_warning(channel).unwrap();
+            assert!(
+                warning.contains(&format!(
+                    "A node switched between {} and Stable may sync again from the start",
+                    channel.label()
+                )),
+                "{warning}"
+            );
+            assert!(!warning.contains("than Stable"), "{warning}");
         }
     }
 }
