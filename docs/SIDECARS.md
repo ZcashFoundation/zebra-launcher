@@ -30,9 +30,15 @@ it to `state/v30`, which they do not read: a node on Beta or Nightly can be
 switched to Stable, but not back. The channel warnings say that the newer of a
 prerelease and Stable can move a node's database to a format the older one does
 not read, which holds in either order. A re-pin makes a channel available again,
-with no code change, only once its version is newer than 8.0.0: Zebra's
-development branch keeps the last release's version until the next release, so
-a Nightly commit after v8.0.0 can still read 8.0.0.
+with no Zeal code change, only once the pinned commit's zebrad version is newer
+than 8.0.0. Nightly has no such commit yet:
+[`scripts/bump-zebrad-nightly.sh`](../scripts/bump-zebrad-nightly.sh) pins the
+tip of Zebra's `next` branch, which is `feeb68fe` (24 Nov 2026) at zebrad
+7.2.0-beta.3, before v8.0.0, so a re-pin with the script today stays
+unavailable. Nightly is offered again once `next` moves past 8.0.0, or once the
+script's `ZEBRA_BRANCH` is changed to `main`, a script change. `main` reads
+8.0.0 until Zebra's next release, so a pin from `main` also stays unavailable
+for now.
 
 Bundling all three binaries on all five targets makes installers larger. That
 is deliberate: channel selection and the accompanying documentation work
