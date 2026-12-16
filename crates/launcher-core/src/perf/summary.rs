@@ -65,6 +65,9 @@ type Summed = (
 /// A page's rows by size and by transactions.
 type Tables = (Vec<BinRow>, Vec<BinRow>);
 
+/// Each node's part of each of some records ([`Store::columns`]).
+type Columns<'r> = BTreeMap<&'r NodeId, Vec<Option<&'r Ob>>>;
+
 /// A record, whose seq is its place: the store's `seq` is its newest's.
 #[derive(Debug)]
 struct Rec {
@@ -273,16 +276,12 @@ impl Store {
         baseline: Option<&NodeId>,
     ) -> (Vec<BinRow>, Vec<BinRow>) {
         let cols = self.columns(v.nodes, week);
-        let measured: Vec<_> = (cols.iter())
-            .filter_map(|(id, col)| v.measured.contains(*id).then_some(col))
-            .collect();
+        let shared = shared(&cols, &v.measured, week.len());
         // A bin's records: those `key` puts in it, or all of them for "All sizes".
         let row = |bin: &str, key: fn(&Rec) -> Option<&'static str>| {
             let mine = |r: &Rec| bin == ALL_SIZES || key(r) == Some(bin);
             let at: Vec<usize> = (0..week.len()).filter(|&k| mine(week[k])).collect();
-            let both =
-                |k: &&usize| !measured.is_empty() && measured.iter().all(|c| ms(&c[**k]).is_some());
-            let common: Vec<usize> = at.iter().filter(both).copied().collect();
+            let common: Vec<usize> = at.iter().copied().filter(|&k| shared[k]).collect();
             let pick = |col: &[Option<&Ob>], value: Value, at: &[usize]| {
                 at.iter()
                     .filter_map(|&k| value(&col[k]))
@@ -339,13 +338,8 @@ impl Store {
         let day: Vec<&Rec> = self.recs.iter().filter(|r| r.at_ms >= from).collect();
         let kept: Vec<&Rec> = day.iter().copied().filter(|r| r.flag.is_none()).collect();
         let cols = self.columns(v.nodes, &kept);
-        // The blocks every node measured now has a time for; another keeps its own blocks.
-        let measured: Vec<_> = (cols.iter())
-            .filter_map(|(id, col)| v.measured.contains(*id).then_some(col))
-            .collect();
-        let common: Vec<bool> = (0..kept.len())
-            .map(|k| !measured.is_empty() && measured.iter().all(|col| ms(&col[k]).is_some()))
-            .collect();
+        // A node measured now has its times over these blocks; another keeps its own blocks.
+        let common = shared(&cols, &v.measured, kept.len());
         let nodes = cols.iter().map(|(&id, col)| {
             let has = || col.iter().flatten();
             let outcome = |want| has().filter(|o| o.outcome == want).count();
@@ -425,7 +419,7 @@ impl Store {
         &'r self,
         nodes: &'r [(NodeId, Option<BuildTag>)],
         recs: &[&'r Rec],
-    ) -> BTreeMap<&'r NodeId, Vec<Option<&'r Ob>>> {
+    ) -> Columns<'r> {
         (nodes.iter())
             .filter_map(|(id, build)| {
                 let at = self.ids.iter().position(|known| known == id)?;
@@ -490,6 +484,17 @@ fn trend(recs: &[&Rec], col: &[Option<&Ob>], value: Value, stat: Rolling) -> Vec
     let mut trend = stat(&series).into_iter().filter_map(|(_, v)| v);
     col.iter()
         .map(|o| value(o).and_then(|_| trend.next()))
+        .collect()
+}
+
+/// Whether each of `len` records has a `getblock` time of every node of `cols` in `measured`
+/// (the probe set): the blocks their distributions share, none without such a node.
+fn shared(cols: &Columns, measured: &BTreeSet<NodeId>, len: usize) -> Vec<bool> {
+    let measured: Vec<_> = (cols.iter())
+        .filter_map(|(id, col)| measured.contains(*id).then_some(col))
+        .collect();
+    (0..len)
+        .map(|k| !measured.is_empty() && measured.iter().all(|col| ms(&col[k]).is_some()))
         .collect()
 }
 
