@@ -44,6 +44,9 @@ use crate::{
 
 /// The most alerts the outbox holds: a new one past it drops the oldest, which is counted.
 pub const MAX_QUEUE: usize = 200;
+/// The most alerts taken off the channel at a time, all saved in one write: more would only
+/// push out the oldest of the same write.
+const MAX_TAKEN: usize = MAX_QUEUE;
 /// The most bytes of `outbox.json` read: 200 alerts with their details stay far below.
 const MAX_OUTBOX: u64 = 4 << 20;
 
@@ -288,6 +291,7 @@ impl Notifier<'_> {
         let mut heartbeat = tokio::time::interval_at(Instant::now() + t.heartbeat, t.heartbeat);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut digest_due = self.due_after(t.digest_first);
+        let mut taken = Vec::new();
         self.publish();
         loop {
             let (now, wall) = (Instant::now(), (self.config.wall_clock)());
@@ -297,9 +301,10 @@ impl Notifier<'_> {
             );
             let due = self.settings().webhook_url.is_some() && !self.outbox.items.is_empty();
             tokio::select! {
-                alert = alerts.recv() => match alert {
-                    Some(alert) => self.push(alert).await,
-                    None => return,
+                // The alerts that wait together, one evaluation's, cost one write.
+                n = alerts.recv_many(&mut taken, MAX_TAKEN) => match n {
+                    0 => return,
+                    _ => self.push(taken.drain(..)).await,
                 },
                 Ok(()) = self.sources.status.changed() => self.ticked = Instant::now(),
                 changed = self.sources.settings.changed() => match changed {
@@ -327,22 +332,28 @@ impl Notifier<'_> {
         (self.config.urls).over(self.sources.settings.borrow().alerts.clone())
     }
 
-    /// Queues `alert`, unless there is no webhook or it is an UNREACHABLE or REACHABLE not
-    /// asked for.
-    async fn push(&mut self, alert: Alert) {
+    /// Queues each of `alerts`, unless there is no webhook or it is an UNREACHABLE or REACHABLE
+    /// not asked for, then saves the outbox once if any was queued.
+    async fn push(&mut self, alerts: impl IntoIterator<Item = Alert>) {
         let settings = self.settings();
-        let reach = matches!(alert.kind, AlertKind::Unreachable | AlertKind::Reachable);
-        if settings.webhook_url.is_none() || (reach && !settings.unreachable) {
-            return;
+        let mut queued = false;
+        for alert in alerts {
+            let reach = matches!(alert.kind, AlertKind::Unreachable | AlertKind::Reachable);
+            if settings.webhook_url.is_none() || (reach && !settings.unreachable) {
+                continue;
+            }
+            if self.outbox.items.len() >= MAX_QUEUE {
+                self.outbox.items.pop_front();
+                self.outbox.dropped = self.outbox.dropped.saturating_add(1);
+                tracing::warn!("the webhook's outbox is full: its oldest alert is dropped");
+            }
+            let queued_at = unix(SystemTime::now());
+            self.outbox.items.push_back(Item { queued_at, alert });
+            queued = true;
         }
-        if self.outbox.items.len() >= MAX_QUEUE {
-            self.outbox.items.pop_front();
-            self.outbox.dropped = self.outbox.dropped.saturating_add(1);
-            tracing::warn!("the webhook's outbox is full: its oldest alert is dropped");
+        if queued {
+            self.save().await;
         }
-        let queued_at = unix(SystemTime::now());
-        self.outbox.items.push_back(Item { queued_at, alert });
-        self.save().await;
     }
 
     /// The settings changed: a new webhook URL is tried at once, with the first backoff. Any
@@ -456,7 +467,7 @@ impl Notifier<'_> {
             .iter()
             .map(|n| (n.id.clone(), n.restarts))
             .collect();
-        self.push(alert).await;
+        self.push([alert]).await;
     }
 
     /// Replaces `outbox.json`, then publishes the health.

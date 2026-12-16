@@ -168,7 +168,7 @@ name nodes by id and volumes by label: no peer list or address book enters them.
 |---|---|
 | `alerts.json` | `{"version":1,"rules":…,"recent":[…]}`: what the rules remember ([above](#state-across-restarts)) and the newest 50 alerts, which the status document shows after a restart. Written whole to a temporary file, then renamed over the old one. Read at the start up to 4 MiB: a file that cannot be read, is larger, is not JSON or has another version starts the alerts empty, with a warning, and is replaced at the next change |
 | `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept |
-| `outbox.json` | The Notifier's: `{"items":[{"queued_at":…,"alert":…}],"dropped":…,"last_ok_at":…}`, the alerts the webhook has not taken, oldest first, with their `detail`, and the counts the status document shows. Replaced whole at each change, through a temporary file. Read at the start up to 4 MiB, keeping the newest 200; a file that cannot be read, is larger or is not JSON starts the outbox empty, with a warning. It never holds a URL |
+| `outbox.json` | The Notifier's: `{"items":[{"queued_at":…,"alert":…}],"dropped":…,"last_ok_at":…}`, the alerts the webhook has not taken, oldest first, with their `detail`, and the counts the status document shows. Replaced whole at each change, through a temporary file: once for all the alerts that come together, up to 200 ([Outbox](#webhook)), and once per alert the webhook takes or refuses. Read at the start up to 4 MiB, keeping the newest 200; a file that cannot be read, is larger or is not JSON starts the outbox empty, with a warning. It never holds a URL |
 
 ## Webhook
 
@@ -192,7 +192,11 @@ that gives other users access 0600 and logs that once, with its path, not the UR
 ([SECURITY.md](SECURITY.md#threat-model-summary)).
 
 - **Outbox.** At most 200 alerts wait in `outbox.json`, which outlives a restart; a new one past
-  that drops the oldest, and the drop is counted.
+  that drops the oldest, and the drop is counted. The Notifier takes the alerts waiting on its
+  channel together, up to 200 at a time (an evaluation's come at once), and saves them in one
+  write, so a burst costs one replacement of the file and one flush to the disk, not one per
+  alert. Until that write ends they are only in memory, as the alerts still on the channel
+  are: a crash, a power loss or a panic of the Notifier before it ends loses them.
 - **Delivery.** POSTs go out one at a time, oldest first, each with a 10 s limit and no
   redirect followed. A 2xx takes the alert out. A 4xx other than 408 and 429 is permanent: the
   alert is dropped, counted and logged with the status only. Anything else, and a failure to

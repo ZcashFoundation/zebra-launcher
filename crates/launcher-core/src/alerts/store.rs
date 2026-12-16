@@ -77,7 +77,8 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// [`save`]s `bytes` on a blocking thread unless `last`, what the file was last loaded or saved
-/// with, holds them. A failed write is logged, without the bytes, and the next save tries again.
+/// with, holds them. Each write is logged at debug level with its path and size; a failed one
+/// is logged, without the bytes, and the next save tries again.
 pub async fn save_changed(path: &Path, bytes: Vec<u8>, last: &mut Vec<u8>) {
     if bytes == *last {
         return;
@@ -85,7 +86,10 @@ pub async fn save_changed(path: &Path, bytes: Vec<u8>, last: &mut Vec<u8>) {
     let to = path.to_owned();
     let saved = tokio::task::spawn_blocking(move || save(&to, &bytes).map(|()| bytes)).await;
     match saved.map_err(io::Error::other).flatten() {
-        Ok(bytes) => *last = bytes,
+        Ok(bytes) => {
+            tracing::debug!(path = %path.display(), len = bytes.len(), "a state file is replaced");
+            *last = bytes;
+        }
         Err(err) => tracing::warn!(path = %path.display(), %err, "could not save"),
     }
 }
