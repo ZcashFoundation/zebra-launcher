@@ -341,6 +341,7 @@ const PEERS: [Column; 5] = [
                 .cpu_secs
                 .map_or_else(|| "—".to_owned(), |c| ms(c * 1_000.0 / minutes));
             let peers = num(w.peer_secs) / num(w.secs);
+            // Cast: not negative here, and `as` saturates.
             let bytes = bytes(net.round() as u64);
             let text = format!("{bytes}/peer·min · {cpu} CPU-ms · {peers:.1} peers");
             cell(text, net)
