@@ -1,5 +1,5 @@
 //! A chart card: one or more lines over time or height, with a hover crosshair, keyboard
-//! navigation, a legend whose items hide or show their lines, and a table view. The geometry
+//! navigation, a legend and a table view. The geometry
 //! comes from [`crate::charts::geometry`]; a value not drawn is a gap in its line, and a
 //! non-finite one a dash in the tooltip and the table.
 
@@ -29,16 +29,6 @@ fn shows_legend(series: usize, separate: bool) -> bool {
 /// as the chart's subject.
 fn washes(area: bool, classes: &[&str]) -> bool {
     area && classes == ["chart-series-1"]
-}
-
-/// Hides the line named `name`, or shows it again. The last line shown stays: a chart of none
-/// would read as one without data.
-fn toggle(hidden: &mut Vec<String>, name: &str, data: &ChartData) {
-    if let Some(at) = hidden.iter().position(|line| line == name) {
-        hidden.remove(at);
-    } else if (data.series.iter()).any(|s| s.name != name && !hidden.contains(&s.name)) {
-        hidden.push(name.to_owned());
-    }
 }
 
 /// A chart card. `data` is the range's samples; `empty` is what the frame says while there are
@@ -86,12 +76,8 @@ pub fn LineChart(
         (false, true) => YAxis::FromZero,
         (false, false) => YAxis::Around,
     };
-    // The lines the legend hides, by name, and the chart of the others; a chart of pairs keeps
-    // its places.
-    let hidden = RwSignal::new(Vec::<String>::new());
-    let shown = Memo::new(move |_| hidden.with(|hidden| data.with(|d| d.without(hidden, dots))));
-    // Lines of one quantity (bytes read and written) add up in the tooltip, all of them.
-    let sums = Signal::derive(move || !separate && hidden.with(Vec::is_empty));
+    // Lines of one quantity (bytes read and written) add up in the tooltip.
+    let sums = !separate;
     let table = RwSignal::new(false);
     let table_data = table_data.unwrap_or(data);
     let note_text = move || note.and_then(|note| note.get());
@@ -101,9 +87,8 @@ pub fn LineChart(
     let width = RwSignal::new(VIEW_W);
     // Times read in the browser's zone at each instant (see `tz_offset_min_at`), so the labels
     // stay right across a daylight-saving switch while the launcher runs.
-    let layout = Memo::new(move |_| {
-        shown.with(|d| geometry(d, y_axis, unit, tz_offset_min_at, width.get()))
-    });
+    let layout =
+        Memo::new(move |_| data.with(|d| geometry(d, y_axis, unit, tz_offset_min_at, width.get())));
     // Today, from the page clock, so a sample from an earlier day is dated. It changes only at
     // midnight, so the summary and the table are not built again every second.
     let state = crate::app::AppState::get();
@@ -113,7 +98,7 @@ pub fn LineChart(
     });
     let label = Memo::new(move |_| {
         let today = today.get();
-        shown.with(|d| summary(title, d, unit, today, tz_offset_min_at))
+        data.with(|d| summary(title, d, unit, today, tz_offset_min_at))
     });
     let legend = move || data.with(|d| shows_legend(d.series.len(), separate));
 
@@ -139,24 +124,10 @@ pub fn LineChart(
                             d.series
                                 .iter()
                                 .map(|s| {
-                                    let name = s.name.clone();
-                                    let on = {
-                                        let name = name.clone();
-                                        move || hidden.with(|h| !h.contains(&name)).to_string()
-                                    };
                                     view! {
                                         <li>
-                                            <button
-                                                type="button"
-                                                aria-pressed=on
-                                                title="Show or hide this line"
-                                                on:click=move |_| {
-                                                    hidden.update(|h| data.with(|d| toggle(h, &name, d)))
-                                                }
-                                            >
-                                                <span class=format!("chart-key {}", s.class) aria-hidden="true"></span>
-                                                {s.name.clone()}
-                                            </button>
+                                            <span class=format!("chart-key {}", s.class) aria-hidden="true"></span>
+                                            {s.name.clone()}
                                         </li>
                                     }
                                 })
@@ -185,7 +156,7 @@ pub fn LineChart(
                                     }
                                 }
                             >
-                                <Plot layout data=shown label today hover width area unit sums dots />
+                                <Plot layout data label today hover width area unit sums dots />
                             </Show>
                         }
                     }
@@ -201,14 +172,14 @@ pub fn LineChart(
 #[component]
 fn Plot(
     layout: Memo<Option<Geometry>>,
-    data: Memo<ChartData>,
+    data: Signal<ChartData>,
     label: Memo<String>,
     today: Memo<i64>,
     hover: RwSignal<Option<usize>>,
     width: RwSignal<f64>,
     area: bool,
     unit: Unit,
-    sums: Signal<bool>,
+    sums: bool,
     dots: bool,
 ) -> impl IntoView {
     let plot_ref = NodeRef::<leptos::html::Div>::new();
@@ -412,7 +383,7 @@ fn Plot(
                 .collect();
             // Two lines of one quantity (bytes read and written): their sum too, a dash unless
             // both have a reading.
-            if d.series.len() >= 2 && sums.get() {
+            if d.series.len() >= 2 && sums {
                 let total = unit.full(d.total_at(index));
                 rows.push(("chart-series-muted", "Total".to_owned(), total));
             }
@@ -540,34 +511,5 @@ mod tests {
         assert!(!washes(false, &["chart-series-1"]));
         assert!(!washes(true, &["chart-series-muted"]));
         assert!(!washes(true, &["chart-series-1", "chart-series-muted"]));
-    }
-
-    /// A legend item hides its line and shows it again; the last line shown stays.
-    #[test]
-    fn a_legend_click_hides_a_line_but_never_the_last() {
-        let data = ChartData {
-            x_kind: XKind::Height,
-            xs: vec![1.0, 2.0],
-            series: ["zebrad", "Zakura", "Zeal"]
-                .iter()
-                .enumerate()
-                .map(|(i, name)| crate::charts::Series {
-                    name: (*name).to_owned(),
-                    class: crate::charts::node_class(i),
-                    values: vec![1.0, 2.0],
-                })
-                .collect(),
-        };
-        let mut hidden = Vec::new();
-        toggle(&mut hidden, "Zakura", &data);
-        assert_eq!(hidden, ["Zakura"]);
-        let names = |d: ChartData| d.series.into_iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names(data.without(&hidden, false)), ["zebrad", "Zeal"]);
-        toggle(&mut hidden, "zebrad", &data);
-        toggle(&mut hidden, "Zeal", &data);
-        assert_eq!(hidden, ["Zakura", "zebrad"], "Zeal is the last line shown");
-        toggle(&mut hidden, "Zakura", &data);
-        assert_eq!(hidden, ["zebrad"]);
-        assert_eq!(names(data.without(&hidden, false)), ["Zakura", "Zeal"]);
     }
 }

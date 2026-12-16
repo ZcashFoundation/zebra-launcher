@@ -1002,26 +1002,6 @@ impl ChartData {
             .map(|s| s.values.get(index).copied().unwrap_or(f64::NAN))
             .sum()
     }
-
-    /// The chart without the lines named in `hidden`, those its legend hides; with `keep`,
-    /// they keep their places without a value, so a chart of pairs keeps its pairs.
-    pub fn without(&self, hidden: &[String], keep: bool) -> ChartData {
-        let hide = |mut s: Series| {
-            if hidden.contains(&s.name) {
-                s.values.fill(f64::NAN);
-            }
-            s
-        };
-        ChartData {
-            x_kind: self.x_kind,
-            xs: self.xs.clone(),
-            series: (self.series.iter())
-                .filter(|s| keep || !hidden.contains(&s.name))
-                .cloned()
-                .map(hide)
-                .collect(),
-        }
-    }
 }
 
 /// Everything the chart view draws, in `viewBox` units.
@@ -2219,33 +2199,6 @@ mod tests {
             )));
         }
         assert!(classes.contains(&format!(".{ZEAL_CLASS} {{")));
-    }
-
-    /// A hidden line leaves the chart, and the axis spans the lines still shown.
-    #[test]
-    fn a_hidden_line_leaves_the_chart() {
-        let data = ChartData {
-            x_kind: XKind::Height,
-            xs: vec![10.0, 20.0, 30.0],
-            series: vec![
-                line("zebrad", node_class(0), vec![1.0, 2.0, 3.0]),
-                line("Zakura", node_class(1), vec![100.0, 200.0, 300.0]),
-            ],
-        };
-        let hidden = vec!["Zakura".to_owned()];
-        let shown = data.without(&hidden, false);
-        assert_eq!(shown.xs, data.xs);
-        assert_eq!(shown.series, data.series[..1]);
-        let g = geometry(&shown, YAxis::FromZero, Unit::Count, |_| 0, VIEW_W).unwrap();
-        assert_eq!(g.lines.len(), 1);
-        assert_eq!(g.y_ticks.last().unwrap().1, "3");
-        assert_eq!(data.without(&[], false), data);
-        let kept = data.without(&hidden, true);
-        assert_eq!(kept.series[0], data.series[0]);
-        assert!(
-            kept.series[1].values.iter().all(|v| v.is_nan()),
-            "in its place"
-        );
     }
 
     /// A log axis has its ticks at 1, 2 and 5 of each decade, only the decades over a wide
