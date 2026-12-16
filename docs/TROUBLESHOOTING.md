@@ -198,7 +198,7 @@ System Settings → Network → Firewall → Options.
 ## Node stopped: release too old
 
 On Mainnet, zebrad refuses to run a number of days after its release that each release
-sets (56 for 7.0.0, 7 for 7.3.0), and warns before that.
+sets (56 for 7.0.0, 7 for 7.3.0, 32 for 8.0.0), and warns before that.
 The launcher shows a countdown, then a blocking card. Install the latest launcher release,
 or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
@@ -228,7 +228,7 @@ whose path the Configure page shows; copy what you need from it into Configure.
 ## Peers: "no getnodeaddresses"
 
 The Peers page lists address books with `getnodeaddresses`, which Zebra PR #12847 adds and no
-release has yet. A node without it (every zebrad release so far, or Zakura) says "zebrad 7.3.0
+release has yet. A node without it (every zebrad release so far, or Zakura) says "zebrad 8.0.0
 has no getnodeaddresses: its address book cannot be listed" or "Zakura has no getnodeaddresses"
 under Address book, which cannot be picked once no chosen node has the method. Its connected
 peers, churn and makeup still show. To compare books, run a zebrad built with the method as the
@@ -298,8 +298,8 @@ site; log in from a browser instead.
 
 Open <http://127.0.0.1:9090/targets> and look at the `zebrad` job.
 
-**UP, but a panel is empty.** The panel may query a metric zebrad 7.3.0 does not export
-([known gaps](observability/README.md#known-gaps-with-zebrad-730)), or one zebrad has
+**UP, but a panel is empty.** The panel may query a metric zebrad 8.0.0 does not export
+([known gaps](observability/README.md#known-gaps-with-zebrad-800)), or one zebrad has
 not recorded yet: checkpoint metrics exist only during the checkpoint phase of the
 initial sync, RPC metrics after the first request. If the dashboard's job picker (top
 left) shows a job other than `zebrad`, pick `All` or `zebrad`. Prometheus keeps 15 days

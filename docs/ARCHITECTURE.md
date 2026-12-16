@@ -241,7 +241,7 @@ its first word; its output is read up to 64 KiB, and a failed `--version` is ref
 what the program wrote to stderr. A Zakura node takes a picked file or a release.
 `channel()` gives the bundled channel, `None`
 for the other two, and `from_channel()` maps back; `label(kind)` names the
-program for people ("Zebra 7.3.0 (bundled)", "v7.3.0 (verified release)",
+program for people ("Zebra 8.0.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
 `update_node` may move a node to another bundled channel or a picked file, which its next
 spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
@@ -1250,8 +1250,9 @@ colour in the stylesheets is a token, and the embedded Grafana follows the same 
 
 On Mainnet, zebrad halts a number of days after its estimated release height that each
 release sets (`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for
-7.3.0), and warns before that, so an install that never updates stops working. The UI shows an EOS countdown, a warning
-banner, and a blocking halt card with no restart loop.
+7.3.0, 32 for 8.0.0), and warns before that, so an install that never updates stops working.
+The UI shows an EOS countdown, a warning banner, and a blocking halt card with no restart
+loop.
 
 ## The herd
 

@@ -1,9 +1,9 @@
 # Backstop for the zebrad bump SLA (docs/RELEASING.md): a launcher release with
 # a new Stable zebrad ships within 14 days of it, and before the bundled zebrad
 # halts if that is sooner. Each Zebra release sets its own halt window
-# (EOS_PANIC_AFTER: 56 days for 7.0.0, 7 for 7.3.0). Once a day it compares
-# Zebra's latest stable release with ZEBRAD_VERSION and, when Zebra is ahead,
-# opens (or updates) a bump pull request on branch bump/zebrad-<ver>.
+# (EOS_PANIC_AFTER: 56 days for 7.0.0, 7 for 7.3.0, 32 for 8.0.0). Once a day
+# it compares Zebra's latest stable release with ZEBRAD_VERSION and, when Zebra
+# is ahead, opens (or updates) a bump pull request on branch bump/zebrad-<ver>.
 # The Zebra release checklist is the primary trigger; this only catches a
 # missed bump.
 #
@@ -228,7 +228,8 @@ jobs:
           before the bundled zebrad halts if that is sooner
           ([zebrad bump SLA](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/RELEASING.md#zebrad-bump-sla)).
           Each release sets its own halt window, \`EOS_PANIC_AFTER\` days after its
-          estimated release height (56 for 7.0.0, 7 for 7.3.0); v${VERSION}'s is in its
+          estimated release height (56 for 7.0.0, 7 for 7.3.0, 32 for 8.0.0);
+          v${VERSION}'s is in its
           [\`end_of_support.rs\`](https://github.com/${ZEBRA_REPO}/blob/${COMMIT}/zebrad/src/components/sync/end_of_support.rs).
 
           This changes \`ZEBRAD_VERSION\` and \`ZEBRAD_COMMIT\` together (the fake zebrad

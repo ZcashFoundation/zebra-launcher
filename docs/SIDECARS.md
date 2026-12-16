@@ -5,7 +5,7 @@ works without a runtime download:
 
 | Channel | Sidecar in `src-tauri/binaries/` | Version | Pinned Zebra commit | Release/snapshot date |
 | --- | --- | --- | --- | --- |
-| Stable | `zeal-zebrad-<target triple>[.exe]` | [`ZEBRAD_VERSION`](../ZEBRAD_VERSION) | [`ZEBRAD_COMMIT`](../ZEBRAD_COMMIT) | [`ZEBRAD_DATE`](../ZEBRAD_DATE): 2026-12-07 |
+| Stable | `zeal-zebrad-<target triple>[.exe]` | [`ZEBRAD_VERSION`](../ZEBRAD_VERSION) | [`ZEBRAD_COMMIT`](../ZEBRAD_COMMIT) | [`ZEBRAD_DATE`](../ZEBRAD_DATE): 2026-12-15 |
 | Beta | `zeal-zebrad-beta-<target triple>[.exe]` | `7.1.0-alpha.0` | `9889683b9abecd5d28f2de1a49d1a359be11b8eb` | `ZEBRAD_BETA_DATE`: 2026-10-30 |
 | Nightly | `zeal-zebrad-nightly-<target triple>[.exe]` | `7.1.0-alpha.0` | `7ae1a827471235e8d14204e2aaa77dc9b61ca25c` | `ZEBRAD_NIGHTLY_DATE`: 2026-11-02 |
 
@@ -18,7 +18,7 @@ commit, not the version alone, identifies the binary. Stable remains the
 default and recommended channel. Beta is selectable only while its semantic
 version is newer than stable's; otherwise it stays visible as unavailable and
 disabled without blocking Stable or Nightly, as the 7.1.0-alpha.0 beta is beside stable
-7.3.0. Nightly is the next pinned
+8.0.0. Nightly is the next pinned
 development commit. The UI shows the beta and nightly version, short commit,
 pin date and a clear warning before either is chosen.
 
@@ -247,8 +247,8 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
 and, for step 3, `gh` 2.68.0 or newer.
 
 ```sh
-VER=7.3.0
-COMMIT=9dbdddd62cf305d36bfd1940189e03b3e9291d98   # ZEBRAD_COMMIT
+VER=8.0.0
+COMMIT=55fd7f7536649fa1dda1fb5dd61523ceb9c306cc   # ZEBRAD_COMMIT
 TARGET=x86_64-unknown-linux-gnu
 BASE=https://github.com/ZcashFoundation/zebra/releases/download/v$VER
 curl -fLO "$BASE/zebrad-$VER-$TARGET.tar.gz"
@@ -278,7 +278,7 @@ gh attestation verify "zebrad-$VER-$TARGET.tar.gz" \
 # 4. The binary is the expected version.
 tar -xzf "zebrad-$VER-$TARGET.tar.gz" zebrad
 ./zebrad --version
-# Expect: zebrad 7.3.0+git.<commit>
+# Expect: zebrad 8.0.0+git.<commit>
 ```
 
 If you already downloaded the three files, the script runs the same checks on
@@ -378,7 +378,7 @@ To bump by hand, or to finish the watcher's pull request:
      with either of these:
 
      ```sh
-     VER=7.3.0
+     VER=8.0.0
      git ls-remote https://github.com/ZcashFoundation/zebra "refs/tags/v$VER^{}"
      # or, in a Zebra checkout that has the tag:
      git rev-parse "v$VER^{commit}"

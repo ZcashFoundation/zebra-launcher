@@ -251,16 +251,16 @@ mod tests {
 
     #[test]
     fn channel_metadata_comes_from_the_pins() {
-        // The Beta pin, 7.1.0-alpha.0, is not newer than stable 7.3.0, so Beta is unavailable.
+        // The Beta pin, 7.1.0-alpha.0, is not newer than stable 8.0.0, so Beta is unavailable.
         let expected = [
             (
                 ZebradChannel::Stable,
                 "stable",
                 "Stable",
-                "7.3.0",
-                "9dbdddd62cf305d36bfd1940189e03b3e9291d98",
-                "2026-12-07",
-                "9dbdddd",
+                "8.0.0",
+                "55fd7f7536649fa1dda1fb5dd61523ceb9c306cc",
+                "2026-12-15",
+                "55fd7f7",
                 "zeal-zebrad",
                 true,
             ),
@@ -386,11 +386,11 @@ mod tests {
             beta.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.3.1+git.{}",
+            "8.0.1+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.3.0-rc.0+git.{}",
+            "8.0.0-rc.0+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(

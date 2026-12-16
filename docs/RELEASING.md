@@ -330,7 +330,8 @@ A launcher release with the new Stable zebrad ships **within 14 days of each Sta
 release, and before the bundled zebrad halts if that is sooner**. On Mainnet, zebrad halts
 a number of days after its estimated release height that each release sets
 (`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for 7.3.0, which
-leaves no room for 14), so a slipped Stable bump stops every user's Stable node.
+leaves no room for 14, and 32 for 8.0.0), so a slipped Stable bump stops every user's
+Stable node.
 
 Triggers:
 

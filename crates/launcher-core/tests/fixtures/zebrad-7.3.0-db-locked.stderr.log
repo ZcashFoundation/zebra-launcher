@@ -1,5 +1,0 @@
-
-thread 'tokio-rt-worker' (2768642) panicked at zebra-state/src/service/finalized_state/disk_db.rs:1118:56:
-Database "<DATA_DIR>/state/state/v29/regtest" is locked by another process. Hint: Check if another zebrad process is running. Error: IO error: While lock file: <DATA_DIR>/state/state/v29/regtest/LOCK: Resource temporarily unavailable
-stack backtrace:
-note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.

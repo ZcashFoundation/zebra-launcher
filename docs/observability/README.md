@@ -203,17 +203,17 @@ The script falls back to the tag `v<ZEBRAD_VERSION>` only when `ZEBRAD_COMMIT` i
 missing, warns when a checkout lacks the commit and copies from its working tree, reports
 dashboards Zebra added that it does not know about, and ends with the file, uid and title
 of every dashboard. Update the table above and the launcher's picker when they change,
-and redo the [known gaps](#known-gaps-with-zebrad-730) check.
+and redo the [known gaps](#known-gaps-with-zebrad-800) check.
 
-## Known gaps with zebrad 7.3.0
+## Known gaps with zebrad 8.0.0
 
 The dashboards are written for Zebra's full stack. The check: every metric name in the
-dashboards' PromQL (`expr` in the JSON files) against the series zebrad 7.3.0 exports, as
+dashboards' PromQL (`expr` in the JSON files) against the series zebrad 8.0.0 exports, as
 its metric catalog lists them (`docker/observability/metrics-catalog.json` in the Zebra
-repository, at the commit in `ZEBRAD_COMMIT`). Zebra 7.3.0 runs the same check in its own
-tests: the 25 names that left panels empty with 7.0.0 now exist or are no longer queried,
-and each panel that selects a `quantile` reads a summary. Of the 119 names the dashboards
-use, 115 exist; the 4 others are Jaeger's:
+repository, at the commit in `ZEBRAD_COMMIT`). Zebra runs the same check in its own tests
+from 7.3.0: the 25 names that left panels empty with 7.0.0 now exist or are no longer
+queried, and each panel that selects a `quantile` reads a summary. Of the 119 names the
+dashboards use, 115 exist; the 4 others are Jaeger's:
 
 **No Jaeger**: RPC Tracing reads `traces_span_metrics_*` from Jaeger's span-metrics
 connector in all eight panels. This stack has no Jaeger; Zebra's full stack

@@ -85,7 +85,7 @@ What each kind needs from Zeal, from its project's releases, documentation and s
 
 | Kind | Runs on | Binaries | Uses | NU7 (Mainnet 3,543,405) |
 | --- | --- | --- | --- | --- |
-| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 7.3.0 follows it |
+| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 8.0.0 follows it |
 | Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 |
 
 Only zebrad runs everywhere. The add-node dialog therefore shows each kind's platforms and
@@ -94,7 +94,7 @@ explains why a kind cannot run on this computer instead of hiding it.
 ### zebrad
 
 The Zcash Foundation's node is bundled in three pinned channels: **Stable**
-(the existing `ZEBRAD_VERSION`/`ZEBRAD_COMMIT` release, 7.3.0 at this pin),
+(the existing `ZEBRAD_VERSION`/`ZEBRAD_COMMIT` release, 8.0.0 at this pin),
 **Beta** (7.1.0-alpha.0 at commit `9889683`, dated 2026-10-30), and **Nightly**
 (7.1.0-alpha.0 at commit `7ae1a82`, dated 2026-11-02). Stable is the default and
 recommended choice. Beta is offered only when its semantic version is newer
@@ -112,7 +112,7 @@ cannot safely reopen, and the UI explains this downgrade risk in both places.
 node's next start runs. A development build from an arbitrary Zebra git ref is
 a `File` program.
 zebrad halts a number of days after its release that each release sets (56 for 7.0.0, 7
-for 7.3.0), so every node's end of support is shown on its card.
+for 7.3.0, 32 for 8.0.0), so every node's end of support is shown on its card.
 
 ### Zakura
 
@@ -363,7 +363,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 
 ```text
 +------------------------+------------------------------------------------------------+
-| (zebra) Zeal           |  Zebra · Mainnet  zebrad 7.3.0  [Running] [Stop] [Restart] |
+| (zebra) Zeal           |  Zebra · Mainnet  zebrad 8.0.0  [Running] [Stop] [Restart] |
 |                        |  Dashboard   Peers   Logs   Configure   Node settings      |
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |

@@ -21,7 +21,7 @@ each node's process tree:
 - **Unix:** zebrad leads its own process group (`process/unix.rs:16`,
   `cmd.process_group(0)`).
 
-Nothing reads the OS's counters for that tree today. zebrad 7.3.0 exports `process_*`
+Nothing reads the OS's counters for that tree today. zebrad 8.0.0 exports `process_*`
 metrics for its own process (not its children, and none on Windows), which the Grafana
 overview's CPU, memory and file-descriptor panels show
 ([observability/README.md](observability/README.md)); 7.0.0 exported none.

@@ -364,7 +364,7 @@ impl NodeProgram {
         }
     }
 
-    /// The program for people, on a node of `kind`: "Zebra 7.3.0 (bundled)",
+    /// The program for people, on a node of `kind`: "Zebra 8.0.0 (bundled)",
     /// "v7.3.0 (verified release)" or "zakurad (unverified, picked by you)".
     pub fn label(&self, kind: NodeKind) -> String {
         let (channel, which) = match self {

@@ -1,5 +1,5 @@
-//! The schema of `zebrad.toml` for the bundled zebrad (7.3.0, commit
-//! `9dbdddd62cf305d36bfd1940189e03b3e9291d98`): every section and key its config structs accept,
+//! The schema of `zebrad.toml` for the bundled zebrad (8.0.0, commit
+//! `55fd7f7536649fa1dda1fb5dd61523ceb9c306cc`): every section and key its config structs accept,
 //! with zebrad's default and a plain-words explanation taken from the doc comment at that commit.
 //!
 //! Every zebrad config struct is `deny_unknown_fields`, so only keys that exist at that commit
@@ -9,12 +9,16 @@
 //!   networks, which the launcher does not support (it runs Mainnet or the default Testnet).
 //! - `consensus.debug_skip_parameter_preload`: accepted only so old files still load; zebrad
 //!   ignores it.
+//! - `consensus.shielded_pool_freeze_heights`: a table of heights from which a shielded pool
+//!   (`sapling`, `orchard` or `ironwood`) is frozen, set only when an emergency freeze
+//!   announcement asks for it. The form shows one level of keys, so the table is listed among
+//!   the keys it does not show and kept as written; it is edited as text.
 //! - Deserialization aliases (`sync.max_concurrent_block_requests`, `sync.lookahead_limit`,
 //!   `network.new_peer_interval`): old spellings of keys that are listed under their current
 //!   name. [`ALIASES`] maps them, so a file using the old spelling shows its value in the form
 //!   and a change is written under that spelling.
 //!
-//! Defaults match `crates/launcher-core/tests/fixtures/zebrad-7.3.0-generate.toml` (checked by a
+//! Defaults match `crates/launcher-core/tests/fixtures/zebrad-8.0.0-generate.toml` (checked by a
 //! test). `rpc.cookie_dir` and `state.cache_dir` default to a per-user path there, so they are
 //! `None` here: zebrad uses its cache directory when they are unset, and the launcher writes
 //! them on every start anyway.
@@ -601,7 +605,10 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Text,
         default: None,
         doc: "The Zcash address that receives the block reward and fees in blocks built by the \
-              getblocktemplate RPC. Unset by default; set it to mine through this node.",
+              getblocktemplate RPC. Unset by default; set it to mine through this node. A \
+              post-quantum receiver of a unified address is paid only from NU8, and only when \
+              the address has no Orchard receiver the coinbase can pay. zebrad refuses to \
+              start with an address that has only a Sapling receiver.",
         control: Control::User,
     },
     Field {
@@ -610,8 +617,8 @@ pub const FIELDS: &[Field] = &[
         label: "Extra coinbase data",
         kind: Kind::Text,
         default: None,
-        doc: "A short tag added to the coinbase input of every block this node builds, after \
-              zebrad's own marker. Unset by default. Keep it short: the coinbase input has \
+        doc: "A short tag added to the coinbase data of every block this node builds, after \
+              zebrad's own marker. Unset by default. Keep it short: the coinbase data has \
               under 100 bytes for the height, the marker and this tag, and zebrad refuses to \
               start when the tag does not fit.",
         control: Control::User,

@@ -25,7 +25,7 @@ Decisions locked by the maintainer:
 - **Platforms:** macOS Apple Silicon, macOS Intel, Windows x64, Linux x64 and arm64.
 - **Frontend: Leptos CSR.** **Graceful stop: upstream opt-in "shut down when stdin closes" in zebrad.** **Linux packaging: AppImage + deb** (AppImage auto-updates, deb is Notify-only).
 
-Zebra-side facts (verified against the zebra checkout and release workflows): release binaries exist only for Linux x86_64/aarch64 (tarball + `SHA256SUMS` + Sigstore keyless bundle + SLSA attestation, built on ubuntu-22.04, glibc floor 2.34); macOS and Windows are Tier 3 with no CI builds; ADR 0008 prefers keyless signing; on **Mainnet only**, `zebrad` warns and then **halts** a number of days after its estimated release height that each release sets (`EOS_WARN_AFTER` and `EOS_PANIC_AFTER` in `end_of_support.rs`: 42 and 56 days for 7.0.0, 6 and 7 for 7.3.0), so a desktop install that does not update stops working; every zebrad config section is `deny_unknown_fields` and a bad config exits 1; RPC is off by default and cookie-authenticated; on Windows zebrad only handles Ctrl-C, which a console-less GUI parent cannot deliver reliably; nothing in `zebrad/src` reads stdin today.
+Zebra-side facts (verified against the zebra checkout and release workflows): release binaries exist only for Linux x86_64/aarch64 (tarball + `SHA256SUMS` + Sigstore keyless bundle + SLSA attestation, built on ubuntu-22.04, glibc floor 2.34); macOS and Windows are Tier 3 with no CI builds; ADR 0008 prefers keyless signing; on **Mainnet only**, `zebrad` warns and then **halts** a number of days after its estimated release height that each release sets (`EOS_WARN_AFTER` and `EOS_PANIC_AFTER` in `end_of_support.rs`: 42 and 56 days for 7.0.0, 6 and 7 for 7.3.0, 25 and 32 for 8.0.0), so a desktop install that does not update stops working; every zebrad config section is `deny_unknown_fields` and a bad config exits 1; RPC is off by default and cookie-authenticated; on Windows zebrad only handles Ctrl-C, which a console-less GUI parent cannot deliver reliably; nothing in `zebrad/src` reads stdin today.
 
 ## Frontend: Leptos CSR with guardrails
 
@@ -150,7 +150,7 @@ Routine choices made without asking: minimal managed `zebrad.toml`; app-owned st
 
 ## Risks
 
-- **Tier-3 zebrad on macOS/Windows** may not build at a new tag while the end-of-support clock runs (56 days for 7.0.0, 7 for 7.3.0). Mitigation: `bundle.yml` builds those targets weekly and on every `ZEBRAD_VERSION` bump; upstream issues filed early; ask Zebra to consider Tier 2 for these targets later.
+- **Tier-3 zebrad on macOS/Windows** may not build at a new tag while the end-of-support clock runs (56 days for 7.0.0, 7 for 7.3.0, 32 for 8.0.0). Mitigation: `bundle.yml` builds those targets weekly and on every `ZEBRAD_VERSION` bump; upstream issues filed early; ask Zebra to consider Tier 2 for these targets later.
 - **Upstream stdin-close PR delayed.** Mitigation: the 1.0 gate above; SIGTERM on Unix and a labelled hard stop on Windows remain correct fallbacks (atomic WriteBatches make SIGKILL crash-safe, at the cost of in-flight non-finalized work).
 - **Signing paperwork** blocks M10. Mitigation: start in M1; Linux first.
 - **Updater key compromise or loss.** Mitigation: `release` environment with reviewer, offline escrow with two custodians, rotation/compromise runbook, updates opt-in, keyless cosign on every asset for out-of-band verification.
