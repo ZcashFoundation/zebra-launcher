@@ -21,7 +21,7 @@ use launcher_core::{
     firstrun::{self, LegacyLocations},
     impls,
     perf::summary::page_since,
-    registry::StartError,
+    registry::{NodeHandle, StartError},
     supervisor::StartOptions,
     tick::Visibility,
 };
@@ -257,7 +257,8 @@ pub async fn reset_config(
         .map_err(message)
 }
 
-fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
+/// An [`ApplyError`] of `kind` saying `message`.
+pub fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
     ApplyError {
         kind,
         message: message.to_string(),
@@ -298,6 +299,18 @@ pub async fn apply_config(
     let handle = state
         .node(&node)
         .map_err(|err| apply_error(ApplyErrorKind::Internal, err))?;
+    on_node(&node, apply_gated(handle, text, token)).await
+}
+
+/// `apply_config` for the node `handle`, in the caller's span: the node's
+/// config gate ([`ApplyErrorKind::ApplyInProgress`] while another apply
+/// runs), its start permit and the program for the restart (both
+/// [`ApplyErrorKind::Busy`]), then [`apply::apply_and_restart`].
+pub async fn apply_gated(
+    handle: NodeHandle,
+    text: String,
+    token: String,
+) -> Result<ApplyOutcome, ApplyError> {
     let _config = handle
         .gates
         .config_writer
@@ -320,23 +333,17 @@ pub async fn apply_config(
     })?;
 
     // The restart runs a program saved while the node ran, or nothing is written.
-    on_node(&node, handle.program_for_restart())
-        .await
-        .map_err(|err| {
-            // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
-            let err = match err {
-                StartError::ProgramNotReady(why) => why,
-                err => err.to_string(),
-            };
-            let why = format!("the node's program is not ready, so nothing was saved: {err}");
-            apply_error(ApplyErrorKind::Busy, why)
-        })?;
+    handle.program_for_restart().await.map_err(|err| {
+        // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
+        let err = match err {
+            StartError::ProgramNotReady(why) => why,
+            err => err.to_string(),
+        };
+        let why = format!("the node's program is not ready, so nothing was saved: {err}");
+        apply_error(ApplyErrorKind::Busy, why)
+    })?;
     let keys = handle.managed_keys();
-    on_node(
-        &node,
-        apply::apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys),
-    )
-    .await
+    apply::apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys).await
 }
 
 /// The launcher settings.
