@@ -466,16 +466,11 @@ pub fn one_grid(
             ..ChartData::default()
         };
     }
+    let whole = x_kind == XKind::Height;
     // `i` and `count` are at most `max`, exact in an f64.
     let xs: Vec<f64> = (0..count)
         .map(|i| start + span * i as f64 / (count - 1) as f64)
-        .map(|x| {
-            if x_kind == XKind::Height {
-                x.round()
-            } else {
-                x
-            }
-        })
+        .map(|x| if whole { x.round() } else { x })
         .collect();
     let series = lines
         .iter()
