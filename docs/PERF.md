@@ -266,7 +266,8 @@ the window to the one picked. While it is on screen in a shown window it asks at
 30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is
 new, so the website's repeated answers re-render nothing. The banner and the baseline picker are
 built again only when their words or their nodes and pick change, not with each record or herd
-event. Its parts:
+event. The tables by block span the page, and a table wider than its card, with many nodes,
+scrolls sideways inside it, its cells on one line. Its parts:
 
 | Part | Shows |
 |---|---|

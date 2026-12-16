@@ -325,10 +325,11 @@ fn rows(summary: &PerfStatus, ids: &[NodeId], measures: &[(&'static str, Measure
     measures.iter().map(row).collect()
 }
 
-/// A table with `names` over its columns, and its rows' labels under `corner`.
+/// A table with `names` over its columns, and its rows' labels under `corner`; wider than its
+/// card, it scrolls sideways.
 fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -> impl IntoView {
     view! {
-        <table class="chart-table">
+        <div class="table-scroll"><table class="chart-table">
             <thead>
                 <tr>
                     <th scope="col">{corner}</th>
@@ -343,7 +344,7 @@ fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -> impl Into
                     </tr>
                 }).collect_view()}
             </tbody>
-        </table>
+        </table></div>
     }
 }
 

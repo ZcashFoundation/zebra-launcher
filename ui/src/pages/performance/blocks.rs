@@ -117,7 +117,7 @@ pub fn tables(state: AppState, view: &PerfView) -> AnyView {
     let bins = |rows: &[BinRow]| bins(rows, &view.ids, &others, summary.min_n);
     let latest_columns = once("kB".to_owned()).chain(names).collect();
     view! {
-        <section class="card overview-table" aria-labelledby="perf-bins">
+        <section class="card overview-table overview-wide" aria-labelledby="perf-bins">
             <h3 id="perf-bins">"By size and by transactions (7 days)"</h3>
             <p class="muted">
                 "Per node: median getblock · mean lag. Baseline vs each other node, as the headline words it: getblock's ratio · how much sooner or later the baseline shows a block on average."
@@ -125,7 +125,7 @@ pub fn tables(state: AppState, view: &PerfView) -> AnyView {
             {node_table("Size", columns.clone(), bins(&view.by_size))}
             {node_table("Transactions", columns, bins(&view.by_tx))}
         </section>
-        <section class="card overview-table" aria-labelledby="perf-latest">
+        <section class="card overview-table overview-wide" aria-labelledby="perf-latest">
             <h3 id="perf-latest">"Latest 10 blocks"</h3>
             <p class="muted">
                 "Per node: lag · getblock. Stale and split blocks are left out of every figure."

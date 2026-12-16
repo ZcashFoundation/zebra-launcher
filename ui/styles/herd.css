@@ -387,6 +387,23 @@
   text-align: left;
 }
 
+/* A table with a column per node and per comparator spans the row, and any table wider than its
+   card scrolls sideways inside it, its cells and row labels on one line: a grid item on a track
+   with a fixed minimum is not held to its content's width, so the table would spill over the
+   card beside it. */
+.overview-wide {
+  grid-column: 1 / -1;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.table-scroll td,
+.table-scroll th[scope="row"] {
+  white-space: nowrap;
+}
+
 .overview-folder {
   font-family: var(--mono);
   font-size: 12px;
