@@ -160,7 +160,7 @@
 //! | `fork_seed` | 0 | the blocks above `fork_at`, the best block and `getblockhash`'s: 0 is the unscripted fake's chain, any other seed a fork of its own |
 //! | `ready_at` | 0 | the height from which `/ready` answers 200 |
 //! | `connections` | 8 | `getinfo`'s `connections` |
-//! | `epoch_ms` | start-up | the Unix time in ms the tip moves from, so fakes given one share a schedule |
+//! | `epoch_ms` | start-up | the time in ms the tip moves from, so fakes given one share a schedule: on the monotonic clock on Unix (`chain::schedule_clock`), the Unix time elsewhere |
 //! | `lag_ms` | 0 | each block shows that much later on this fake, up to 10,000 |
 //! | `jitter_ms` | 0 | and up to that much more, a delay of its own for each height (seeded by `fork_seed`), up to 10,000; a block shows once the blocks below it show |
 //! | `skip` | 0 | every `skip`-th height shows only through its child: the tip shows its parent instead |
@@ -1402,9 +1402,7 @@ fn chain_now() -> Result<Now, String> {
     let is_scripted = scripted.is_some();
     let chain = scripted.unwrap_or_default();
     let elapsed = match chain.epoch_ms {
-        Some(epoch) => (SystemTime::now().duration_since(UNIX_EPOCH))
-            .unwrap_or_default()
-            .saturating_sub(Duration::from_millis(epoch)),
+        Some(epoch) => chain::schedule_clock().saturating_sub(Duration::from_millis(epoch)),
         None => STARTED.get().map_or(Duration::ZERO, Instant::elapsed),
     };
     Ok(Now {

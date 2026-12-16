@@ -794,11 +794,6 @@ async fn perf_probes_the_synced_nodes_and_never_a_syncing_one() {
     assert!(count(&counts, "getblockchaininfo") > 10, "{counts}");
 }
 
-/// Unix ms now.
-fn now_ms() -> u64 {
-    launcher_core::perf::wall_ms()
-}
-
 /// `text`, kept for the test's life: a fake's chain is `&'static`.
 fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
@@ -830,7 +825,8 @@ async fn served_status(zeal: &Zeal) -> Value {
 /// has `perf` and `day`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
-    let schedule = format!("start={H},rate=0.33333333,epoch_ms={}", now_ms());
+    let epoch = chain::schedule_clock().as_millis();
+    let schedule = format!("start={H},rate=0.33333333,epoch_ms={epoch}");
     let a = fake(leak(schedule.clone()));
     let b = fake(leak(format!("{schedule},lag_ms=1500")));
     let c = Fake {
