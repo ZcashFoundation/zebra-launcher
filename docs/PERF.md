@@ -260,7 +260,7 @@ KB with 4 nodes, 20 KB with 8 (estimates).
 
 The desktop's page (`ui/src/pages/performance.rs`) is a sidebar entry under the Overview,
 offered with several nodes, outside the tab bar's eight, so Ctrl+1–8 keep their pages. It shows
-the network the window shows; its network switch lists the networks with records (it asks the
+the network the window shows, whose chip its header has, as the overview's; its network switch lists the networks with records (it asks the
 other network once with a `since` above every `seq`, whose answer carries no point) and moves
 the window to the one picked. While it is on screen in a shown window it asks at once and every
 30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is

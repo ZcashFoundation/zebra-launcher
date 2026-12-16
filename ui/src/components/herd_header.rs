@@ -1,6 +1,7 @@
 //! The header row of a launcher that runs several nodes, in place of the tab bar: on a node's
 //! pages, the node (its status, name, kind, channel and network) and its tabs; on the overview
-//! and the launcher's own pages, the page's name.
+//! and the Performance page, the page's name and the network; on the launcher's own pages, the
+//! page's name.
 
 use leptos::prelude::*;
 
@@ -21,6 +22,12 @@ fn node_tabs(bundled: bool) -> Vec<Tab> {
         .into_iter()
         .filter(|tab| bundled || *tab != Tab::Docs)
         .collect()
+}
+
+/// Whether the header of a page not about one node names the network: the overview and the
+/// Performance page are about one; Grafana and Settings are the launcher's own.
+fn names_network(tab: Tab) -> bool {
+    matches!(tab, Tab::Overview | Tab::Performance)
 }
 
 /// Whether the node runs a bundled zebrad, which has offline documentation.
@@ -109,8 +116,7 @@ pub fn HerdHeader() -> impl IntoView {
             }
             .into_any()
         } else {
-            // The overview is about one network; Grafana and Settings are the launcher's own.
-            let network = (tab == Tab::Overview).then(|| state.network.get());
+            let network = names_network(tab).then(|| state.network.get());
             view! {
                 <div class="herd-title">
                     <h1>{tab.label()}</h1>
@@ -162,6 +168,16 @@ mod tests {
                 Tab::NodeSettings
             ]
         );
+    }
+
+    /// S12 review: the Performance page, scoped to the network shown like the overview, named no
+    /// network in its header.
+    #[test]
+    fn the_overview_and_the_performance_page_name_the_network() {
+        assert!(names_network(Tab::Overview));
+        assert!(names_network(Tab::Performance));
+        assert!(!names_network(Tab::Grafana));
+        assert!(!names_network(Tab::Settings));
     }
 
     #[test]
