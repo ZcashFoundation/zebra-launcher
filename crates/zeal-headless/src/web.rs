@@ -19,10 +19,10 @@ const CONNECTIONS: usize = 64;
 const MAX_PATH: usize = 256;
 const MAX_QUERY: usize = 512;
 
-/// Serves the website at `web.listen` until the task returned is aborted, once an admin token
-/// is set. An address that cannot be bound is logged, and Zeal runs without the website.
+/// Serves the website at [`Web::serves`] until the task returned is aborted. An address that
+/// cannot be bound is logged, and Zeal runs without the website.
 pub async fn spawn(web: &Web) -> Option<JoinHandle<()>> {
-    let addr = web.listen.filter(|_| web.admin.is_some())?;
+    let addr = web.serves()?;
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) => {

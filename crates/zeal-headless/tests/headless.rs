@@ -866,31 +866,42 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
     assert_eq!(gave_up["zeal"], "bench");
     assert_eq!(gave_up["alert"]["node"], "fake-3");
 
+    let logged = |text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !setup.stderr().contains(text) {
+            assert!(Instant::now() < deadline, "{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
     // A config that does not parse changes nothing.
     setup.write("colour = \"blue\"\n");
     sighup(&child);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !setup.stderr().contains("unknown field `colour`") {
-        assert!(Instant::now() < deadline, "{}", setup.stderr());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    logged("unknown field `colour`");
     assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
 
     // A file with no node left removes them all, their folders kept. Its new `[web] listen`
-    // waits for a restart.
-    assert!(!setup.stderr().contains("waits for a restart"));
+    // waits for no restart: with no admin token, the website is off before and after.
     setup.write("[web]\nlisten = \"\"\n");
     sighup(&child);
     setup.status_until(|doc| states(doc).is_empty());
-    let later = "a new name, status_addr, revive, [releases], [map] geoip or [web] listen waits \
-                 for a restart";
-    assert!(setup.stderr().contains(later), "{}", setup.stderr());
+    let restart = "waits for a restart";
+    assert!(!setup.stderr().contains(restart), "{}", setup.stderr());
     for id in ["fake-0", "fake-2", "fake-3"] {
         assert!(
             setup.dir.path().join("data/nodes").join(id).is_dir(),
             "{id}"
         );
     }
+
+    // A first admin token waits for a restart: the website binds at the start only.
+    let admin = token_hash("zeal_a_x");
+    setup.write(&format!("[web]\nadmin_token = \"{admin}\"\n"));
+    sighup(&child);
+    logged(
+        "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
+         admin_token added or removed, waits for a restart",
+    );
     drop(held);
     sigterm(&child);
     assert_eq!(

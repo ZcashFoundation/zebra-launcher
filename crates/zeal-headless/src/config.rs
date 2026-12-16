@@ -174,6 +174,14 @@ pub struct Web {
     pub viewer: Option<TokenHash>,
 }
 
+impl Web {
+    /// Where the website listens: `listen`, once an admin token is set. It binds at the start
+    /// only, so a reload that changes this waits for a restart.
+    pub fn serves(&self) -> Option<SocketAddr> {
+        self.listen.filter(|_| self.admin.is_some())
+    }
+}
+
 /// Reads and checks the config at `path`; the error names the file.
 pub fn load(path: &Path) -> Result<Config, String> {
     let at = |err: String| format!("{}: {err}", path.display());

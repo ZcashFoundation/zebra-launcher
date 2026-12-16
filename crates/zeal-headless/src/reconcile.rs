@@ -44,11 +44,11 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
     let addr = zeal.settings.current().status_addr;
     let (n, o) = (&next.zeal, &old.zeal);
     if (&n.name, n.revive, n.keep, settings.status_addr) != (&o.name, o.revive, o.keep, addr)
-        || (&n.follow, next.geoip, next.web.listen) != (&o.follow, old.geoip, old.web.listen)
+        || (&n.follow, next.geoip, next.web.serves()) != (&o.follow, old.geoip, old.web.serves())
     {
         tracing::warn!(
-            "a new name, status_addr, revive, [releases], [map] geoip or [web] listen waits for a \
-             restart"
+            "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
+             admin_token added or removed, waits for a restart"
         );
     }
     // No one else writes the settings in headless.
