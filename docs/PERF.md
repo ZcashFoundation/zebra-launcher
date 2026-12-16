@@ -13,7 +13,7 @@ Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` 
 
 | Request | When | Why |
 |---|---|---|
-| `getbestblockheightandhash` | once a tick (1 s), for each probed node, on one grid that every node shares; less often after failed probes ([Failures](#failures)) | Zebra and Zakura answer it from a `watch`, with no state read. A block's time on a node is the first tick at which the node shows it |
+| `getbestblockheightandhash` | once a tick (1 s), for each probed node, on one grid that every node shares; less often after failed probes ([The prober](#the-prober), "Failures") | Zebra and Zakura answer it from a `watch`, with no state read. A block's time on a node is the first tick at which the node shows it |
 | `getblock <hash> 1` | once for each new block a node shows, beside the probes | the block's size, transaction count and parent (`size`, `nTx`, `previousblockhash`), and the call's round trip |
 | `getblockchaininfo` | while the probes answer, once after each new block's `getblock` ends, and at least every minute; while they fail, every 10 s | answering probes replace the monitor's 10 s tip poll: the node's statistics still change once per block |
 
@@ -133,8 +133,9 @@ usual cadence (every 10 s), whose answers keep the statistics fresh and whose fa
 RPC problem, as for a node that is not probed. The first answer of a run that Zeal cannot read
 (an invalid or oversized answer) is logged at `warn`, with what was wrong; other failures, and
 that one again, at `debug`. So a node whose probes keep failing gets the monitor's usual 12
-requests a minute and the backed-off probes ([Failures](#failures)): about 17 in its first
-minute and 13 after, well under the about 68 a minute of a probed node ([Cost](#cost)).
+requests a minute and the backed-off probes ([The prober](#the-prober), "Failures"): about 17
+in its first minute and 13 after, well under the about 68 a minute of a probed node
+([Cost](#cost)).
 
 In M6's run on Testnet (2026-12) every probe of zebrad 8.0.0 and Zakura 1.10.0 failed, as Zeal
 read the answer's hash as hex only. The failures were the RPC problem, and the tip, polled once
@@ -256,10 +257,10 @@ Per probed node, about 60 probes a minute, which read a `watch` in the node, one
 block, and `getblockchaininfo` once per block instead of 6 times a minute: with `getinfo`,
 `getmempoolinfo`, `/ready`, `getpeerinfo` and two `/metrics` reads, about 68 requests a minute
 at 75 s blocks. While its probes fail, the usual 12 and the backed-off probes
-([Failures](#failures)). A prober wakes about twice a second (its timer and its answer). On
-disk, about 500 B per record with 4 nodes: about 0.6 MB a day per network at 75 s blocks. In the
-Alerts task's memory, about 230 B per record with 4 nodes: about 1.9 MB per network for 7 days
-at 75 s blocks, 5.6 MB at 25 s.
+([The prober](#the-prober), "Failures"). A prober wakes about twice a second (its timer and
+its answer). On disk, about 500 B per record with 4 nodes: about 0.6 MB a day per network at
+75 s blocks. In the Alerts task's memory, about 230 B per record with 4 nodes: about 1.9 MB per
+network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 
 ## Testing
 
