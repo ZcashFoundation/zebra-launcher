@@ -480,7 +480,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
         unreachable: unreachable(network),
         perf: None,
     };
-    StatusDoc {
+    let mut doc = StatusDoc {
         zeal: ZealStatus {
             version: env!("CARGO_PKG_VERSION").into(),
             mode: Mode::Desktop,
@@ -498,7 +498,9 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
         networks: networks.into_iter().filter(has).map(network).collect(),
         nodes: nodes.iter().map(node).collect(),
         alerts,
-    }
+    };
+    super::status::fill(&mut doc);
+    doc
 }
 
 /// The ring of `node`.

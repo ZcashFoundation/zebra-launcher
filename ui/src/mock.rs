@@ -59,6 +59,7 @@ mod details;
 mod log_lines;
 mod metrics;
 mod resources;
+mod status;
 mod updates;
 
 pub mod agreement;

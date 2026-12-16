@@ -1508,7 +1508,7 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
 - **The UI** keeps each network's view (`AppState.herds`). For the network the window shows,
   the overview starts with the herd's sentence and a line per split (sides, tips, the last
   common block and both first divergent hashes, cut, and whole in its tooltip and Copy), each
-  counted node's card says where it stands ("In the herd: agrees"), the network's tab in the
+  counted node's row in the overview's table says where it stands ("agrees"), the network's tab in the
   sidebar has a check while the nodes agree, a warning mark or a cross for a problem, and a
   node's sidebar item has its state in its title
   (`ui/src/herd_view.rs`, pure and tested natively). The sentence names the top block, so a

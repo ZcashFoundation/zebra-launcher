@@ -129,7 +129,7 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   Off is checked again; fake-zebrad has no `getblockhash` yet, and the Regtest
   contract test is not written.
 - The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
-  overview, each witness's word on its card ("In the herd: agrees"), a check, warning or cross
+  overview, each witness's word in its row of the overview's table ("agrees"), a check, warning or cross
   mark on the network's tab with the sentence in its tooltip, and a node's state in its sidebar
   item's title. Not yet: the panel's three checks, the herd page, the alert bar, the sidebar
   word replacing "at tip", the tray line, the node page's card and the health verdict rules.

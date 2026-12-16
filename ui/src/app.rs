@@ -308,6 +308,8 @@ pub struct AppState {
     pub add_node: Callback<()>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
+    /// The columns the Overview's table shows, kept for the session.
+    pub overview_group: RwSignal<crate::pages::overview::Group>,
     /// The `set_ui_visible` calls ([`AppState::send_shown`]).
     shown_calls: Serial,
 }
@@ -1115,6 +1117,7 @@ pub fn App() -> impl IntoView {
         memory_carrier,
         add_node: open_add,
         herds: RwSignal::new(Vec::new()),
+        overview_group: RwSignal::new(Default::default()),
         shown_calls: Serial::new(),
     };
     provide_context(state);
@@ -2303,6 +2306,7 @@ pub(crate) mod tests {
             memory_carrier: Memo::new(|_| None),
             add_node: Callback::new(|()| {}),
             herds: RwSignal::new(Vec::new()),
+            overview_group: RwSignal::new(Default::default()),
             shown_calls: Serial::new(),
         }
     }

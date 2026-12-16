@@ -320,61 +320,6 @@
   font-size: 15px;
 }
 
-.node-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 12px;
-}
-
-.node-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.node-card-problem {
-  border-color: var(--error);
-}
-
-.node-card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.node-card-head h3 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--text);
-  font-size: 15px;
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  text-transform: none;
-  white-space: nowrap;
-}
-
-.node-card-state {
-  margin: 4px 0 0;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.node-card-meter {
-  margin-top: 0;
-}
-
-.node-card-facts {
-  margin: 0;
-  font-size: 12px;
-}
-
-.node-card-actions {
-  margin-top: auto;
-  padding-top: 6px;
-}
-
 .overview-tables {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
@@ -402,6 +347,35 @@
 .table-scroll td,
 .table-scroll th[scope="row"] {
   white-space: nowrap;
+}
+
+/* The Overview's table: its Node column stays in place while the rest scrolls sideways; the
+   lowest efficiency figure is bold, and Zeal's own row is shaded. */
+.overview-compare .overview-node {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+
+.overview-compare .overview-node > *,
+.overview-compare .overview-state > * {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.overview-compare th button.link {
+  font: inherit;
+}
+
+.overview-best {
+  font-weight: 700;
+}
+
+.overview-zeal th,
+.overview-zeal td {
+  background: var(--bg);
+  color: var(--text-secondary);
 }
 
 .overview-folder {
@@ -571,13 +545,4 @@
 
 .herd-line.herd-tone-problem {
   border-color: var(--error);
-}
-
-.node-card-herd {
-  margin: 0;
-  font-size: 13px;
-}
-
-.node-card-herd-label {
-  color: var(--muted);
 }
