@@ -9,21 +9,27 @@
 //!
 //! They start zebrad on Regtest through the supervisor and the RPC monitor that marks
 //! its runs ready, with every listener on loopback and all state in a temporary
-//! directory, and check the log lines and exit behaviour the supervisor relies on.
+//! directory, and check the log lines and exit behaviour the supervisor relies on, and
+//! the answers perf reads while zebrad mines.
 //! Every await is bounded by a timeout generous enough for a slow CI machine.
 
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use launcher_core::{
     logfile::RotatingLogConfig,
+    perf::{self, ProbeTip, ProberConfig, Sighting},
     process::ZebradCommand,
+    rpc::{RpcClient, hash_hex, parse_hash},
     supervisor::{Listener, SupervisorConfig, SupervisorError},
 };
-use launcher_types::{ExitClass, Phase, PortRole};
+use launcher_types::{ExitClass, NodeId, Phase, PortRole};
+use serde_json::{Value, json};
+use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -330,6 +336,139 @@ fn add_light_endpoint(node: &Instance, addr: SocketAddr) {
         1,
     );
     std::fs::write(path, text).expect("write zebrad.toml");
+}
+
+/// A Regtest miner address (Zebra's book, `regtest.md`), so `generate` mines.
+const REGTEST_MINER: &str = "t27eWDgjFYJGVXmzrXeVjnb5J3uXDM9xH9v";
+
+/// Adds a miner address to the instance's config, so its `generate` mines blocks on Regtest.
+fn add_miner(node: &Instance) {
+    let path = &node.config.command.config;
+    let text = std::fs::read_to_string(path).expect("read zebrad.toml");
+    let text = format!("{text}\n[mining]\nminer_address = \"{REGTEST_MINER}\"\n");
+    std::fs::write(path, text).expect("write zebrad.toml");
+}
+
+/// Mines `blocks` on the node, within [`START_LIMIT`].
+async fn mine(rpc: &RpcClient, blocks: u32) -> Vec<String> {
+    let generate = rpc.call_timeout("generate", json!([blocks]), START_LIMIT);
+    within_limit(START_LIMIT, "generate", generate)
+        .await
+        .expect("generate mines on Regtest")
+}
+
+/// `getblockhash height`, in hex in display order.
+async fn hash_at(rpc: &RpcClient, height: u32) -> String {
+    let hash = rpc.call("getblockhash", json!([height]));
+    within_limit(CMD_LIMIT, "getblockhash", hash)
+        .await
+        .unwrap_or_else(|err| panic!("getblockhash {height}: {err}"))
+}
+
+/// A sighting is the block `getblockhash` names at its height, with `getblock`'s facts: a size,
+/// a transaction count and the parent `getblockhash` names a height below.
+async fn check_sighting(rpc: &RpcClient, sighting: &Sighting) {
+    assert_eq!(
+        hash_hex(&sighting.hash),
+        hash_at(rpc, sighting.height).await,
+        "the probe's hash in getblock's order: {sighting:?}"
+    );
+    let facts = sighting
+        .block
+        .expect("getblock answered for the probe's hash");
+    assert!(facts.size.is_some_and(|size| size > 0), "{facts:?}");
+    assert!(facts.tx.is_some_and(|tx| tx >= 1), "{facts:?}");
+    let parent = hash_at(rpc, sighting.height - 1).await;
+    assert_eq!(facts.prev, parse_hash(&parent), "{facts:?}");
+}
+
+/// What perf asks a node, against a real zebrad (docs/PERF.md, "The answer's hash"): its
+/// `getbestblockheightandhash` sends the hash as 32 numbers in internal order (7.0.0 to 8.0.0),
+/// which the fakes, answering hex, hid until every probe of M6's real nodes failed. zebrad mines
+/// on Regtest while a prober asks it: each block's sighting must name the block `getblockhash`
+/// names for its height, with `getblock`'s size, count and parent, so a node whose answers perf
+/// cannot read fails here.
+#[ignore = "needs ZEBRAD_BIN; run with -- --include-ignored"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn perf_reads_a_real_zebrads_best_block_and_getblock() {
+    let Some(zebrad) = zebrad_bin() else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = instance(&zebrad, &dir.path().join("node"), &dir.path().join("state"));
+    add_miner(&node);
+    let handle = start_running(&node).await;
+    let rpc = RpcClient::new(node.rpc_addr, node.cookie_dir.join(".cookie"));
+    let mined = mine(&rpc, 2).await;
+    assert_eq!(mined.len(), 2, "{mined:?}");
+
+    // The shapes as they come, for the log.
+    let best = rpc.call::<Value>("getbestblockheightandhash", json!([]));
+    let best = within_limit(CMD_LIMIT, "getbestblockheightandhash", best)
+        .await
+        .expect("getbestblockheightandhash");
+    eprintln!("getbestblockheightandhash: {best}");
+    let height = best["height"].as_u64().expect("a height");
+    let tip = hash_at(&rpc, u32::try_from(height).expect("a u32 height")).await;
+    let block = rpc.call::<Value>("getblock", json!([tip, 1]));
+    let block = within_limit(CMD_LIMIT, "getblock", block)
+        .await
+        .expect("getblock");
+    let parts = ["hash", "height", "size", "nTx", "previousblockhash"];
+    let shown: Vec<String> = (parts.iter())
+        .map(|key| format!("{key}={}", block[key]))
+        .collect();
+    eprintln!("getblock {tip} 1: {}", shown.join(" "));
+    assert_eq!(
+        block["hash"],
+        json!(tip),
+        "getblock sends hex in display order"
+    );
+
+    let (link, mut ends) = perf::link();
+    let (probe_tx, probe) = watch::channel(ProbeTip::default());
+    let _prober = perf::spawn(ProberConfig {
+        rpc: rpc.clone(),
+        node: NodeId::new("zebrad").expect("a valid id"),
+        run: 1,
+        tick: Duration::from_millis(100),
+        epoch: tokio::time::Instant::now(),
+        link,
+        tip: Arc::new(probe_tx),
+    });
+    let first = within_limit(CMD_LIMIT, "a sighting", ends.sightings.recv())
+        .await
+        .expect("the prober runs");
+    eprintln!("first sighting: {first:?}");
+    assert_eq!(u64::from(first.height), height);
+    check_sighting(&rpc, &first).await;
+    mine(&rpc, 1).await;
+    let second = within_limit(CMD_LIMIT, "a second sighting", ends.sightings.recv())
+        .await
+        .expect("the prober runs");
+    eprintln!("second sighting: {second:?}");
+    assert_eq!(second.height, first.height + 1);
+    check_sighting(&rpc, &second).await;
+    let facts = second.block.expect("checked");
+    assert_eq!(
+        facts.prev,
+        Some(first.hash),
+        "its parent is the block seen before"
+    );
+    let seen = probe.borrow().clone();
+    assert_eq!(seen.failing, None, "{seen:?}");
+    assert_eq!(
+        (seen.counts.errors, seen.counts.timeouts),
+        (0, 0),
+        "{seen:?}"
+    );
+
+    within_limit(STOP_LIMIT, "stop", handle.stop())
+        .await
+        .expect("stop");
+    within_limit(CMD_LIMIT, "shutdown", handle.shutdown())
+        .await
+        .expect("shutdown");
 }
 
 #[ignore = "needs ZEBRAD_BIN; run with -- --include-ignored"]

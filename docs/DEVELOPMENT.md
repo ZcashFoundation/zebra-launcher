@@ -308,8 +308,12 @@ Re-capture them when the pinned zebrad changes its log wording, normally as part
 on Regtest, with every listener on loopback and all state in a temporary directory. It
 checks the startup events in order, the reported RPC and metrics addresses, the RPC
 cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, that a second zebrad
-on the same state fails as `DbLocked` and is not retried, and that a light wallet endpoint
-(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`.
+on the same state fails as `DbLocked` and is not retried, that a light wallet endpoint
+(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`, and that
+perf reads what zebrad answers: zebrad mines on Regtest (`generate`) while a prober asks it,
+and each block's sighting must carry the hash `getblockhash` gives for its height, from
+`getbestblockheightandhash`'s 32 numbers, and `getblock`'s size, count and parent
+([PERF.md](PERF.md#the-prober)).
 
 The tests are skipped (they pass after printing a note) unless `ZEBRAD_BIN` names a
 zebrad binary, so `cargo test` needs no zebrad and no network. Run them locally against
@@ -322,7 +326,8 @@ ZEBRAD_BIN=/path/to/zebrad cargo test -p launcher-core --test real_zebrad -- --i
 They take a few seconds. On failure they print zebrad's whole output. Run them on every
 `ZEBRAD_VERSION` bump, next to re-capturing the [log fixtures](#log-fixtures). CI runs
 them too (the `real-zebrad` job of `ci.yml`): on every push to `main`, and on pull
-requests that change `ZEBRAD_VERSION` or `ZEBRAD_COMMIT`, with the release binary
+requests that change `ZEBRAD_VERSION`, `ZEBRAD_COMMIT`, `real_zebrad.rs` itself, or the
+readers of perf's answers (`rpc.rs`, `perf.rs`), with the release binary
 fetched and verified by `scripts/fetch-zebrad-linux.sh`. Other pull requests skip them,
 so plain `cargo test` still needs no zebrad.
 

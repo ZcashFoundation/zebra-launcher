@@ -289,7 +289,11 @@ with lags, jitter, skipped heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC
 probes that fail leave the usual polls, the fresh statistics and `rpc_error` alone. fake-zebrad
 sends `getbestblockheightandhash`'s hash as zebrad does, as 32 numbers.
 
-`rpc.rs`'s tests read the answers a real zebrad 8.0.0 gave on Regtest
-(`tests/fixtures/zebrad-8.0.0-*.json`): the probe's 32 numbers name the block that
-`getblockhash` and `getblock` name in hex, and `getblock` gives perf its size, transaction count
-and parent; the hex form is read too.
+The answers' shapes are checked against real nodes twice. `rpc.rs`'s tests read the answers a
+real zebrad 8.0.0 gave on Regtest (`tests/fixtures/zebrad-8.0.0-*.json`): the probe's 32
+numbers name the block that `getblockhash` and `getblock` name in hex, and `getblock` gives perf
+its size, transaction count and parent; the hex form is read too. `tests/real_zebrad.rs`, which
+CI's "Real-zebrad contract tests (Linux)" job runs against the pinned zebrad, mines blocks on
+Regtest and runs a prober against it: each block's sighting must carry `getblockhash`'s hash for
+its height and `getblock`'s facts with its parent's hash, so a node whose answers perf cannot
+read fails CI.
