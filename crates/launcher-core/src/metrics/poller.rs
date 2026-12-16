@@ -175,13 +175,8 @@ fn turned_away(page: &MetricsSnapshot) -> Option<[u32; 3]> {
     let mut sums = [0_u32; 3];
     let family = page.family(names::HANDSHAKE_FAILURES);
     for sample in family.map_or(&[][..], |family| &family.samples) {
-        let slot = if labelled(sample, "reason", "obsolete_version") {
-            0
-        } else if labelled(sample, "reason", "timeout") {
-            1
-        } else {
-            2
-        };
+        let known = ["obsolete_version", "timeout"].map(|r| labelled(sample, "reason", r));
+        let slot = known.iter().position(|is| *is).unwrap_or(2);
         // A NaN fails the test. The cast drops a fraction and saturates at u32::MAX.
         let count = (sample.value >= 0.0).then_some(sample.value as u32)?;
         sums[slot] = sums[slot].saturating_add(count);
