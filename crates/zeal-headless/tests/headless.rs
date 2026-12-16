@@ -1119,7 +1119,7 @@ fn the_website_listens_once_an_admin_token_is_set_and_a_taken_port_only_warns() 
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     stop(child);
 
-    // With one, the website serves the UI, and stops with Zeal.
+    // With one, the website serves the UI.
     let child = web(port, &admin);
     let (status, csp) = website(port);
     assert_eq!(status, "HTTP/1.1 200 OK", "{}", setup.stderr());
@@ -1128,7 +1128,6 @@ fn the_website_listens_once_an_admin_token_is_set_and_a_taken_port_only_warns() 
         "{csp}"
     );
     stop(child);
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
     // On a port another program holds: a warning, and Zeal runs without the website.
     let taken = TcpListener::bind("127.0.0.1:0").expect("a free port");
@@ -1147,4 +1146,33 @@ fn the_website_listens_once_an_admin_token_is_set_and_a_taken_port_only_warns() 
         "{logged}"
     );
     stop(child);
+}
+
+#[test]
+fn the_website_stops_taking_connections_at_sigterm_before_the_nodes_stop() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(5);
+    let (port, admin) = (ports[0], token_hash("zeal_a_x"));
+    let web = format!("[web]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{admin}\"\n");
+    setup.write(&(web + &node(0, &ports[1..])));
+    // The fake holds on for 5 s once told to stop, as a zebrad shutting down does.
+    let (mut child, notify) = setup.run_with("ok", &[("FAKE_ZEBRAD_STOP_DELAY_MS", "5000")]);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    setup.status_until(|doc| doc["nodes"][0]["state"] == "running");
+    assert_eq!(website(port).0, "HTTP/1.1 200 OK", "{}", setup.stderr());
+    sigterm(&child);
+    while next(&notify) != "STOPPING=1" {}
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Refused while Zeal still waits for its node, not only once it has exited.
+    let running = child.0.try_wait().expect("the child can be waited for");
+    let logged = setup.stderr();
+    assert!(running.is_none(), "{logged}");
+    assert!(!logged.contains("the nodes have stopped"), "{logged}");
+    let status = wait(&mut child, Duration::from_secs(60));
+    assert_eq!(status.code(), Some(0), "{}", setup.stderr());
+    assert!(setup.stderr().contains("the nodes have stopped"));
 }
