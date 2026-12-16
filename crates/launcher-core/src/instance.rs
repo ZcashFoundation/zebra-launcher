@@ -32,7 +32,19 @@ pub const HANDOFF: Duration = Duration::from_secs(5);
 /// The lock this Zeal holds; dropping the last clone releases it.
 #[derive(Clone, Debug)]
 pub struct InstanceLock {
-    file: Arc<File>,
+    file: Arc<Held>,
+}
+
+/// The locked lock file, unlocked when the last clone of its [`InstanceLock`] drops.
+#[derive(Debug)]
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Closing the file would release the lock only once every copy of its descriptor is
+        // closed, and a process that another thread is starting holds a copy until it execs.
+        let _ = self.0.unlock();
+    }
 }
 
 /// What a quitting Zeal writes into the lock file, before the seconds its
@@ -58,7 +70,7 @@ impl InstanceLock {
     /// marks again: an empty file means another Zeal took the lock.
     pub fn mark_quitting(&self, within: Duration) -> io::Result<()> {
         let mark = format!("{QUITTING}{}", within.as_secs());
-        let mut file = &*self.file;
+        let mut file = &self.file.0;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(mark.as_bytes())?;
         file.set_len(mark.len() as u64)
@@ -120,7 +132,7 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
                     tracing::warn!(%err, path = %path.display(), "could not clear the instance lock file");
                 }
                 return Ok(InstanceLock {
-                    file: Arc::new(file),
+                    file: Arc::new(Held(file)),
                 });
             }
             Err(std::fs::TryLockError::WouldBlock) => {
