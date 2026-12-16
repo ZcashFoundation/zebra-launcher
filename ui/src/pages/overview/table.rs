@@ -44,14 +44,6 @@ pub struct Cell {
     pub title: String,
 }
 
-fn keyed(text: String, key: f64) -> Cell {
-    Cell {
-        text,
-        key: Some(key),
-        title: String::new(),
-    }
-}
-
 /// "—", with why.
 fn dash(why: String) -> Cell {
     Cell {
@@ -95,11 +87,12 @@ fn num(value: u64) -> f64 {
     value as f64
 }
 
-/// A cell of `text` sorted by `key`, with `title`.
-fn cell(text: String, key: f64, title: String) -> Option<Cell> {
+/// A cell of `text`, sorted and bolded by `key`.
+fn cell(text: String, key: impl Into<Option<f64>>) -> Option<Cell> {
     Some(Cell {
-        title,
-        ..keyed(text, key)
+        text,
+        key: key.into(),
+        title: String::new(),
     })
 }
 
@@ -131,7 +124,7 @@ fn sync_cost(f: &Facts, pick: fn(&PerBlock) -> Option<u64>) -> Option<Cell> {
         return Some(dash(format!("{so_far} blocks so far; it needs 1,000")));
     };
     let value = pick(&costs)?;
-    cell(per_block(value), num(value), String::new())
+    cell(per_block(value), num(value))
 }
 
 /// A TCP-only peer cell, whose title counts the QUIC (P2P v2) connections it leaves out.
@@ -140,7 +133,10 @@ fn tcp(text: String, key: f64, title: String, v2: Option<u32>) -> Option<Cell> {
     let quic = quic.map_or_else(String::new, |n| {
         format!(" {n} QUIC (P2P v2) connections are not counted here.")
     });
-    cell(text, key, format!("{title}{quic}"))
+    Some(Cell {
+        title: format!("{title}{quic}"),
+        ..cell(text, key)?
+    })
 }
 
 const NOW: [Column; 8] = [
@@ -151,19 +147,15 @@ const NOW: [Column; 8] = [
             .and_then(|top| top.checked_sub(height))
             .filter(|b| *b > 0);
         let behind = behind.map_or_else(String::new, |b| format!(" −{}", thousands(b)));
-        cell(
-            format!("{}{behind}", thousands(height)),
-            num(height),
-            String::new(),
-        )
+        cell(format!("{}{behind}", thousands(height)), num(height))
     }),
     ("Sync", "Blocks a minute over 10 minutes", Best::No, |f| {
         let d = f.doc?;
         if d.ready == Some(true) {
-            return cell("at tip".to_owned(), 0.0, String::new());
+            return cell("at tip".to_owned(), 0.0);
         }
         let rate = d.now?.blocks_per_min?;
-        cell(format!("{rate:.0}/min"), rate, String::new())
+        cell(format!("{rate:.0}/min"), rate)
     }),
     ("Peers", "Connected; inbound · outbound", Best::No, |f| {
         let peers = f.stats?.peers;
@@ -171,39 +163,33 @@ const NOW: [Column; 8] = [
         let set = set.map_or_else(String::new, |p| {
             format!(" · {} in · {} out", p.inbound, p.outbound)
         });
-        cell(format!("{peers}{set}"), f64::from(peers), String::new())
+        cell(format!("{peers}{set}"), f64::from(peers))
     }),
     ("CPU", "Cores over the last minute", Best::No, |f| {
         let cpu = f.doc?.now?.cpu_cores?;
-        cell(cores(cpu), cpu, String::new())
+        cell(cores(cpu), cpu)
     }),
     ("Memory", "Now · its run's peak", Best::No, |f| {
         let d = f.doc?;
         let peak = d.lifetime.and_then(|l| l.peak_rss);
         let peak = peak.map_or_else(String::new, |p| format!(" · peak {}", mem_bytes(p)));
         let rss = d.now?.rss;
-        cell(format!("{}{peak}", mem_bytes(rss)), num(rss), String::new())
+        cell(format!("{}{peak}", mem_bytes(rss)), num(rss))
     }),
     ("Disk", "Its data · written a second", Best::No, |f| {
         let d = f.doc?;
         let data = d.data_bytes.map_or_else(|| "—".to_owned(), bytes);
         let text = format!("{data} · {}", per_sec(d.now.and_then(|n| n.write_bps)));
-        Some(Cell {
-            key: d.data_bytes.map(num),
-            ..keyed(text, 0.0)
-        })
+        cell(text, d.data_bytes.map(num))
     }),
     ("Read", "Read a second", Best::No, |f| {
         let read = f.doc?.now?.read_bps?;
-        cell(per_sec(Some(read)), num(read), String::new())
+        cell(per_sec(Some(read)), num(read))
     }),
     ("Network", "Received · sent a second", Best::No, |f| {
         let now = f.doc?.now?;
         let text = format!("{} · {}", per_sec(now.net_in_bps), per_sec(now.net_out_bps));
-        Some(Cell {
-            key: now.net_in_bps.map(num),
-            ..keyed(text, 0.0)
-        })
+        cell(text, now.net_in_bps.map(num))
     }),
 ];
 
@@ -226,7 +212,7 @@ const EFFICIENCY: [Column; 8] = [
                     " · +{sibling} cores from your other nodes · +{other} elsewhere"
                 ));
             }
-            cell(text, num(wall), String::new())
+            cell(text, num(wall))
         },
     ),
     (
@@ -239,7 +225,7 @@ const EFFICIENCY: [Column; 8] = [
                 return sync_cost(f, |_| None);
             };
             let cpu = costs.cpu_secs_per_kblock;
-            cell(format!("{cpu:.1} CPU-s"), cpu, String::new())
+            cell(format!("{cpu:.1} CPU-s"), cpu)
         },
     ),
     (
@@ -262,7 +248,10 @@ const EFFICIENCY: [Column; 8] = [
             let day = f.doc?.day?;
             let (pct, peak) = (day.cpu_pct?, mem_bytes(day.window.rss_peak));
             let title = format!("Peak memory {peak} over {:.1} h at the tip", day.hours);
-            cell(format!("{pct:.1} %"), pct, title)
+            Some(Cell {
+                title,
+                ..cell(format!("{pct:.1} %"), pct)?
+            })
         },
     ),
     (
@@ -278,18 +267,14 @@ const EFFICIENCY: [Column; 8] = [
                 )));
             };
             let written = tip.written_per_block;
-            cell(per_block(written), num(written), String::new())
+            cell(per_block(written), num(written))
         },
     ),
     ("Data", "Its data per block", Best::SameMode, |f| {
         let d = f.doc?;
         let per = d.efficiency?.data_per_block?;
         let mode = if d.pruned { "pruned" } else { "archive" };
-        cell(
-            format!("{} · {mode}", per_block(per)),
-            num(per),
-            String::new(),
-        )
+        cell(format!("{} · {mode}", per_block(per)), num(per))
     }),
     (
         "Restarts",
@@ -297,7 +282,7 @@ const EFFICIENCY: [Column; 8] = [
         Best::Lowest,
         |f| {
             let restarts = f.doc?.restarts;
-            cell(restarts.to_string(), f64::from(restarts), String::new())
+            cell(restarts.to_string(), f64::from(restarts))
         },
     ),
 ];
@@ -338,7 +323,7 @@ const PEERS: [Column; 5] = [
             let set = f.doc?.peer_set?;
             let [p50, p90] = set.rtt_ms?;
             let text = format!("{p50} · {p90} ms · stalled {}", set.ping_stalled);
-            cell(text, f64::from(p50), String::new())
+            cell(text, f64::from(p50))
         },
     ),
     (
@@ -357,11 +342,8 @@ const PEERS: [Column; 5] = [
                 .map_or_else(|| "—".to_owned(), |c| ms(c * 1_000.0 / minutes));
             let peers = num(w.peer_secs) / num(w.secs);
             let bytes = bytes(net.round() as u64);
-            cell(
-                format!("{bytes}/peer·min · {cpu} CPU-ms · {peers:.1} peers"),
-                net,
-                String::new(),
-            )
+            let text = format!("{bytes}/peer·min · {cpu} CPU-ms · {peers:.1} peers");
+            cell(text, net)
         },
     ),
     ("Open files", "Open now / its soft limit", Best::No, |f| {
@@ -370,11 +352,7 @@ const PEERS: [Column; 5] = [
         let limit = now
             .fd_limit
             .map_or_else(String::new, |l| format!(" / {}", thousands(l.into())));
-        cell(
-            format!("{}{limit}", thousands(fds.into())),
-            f64::from(fds),
-            String::new(),
-        )
+        cell(format!("{}{limit}", thousands(fds.into())), f64::from(fds))
     }),
 ];
 
