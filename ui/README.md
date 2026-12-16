@@ -250,9 +250,11 @@ default and recommended channel. Beta is selectable only when its semantic
 version is newer than Stable; otherwise it stays visible as unavailable and
 disabled, a non-fatal state that leaves Stable and Nightly selectable. Beta and
 Nightly display their version, short commit, pin date and a development-software
-warning. Node settings can switch a node's channel, with a warning: newer Zebra
-database formats cannot safely be reopened by Stable. A separate node and data
-folder is the safe way to try another channel.
+warning. Node settings can switch a node's channel, with a warning: an older
+zebrad cannot reopen a newer database format, and at the current pins Beta and
+Nightly are older than Stable, so a Stable node switched to either syncs again
+from the start. A separate node and data folder is the safe way to try another
+channel.
 
 The Docs tab exposes Book, Config and Changes through
 `AppState::open_docs(DocsSection)`, for a node on a bundled zebrad (its program

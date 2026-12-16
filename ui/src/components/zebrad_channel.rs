@@ -1,6 +1,7 @@
 //! Zebra's bundled release channels: the choice in the add-node dialog and Node settings, and
-//! the compact channel labels used wherever a node is named. A newer channel may upgrade a
-//! node's database to a format Stable cannot open, which the choice warns about.
+//! the compact channel labels used wherever a node is named. A prerelease channel's database
+//! format can differ from Stable's, so switching a node's channel can cost it its chain state,
+//! which the choice warns about.
 
 use launcher_types::{NodeKind, NodeProgram, ZebradChannel};
 use leptos::prelude::*;
@@ -55,15 +56,17 @@ fn availability_note_if(channel: ZebradChannel, available: bool) -> Option<Strin
     })
 }
 
-/// The database and maturity warning for a prerelease channel.
+/// The database and maturity warning for a prerelease channel. Both prerelease pins are older
+/// than Stable, whose database format they cannot read, so the warning is about switching a
+/// Stable node to them; a test fails once a pin is no longer older.
 pub fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Experimental preview. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
+            "Experimental preview, older than Stable. Stable moves a node's database to a newer format that this Beta cannot read: a Stable node switched to Beta syncs again from the start.",
         ),
         ZebradChannel::Nightly => Some(
-            "Experimental development build; expect breaking changes. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
+            "Experimental development build, older than Stable; expect breaking changes. Stable moves a node's database to a newer format that this Nightly cannot read: a Stable node switched to Nightly syncs again from the start.",
         ),
     }
 }
@@ -194,6 +197,8 @@ pub fn ZebradChannelPicker(
 
 #[cfg(test)]
 mod tests {
+    use launcher_types::semver_newer;
+
     use super::*;
 
     #[test]
@@ -270,16 +275,25 @@ mod tests {
     }
 
     #[test]
-    fn prereleases_warn_about_experimental_databases_and_switching_back() {
+    fn prereleases_warn_that_they_are_older_than_stable_and_cost_a_stable_node_its_state() {
         assert_eq!(channel_warning(ZebradChannel::Stable), None);
         for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
+            assert_eq!(
+                semver_newer(ZebradChannel::Stable.version(), channel.version()),
+                Some(true),
+                "the {channel:?} warning says it is older than Stable: reword it for the new pin"
+            );
             let warning = channel_warning(channel)
                 .expect("a prerelease warning")
                 .to_lowercase();
             assert!(warning.contains("experimental"), "{warning}");
+            assert!(warning.contains("older than stable"), "{warning}");
             assert!(warning.contains("database"), "{warning}");
-            assert!(warning.contains("stable cannot open"), "{warning}");
-            assert!(warning.contains("switched back to stable"), "{warning}");
+            assert!(
+                warning.contains(&format!("a stable node switched to {}", channel.as_str())),
+                "{warning}"
+            );
+            assert!(warning.contains("syncs again from the start"), "{warning}");
             let build = channel_build(channel);
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");

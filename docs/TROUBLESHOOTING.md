@@ -117,12 +117,13 @@ Node settings and add it again.
 
 ## Channel or database version is incompatible
 
-A newer Zebra can upgrade a node's database, after which Stable cannot safely
+A newer Zebra can upgrade a node's database, after which an older one cannot
 reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
-warns about this: a Beta or Nightly node switched back to Stable may fail to
-start. Switch it back to the channel it had to reopen its existing state. Do not
-work around this by renaming sidecars or pointing a Stable node at a Beta or
-Nightly node's data folder.
+warns about this. At the current pins Beta and Nightly are older than Stable:
+Stable 8.0.0 moves a node's database from `state/v29` to `state/v30`, which they
+do not read, so a Stable node switched to either syncs again from the start.
+Switch it back to Stable to reopen its existing state. Do not work around this by
+renaming sidecars or pointing one node at another node's data folder.
 
 To try another channel without that risk, add a separate Zebra node with its own
 empty data folder and ports. Stable is the recommended channel. Beta is selectable

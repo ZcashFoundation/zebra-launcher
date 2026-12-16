@@ -125,16 +125,16 @@ fn channel_summary(channel: ZebradChannel) -> String {
     }
 }
 
-/// Prerelease channels warn next to their documentation too: an older stable binary may not open
-/// a database a newer one upgraded, should the node be switched back to Stable.
+/// Prerelease channels warn next to their documentation too: both pins are older than Stable,
+/// whose database format they cannot read, so a node Stable has run loses its chain state on them.
 fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Beta software: expect changes before the stable release. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
+            "Beta software, older than Stable: expect changes. Stable moves a node's database to a newer format that this Beta cannot read, so a node switched to it from Stable syncs again from the start.",
         ),
         ZebradChannel::Nightly => Some(
-            "Nightly software: experimental and not recommended for a primary node. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
+            "Nightly software, older than Stable: experimental and not recommended for a primary node. Stable moves a node's database to a newer format that this Nightly cannot read, so a node switched to it from Stable syncs again from the start.",
         ),
     }
 }
@@ -393,7 +393,12 @@ mod tests {
             assert!(summary.contains(channel.version()));
             assert!(summary.contains(channel.short_commit()));
             assert!(summary.contains(channel.date()));
-            assert!(channel_warning(channel).unwrap().contains("switched back"));
+            let warning = channel_warning(channel).unwrap();
+            assert!(warning.contains("older than Stable"), "{warning}");
+            assert!(
+                warning.contains("switched to it from Stable syncs again"),
+                "{warning}"
+            );
         }
     }
 }

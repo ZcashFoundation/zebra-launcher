@@ -18,9 +18,17 @@ commit, not the version alone, identifies the binary. Stable remains the
 default and recommended channel. Beta is selectable only while its semantic
 version is newer than stable's; otherwise it stays visible as unavailable and
 disabled without blocking Stable or Nightly, as the 7.1.0-alpha.0 beta is beside stable
-8.0.0. Nightly is the next pinned
-development commit. The UI shows the beta and nightly version, short commit,
-pin date and a clear warning before either is chosen.
+8.0.0. Nightly is a pinned development commit and stays selectable whatever its
+version. The UI shows the beta and nightly version, short commit, pin date and a
+clear warning before either is chosen.
+
+Until they are re-pinned at or after v8.0.0 (`55fd7f7`), both prerelease pins
+are older than Stable. Like 7.0.0, they halt once the Mainnet tip passes block
+3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been off
+Testnet since block 4,726,000. Stable 8.0.0 moves a node's `state/v29` database
+to `state/v30`, which they do not read, so a Stable node switched to Beta or
+Nightly syncs again from the start. Its `v30` state stays on disk for Stable.
+The warnings say so, and a test fails once a pin is no longer older than Stable.
 
 Bundling all three binaries on all five targets makes installers larger. That
 is deliberate: channel selection and the accompanying documentation work
@@ -310,7 +318,9 @@ A Stable bump can make the existing Beta equal to or older than Stable; Beta
 then remains visible as unavailable and disabled until a newer prerelease is
 available. This is not a fatal state, and Stable and Nightly remain selectable.
 Nightly remains a separate, explicitly warned development pin even when its
-base version equals Beta's.
+base version equals Beta's. A Stable bump can also leave Nightly older than
+Stable, and Nightly stays selectable, so re-pin it in the same change or soon
+after, and word the channel warnings for the direction of the gap.
 
 After any channel bump:
 

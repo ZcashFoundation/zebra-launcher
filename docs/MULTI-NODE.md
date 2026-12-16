@@ -101,13 +101,18 @@ recommended choice. Beta is offered only when its semantic version is newer
 than stable's; otherwise it is visible as unavailable and disabled, a non-fatal
 state that leaves Stable and Nightly selectable. Beta and Nightly both show
 their version, short commit, pin date and an explicit development-software
-warning. See
+warning. Until they are re-pinned at or after v8.0.0, both are older than
+Stable: they halt on Mainnet after block 3,684,728 (about 17 Dec 2026 01:30
+UTC), do not follow NU8, and have been off Testnet since block 4,726,000. See
 [SIDECARS.md](SIDECARS.md) for the full pins and build provenance.
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
-in Node settings: a newer Zebra can upgrade the database to a format that stable
-cannot safely reopen, and the UI explains this downgrade risk in both places.
+in Node settings, where the database format matters, and the UI explains the
+risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
+`state/v30`, which the older Beta and Nightly pins do not read: a Stable node
+switched to either syncs again from the start. In general, a newer Zebra can
+upgrade the database to a format that an older one cannot reopen.
 `update_node` accepts a move to another bundled channel, which the
 node's next start runs. A development build from an arbitrary Zebra git ref is
 a `File` program.
