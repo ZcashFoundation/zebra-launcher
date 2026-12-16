@@ -10,7 +10,7 @@
 //! not move when they join the base.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -248,13 +248,25 @@ impl Series {
 
     /// Every row from `from` on, each from the finest tier that holds its time: the 10-minute
     /// rows before the first minute row, the minute rows before the ring's first, then the
-    /// ring's, as [`Self::rows`] reads them.
+    /// ring's, as [`Self::rows`] reads them. A ring row is ready (`rd`) when its minute's row
+    /// is: the ring's files do not keep it, and a minute row has it only when every row of
+    /// its minute was.
     pub fn finest_rows(&self, from: u64, until: u64) -> Vec<Row> {
         let mut rows: Vec<Row> = Vec::new();
         for span in [Span::All, Span::D7, Span::H6] {
-            let finer = self.rows(span, from, until);
-            if let Some(first) = finer.first() {
-                rows.retain(|row| row.t < first.t);
+            let mut finer = self.rows(span, from, until);
+            if let Some(start) = finer.first().map(|row| row.t) {
+                let minute = |row: &Row| row.t / Tier::Minute.step_secs();
+                if span == Span::H6 {
+                    let ready: BTreeSet<u64> = (rows.iter())
+                        .filter(|row| row.rd && row.t >= start)
+                        .map(minute)
+                        .collect();
+                    for row in &mut finer {
+                        row.rd = ready.contains(&minute(row));
+                    }
+                }
+                rows.retain(|row| row.t < start);
             }
             rows.extend(finer);
         }

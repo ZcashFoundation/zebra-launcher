@@ -2756,7 +2756,7 @@ fn syncing(t: u64, start: u64, h0: u32, per: u32) -> Row {
 
 /// Stores `row`'s rows from `start` to `T0` in `dir` as each tier holds them, the last row of
 /// each of its steps: 10-minute rows throughout, minute rows over the last 2 days and 10 s
-/// rows over the last 2 hours.
+/// rows over the last 2 hours, which keep no `rd`.
 fn store_tiers(dir: &Path, start: u64, row: impl Fn(u64) -> Row) {
     for (tier, back) in [
         (Tier::TenMinutes, T0 - start),
@@ -2767,6 +2767,10 @@ fn store_tiers(dir: &Path, start: u64, row: impl Fn(u64) -> Row) {
         let from = T0 - back.min(T0 - start);
         let rows: Vec<Row> = (from / step..T0 / step)
             .map(|k| row(k * step + step - 10))
+            .map(|row| Row {
+                rd: row.rd && tier != Tier::TenSeconds,
+                ..row
+            })
             .collect();
         store_rows(dir, tier, &rows);
     }
@@ -2904,6 +2908,63 @@ fn compare_gives_no_figures_over_a_nodes_own_rows_fewer_than_10_000_blocks_apart
         none("zebrad-c", (109_000, 116_000)),
     ];
     assert_eq!(reply.nodes, expected);
+}
+
+/// A node's row at `t` of a sync from 0 at `start`, `per` blocks a tick, as [`syncing`], until
+/// it reaches the tip, which is at 150,000 until 4 h before `T0` and gains a block every 10 s
+/// from then on. Once there, it follows the tip, and is ready from the next whole minute, so
+/// a minute row is ready only when each of its 10 s rows was.
+fn caught_up(t: u64, start: u64, per: u32) -> Row {
+    let tip = |t: u64| {
+        let since = t.saturating_sub(T0 - 14_400) / 10;
+        150_000 + u32::try_from(since).expect("a test's tip moves for 4 h at most")
+    };
+    let height = |t| {
+        syncing(t, start, 0, per)
+            .height
+            .expect("a syncing row has a height")
+    };
+    let minute = t - t % 60;
+    Row {
+        height: Some(height(t).min(tip(t))),
+        rd: height(minute) >= tip(minute),
+        ..syncing(t, start, 0, per)
+    }
+}
+
+/// Review of M6 S3: `zebrad-a` and `zakura-b` synced side by side from height 0, from 7.5 h
+/// before `T0`, and both follow the tip now. The range ends where `zakura-b` first turned
+/// ready, 1 h 55 min ago, not at their heights now, so each window ends inside the node's sync
+/// rather than at `T0` with hours at the tip in it. Both turned ready within the last 2 h,
+/// whose rows the ring's files keep without `rd`: their minute rows tell when. Alone,
+/// `zebrad-a`'s range ends where it turned ready, 29 min ago.
+#[test]
+fn compare_ends_the_range_where_the_first_node_turned_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let feeds = [
+        quiet_feed(&paths, "zebrad-a"),
+        quiet_feed(&paths, "zakura-b"),
+    ];
+    let start = T0 - 27_000;
+    for (feed, per) in feeds.iter().zip([60, 75]) {
+        store_tiers(&feed.files.dir, start, |t| caught_up(t, start, per));
+    }
+    let (recorder, _tx) = ticked(&paths, feeds.to_vec());
+
+    let reply = recorder.compare(&["zebrad-a", "zakura-b"].map(String::from));
+    assert_eq!(reply.range, Some((375, 150_750)));
+    let window = |node: &NodeRange| (node.heights, node.wall_secs, node.up_secs, node.cpu_secs);
+    let windows: Vec<_> = reply.nodes.iter().map(window).collect();
+    let expected = [
+        // Its row 1,870 s before T0, 70 s before it turned ready.
+        ((660, 150_780), Some(25_020), Some(20_016), Some(1_251.0)),
+        // The row it turned ready at, 6,900 s before T0.
+        ((375, 150_750), Some(20_050), Some(16_040), Some(1_002.5)),
+    ];
+    assert_eq!(windows, expected);
+    let alone = recorder.compare(&["zebrad-a".to_owned()]);
+    assert_eq!(alone.range, Some((300, 151_266)));
 }
 
 /// `zebrad-a` moved from Mainnet to Testnet: its rows before are another chain's, whose

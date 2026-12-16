@@ -1017,12 +1017,13 @@ impl Recorder {
     }
 
     /// `names`' nodes compared over the block range they all synced on their chain now: from
-    /// the highest of their first heights to the lowest of their heights now. Each node's
-    /// figures run between its first rows at or above the two ends, and the computer's
-    /// between its first rows at or after their times, each read from the finest tier that
-    /// holds it (`Series::finest_rows`); none over fewer than [`MIN_COMPARED_BLOCKS`]
-    /// blocks. A name of no node is left out. It reads every stored
-    /// row of each node's chain.
+    /// the highest of their first heights to the lowest of their heights now and of the
+    /// heights at which each first turned ready (`rd`), so no window runs on into time at the
+    /// tip, which grows with time rather than with blocks. Each node's figures run between its
+    /// first rows at or above the two ends, and the computer's between its first rows at or
+    /// after their times, each read from the finest tier that holds it
+    /// (`Series::finest_rows`); none over fewer than [`MIN_COMPARED_BLOCKS`] blocks. A name of
+    /// no node is left out. It reads every stored row of each node's chain.
     pub fn compare(&self, names: &[String]) -> CompareReply {
         let at = self.latest.borrow().at;
         let now = if at == 0 { unix(SystemTime::now()) } else { at };
@@ -1035,7 +1036,12 @@ impl Recorder {
             })
             .collect();
         let ends: Option<Vec<(u32, u32)>> = (nodes.iter())
-            .map(|(_, rows)| Some((rows.first()?.height?, rows.last()?.height?)))
+            .map(|(_, rows)| {
+                let first = rows.first()?.height?;
+                let now = rows.last()?.height?;
+                let ready = rows.iter().find(|row| row.rd).and_then(|row| row.height);
+                Some((first, ready.map_or(now, |ready| ready.min(now))))
+            })
             .collect();
         let range = ends.and_then(|ends| {
             let lo = ends.iter().map(|(first, _)| *first).max()?;

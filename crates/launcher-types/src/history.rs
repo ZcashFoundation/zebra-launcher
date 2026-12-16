@@ -329,9 +329,9 @@ pub const MIN_COMPARED_BLOCKS: u32 = 10_000;
 /// Nodes compared over the block range they all synced on their chain now (`compare_nodes`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompareReply {
-    /// `(lo, hi)`: the highest of the nodes' first heights and the lowest of their heights
-    /// now; `hi` is below `lo` when they have no block in common. `None` when no node asked
-    /// for is known, or one has no height.
+    /// `(lo, hi)`: the highest of the nodes' first heights, and the lowest of their heights
+    /// now and of those at which each first turned ready; `hi` is below `lo` when they have
+    /// no block in common. `None` when no node asked for is known, or one has no height.
     pub range: Option<(u32, u32)>,
     /// Each node's figures, in the order asked; none over fewer than
     /// [`MIN_COMPARED_BLOCKS`] blocks.
