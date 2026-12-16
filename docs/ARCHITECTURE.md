@@ -250,7 +250,7 @@ what the program wrote to stderr. A Zakura node takes a picked file or a release
 for the other two, and `from_channel()` maps back; `label(kind)` names the
 program for people ("Zebra 8.0.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
-`update_node` may move a node to another bundled channel or a picked file, which its next
+`update_node` may move a node to another available bundled channel or a picked file, which its next
 spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
 saved. A release instead waits for the node's next start, which downloads it. Zeal does not check that it reads the database the node has. The updater's
 views count only the nodes on a bundled program, which an update replaces:
