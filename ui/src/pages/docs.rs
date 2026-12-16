@@ -125,16 +125,16 @@ fn channel_summary(channel: ZebradChannel) -> String {
     }
 }
 
-/// Prerelease channels warn next to their documentation too: both pins are older than Stable,
-/// whose database format they cannot read, so a node Stable has run loses its chain state on them.
+/// Prerelease channels warn next to their documentation too, in words that hold whichever of the
+/// channel and Stable is newer.
 fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Beta software, older than Stable: expect changes. Stable moves a node's database to a newer format that this Beta cannot read, so a node switched to it from Stable syncs again from the start.",
+            "Beta software: expect changes. A node switched between Beta and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
         ZebradChannel::Nightly => Some(
-            "Nightly software, older than Stable: experimental and not recommended for a primary node. Stable moves a node's database to a newer format that this Nightly cannot read, so a node switched to it from Stable syncs again from the start.",
+            "Nightly software: experimental and not recommended for a primary node. A node switched between Nightly and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
     }
 }
@@ -394,11 +394,14 @@ mod tests {
             assert!(summary.contains(channel.short_commit()));
             assert!(summary.contains(channel.date()));
             let warning = channel_warning(channel).unwrap();
-            assert!(warning.contains("older than Stable"), "{warning}");
             assert!(
-                warning.contains("switched to it from Stable syncs again"),
+                warning.contains(&format!(
+                    "A node switched between {} and Stable may sync again from the start",
+                    channel.label()
+                )),
                 "{warning}"
             );
+            assert!(!warning.contains("than Stable"), "{warning}");
         }
     }
 }

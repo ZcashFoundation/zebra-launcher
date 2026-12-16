@@ -27,11 +27,12 @@ offered. Like 7.0.0, they halt once the Mainnet tip passes block 3,684,728
 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been off Testnet
 since block 4,726,000. Stable 8.0.0 reads their `state/v29` database and moves
 it to `state/v30`, which they do not read: a node on Beta or Nightly can be
-switched to Stable, but not back. The warnings say so, and a test fails once a
-pin is no longer older than Stable. A re-pin makes a channel available again
-only once its version is newer than 8.0.0: Zebra's development branch keeps the
-last release's version until the next release, so a Nightly commit after v8.0.0
-can still read 8.0.0.
+switched to Stable, but not back. The channel warnings say that the newer of a
+prerelease and Stable can move a node's database to a format the older one does
+not read, which holds in either order. A re-pin makes a channel available again,
+with no code change, only once its version is newer than 8.0.0: Zebra's
+development branch keeps the last release's version until the next release, so
+a Nightly commit after v8.0.0 can still read 8.0.0.
 
 Bundling all three binaries on all five targets makes installers larger. That
 is deliberate: channel selection and the accompanying documentation work

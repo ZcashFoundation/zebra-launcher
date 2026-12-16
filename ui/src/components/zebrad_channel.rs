@@ -57,17 +57,17 @@ fn availability_note_if(channel: ZebradChannel, available: bool) -> Option<Strin
     })
 }
 
-/// The database and maturity warning for a prerelease channel. Both prerelease pins are older
-/// than Stable, whose database format they cannot read, so the warning is about switching a
-/// Stable node to them; a test fails once a pin is no longer older.
+/// The database and maturity warning for a prerelease channel. Its words hold whichever of the
+/// channel and Stable is newer: the pins offer the channel only while it is newer, but a node
+/// may already run an older one, and a re-pin changes no words.
 pub fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Experimental preview, older than Stable. Stable moves a node's database to a newer format that this Beta cannot read: a Stable node switched to Beta syncs again from the start.",
+            "Experimental preview. A node switched between Beta and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
         ZebradChannel::Nightly => Some(
-            "Experimental development build, older than Stable; expect breaking changes. Stable moves a node's database to a newer format that this Nightly cannot read: a Stable node switched to Nightly syncs again from the start.",
+            "Experimental development build; expect breaking changes. A node switched between Nightly and Stable may sync again from the start: the newer of the two can move its database to a format the older one does not read.",
         ),
     }
 }
@@ -198,8 +198,6 @@ pub fn ZebradChannelPicker(
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::semver_newer;
-
     use super::*;
 
     #[test]
@@ -289,25 +287,27 @@ mod tests {
     }
 
     #[test]
-    fn prereleases_warn_that_they_are_older_than_stable_and_cost_a_stable_node_its_state() {
+    fn prereleases_warn_that_a_switch_with_stable_can_cost_a_node_its_state() {
         assert_eq!(channel_warning(ZebradChannel::Stable), None);
         for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
-            assert_eq!(
-                semver_newer(ZebradChannel::Stable.version(), channel.version()),
-                Some(true),
-                "the {channel:?} warning says it is older than Stable: reword it for the new pin"
-            );
             let warning = channel_warning(channel)
                 .expect("a prerelease warning")
                 .to_lowercase();
             assert!(warning.contains("experimental"), "{warning}");
-            assert!(warning.contains("older than stable"), "{warning}");
-            assert!(warning.contains("database"), "{warning}");
             assert!(
-                warning.contains(&format!("a stable node switched to {}", channel.as_str())),
+                warning.contains(&format!(
+                    "a node switched between {} and stable may sync again from the start",
+                    channel.as_str()
+                )),
                 "{warning}"
             );
-            assert!(warning.contains("syncs again from the start"), "{warning}");
+            assert!(
+                warning.contains("the newer of the two can move its database to a format"),
+                "{warning}"
+            );
+            // The pins set which is newer, and a re-pin changes no words.
+            assert!(!warning.contains("older than stable"), "{warning}");
+            assert!(!warning.contains("newer than stable"), "{warning}");
             let build = channel_build(channel);
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");
