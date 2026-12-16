@@ -755,14 +755,14 @@ mod tests {
     /// A computer whose folders' volumes are their paths' first parts (`/a/x` is on `a`, with
     /// `free` of 1,000 bytes free, 100 at first), whose reads of `/missing` fail, whose volume
     /// reads wait while `hold` is set, and whose reads of `/hung` wait while `hung` is set, as
-    /// on a dead network mount.
+    /// on a dead network mount. `hung_reads` counts the reads of `/hung` as they begin.
     struct Volumes {
         machine: Machine,
         free: AtomicU64,
         hold: AtomicBool,
         hung: AtomicBool,
         reads: AtomicU32,
-        hung_reads: AtomicU32,
+        hung_reads: watch::Sender<u32>,
     }
 
     impl Volumes {
@@ -775,7 +775,7 @@ mod tests {
                 hold: AtomicBool::new(hold),
                 hung: AtomicBool::new(true),
                 reads: AtomicU32::new(0),
-                hung_reads: AtomicU32::new(0),
+                hung_reads: watch::Sender::new(0),
             })
         }
     }
@@ -796,7 +796,7 @@ mod tests {
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
                 .unwrap_or_default();
             if key == "hung" {
-                self.hung_reads.fetch_add(1, Ordering::SeqCst);
+                self.hung_reads.send_modify(|reads| *reads += 1);
                 while self.hung.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -997,14 +997,11 @@ mod tests {
         );
         // The read of `/hung` hangs once its blocking thread runs it, which may be after the
         // other folder's first reads.
-        let hung = async {
-            while reader.hung_reads.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(LIMIT, hung)
+        let mut hung = reader.hung_reads.subscribe();
+        tokio::time::timeout(LIMIT, hung.wait_for(|reads| *reads > 0))
             .await
-            .expect("the read of `/hung` begins");
+            .expect("the read of `/hung` begins")
+            .expect("the test holds the reader, so its sender is not dropped");
         // While the read of `/hung` waits, the other folder's volume fills up, and the samples
         // say so.
         let first = volume_until(&mut rx, "zebrad-mainnet", |_| true).await;
@@ -1016,16 +1013,12 @@ mod tests {
         let sample = rx.borrow().clone().expect("a sample");
         let labels: Vec<_> = sample.volumes.iter().map(|v| v.label.as_str()).collect();
         assert_eq!(labels, ["/a"], "nothing for the hung folder yet");
-        assert_eq!(
-            reader.hung_reads.load(Ordering::SeqCst),
-            1,
-            "one read at a time"
-        );
+        assert_eq!(*reader.hung_reads.borrow(), 1, "one read at a time");
         // Taking the hung folder off the list leaves the other one's reads going.
         dirs_tx.send_replace(vec![dir("zebrad-mainnet", "/a/x")]);
         reader.free.store(30, Ordering::SeqCst);
         volume_until(&mut rx, "zebrad-mainnet", |volume| volume.free_bytes == 30).await;
-        assert_eq!(reader.hung_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(*reader.hung_reads.borrow(), 1);
         // The mount comes back after its folder left the list: its reading is not published.
         reader.hung.store(false, Ordering::SeqCst);
         reader.free.store(20, Ordering::SeqCst);
