@@ -8,7 +8,7 @@ use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
 /// The types served, with their MIME type and whether they are embedded as gzip -9 only. Any
-/// other extension fails the build.
+/// other extension is refused.
 const TYPES: [(&str, &str, bool); 5] = [
     ("html", "text/html; charset=utf-8", false),
     ("js", "text/javascript; charset=utf-8", true),

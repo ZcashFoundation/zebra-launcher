@@ -1,5 +1,6 @@
 //! Embeds the UI that trunk built, `ui/dist` or `$ZEAL_WEB_DIST`, for the website on Linux
-//! (src/web/embed.rs's rules). Without one, the website serves a placeholder page.
+//! (src/web/embed.rs's rules). Without one, the website serves a placeholder page, as it does
+//! for a `ui/dist` that breaks the rules: only a UI that `$ZEAL_WEB_DIST` names fails the build.
 
 #[path = "src/web/embed.rs"]
 mod embed;
@@ -22,11 +23,18 @@ fn main() {
     let watched = if found { dist.clone() } else { root.join("ui") };
     println!("cargo:rerun-if-changed={}", watched.display());
     let linux = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+    let warning = "cargo:warning=the website serves a placeholder page:";
     if linux && !found {
-        let warning = "the website serves a placeholder page: no UI at";
-        println!("cargo:warning={warning} {}", dist.display());
+        println!("{warning} no UI at {}", dist.display());
     }
-    if let Err(err) = embed::table((linux && found).then_some(dist.as_path()), &out) {
+    let mut embedded = embed::table((linux && found).then_some(dist.as_path()), &out);
+    // A `ui/dist` that breaks the rules only warns: `trunk serve` leaves one, with a second
+    // inline script, its reload.
+    if let (Err(err), None) = (&embedded, &given) {
+        println!("{warning} {err} (run `trunk build --release` in ui/)");
+        embedded = embed::table(None, &out);
+    }
+    if let Err(err) = embedded {
         panic!("the website's UI: {err}");
     }
 }

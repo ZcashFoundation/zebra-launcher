@@ -228,10 +228,11 @@ comes.
 The UI is embedded at build time: `cargo build -p zeal-headless` embeds `ui/dist`, or the folder
 `$ZEAL_WEB_DIST` names (absolute, or relative to the checkout's root), as `trunk build --release`
 left it. A file whose name starts with a dot is
-skipped; a symlink, another kind of file, or a type other than html, js, wasm, css and png fails
-the build, as does an index without exactly one inline script. Without `ui/dist` the build warns
-and the website serves a page that says so, and `--version` says `ui: placeholder`. Release
-builds embed the release's UI.
+skipped; a symlink, another kind of file, a type other than html, js, wasm, css and png, or an
+index without exactly one inline script breaks the rules. Only `$ZEAL_WEB_DIST` makes a UI that
+breaks them fail the build. Without it, no `ui/dist`, or a `ui/dist` that breaks them (`trunk
+serve` leaves one, with its reload script), makes the build warn, the website serve a page that
+says so, and `--version` say `ui: placeholder`. Release builds embed the release's UI.
 
 ## Follow mode
 
