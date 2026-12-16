@@ -1087,20 +1087,24 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   hold all its time at the tip, which grows with time rather than with blocks. Each node's
   figures run between its first rows at or above the two ends (`history::NodeRange`):
   CPU-seconds, bytes written and received (each `null` when a row did not measure it), wall
-  and running seconds, each `null` when it did not rise, and the computer's busy cores over
-  the same time, its busy CPU-seconds over its recorded seconds between its first rows at or
-  after the node's two (the load the node ran beside). Each row comes from the finest tier
-  that holds its time (`Series::finest_rows`: the 10-minute rows before the first minute
-  row, the minute rows before the ring's first, then the ring, each ring row ready when its
-  minute's row is, as the 10 s files keep no `rd`), with nothing interpolated, so the
-  heights of a node's two rows come with its figures. Over fewer than 10,000 blocks
-  (`MIN_COMPARED_BLOCKS`) the answer gives the range and no figures. A node whose own two
-  rows are fewer than 10,000 blocks apart gets their heights and no figures: it passed the
-  range's ends, or most of it, within one stored row (a sync faster than 17 blocks a second
-  in the 10-minute tier, or 167 in the minute tier), where its figures would be 0 or a cost
-  over far fewer blocks. A name of no node is left out. It reads every stored row of each
-  node's chain, and holds them while it answers, so it is asked only on demand, never on a
-  timer.
+  and running seconds, each `null` when it did not rise, and the load the node ran beside,
+  as a sync's ([ALERTS.md](ALERTS.md#status-document), `sync`): `sibling_cores`, the cores
+  Zeal and the other nodes (of any network) used, and `elsewhere_cores`, the rest of the
+  computer's busy cores, both over the seconds the computer recorded between its first rows
+  at or after the node's two, from every series' CPU-seconds as they stood at those rows
+  (`alerts::status::load`), and both `null` when the node's own CPU-seconds are. The
+  computer's whole busy cores would hold the node's own CPU, and its siblings'. Each row
+  comes from the finest tier that holds its time (`Series::finest_rows`: the 10-minute rows
+  before the first minute row, the minute rows before the ring's first, then the ring, each
+  ring row ready when its minute's row is, as the 10 s files keep no `rd`), with nothing
+  interpolated, so the heights of a node's two rows come with its figures. Over fewer than
+  10,000 blocks (`MIN_COMPARED_BLOCKS`) the answer gives the range and no figures. A node
+  whose own two rows are fewer than 10,000 blocks apart gets their heights and no figures:
+  it passed the range's ends, or most of it, within one stored row (a sync faster than 17
+  blocks a second in the 10-minute tier, or 167 in the minute tier), where its figures would
+  be 0 or a cost over far fewer blocks. A name of no node is left out. It reads every stored
+  row of each node's chain, and holds them while it answers, so it is asked only on demand,
+  never on a timer.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

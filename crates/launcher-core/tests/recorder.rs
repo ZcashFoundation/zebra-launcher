@@ -2781,8 +2781,10 @@ fn store_tiers(dir: &Path, start: u64, row: impl Fn(u64) -> Row) {
 /// from `zakura-b`'s first height to `zebrad-a`'s height now. Each node's figures run between
 /// its first rows at or above both ends, each from the finest tier that holds it, which its
 /// time tells: `zebrad-a`'s start from a 10-minute row, `zakura-b`'s end and `zebrad-c`'s
-/// start from minute rows, and `zebrad-c`'s end from the ring. The computer's busy cores are
-/// over each node's own window. Names of no node, Zeal's among them, are left out.
+/// start from minute rows, and `zebrad-c`'s end from the ring. The load beside each node is
+/// over its own window: the cores Zeal and the other nodes used, then the rest of the
+/// computer's busy cores, not the computer's whole, which held the node's own. Names of no
+/// node, Zeal's among them, are left out.
 #[test]
 fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2803,6 +2805,9 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
         ..live_row(t, x_of(t - a_start) + 3.0 * x_of(t.saturating_sub(b_start)))
     };
     store_tiers(&SeriesFiles::machine(&paths).dir, a_start, machine);
+    // Zeal's quarter of a core since `zebrad-a` started.
+    let zeal = |t: u64| live_row(t, x_of(t - a_start) / 4.0);
+    store_tiers(&SeriesFiles::zeal(&paths).dir, a_start, zeal);
     let (recorder, _tx) = ticked(&paths, feeds);
 
     let names = ["zebrad-a", ZEAL, "zakura-b", "zebrad-gone", "zebrad-c"].map(String::from);
@@ -2811,7 +2816,8 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
     // before T0.
     assert_eq!(reply.range, Some((100_177, 172_799)));
     // zebrad-a's first 10-minute row at or above 100,177 is 100,199 ticks in, 8.4 days ago.
-    let a_cores = (machine(T0 - 10).cpu_secs - machine(T0 - 726_010).cpu_secs) / 726_000.0;
+    // Over its 726,000 s, Zeal used 181,500 CPU-seconds, zakura-b 12,959.5 and zebrad-c 539.5
+    // from their starts, and itself 36,300, of the computer's 1,503,570.
     let expected = [
         NodeRange {
             node: "zebrad-a".into(),
@@ -2821,9 +2827,11 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             net_in: Some(21_780_000),
             wall_secs: Some(726_000),
             up_secs: Some(580_800),
-            machine_cores: Some(a_cores),
+            sibling_cores: Some(194_999.0 / 726_000.0),
+            elsewhere_cores: Some(1_272_271.0 / 726_000.0),
         },
-        // It passes 172,799 4.6 hours ago, 20 s before a minute row.
+        // It passes 172,799 4.6 hours ago, 20 s before a minute row. Of the computer's 4
+        // cores, Zeal used 0.25, zebrad-a 0.05 and itself 0.05; zebrad-c had not started.
         NodeRange {
             node: "zakura-b".into(),
             heights: (100_177, 172_807),
@@ -2832,10 +2840,11 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             net_in: Some(7_263_000),
             wall_secs: Some(242_100),
             up_secs: Some(193_680),
-            machine_cores: Some(4.0),
+            sibling_cores: Some(0.3),
+            elsewhere_cores: Some(3.65),
         },
         // It passes 100,177 on a minute row, 251 ticks in, and 172,799 between two minute
-        // rows of the ring's time, 614 ticks in.
+        // rows of the ring's time, 614 ticks in. Zeal and the other two used 0.35 cores.
         NodeRange {
             node: "zebrad-c".into(),
             heights: (100_200, 172_800),
@@ -2844,7 +2853,8 @@ fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
             net_in: Some(108_900),
             wall_secs: Some(3_630),
             up_secs: Some(2_904),
-            machine_cores: Some(4.0),
+            sibling_cores: Some(0.35),
+            elsewhere_cores: Some(3.6),
         },
     ];
     assert_eq!(reply.nodes, expected);
@@ -2893,7 +2903,8 @@ fn compare_gives_no_figures_over_a_nodes_own_rows_fewer_than_10_000_blocks_apart
         net_in: None,
         wall_secs: None,
         up_secs: None,
-        machine_cores: None,
+        sibling_cores: None,
+        elsewhere_cores: None,
     };
     let b = NodeRange {
         cpu_secs: Some(300.0),

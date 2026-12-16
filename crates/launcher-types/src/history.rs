@@ -358,20 +358,18 @@ pub struct NodeRange {
     pub wall_secs: Option<u64>,
     /// Seconds a run of the node was live between them.
     pub up_secs: Option<u64>,
-    /// The computer's busy CPU-seconds over its recorded seconds, between its first rows at
-    /// or after the node's two: the load the node ran beside. `None` as for `cpu_secs`.
-    pub machine_cores: Option<f64>,
+    /// The load the node ran beside, as for a sync (StatusDoc `sync`): the cores Zeal and the
+    /// other nodes used, then the rest of the computer, over the seconds the computer recorded
+    /// between its first rows at or after the node's two. `None` also when `cpu_secs` is, as
+    /// the node's own CPU-seconds, not measured, would count as elsewhere.
+    pub sibling_cores: Option<f64>,
+    pub elsewhere_cores: Option<f64>,
 }
 
 impl NodeRange {
-    /// `node`'s figures from its row `from` to its row `to`, and the computer's rows at
-    /// their times; `None` when either has no height.
-    pub fn between(
-        node: String,
-        from: &Row,
-        to: &Row,
-        machine: Option<(&Row, &Row)>,
-    ) -> Option<Self> {
+    /// `node`'s figures from its row `from` to its row `to`, with the `[sibling, elsewhere]`
+    /// cores of the load beside it; `None` when either row has no height.
+    pub fn between(node: String, from: &Row, to: &Row, load: [Option<f64>; 2]) -> Option<Self> {
         let heights = (from.height?, to.height?);
         let apart = heights.1.checked_sub(heights.0) >= Some(MIN_COMPARED_BLOCKS);
         let cpu_rose = |a: &Row, b: &Row| {
@@ -382,19 +380,19 @@ impl NodeRange {
             let rose = count(to)?.checked_sub(count(from)?);
             rose.filter(|rose| *rose > 0 && apart)
         };
-        let machine_cores = machine.and_then(|(a, b)| {
-            let secs = b.up_secs.checked_sub(a.up_secs).filter(|secs| *secs > 0)?;
-            Some(cpu_rose(a, b)? / float(secs))
-        });
+        let cpu_secs = cpu_rose(from, to);
+        let [sibling_cores, elsewhere_cores] =
+            load.map(|cores| cores.filter(|_| cpu_secs.is_some()));
         Some(Self {
             node,
             heights,
-            cpu_secs: cpu_rose(from, to),
+            cpu_secs,
             written: rose(|row| Some(io(row)?.written)),
             net_in: rose(|row| live(row)?.net_in),
             wall_secs: rose(|row| Some(row.t)),
             up_secs: rose(|row| Some(row.up_secs)),
-            machine_cores,
+            sibling_cores,
+            elsewhere_cores,
         })
     }
 }

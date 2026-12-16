@@ -43,6 +43,7 @@ use launcher_types::{
 use tokio::sync::{oneshot, watch};
 
 use crate::{
+    alerts::{self, rules::LoadAt},
     firstrun::{self, Measure},
     p2p::P2pCounters,
     paths::Paths,
@@ -1020,10 +1021,11 @@ impl Recorder {
     /// the highest of their first heights to the lowest of their heights now and of the
     /// heights at which each first turned ready (`rd`), so no window runs on into time at the
     /// tip, which grows with time rather than with blocks. Each node's figures run between its
-    /// first rows at or above the two ends, and the computer's between its first rows at or
-    /// after their times, each read from the finest tier that holds it
-    /// (`Series::finest_rows`); none over fewer than [`MIN_COMPARED_BLOCKS`] blocks. A name of
-    /// no node is left out. It reads every stored row of each node's chain.
+    /// first rows at or above the two ends, and the load beside it between the computer's
+    /// first rows at or after their times, with every series' CPU-seconds as they stood then,
+    /// as for a sync (`alerts::status::load`); each row is read from the finest tier that
+    /// holds it (`Series::finest_rows`). None over fewer than [`MIN_COMPARED_BLOCKS`] blocks.
+    /// A name of no node is left out. It reads every stored row of each node's chain.
     pub fn compare(&self, names: &[String]) -> CompareReply {
         let at = self.latest.borrow().at;
         let now = if at == 0 { unix(SystemTime::now()) } else { at };
@@ -1060,13 +1062,52 @@ impl Recorder {
         let windows: Vec<(&NodeSeries, Row, Row)> = (nodes.iter())
             .filter_map(|(node, rows)| Some((*node, reached(rows, lo)?, reached(rows, hi)?)))
             .collect();
-        let from = windows.iter().map(|(_, first, _)| first.t).min();
-        let machine = self.machine.series.finest_rows(from.unwrap_or(now), now);
-        let at = |t: u64| machine.iter().find(|row| row.t >= t);
-        let nodes = windows.iter().filter_map(|(node, first, last)| {
-            let id = node.feed.id.to_string();
-            NodeRange::between(id, first, last, at(first.t).zip(at(last.t)))
-        });
+        let from = windows
+            .iter()
+            .map(|(_, first, _)| first.t)
+            .min()
+            .unwrap_or(now);
+        // Each window's ends on the computer's first rows at or after them, when they measured
+        // its CPU, with the load at each to fill in.
+        let mut loads: Vec<Option<[(u64, LoadAt); 2]>> = {
+            let machine = self.machine.series.finest_rows(from, now);
+            let at = |t: u64| {
+                let row = history::cpu(machine.iter().find(|row| row.t >= t)?)?;
+                let load = LoadAt {
+                    machine_cpu: row.cpu_secs,
+                    machine_secs: row.up_secs,
+                    cpu: Vec::new(),
+                };
+                Some((row.t, load))
+            };
+            (windows.iter())
+                .map(|(_, first, last)| Some([at(first.t)?, at(last.t)?]))
+                .collect()
+        };
+        // Every series' CPU-seconds as they stood at those rows, Zeal's and each node's of any
+        // network, as a sync's load takes them (`alerts::actor::load_at`), a series at a time.
+        let until = (loads.iter().flatten().flatten()).map(|(t, _)| *t).max();
+        let series = (self.nodes.iter())
+            .map(|node| (node.feed.id.as_str(), &node.series))
+            .chain([(ZEAL, &self.zeal.series)]);
+        for (name, series) in series {
+            let rows = series.finest_rows(from, until.unwrap_or(now));
+            for (t, load) in loads.iter_mut().flatten().flatten() {
+                if let Some(row) = rows.iter().rev().find(|row| row.t <= *t) {
+                    load.cpu.push((name.to_owned(), row.cpu_secs));
+                }
+            }
+        }
+        let nodes = windows
+            .iter()
+            .zip(&loads)
+            .filter_map(|((node, first, last), load)| {
+                let id = node.feed.id.to_string();
+                let cores = (load.as_ref()).map_or([None; 2], |[(_, a), (_, b)]| {
+                    alerts::status::load(a, b, &id)
+                });
+                NodeRange::between(id, first, last, cores)
+            });
         reply.nodes = nodes.collect();
         reply
     }

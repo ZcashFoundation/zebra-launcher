@@ -17,7 +17,7 @@ use launcher_types::{
 };
 use sha2::{Digest, Sha256};
 
-use super::rules::{NodeObs, RuleState, SyncRecord, fresh, sample, unix};
+use super::rules::{LoadAt, NodeObs, RuleState, SyncRecord, fresh, sample, unix};
 use crate::{
     perf::{summary::PerfPages, tracker::index},
     recorder::{Latest, Recent},
@@ -280,8 +280,8 @@ fn lifetime(r: &Row, peak_rss: Option<u64>) -> LifetimeStatus {
 fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
     let span = r.at_start.zip(r.at_synced);
     // The node's own CPU-seconds, not known, would count as elsewhere.
-    let [sibling_cores, elsewhere_cores] = match span {
-        Some((a, b)) if cpu_known(&a, &b) => load(r, id),
+    let [sibling_cores, elsewhere_cores] = match (span, &r.load_at_start, &r.load_at_synced) {
+        (Some((a, b)), Some(start), Some(synced)) if cpu_known(&a, &b) => load(start, synced, id),
         _ => [None; 2],
     };
     SyncStatus {
@@ -301,16 +301,14 @@ fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
     }
 }
 
-/// The cores Zeal and the nodes other than `id`, then the rest of the computer, used from the
-/// sync's first start to SYNCED, over the seconds the computer's row recorded then, never the
-/// node's running time, which a stop shortens. A series missing at the start counts from 0, as
-/// does one whose CPU-seconds fell (its history forgotten: a new series), and one missing at
-/// SYNCED (a node removed) counts as the rest. Each `None` without both loads, over no second,
-/// or when it is negative or not finite.
-fn load(r: &SyncRecord, id: &str) -> [Option<f64>; 2] {
-    let (Some(a), Some(b)) = (&r.load_at_start, &r.load_at_synced) else {
-        return [None; 2];
-    };
+/// The cores Zeal and the nodes other than `id`, then the rest of the computer, used from `a`
+/// to `b` (a sync's first start and SYNCED, or the ends of a compared node's window,
+/// `Recorder::compare`), over the seconds the computer's row recorded then, never the node's
+/// running time, which a stop shortens. A series missing at `a` counts from 0, as does one
+/// whose CPU-seconds fell (its history forgotten: a new series), and one missing at `b` (a
+/// node removed) counts as the rest. Each `None` over no second, or when it is negative or
+/// not finite.
+pub(crate) fn load(a: &LoadAt, b: &LoadAt, id: &str) -> [Option<f64>; 2] {
     let secs = b
         .machine_secs
         .checked_sub(a.machine_secs)

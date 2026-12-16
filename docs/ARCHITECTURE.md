@@ -449,8 +449,9 @@ answers from rows it keeps of its own samples.
 `get_series` asks for each name once and for the first 10 at most (every node, `zeal` and
 `machine`). `compare_nodes {nodes}` compares the named nodes over the block range they all
 synced on their chain now (`history::CompareReply`): each node's CPU-seconds, bytes written
-and received, wall and running seconds, and the computer's busy cores, between its first
-stored rows at or above the range's two ends; no figures over fewer than 10,000 blocks. It
+and received, wall and running seconds, and the load beside it (the cores Zeal and the other
+nodes used, and the rest of the computer's), between its first stored rows at or above the
+range's two ends; no figures over fewer than 10,000 blocks. It
 reads every stored row of each node's chain, so it is asked only on demand (see "Common
 range" in [The Recorder thread](RESOURCES.md#the-recorder-thread)). The mock answers a
 made-up range.
