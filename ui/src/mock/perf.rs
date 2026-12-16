@@ -2,21 +2,23 @@
 //! has a block every 25 s, made up from its seq alone, so that every call agrees on the blocks
 //! it shares with the one before. The baseline is the one Settings name for the network (the
 //! Performance page's picker), else the zebrad node listed first, and a new baseline makes a new
-//! `rev`; Settings' `perf.enabled` is whether the network is measured. Every node
-//! draws its lags and `getblock` times from one distribution, each with its own noise, and has
-//! the same reliability figures, so that no node reads as faster than another (the public PR's
-//! screenshots come from the mock); the texts follow the backend's rules for either sign. Every
-//! 97th block is stale. The tables by size and by transactions span the charted blocks, and no
-//! block is over 300 kB, so that bin is left out. Among the latest blocks, the last node showed
-//! every 7th only untimed, so its cell reads "—" there.
+//! `rev`; Settings' `perf.enabled` is whether the network is measured: while it is off no block
+//! comes after the one it was turned off at, and the page has another `rev`, as the backend's.
+//! Every node draws its lags and `getblock` times from one distribution, each with its own noise,
+//! and has the same reliability figures, so that no node reads as faster than another (the public
+//! PR's screenshots come from the mock); the texts follow the backend's rules for either sign.
+//! Every 97th block is stale. The tables by size and by transactions span the charted blocks, and
+//! no block is over 300 kB, so that bin is left out. Among the latest blocks, the last node
+//! showed every 7th only untimed, so its cell reads "—" there.
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::atomic::Ordering,
     time::UNIX_EPOCH,
 };
 
 use launcher_types::{
-    Network, NodeId, NodeKind,
+    MAX_NODES, Network, NodeId, NodeKind,
     perf::{
         BinRow, Distribution, Flag, Headline, LATEST, LatestBlock, MeanDiff, Outcome, POINTS,
         Paired, PerfView, Point, Rtt,
@@ -152,6 +154,13 @@ fn rolling(values: &[f64], stat: fn(&[f64]) -> Option<f64>) -> Vec<Option<f64>> 
     each.collect()
 }
 
+/// The mock's clock in ms since 1970.
+pub(super) fn clock_ms() -> Option<u64> {
+    let now = clock::now().duration_since(UNIX_EPOCH).ok()?;
+    // Cast: ms since 1970 fit a u64 for millions of years.
+    Some(now.as_millis() as u64)
+}
+
 /// `network`'s page at the mock's clock, with only the points after `since`; `None` with fewer
 /// than 2 nodes on it.
 pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfView> {
@@ -164,16 +173,19 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     if ids.len() < 2 {
         return None;
     }
-    let perf = super::mock()
+    let mock = super::mock();
+    let perf = mock
         .settings
         .with_untracked(|settings| settings.perf.clone());
     let set = perf.baseline.of(network);
     let picked = ids.iter().position(|(id, _)| Some(id) == set).unwrap_or(0);
     let baseline = ids.remove(picked);
     ids.insert(0, baseline);
-    let now = clock::now().duration_since(UNIX_EPOCH).ok()?;
-    // Cast: ms since 1970 fit a u64 for millions of years.
-    let newest = (now.as_millis() as u64 / BLOCK_MS).saturating_sub(FIRST);
+    let now_ms = match mock.perf_off_at.load(Ordering::Relaxed) {
+        0 => clock_ms()?,
+        off_at => off_at,
+    };
+    let newest = (now_ms / BLOCK_MS).saturating_sub(FIRST);
     // Cast: 720 fits a u64.
     let blocks: Vec<Block> = (newest.saturating_sub(POINTS as u64 + 10)..=newest)
         .map(|seq| block(seq, ids.len()))
@@ -370,9 +382,9 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         comparisons,
     };
     Some(PerfView {
-        // The blocks follow from their seq alone, so only the baseline changes the page
-        // otherwise. Cast: a place in the node list is below MAX_NODES.
-        rev: 1 + picked as u64,
+        // The blocks follow from their seq alone, so only the baseline and measuring change the
+        // page otherwise. Casts: a place in the node list is below MAX_NODES, which is 8.
+        rev: 1 + picked as u64 + if perf.enabled { 0 } else { MAX_NODES as u64 },
         summary,
         headline,
         ids: ids.iter().map(|(id, _)| id.clone()).collect(),

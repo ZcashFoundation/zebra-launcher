@@ -413,6 +413,9 @@ struct Mock {
     /// The user clicked Install, so the download ends in an install (Auto mode's background
     /// download waits instead).
     install_requested: Arc<AtomicBool>,
+    /// When Settings turned perf measuring off, in ms since 1970; 0 while it is on. The perf
+    /// pages' blocks stop there, as the backend's records do.
+    perf_off_at: Arc<AtomicU64>,
 }
 
 thread_local! {
@@ -502,6 +505,7 @@ impl Mock {
             update_generation: Arc::new(AtomicU64::new(0)),
             health_event: ArcRwSignal::new(None),
             install_requested: Arc::new(AtomicBool::new(false)),
+            perf_off_at: Arc::new(AtomicU64::new(0)),
         };
         // `?stale` simulates a zebrad left behind by an earlier launcher run.
         if flags.stale {
@@ -1155,6 +1159,13 @@ pub async fn set_settings(settings: Settings) -> Settings {
         ..settings
     });
     mock.settings.set(stored.clone());
+    // Like the backend: no perf record arrives while measuring is off.
+    if stored.perf.enabled {
+        mock.perf_off_at.store(0, Ordering::Relaxed);
+    } else if let Some(now) = perf::clock_ms() {
+        let off = &mock.perf_off_at;
+        let _ = off.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
     // Like the updater actor: turning updates off stops everything but an install.
     let mode = stored.update_mode;
     if mode == UpdateMode::Off && !matches!(mock.update_state(), UpdateState::Installing { .. }) {
