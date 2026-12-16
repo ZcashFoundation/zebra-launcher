@@ -13,12 +13,13 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::atomic::Ordering,
     time::UNIX_EPOCH,
 };
 
 use launcher_types::{
-    MAX_NODES, Network, NodeId, NodeKind,
+    Network, NodeId, NodeKind,
     perf::{
         BinRow, Distribution, Flag, Headline, LATEST, LatestBlock, MeanDiff, Outcome, POINTS,
         Paired, PerfView, Point, Rtt,
@@ -152,6 +153,15 @@ fn rolling(values: &[f64], stat: fn(&[f64]) -> Option<f64>) -> Vec<Option<f64>> 
         stat(window.make_contiguous())
     });
     each.collect()
+}
+
+/// A page's `rev`. The blocks follow from their seq alone, so only the node list (the baseline
+/// first, with each node's kind) and measuring change the page otherwise, as the backend's
+/// `Store::changed` notes them.
+fn rev(ids: &[(NodeId, NodeKind)], measuring: bool) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (ids, measuring).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The mock's clock in ms since 1970.
@@ -383,9 +393,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         comparisons,
     };
     Some(PerfView {
-        // The blocks follow from their seq alone, so only the baseline and measuring change the
-        // page otherwise. Casts: a place in the node list is below MAX_NODES, which is 8.
-        rev: 1 + picked as u64 + if perf.enabled { 0 } else { MAX_NODES as u64 },
+        rev: rev(&ids, perf.enabled),
         summary,
         headline,
         ids: ids.iter().map(|(id, _)| id.clone()).collect(),
@@ -422,6 +430,29 @@ mod tests {
                 "{j}: {other_ms} ms, not {ms}"
             );
         }
+    }
+
+    /// Audit of M6: the `rev` follows the node list as the backend's does, so a node added or
+    /// removed on the shown network makes the page drop its points, whose `nodes` follow `ids`.
+    #[test]
+    fn the_rev_follows_the_node_list_and_measuring() {
+        let node = |id: &str, kind| (NodeId::new(id).expect("a valid id"), kind);
+        let (a, b) = (
+            node("zebrad-a", NodeKind::Zebrad),
+            node("zakura-b", NodeKind::Zakura),
+        );
+        let two = [a.clone(), b.clone()];
+        assert_eq!(rev(&two, true), rev(&two, true));
+        let revs = [
+            rev(&two, false),
+            rev(&[b.clone(), a.clone()], true),
+            rev(
+                &[a.clone(), b.clone(), node("zakura-c", NodeKind::Zakura)],
+                true,
+            ),
+            rev(&[a, node("zakura-b", NodeKind::Zebrad)], true),
+        ];
+        assert!(!revs.contains(&rev(&two, true)), "{revs:?}");
     }
 
     /// The texts follow the backend's rules for either sign.

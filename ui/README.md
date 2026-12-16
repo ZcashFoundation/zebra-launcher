@@ -186,7 +186,8 @@ hidden.
   With `?herd` the sidebar also offers the Performance page under the overview: a block every
   25 s on each network, every node drawn from one distribution, every 97th block stale
   (`src/mock/perf.rs`), and among the latest blocks the last node showed every 7th untimed. Its
-  baseline picker writes the mock's settings, which the next answer follows with a new `rev`;
+  baseline picker writes the mock's settings, which the next answer follows with a new `rev`,
+  as it does a node added or removed on the network;
   with Settings' "Measure block arrival" off, its banner reads "off in Settings", no block comes
   after the one it was turned off at, and the page takes a new `rev`, as the backend's.
 - the herd's agreement (docs/HERD.md): with two or more running nodes with a vote on the
