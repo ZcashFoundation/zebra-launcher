@@ -326,7 +326,8 @@ impl SeriesReply {
 /// The fewest blocks a comparison of nodes gives figures over ([`CompareReply`]).
 pub const MIN_COMPARED_BLOCKS: u32 = 10_000;
 
-/// Nodes compared over the block range they all synced on their chain now (`compare_nodes`).
+/// Nodes of one network compared over the block range they all synced on their chain now
+/// (`compare_nodes`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompareReply {
     /// `(lo, hi)`: the highest of the nodes' first heights, and the lowest of their heights

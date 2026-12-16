@@ -1122,10 +1122,13 @@ fn log_lines(mock: Mock) {
 /// implementation, with another; a name of no node is left out, as the backend leaves it.
 pub async fn compare_nodes(names: &[String]) -> CompareReply {
     sleep(50).await;
-    let ids: Vec<NodeId> = nodes::list().into_iter().map(|info| info.id).collect();
+    // As the backend: the named nodes of the first one's network.
+    let list = nodes::list();
+    let info = |name: &String| list.iter().find(|info| info.id.as_str() == *name);
+    let network = names.iter().find_map(info).map(|info| info.network);
     let known = names
         .iter()
-        .filter(|name| ids.iter().any(|id| id.as_str() == *name));
+        .filter(|name| info(name).is_some_and(|info| Some(info.network) == network));
     let (lo, hi) = (1_000_000, 1_100_000);
     let nodes = known.map(|name| NodeRange {
         node: name.clone(),

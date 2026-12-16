@@ -447,8 +447,8 @@ from a coarser tier the Dashboard asks from the start of the step that held `at`
 row stood for the step while it was open, and replaces its points from there. The mock
 answers from rows it keeps of its own samples.
 `get_series` asks for each name once and for the first 10 at most (every node, `zeal` and
-`machine`). `compare_nodes {nodes}` compares the named nodes over the block range they all
-synced on their chain now (`history::CompareReply`): each node's CPU-seconds, bytes written
+`machine`). `compare_nodes {nodes}` compares the named nodes of the first one's network (a node of
+another is left out) over the block range they all synced on their chain now (`history::CompareReply`): each node's CPU-seconds, bytes written
 and received, wall and running seconds, and the load beside it (the cores Zeal and the other
 nodes used, and the rest of the computer's), between its first stored rows at or above the
 range's two ends; no figures over fewer than 10,000 blocks. It

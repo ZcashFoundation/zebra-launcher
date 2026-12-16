@@ -1102,7 +1102,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   whose own two rows are fewer than 10,000 blocks apart gets their heights and no figures:
   it passed the range's ends, or most of it, within one stored row (a sync faster than 17
   blocks a second in the 10-minute tier, or 167 in the minute tier), where its figures would
-  be 0 or a cost over far fewer blocks. A name of no node is left out. It reads every stored
+  be 0 or a cost over far fewer blocks. A name of no node is left out, and so is a node on
+  another network than the first node named: its heights are other blocks. It reads every stored
   row of each node's chain, a node at a time, and keeps a node's rows only up to its first
   ready one, as no window ends past it: a node synced months ago keeps its sync, not its
   months at the tip. Then it reads every series from the earliest window's start, a series

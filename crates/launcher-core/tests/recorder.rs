@@ -3082,6 +3082,46 @@ fn compare_reads_each_chain_now_and_needs_10_000_blocks() {
     );
 }
 
+/// Audit of M6: a Mainnet node and a Testnet node, both syncing from 0, have no blocks in
+/// common, though their heights overlap. Only the nodes on the first named node's network are
+/// compared; the other is left out, as a name of no node is.
+#[test]
+fn compare_leaves_out_a_node_of_another_network() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let main = quiet_feed(&paths, "zebrad-main");
+    let test = NodeFeed {
+        network: Network::Testnet,
+        ..quiet_feed(&paths, "zakura-test")
+    };
+    let at_height = |k: u64, height: u32| Row {
+        height: Some(height),
+        ..live_row(T0 - 86_400 + 600 * k, 0.0)
+    };
+    store_rows(
+        &main.files.dir,
+        Tier::TenMinutes,
+        &[at_height(0, 0), at_height(1, 2_000_000)],
+    );
+    store_rows(
+        &test.files.dir,
+        Tier::TenMinutes,
+        &[at_height(0, 0), at_height(1, 1_500_000)],
+    );
+    let (recorder, _tx) = ticked(&paths, vec![main, test]);
+
+    let names = |names: [&str; 2]| names.map(String::from);
+    let ids = |reply: &CompareReply| -> Vec<String> {
+        reply.nodes.iter().map(|node| node.node.clone()).collect()
+    };
+    let reply = recorder.compare(&names(["zebrad-main", "zakura-test"]));
+    assert_eq!(reply.range, Some((0, 2_000_000)));
+    assert_eq!(ids(&reply), ["zebrad-main"]);
+    let reply = recorder.compare(&names(["zebrad-gone", "zakura-test"]));
+    assert_eq!(reply.range, Some((0, 1_500_000)));
+    assert_eq!(ids(&reply), ["zakura-test"]);
+}
+
 /// Sweep S3: the Recorder's first tick, at once, often comes before the machine sampler's
 /// first sample. That row said the computer had 0 B in use, so the "Whole computer" line of
 /// every launch started at 0 B, and its CPU-seconds stood still to the next row, a rate of 0
