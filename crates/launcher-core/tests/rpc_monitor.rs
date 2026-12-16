@@ -20,7 +20,9 @@ use launcher_core::{
     runtime::{self, NodeActors},
 };
 use launcher_herd::herd::ProbeResult;
-use launcher_types::{Network, NodePort, NodeProgram, Phase, PortRole, RpcProblemKind, Status};
+use launcher_types::{
+    Network, NodePort, NodeProgram, Phase, PortRole, RpcProblemKind, Status, ZebradChannel,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -34,6 +36,16 @@ use tokio::{
 mod support;
 
 const T: Duration = Duration::from_secs(20);
+
+/// The release fake-zebrad reports: the stable pin.
+fn pinned() -> &'static str {
+    ZebradChannel::Stable.version()
+}
+
+/// The P2P user agent fake-zebrad reports for itself.
+fn pinned_agent() -> String {
+    format!("/Zebra:{}/", pinned())
+}
 
 /// How long after it is first asked fake-zebrad dates its end of support, as zebrad does from
 /// its own tip: the target spacing of the blocks after its tip, 2,500,000, up to 3,706,000
@@ -184,10 +196,10 @@ async fn rpc_client_calls_every_method() {
         .expect("in time")
         .expect("getinfo");
     assert_eq!(info.version, 7_000_050);
-    assert_eq!(info.subversion, "/Zebra:7.0.0/");
+    assert_eq!(info.subversion, pinned_agent());
     assert_eq!(info.protocol_version, Some(170_140));
     assert_eq!(info.connections, 8);
-    assert_eq!(info.release(), "7.0.0");
+    assert_eq!(info.release(), pinned());
     assert_eq!(info.last_error(), None);
 
     let mempool: MempoolInfo = timeout(T, client.call("getmempoolinfo", json!([])))
@@ -341,7 +353,7 @@ async fn a_rejected_cookie_is_read_again_once() {
             .await
             .expect("in time")
             .expect("getinfo after a re-read");
-        assert_eq!(info["subversion"], "/Zebra:7.0.0/");
+        assert_eq!(info["subversion"], pinned_agent().as_str());
         std::fs::remove_file(&cookie_file).expect("remove cookie");
         let clone = client.clone();
         drop(client);
@@ -355,7 +367,7 @@ async fn a_rejected_cookie_is_read_again_once() {
             .expect("the task did not panic");
         assert_eq!(
             info.expect("getinfo with the kept cookie")["subversion"],
-            "/Zebra:7.0.0/"
+            pinned_agent().as_str()
         );
         assert_eq!(reads, 3);
         let counts = call_counts(&fake).await;
@@ -574,7 +586,7 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.peers, 8);
     assert_eq!(first.mempool_transactions, 42);
     assert_eq!(first.chain, "main");
-    assert_eq!(first.zebrad_version, "7.0.0");
+    assert_eq!(first.zebrad_version, pinned());
     assert_eq!(first.warning, None, "zebrad reports `no errors`");
     assert_eq!(first.ready, None, "a node without a health port");
     // zebrad dates it from its own tip; the monitor moves it earlier by the node's lag, from
@@ -613,7 +625,7 @@ async fn monitor_follows_the_supervisor_status() {
         "the pools add up to the supply"
     );
     assert_eq!(detail.active_upgrade.as_deref(), Some("NU6"));
-    assert_eq!(detail.subversion.as_deref(), Some("/Zebra:7.0.0/"));
+    assert_eq!(detail.subversion.as_deref(), Some(pinned_agent().as_str()));
     assert_eq!(detail.protocol_version, Some(170_140));
     assert_eq!(detail.mempool_bytes, Some(32_500));
     assert_eq!(detail.mempool_usage, Some(41_000));
@@ -1005,7 +1017,7 @@ async fn a_slow_call_and_a_failing_getmempoolinfo_still_publish_the_tip() {
     assert!(started.elapsed() < SLOW, "{:?}", started.elapsed());
     let latest = stats.borrow().clone().expect("some");
     assert_eq!(latest.peers, 8, "the peer count comes from getinfo");
-    assert_eq!(latest.zebrad_version, "7.0.0");
+    assert_eq!(latest.zebrad_version, pinned());
     assert_eq!(latest.eos, None, "the end of support has not come yet");
     let detail = details.borrow().clone().expect("details come with the tip");
     assert_eq!(detail.headers, Some(2_500_001));
@@ -1081,14 +1093,14 @@ async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
         .expect("some");
     wait_for(&mut rpc_error, "a cleared problem", Option::is_none).await;
     assert_eq!(first.peers, 8);
-    assert_eq!(first.zebrad_version, "7.0.0");
+    assert_eq!(first.zebrad_version, pinned());
     assert_eq!(first.mempool_transactions, 42);
     let detail = details
         .borrow()
         .clone()
         .expect("the details come with the statistics");
     assert_eq!(detail.mempool_bytes, Some(32_500));
-    assert_eq!(detail.subversion.as_deref(), Some("/Zebra:7.0.0/"));
+    assert_eq!(detail.subversion.as_deref(), Some(pinned_agent().as_str()));
     let counts = call_counts(&fake).await;
     for method in ["getinfo", "getmempoolinfo"] {
         assert_eq!(
@@ -1148,7 +1160,10 @@ async fn each_tier_keeps_its_last_values_on_failure() {
     assert_eq!(kept.eos, full.eos);
     let kept_details = details.borrow().clone().expect("kept");
     assert_eq!(kept_details.mempool_bytes, Some(32_500));
-    assert_eq!(kept_details.subversion.as_deref(), Some("/Zebra:7.0.0/"));
+    assert_eq!(
+        kept_details.subversion.as_deref(),
+        Some(pinned_agent().as_str())
+    );
     assert_eq!(kept_details.protocol_version, Some(170_140));
     assert!(
         kept_details.updated_at > full_details.updated_at,

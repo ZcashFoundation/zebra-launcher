@@ -83,10 +83,10 @@ port or a role twice, or such a role, is refused.
 What each kind needs from Zeal, from its project's releases, documentation and source as of
 2026-11-02. Facts marked "unconfirmed" are to be checked before the phase that adds the kind.
 
-| Kind | Runs on | Binaries | Uses | NU7 (Mainnet 3,543,405) |
-| --- | --- | --- | --- | --- |
-| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 7.0.0 follows it |
-| Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 |
+| Kind | Runs on | Binaries | Uses | NU7 (Mainnet 3,543,405) | NU8 (Mainnet 3,685,000) |
+| --- | --- | --- | --- | --- | --- |
+| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 8.0.0 follows it | 8.0.0 follows it; 7.x does not |
+| Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 | unconfirmed |
 
 Only zebrad runs everywhere. The add-node dialog therefore shows each kind's platforms and
 explains why a kind cannot run on this computer instead of hiding it.
@@ -94,25 +94,31 @@ explains why a kind cannot run on this computer instead of hiding it.
 ### zebrad
 
 The Zcash Foundation's node is bundled in three pinned channels: **Stable**
-(the existing `ZEBRAD_VERSION`/`ZEBRAD_COMMIT` release, 7.0.0 at this pin),
+(the existing `ZEBRAD_VERSION`/`ZEBRAD_COMMIT` release, 8.0.0 at this pin),
 **Beta** (7.1.0-alpha.0 at commit `9889683`, dated 2026-10-30), and **Nightly**
 (7.1.0-alpha.0 at commit `7ae1a82`, dated 2026-11-02). Stable is the default and
-recommended choice. Beta is offered only when its semantic version is newer
-than stable's; otherwise it is visible as unavailable and disabled, a non-fatal
-state that leaves Stable and Nightly selectable. Beta and Nightly both show
-their version, short commit, pin date and an explicit development-software
-warning. See
+recommended choice. Beta and Nightly are each offered only when their semantic
+version is newer than stable's; otherwise the channel is visible as unavailable
+and disabled, a non-fatal state that leaves Stable selectable, and a node
+already on it keeps running it. Beta and Nightly both show their version, short
+commit, pin date and an explicit development-software warning. At these pins
+both are older than Stable, so neither is offered: they halt on Mainnet after
+block 3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been
+off Testnet since block 4,726,000. See
 [SIDECARS.md](SIDECARS.md) for the full pins and build provenance.
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
-in Node settings: a newer Zebra can upgrade the database to a format that stable
-cannot safely reopen, and the UI explains this downgrade risk in both places.
-`update_node` accepts a move to another bundled channel, which the
+in Node settings, where the database format matters, and the UI explains the
+risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
+`state/v30`, which the older Beta and Nightly pins do not read: a node on
+either can be switched to Stable, but not back. In general, a newer Zebra can
+upgrade the database to a format that an older one cannot reopen.
+`update_node` accepts a move to another available bundled channel, which the
 node's next start runs. A development build from an arbitrary Zebra git ref is
 a `File` program.
-zebrad halts about 56 days after its release, so every node's end of support is
-shown on its card.
+zebrad halts a number of days after its release that each release sets (56 for 7.0.0, 7
+for 7.3.0, 32 for 8.0.0), so every node's end of support is shown on its card.
 
 ### Zakura
 
@@ -385,7 +391,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 
 ```text
 +------------------------+------------------------------------------------------------+
-| (zebra) Zeal           |  Zebra · Mainnet  zebrad 7.0.0  [Running] [Stop] [Restart] |
+| (zebra) Zeal           |  Zebra · Mainnet  zebrad 8.0.0  [Running] [Stop] [Restart] |
 |                        |  Dashboard   Peers   Logs   Configure   Node settings      |
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
@@ -469,8 +475,8 @@ A dialog in three steps, each validated as it is filled in:
      gives: past the listed nodes' ids and the folders there (`node_ids_with_files`, read each
      time the dialog opens), so a removed node's kept folder is not shown as the new node's.
      Change… picks another folder.
-   - **Program.** A bundled channel (Zebra only): Stable by default, Beta only when
-     semver-newer than Stable, or Nightly; prerelease choices show version, short commit, pin
+   - **Program.** A bundled channel (Zebra only): Stable by default, or Beta or Nightly
+     only when semver-newer than Stable; prerelease choices show version, short commit, pin
      date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
      Zakura publish Linux binaries only"): the kind's releases from `list_releases`, each with
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
@@ -512,7 +518,7 @@ Settings → Nodes.
    - **2a, built**: the registry, per-node runtimes, port assignment and the port check at
      every start, settings v3 and its migration, node-scoped commands and events, the
      add-node dialog on the real backend (zebrad on Mainnet or Testnet, with an immutable
-     Stable, available Beta or Nightly bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
+     Stable, or an available Beta or Nightly, bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
      network), offline Book/Config/Changes docs for the selected channel, Node settings
      with the name, the start at launch and Remove, Settings → Nodes as the single-node
      entry point to the dialog, an update that stops and starts every node and checks each

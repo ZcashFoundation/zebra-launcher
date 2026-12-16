@@ -867,7 +867,7 @@ mod tests {
     use super::*;
     use crate::paths::Paths;
 
-    const GENERATED: &str = include_str!("../tests/fixtures/zebrad-7.0.0-generate.toml");
+    const GENERATED: &str = include_str!("../tests/fixtures/zebrad-8.0.0-generate.toml");
 
     fn setup() -> (tempfile::TempDir, NodePaths, ManagedKeys) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1193,6 +1193,9 @@ tx_cost_limit = 1000
         .expect("loopback addresses are valid");
         validate("zcashd_compat = { enabled = false }\n").expect("compat off is valid");
         validate("[tracing]\nlog_format = \"text\"\n").expect("text log_format is valid");
+        // zebrad 8.0.0's emergency freeze heights, a table zebrad itself checks.
+        validate("[consensus.shielded_pool_freeze_heights]\norchard = 3700000\n")
+            .expect("freeze heights are valid");
     }
 
     #[test]

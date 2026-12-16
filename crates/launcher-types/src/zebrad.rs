@@ -88,12 +88,13 @@ impl ZebradChannel {
         }
     }
 
-    /// Whether this channel can be selected for a new node. Beta is offered only while its pin
-    /// is SemVer-newer than stable; an invalid pin fails closed.
+    /// Whether this channel can be selected for a new node. Beta and Nightly are offered only
+    /// while their pin is SemVer-newer than stable; an invalid pin fails closed. A node already
+    /// on an unavailable channel keeps running it.
     pub fn is_available(self) -> bool {
         match self {
-            ZebradChannel::Stable | ZebradChannel::Nightly => true,
-            ZebradChannel::Beta => {
+            ZebradChannel::Stable => true,
+            ZebradChannel::Beta | ZebradChannel::Nightly => {
                 semver_newer(self.version(), ZebradChannel::Stable.version()).unwrap_or(false)
             }
         }
@@ -251,16 +252,19 @@ mod tests {
 
     #[test]
     fn channel_metadata_comes_from_the_pins() {
+        // The Beta and Nightly pins, both 7.1.0-alpha.0, are not newer than stable 8.0.0, so
+        // neither is available.
         let expected = [
             (
                 ZebradChannel::Stable,
                 "stable",
                 "Stable",
-                "7.0.0",
-                "e8db87eb69254e0d4eedd058eadd48bdfa09065a",
-                "2026-10-22",
-                "e8db87e",
+                "8.0.0",
+                "55fd7f7536649fa1dda1fb5dd61523ceb9c306cc",
+                "2026-12-15",
+                "55fd7f7",
                 "zeal-zebrad",
+                true,
             ),
             (
                 ZebradChannel::Beta,
@@ -271,6 +275,7 @@ mod tests {
                 "2026-10-30",
                 "9889683",
                 "zeal-zebrad-beta",
+                false,
             ),
             (
                 ZebradChannel::Nightly,
@@ -281,13 +286,16 @@ mod tests {
                 "2026-11-02",
                 "7ae1a82",
                 "zeal-zebrad-nightly",
+                false,
             ),
         ];
         assert_eq!(
             ZebradChannel::ALL.map(|channel| channel),
             expected.map(|row| row.0)
         );
-        for (channel, name, label, version, commit, date, short_commit, sidecar) in expected {
+        for (channel, name, label, version, commit, date, short_commit, sidecar, available) in
+            expected
+        {
             assert_eq!(channel.as_str(), name);
             assert_eq!(channel.label(), label);
             assert_eq!(channel.version(), version);
@@ -295,7 +303,7 @@ mod tests {
             assert_eq!(channel.date(), date);
             assert_eq!(channel.short_commit(), short_commit);
             assert_eq!(channel.sidecar_name(), sidecar);
-            assert!(channel.is_available(), "{channel:?}");
+            assert_eq!(channel.is_available(), available, "{channel:?}");
             assert_eq!(serde_json::to_value(channel).unwrap(), name);
             assert_eq!(
                 serde_json::from_value::<ZebradChannel>(json!(name)).unwrap(),
@@ -306,7 +314,19 @@ mod tests {
     }
 
     #[test]
-    fn beta_availability_uses_semver_precedence() {
+    fn a_prerelease_is_available_only_while_it_is_newer_than_stable() {
+        for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
+            assert_eq!(
+                channel.is_available(),
+                semver_newer(channel.version(), ZebradChannel::Stable.version()) == Some(true),
+                "{channel:?}"
+            );
+        }
+        assert!(ZebradChannel::Stable.is_available());
+    }
+
+    #[test]
+    fn availability_uses_semver_precedence() {
         let precedence = [
             "1.0.0-alpha",
             "1.0.0-alpha.1",
@@ -380,11 +400,11 @@ mod tests {
             beta.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.0.1+git.{}",
+            "8.0.1+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.0.0-rc.0+git.{}",
+            "8.0.0-rc.0+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(
