@@ -55,6 +55,28 @@ jobs:
           bundler: "false"
       - run: trunk build --release
         working-directory: ui
+      # The shipped wasm, gzip -9, must fit ui/wasm-budget (bytes). Only a PR that means to
+      # grow the UI raises the budget (docs/DEVELOPMENT.md, "The wasm budget").
+      - name: Check the UI's wasm against ui/wasm-budget
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          wasm=(dist/*.wasm)
+          if [ "${#wasm[@]}" -ne 1 ] || [ ! -f "${wasm[0]}" ]; then
+            echo "::error::expected one .wasm in ui/dist, found: ${wasm[*]}"
+            exit 1
+          fi
+          budget="$(tr -d '[:space:]' < wasm-budget)"
+          if ! [[ "${budget}" =~ ^[0-9]{1,12}$ ]]; then
+            echo "::error file=ui/wasm-budget::not a byte count: ${budget}"
+            exit 1
+          fi
+          size="$(gzip -9 < "${wasm[0]}" | wc -c)"
+          echo "${wasm[0]}: $(wc -c < "${wasm[0]}") bytes, ${size} gzip -9; budget ${budget}"
+          if [ "${size}" -gt "${budget}" ]; then
+            echo "::error file=ui/wasm-budget::the UI's wasm is ${size} bytes gzip -9, over its budget of ${budget}"
+            exit 1
+          fi
 
   deny:
     name: cargo deny
