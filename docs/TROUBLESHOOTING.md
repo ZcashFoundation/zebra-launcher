@@ -119,16 +119,18 @@ Node settings and add it again.
 
 A newer Zebra can upgrade a node's database, after which an older one cannot
 reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
-warns about this. At the current pins Beta and Nightly are older than Stable:
-Stable 8.0.0 moves a node's database from `state/v29` to `state/v30`, which they
-do not read, so a Stable node switched to either syncs again from the start.
-Switch it back to Stable to reopen its existing state. Do not work around this by
-renaming sidecars or pointing one node at another node's data folder.
+warns about this. At the current pins Beta and Nightly are older than Stable,
+so neither is offered: Stable 8.0.0 moves a node's database from `state/v29` to
+`state/v30`, which they do not read. A node already on either keeps running it
+and can be switched to Stable, which reads its state, but not back. Do not work
+around this by renaming sidecars or pointing one node at another node's data
+folder.
 
 To try another channel without that risk, add a separate Zebra node with its own
-empty data folder and ports. Stable is the recommended channel. Beta is selectable
-only when its semantic version is newer than Stable; otherwise it appears
-unavailable and disabled without blocking the other channels. Both prerelease
+empty data folder and ports. Stable is the recommended channel. Beta and Nightly
+are each selectable only when their semantic version is newer than Stable;
+otherwise the channel appears unavailable and disabled without blocking the
+others. Both prerelease
 channels carry a warning with their version, short commit and pin date.
 
 After a launcher update, each previously running node must also report its own

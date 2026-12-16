@@ -139,9 +139,9 @@ Windows Zebra builds can dominate it. Record timings from the first three-channe
       `Get-AuthenticodeSignature` is `Valid` for `zeal-app.exe`, `zeal-zebrad.exe`,
       `zeal-zebrad-beta.exe` and `zeal-zebrad-nightly.exe` in `%LOCALAPPDATA%\Zeal`;
       a Stable node reaches Running.
-- [ ] **Every OS**: create and start a node on each available channel. Beta is selectable
-      only when semver-newer than Stable; otherwise it remains visible as unavailable and
-      disabled without blocking the other channels. Beta and Nightly show their full
+- [ ] **Every OS**: create and start a node on each available channel. Beta and Nightly
+      are each selectable only when semver-newer than Stable; otherwise the channel remains
+      visible as unavailable and disabled without blocking the others. Beta and Nightly show their full
       channel metadata and warnings, also when Node settings switches a node's channel. With
       networking disabled, open Book, Config and Changes for each channel and confirm that
       their content matches the release's pinned Zebra commits. Every page must retain its
@@ -369,9 +369,9 @@ within 14 days of the zebrad release, and before the bundled zebrad halts if tha
 Beta and Nightly pins are maintained separately with `scripts/bump-zebrad-beta.sh` and
 `scripts/bump-zebrad-nightly.sh`. These manual scripts discover the next prerelease or
 development commit, write its version/full commit/date files and run the pin checks; they
-do not commit or push. Beta is offered only while semver-newer than Stable. There is no
-new Beta/Nightly watcher or automatic bumping bot. Any channel bump still requires the
-full three-channel bundle and offline-docs checks above before release.
+do not commit or push. Beta and Nightly are each offered only while semver-newer than
+Stable. There is no new Beta/Nightly watcher or automatic bumping bot. Any channel bump
+still requires the full three-channel bundle and offline-docs checks above before release.
 
 ## Secrets inventory
 

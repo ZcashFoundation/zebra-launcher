@@ -15,20 +15,23 @@ The beta values live in `ZEBRAD_BETA_VERSION`, `ZEBRAD_BETA_COMMIT` and
 40-character lowercase SHAs, and dates are ISO `YYYY-MM-DD`. Beta and nightly
 can have the same base version while identifying different commits, so the
 commit, not the version alone, identifies the binary. Stable remains the
-default and recommended channel. Beta is selectable only while its semantic
-version is newer than stable's; otherwise it stays visible as unavailable and
-disabled without blocking Stable or Nightly, as the 7.1.0-alpha.0 beta is beside stable
-8.0.0. Nightly is a pinned development commit and stays selectable whatever its
-version. The UI shows the beta and nightly version, short commit, pin date and a
-clear warning before either is chosen.
+default and recommended channel. Beta and Nightly are each selectable only
+while their semantic version is newer than stable's; otherwise the channel stays
+visible as unavailable and disabled without blocking Stable, and a node already
+on it keeps running it. Nightly is a pinned development commit. The UI shows the
+beta and nightly version, short commit, pin date and a clear warning before
+either is chosen.
 
-Until they are re-pinned at or after v8.0.0 (`55fd7f7`), both prerelease pins
-are older than Stable. Like 7.0.0, they halt once the Mainnet tip passes block
-3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been off
-Testnet since block 4,726,000. Stable 8.0.0 moves a node's `state/v29` database
-to `state/v30`, which they do not read, so a Stable node switched to Beta or
-Nightly syncs again from the start. Its `v30` state stays on disk for Stable.
-The warnings say so, and a test fails once a pin is no longer older than Stable.
+Both prerelease pins, 7.1.0-alpha.0, are older than stable 8.0.0, so neither is
+offered. Like 7.0.0, they halt once the Mainnet tip passes block 3,684,728
+(about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been off Testnet
+since block 4,726,000. Stable 8.0.0 reads their `state/v29` database and moves
+it to `state/v30`, which they do not read: a node on Beta or Nightly can be
+switched to Stable, but not back. The warnings say so, and a test fails once a
+pin is no longer older than Stable. A re-pin makes a channel available again
+only once its version is newer than 8.0.0: Zebra's development branch keeps the
+last release's version until the next release, so a Nightly commit after v8.0.0
+can still read 8.0.0.
 
 Bundling all three binaries on all five targets makes installers larger. That
 is deliberate: channel selection and the accompanying documentation work
@@ -314,18 +317,17 @@ published prerelease and refuses to replace the pin unless it is semver-newer
 than Stable. Nightly reads zebrad's package version at the exact resolved
 development commit. None of these scripts commits or pushes.
 
-A Stable bump can make the existing Beta equal to or older than Stable; Beta
-then remains visible as unavailable and disabled until a newer prerelease is
-available. This is not a fatal state, and Stable and Nightly remain selectable.
-Nightly remains a separate, explicitly warned development pin even when its
-base version equals Beta's. A Stable bump can also leave Nightly older than
-Stable, and Nightly stays selectable, so re-pin it in the same change or soon
-after, and word the channel warnings for the direction of the gap.
+A Stable bump can make the existing Beta or Nightly equal to or older than
+Stable; that channel then remains visible as unavailable and disabled until a
+newer pin is available, and nodes already on it keep running it. This is not a
+fatal state, and Stable remains selectable. Nightly remains a separate,
+explicitly warned development pin even when its base version equals Beta's.
 
 After any channel bump:
 
 1. Run `scripts/check-versions.sh` and inspect the complete pin diff, including
-   the date. Confirm that Beta's availability rule has the expected result.
+   the date. Confirm that Beta's and Nightly's availability have the expected
+   result.
 2. Run that channel's **zebrad sidecars** workflow on all five targets. Every
    binary must pass the version/commit check, and every Linux binary must pass
    the glibc check.

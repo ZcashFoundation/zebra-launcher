@@ -219,10 +219,11 @@ with `ALL`, string and display labels, the version/commit/date metadata,
 pins. Beta uses `ZEBRAD_BETA_VERSION`, `ZEBRAD_BETA_COMMIT` and
 `ZEBRAD_BETA_DATE`; Nightly uses `ZEBRAD_NIGHTLY_VERSION`,
 `ZEBRAD_NIGHTLY_COMMIT` and `ZEBRAD_NIGHTLY_DATE`. Stable is the default and
-recommended channel. `Beta::is_available()` is true only when beta is
-semver-newer than stable, which prevents a stale beta pin from being offered
-as an upgrade. Otherwise Beta remains visible but unavailable and disabled;
-this non-fatal state does not prevent Stable or Nightly selection. Beta and
+recommended channel. `is_available()` is true for Beta or Nightly only when
+its pin is semver-newer than stable, which prevents a stale prerelease pin from
+being offered as an upgrade. Otherwise the channel remains visible but
+unavailable and disabled; this non-fatal state does not prevent Stable
+selection, and a node already on the channel keeps running it. Beta and
 Nightly expose their version, short commit, pin date and development warning
 in the add-node flow and node details.
 

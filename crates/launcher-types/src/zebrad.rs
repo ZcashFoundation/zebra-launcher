@@ -88,12 +88,13 @@ impl ZebradChannel {
         }
     }
 
-    /// Whether this channel can be selected for a new node. Beta is offered only while its pin
-    /// is SemVer-newer than stable; an invalid pin fails closed.
+    /// Whether this channel can be selected for a new node. Beta and Nightly are offered only
+    /// while their pin is SemVer-newer than stable; an invalid pin fails closed. A node already
+    /// on an unavailable channel keeps running it.
     pub fn is_available(self) -> bool {
         match self {
-            ZebradChannel::Stable | ZebradChannel::Nightly => true,
-            ZebradChannel::Beta => {
+            ZebradChannel::Stable => true,
+            ZebradChannel::Beta | ZebradChannel::Nightly => {
                 semver_newer(self.version(), ZebradChannel::Stable.version()).unwrap_or(false)
             }
         }
@@ -251,7 +252,8 @@ mod tests {
 
     #[test]
     fn channel_metadata_comes_from_the_pins() {
-        // The Beta pin, 7.1.0-alpha.0, is not newer than stable 8.0.0, so Beta is unavailable.
+        // The Beta and Nightly pins, both 7.1.0-alpha.0, are not newer than stable 8.0.0, so
+        // neither is available.
         let expected = [
             (
                 ZebradChannel::Stable,
@@ -284,7 +286,7 @@ mod tests {
                 "2026-11-02",
                 "7ae1a82",
                 "zeal-zebrad-nightly",
-                true,
+                false,
             ),
         ];
         assert_eq!(
@@ -312,7 +314,19 @@ mod tests {
     }
 
     #[test]
-    fn beta_availability_uses_semver_precedence() {
+    fn a_prerelease_is_available_only_while_it_is_newer_than_stable() {
+        for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
+            assert_eq!(
+                channel.is_available(),
+                semver_newer(channel.version(), ZebradChannel::Stable.version()) == Some(true),
+                "{channel:?}"
+            );
+        }
+        assert!(ZebradChannel::Stable.is_available());
+    }
+
+    #[test]
+    fn availability_uses_semver_precedence() {
         let precedence = [
             "1.0.0-alpha",
             "1.0.0-alpha.1",

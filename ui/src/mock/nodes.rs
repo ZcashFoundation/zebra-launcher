@@ -1019,6 +1019,10 @@ mod tests {
             Err("the bundled beta channel is not available".to_owned())
         );
         assert_eq!(check(&NodeProgram::Bundled, true), Ok(()));
-        assert_eq!(check(&NodeProgram::BundledNightly, true), Ok(()));
+        assert_eq!(
+            check(&NodeProgram::BundledNightly, true).is_ok(),
+            launcher_types::ZebradChannel::Nightly.is_available(),
+            "the override leaves Nightly to its pin"
+        );
     }
 }

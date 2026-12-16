@@ -97,23 +97,24 @@ The Zcash Foundation's node is bundled in three pinned channels: **Stable**
 (the existing `ZEBRAD_VERSION`/`ZEBRAD_COMMIT` release, 8.0.0 at this pin),
 **Beta** (7.1.0-alpha.0 at commit `9889683`, dated 2026-10-30), and **Nightly**
 (7.1.0-alpha.0 at commit `7ae1a82`, dated 2026-11-02). Stable is the default and
-recommended choice. Beta is offered only when its semantic version is newer
-than stable's; otherwise it is visible as unavailable and disabled, a non-fatal
-state that leaves Stable and Nightly selectable. Beta and Nightly both show
-their version, short commit, pin date and an explicit development-software
-warning. Until they are re-pinned at or after v8.0.0, both are older than
-Stable: they halt on Mainnet after block 3,684,728 (about 17 Dec 2026 01:30
-UTC), do not follow NU8, and have been off Testnet since block 4,726,000. See
+recommended choice. Beta and Nightly are each offered only when their semantic
+version is newer than stable's; otherwise the channel is visible as unavailable
+and disabled, a non-fatal state that leaves Stable selectable, and a node
+already on it keeps running it. Beta and Nightly both show their version, short
+commit, pin date and an explicit development-software warning. At these pins
+both are older than Stable, so neither is offered: they halt on Mainnet after
+block 3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been
+off Testnet since block 4,726,000. See
 [SIDECARS.md](SIDECARS.md) for the full pins and build provenance.
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
 in Node settings, where the database format matters, and the UI explains the
 risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
-`state/v30`, which the older Beta and Nightly pins do not read: a Stable node
-switched to either syncs again from the start. In general, a newer Zebra can
+`state/v30`, which the older Beta and Nightly pins do not read: a node on
+either can be switched to Stable, but not back. In general, a newer Zebra can
 upgrade the database to a format that an older one cannot reopen.
-`update_node` accepts a move to another bundled channel, which the
+`update_node` accepts a move to another available bundled channel, which the
 node's next start runs. A development build from an arbitrary Zebra git ref is
 a `File` program.
 zebrad halts a number of days after its release that each release sets (56 for 7.0.0, 7
@@ -447,8 +448,8 @@ A dialog in three steps, each validated as it is filled in:
    the reason, and cannot be picked.
 2. **Details**: the network, the name, the program, the data folder with its free space,
    the ports, and for Zakura pruning.
-   - **Program.** A bundled channel (Zebra only): Stable by default, Beta only when
-     semver-newer than Stable, or Nightly; prerelease choices show version, short commit, pin
+   - **Program.** A bundled channel (Zebra only): Stable by default, or Beta or Nightly
+     only when semver-newer than Stable; prerelease choices show version, short commit, pin
      date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
      Zakura publish Linux binaries only"): the kind's releases from `list_releases`, each with
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
@@ -489,7 +490,7 @@ Settings → Nodes.
    - **2a, built**: the registry, per-node runtimes, port assignment and the port check at
      every start, settings v3 and its migration, node-scoped commands and events, the
      add-node dialog on the real backend (zebrad on Mainnet or Testnet, with an immutable
-     Stable, available Beta or Nightly bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
+     Stable, or an available Beta or Nightly, bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
      network), offline Book/Config/Changes docs for the selected channel, Node settings
      with the name, the start at launch and Remove, Settings → Nodes as the single-node
      entry point to the dialog, an update that stops and starts every node and checks each

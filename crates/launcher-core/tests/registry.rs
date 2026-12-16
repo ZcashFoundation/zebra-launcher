@@ -207,9 +207,9 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
         (ZebradChannel::Beta, Network::Testnet, "Zebra Beta"),
         (ZebradChannel::Nightly, Network::Mainnet, "Zebra Nightly"),
     ];
-    // A channel the pins make unavailable (Beta, while its pin is not newer than stable) is not
-    // offered to a new node, but a node added while it was offered still runs it: such a node is
-    // stored before the registry starts.
+    // A channel the pins make unavailable (Beta or Nightly, while its pin is not newer than
+    // stable) is not offered to a new node, but a node added while it was offered still runs it:
+    // such a node is stored before the registry starts.
     let stored_id = |channel: ZebradChannel| id(&format!("zebrad-{}", channel.as_str()));
     let stored = others
         .iter()
