@@ -170,7 +170,8 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   1,000-block rollback window" when neither side can switch to the other by itself.
 - Each side names all its nodes, the one at its top first. Each hash is cut to its ends
   (`format::short_hash`), as Mainnet hashes start with about 8 zeros; the line's tooltip has
-  them whole, and its Copy button copies the line with them whole.
+  them whole, and its Copy button copies the line with them whole. A new tip changes a
+  line's text in place, so its Copy note and an open tooltip stay.
 - The lines come from `HerdView.splits`, which the `herd` event already carries, as will the
   herds the website's `web_poll` returns (M8). Nothing new is asked. The mock shows them with
   `?herd&agree=deepfork` and `otherchain`.

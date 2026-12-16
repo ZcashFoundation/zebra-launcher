@@ -191,15 +191,25 @@ fn HerdLine() -> impl IntoView {
                 </p>
             })
         }}
-        {move || splits.get().into_iter().map(|(cut, whole)| view! { <SplitLine cut whole /> }).collect_view()}
+        // Keyed by place, so a new tip, which changes a line's text, keeps its button, its
+        // tooltip and its Copy note.
+        <For each=move || 0..splits.with(Vec::len) key=|i| *i let:i>
+            <SplitLine line=line_at(splits, i) />
+        </For>
     }
 }
 
-/// A split's line, its hashes whole in its title and in what its Copy button copies.
+/// Line `i` of `lines`, following its text; empty once it is gone.
+fn line_at(lines: Memo<Vec<(String, String)>>, i: usize) -> Signal<(String, String)> {
+    Signal::derive(move || lines.with(|lines| lines.get(i).cloned().unwrap_or_default()))
+}
+
+/// A split's line, cut, its hashes whole in its title and in what its Copy button copies.
 #[component]
-fn SplitLine(cut: String, whole: String) -> impl IntoView {
+fn SplitLine(line: Signal<(String, String)>) -> impl IntoView {
     let copied = Transient::new();
-    let copy = move |text: String| {
+    let copy = move |_| {
+        let text = line.with_untracked(|(_, whole)| whole.clone());
         spawn_local(async move {
             copied.report(match crate::clipboard::copy_to_clipboard(&text).await {
                 Ok(()) => Ok("Copied".to_owned()),
@@ -209,8 +219,8 @@ fn SplitLine(cut: String, whole: String) -> impl IntoView {
     };
     view! {
         <p class="herd-line herd-tone-problem">
-            <span title=whole.clone()>{cut}</span>
-            <button class="link" type="button" on:click=move |_| copy(whole.clone())>"Copy"</button>
+            <span title=move || line.with(|(_, whole)| whole.clone())>{move || line.with(|(cut, _)| cut.clone())}</span>
+            <button class="link" type="button" on:click=copy>"Copy"</button>
             <OutcomeNote outcome=copied.signal() />
         </p>
     }
@@ -652,6 +662,23 @@ mod tests {
         let stalled = now - Duration::from_secs(7_200);
         let rows = alert_rows(&doc, Network::Mainnet);
         assert_eq!(rows[2].0, crate::format::local_datetime_short(stalled));
+    }
+
+    /// S11 review: a new tip changes a split line's text, which rebuilt the line and threw away
+    /// its "Copied" note, a held "Copy failed" and an open tooltip. The lines are keyed by
+    /// place now, and each follows its text; one that is gone reads empty.
+    #[test]
+    fn a_split_line_follows_its_text_in_place() {
+        Owner::new().with(|| {
+            let split = |tip: &str| (format!("A (tip {tip}) and B"), format!("whole {tip}"));
+            let lines = RwSignal::new(vec![split("1")]);
+            let line = line_at(Memo::new(move |_| lines.get()), 0);
+            assert_eq!(line.get_untracked(), split("1"));
+            lines.set(vec![split("2")]);
+            assert_eq!(line.get_untracked(), split("2"));
+            lines.set(vec![]);
+            assert_eq!(line.get_untracked(), Default::default());
+        });
     }
 
     #[test]
