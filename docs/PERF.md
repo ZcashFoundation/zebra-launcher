@@ -187,7 +187,7 @@ same file. The tests match it to 1e-9, and the texts exactly.
 The Alerts task keeps each network's records of the last 7 days in memory (`summary::Store`),
 compact: per record its height, time, size, transactions, tick, busy cores and flag, and per
 node its outcome, lag, `getblock`, peer count and build, the node named by its place in a table
-of ids. There is no hash: the CSV reads the Recorder's files. A record's `seq` is its place
+of ids. There is no hash: nothing shown needs one. A record's `seq` is its place
 among the records kept since the task started, and the oldest are dropped first, so a record
 keeps its `seq`. The task loads them from the Recorder when it starts, and adds each record it
 finalizes. Only then, or when what the figures are summed with changes (a node, its build,
