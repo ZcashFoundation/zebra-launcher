@@ -9,10 +9,10 @@ use crate::{
     api,
     app::AppState,
     format::{bytes, cores_number, rough_duration, thousands},
+    pages::performance::{Rows, node_table},
 };
 
-const COLUMNS: [&str; 6] = [
-    "Node",
+const COLUMNS: [&str; 5] = [
     "Blocks",
     "CPU-s per 1,000",
     "Written · net in per block",
@@ -22,7 +22,7 @@ const COLUMNS: [&str; 6] = [
 
 /// A comparison's caption, and a row per node, named by `name`: its own two rows' heights, then
 /// its costs over them, "—" where they were not measured.
-pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, Vec<Vec<String>>) {
+pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, Rows) {
     let caption = match reply.range {
         None => "No range: a node named has no height yet.".to_owned(),
         Some((lo, hi)) if hi < lo => "The nodes have no block in common.".to_owned(),
@@ -55,8 +55,7 @@ pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, V
             ),
             _ => dash(),
         };
-        vec![
-            name(&n.node),
+        let cells = vec![
             format!(
                 "{} to {}",
                 thousands(n.heights.0.into()),
@@ -67,7 +66,8 @@ pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, V
             format!("{} · {}", per(n.written), per(n.net_in)),
             format!("{} · {}", secs(n.wall_secs), secs(n.up_secs)),
             load,
-        ]
+        ];
+        (name(&n.node), cells)
     };
     (caption, reply.nodes.iter().map(row).collect())
 }
@@ -99,15 +99,10 @@ pub fn CommonRange() -> impl IntoView {
     };
     let shown = move || {
         let (caption, rows) = reply.with(|r| Some(common(r.as_ref()?, name)))?;
-        let cell = |text| view! { <td>{text}</td> };
-        let row =
-            |cells: Vec<String>| view! { <tr>{cells.into_iter().map(cell).collect_view()}</tr> };
+        let columns = COLUMNS.map(str::to_owned).to_vec();
         Some(view! {
             <p class="muted">{caption}</p>
-            <div class="table-scroll"><table class="chart-table">
-                <thead><tr>{COLUMNS.map(|c| view! { <th scope="col">{c}</th> }).collect_view()}</tr></thead>
-                <tbody>{rows.into_iter().map(row).collect_view()}</tbody>
-            </table></div>
+            {node_table("Node", columns, rows)}
         })
     };
     view! {
@@ -148,10 +143,10 @@ mod tests {
             caption,
             "Blocks 100,000 to 200,000, which every node synced."
         );
+        assert_eq!(rows[0].0, "ZEBRAD-A");
         assert_eq!(
-            rows[0],
+            rows[0].1,
             [
-                "ZEBRAD-A",
                 "100,000 to 200,000",
                 "50.0",
                 "250.0 kB · —",
@@ -159,7 +154,7 @@ mod tests {
                 "+1.0 cores from your other nodes · +0.5 elsewhere"
             ]
         );
-        assert_eq!(rows[1][2], "—");
+        assert_eq!(rows[1].1[1], "—");
         let short = CompareReply {
             range: Some((100, 9_000)),
             nodes: vec![],

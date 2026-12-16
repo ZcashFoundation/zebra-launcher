@@ -263,7 +263,7 @@ fn ms(value: Option<f64>, decimals: usize) -> String {
 /// A measure's cell for a node.
 type Measure = fn(&PerfNode) -> String;
 /// A table's rows: a label, and a cell per column.
-type Rows = Vec<(String, Vec<String>)>;
+pub(crate) type Rows = Vec<(String, Vec<String>)>;
 
 fn count(n: usize) -> String {
     // Cast: a count of blocks fits a u64.
@@ -330,7 +330,7 @@ fn rows(summary: &PerfStatus, ids: &[NodeId], measures: &[(&'static str, Measure
 
 /// A table with `names` over its columns, and its rows' labels under `corner`; wider than its
 /// card, it scrolls sideways.
-fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -> impl IntoView {
+pub(crate) fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -> impl IntoView {
     view! {
         <div class="table-scroll"><table class="chart-table">
             <thead>
