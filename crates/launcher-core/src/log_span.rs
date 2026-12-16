@@ -118,53 +118,8 @@ impl<F: Future> Future for InSpan<F> {
 mod tests {
     use launcher_types::Network;
     use tokio::sync::mpsc;
-    use tracing::{
-        Event, Subscriber,
-        field::{Field, Visit},
-        span,
-    };
-    use tracing_subscriber::{
-        Layer,
-        layer::{Context, SubscriberExt},
-        registry::LookupSpan,
-    };
 
     use super::*;
-
-    /// Sends, for each event, the `node` field of the innermost span in its scope that has
-    /// one, the way the app's log routing finds the node a line is about.
-    struct NodeOfEvents(mpsc::UnboundedSender<Option<String>>);
-
-    /// A span's `node` field.
-    struct NodeField(String);
-
-    #[derive(Default)]
-    struct NodeVisitor(Option<String>);
-
-    impl Visit for NodeVisitor {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "node" {
-                self.0 = Some(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for NodeOfEvents {
-        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-            let mut node = NodeVisitor::default();
-            attrs.record(&mut node);
-            if let (Some(node), Some(span)) = (node.0, ctx.span(id)) {
-                span.extensions_mut().insert(NodeField(node));
-            }
-        }
-
-        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-            let node = ctx.event_scope(event).and_then(|mut scope| {
-                scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
-            });
-            let _ = self.0.send(node);
-        }
-    }
 
     fn renamed(spec: &NodeSpec, id: &str) -> NodeSpec {
         NodeSpec {
@@ -177,9 +132,10 @@ mod tests {
     /// so, and never in the span it was started in.
     #[tokio::test]
     async fn a_task_logs_under_the_nodes_id_as_it_is_when_it_logs() {
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
+        // Not a subscriber of its own: with only one dispatcher registered, the other test
+        // here, which makes a node's span on a thread without a subscriber, can leave the
+        // span's callsite out for good ([`testing::capture`]).
+        let (_capture, mut events) = testing::capture();
         let first = NodeSpec::first(Network::Mainnet);
         let (spec_tx, spec) = watch::channel(first.clone());
         let (go_tx, mut go) = mpsc::unbounded_channel::<()>();
@@ -194,13 +150,13 @@ mod tests {
 
         go_tx.send(()).expect("the task waits");
         assert_eq!(
-            events.recv().await.flatten().as_deref(),
+            events.recv().await.and_then(|event| event.node).as_deref(),
             Some("zebrad-mainnet")
         );
         spec_tx.send_replace(renamed(&first, "zebrad-testnet"));
         go_tx.send(()).expect("the task waits");
         assert_eq!(
-            events.recv().await.flatten().as_deref(),
+            events.recv().await.and_then(|event| event.node).as_deref(),
             Some("zebrad-testnet")
         );
         drop(go_tx);
