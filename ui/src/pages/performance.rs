@@ -352,7 +352,7 @@ pub(crate) fn node_table(corner: &'static str, names: Vec<String>, rows: Rows) -
 }
 
 /// `id`'s node's name, tracked; its id once it is gone.
-fn node_name(state: AppState, id: &NodeId) -> String {
+pub(crate) fn node_name(state: AppState, id: &NodeId) -> String {
     let named = |nodes: &Vec<NodeState>| nodes.iter().find(|node| node.id() == *id).copied();
     let name = |node: NodeState| node.info.with(|info| info.name.clone());
     state.nodes.with(named).map_or_else(|| id.to_string(), name)

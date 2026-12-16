@@ -2,14 +2,17 @@
 //! timer, each node's cost over the block range all of the network's nodes synced
 //! (`compare_nodes`), so every figure covers the same blocks.
 
-use launcher_types::history::{CompareReply, MIN_COMPARED_BLOCKS, NodeRange};
+use launcher_types::{
+    NodeId,
+    history::{CompareReply, MIN_COMPARED_BLOCKS, NodeRange},
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
     app::AppState,
     format::{bytes, cores_number, rough_duration, thousands},
-    pages::performance::{Rows, node_table},
+    pages::performance::{Rows, node_name, node_table},
 };
 
 const COLUMNS: [&str; 5] = [
@@ -89,14 +92,8 @@ pub fn CommonRange() -> impl IntoView {
             }
         });
     };
-    let name = move |id: &str| {
-        let nodes = state.nodes.get_untracked();
-        let node = nodes.iter().find(|n| n.id().as_str() == id);
-        node.map_or_else(
-            || id.to_owned(),
-            |n| n.info.with_untracked(|info| info.name.clone()),
-        )
-    };
+    let name =
+        move |id: &str| NodeId::new(id).map_or_else(|| id.to_owned(), |id| node_name(state, &id));
     let shown = move || {
         let (caption, rows) = reply.with(|r| Some(common(r.as_ref()?, name)))?;
         let columns = COLUMNS.map(str::to_owned).to_vec();
