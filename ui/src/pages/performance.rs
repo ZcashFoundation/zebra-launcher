@@ -259,9 +259,14 @@ fn updated_text(summary: &PerfStatus) -> String {
     format!("Updated {at} · probes every {tick} s")
 }
 
-/// `value` in ms with `decimals`, or "—".
+/// `value` in ms with `decimals`, whole ms with thousands separators as the headline's, or "—".
 fn ms(value: Option<f64>, decimals: usize) -> String {
-    value.map_or_else(|| "—".to_owned(), |v| format!("{v:.decimals$} ms"))
+    let text = |v: f64| match decimals {
+        // Cast: a lag is not negative, and `as` saturates.
+        0 => format!("{} ms", thousands(v.round() as u64)),
+        _ => format!("{v:.decimals$} ms"),
+    };
+    value.map_or_else(|| "—".to_owned(), text)
 }
 
 /// A measure's cell for a node.

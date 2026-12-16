@@ -185,7 +185,7 @@ mod tests {
             table[0].1,
             [
                 "300",
-                "1.23 ms · 1000 ms",
+                "1.23 ms · 1,000 ms",
                 "2.00 ms · —",
                 "—",
                 "1.31× faster · 240 ms sooner"
