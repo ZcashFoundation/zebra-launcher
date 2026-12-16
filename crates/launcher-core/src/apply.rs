@@ -27,6 +27,7 @@ use tokio::task::{JoinError, spawn_blocking};
 use crate::{
     config::{self, ConfigEditError, ManagedKeys, PendingApply},
     paths::NodePaths,
+    registry::{NodeHandle, StartError},
     supervisor::{StartOptions, SupervisorError, SupervisorHandle},
 };
 
@@ -73,7 +74,8 @@ impl ApplyNode for SupervisorHandle {
     }
 }
 
-fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
+/// An [`ApplyError`] of `kind` saying `message`.
+pub fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
     ApplyError {
         kind,
         message: message.to_string(),
@@ -314,6 +316,50 @@ pub async fn apply_and_restart<N: ApplyNode>(
             Ok(outcome)
         }
     }
+}
+
+/// `apply_config` for the node `handle`, in the caller's span: the node's
+/// config gate ([`ApplyErrorKind::ApplyInProgress`] while another apply
+/// runs), its start permit and the program for the restart (both
+/// [`ApplyErrorKind::Busy`]), then [`apply_and_restart`].
+pub async fn apply_gated(
+    handle: NodeHandle,
+    text: String,
+    token: String,
+) -> Result<ApplyOutcome, ApplyError> {
+    let _config = handle
+        .gates
+        .config_writer
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            apply_error(
+                ApplyErrorKind::ApplyInProgress,
+                ConfigEditError::ApplyInProgress,
+            )
+        })?;
+    // Held across the stop and the start, so the node data cannot change
+    // while zebrad is briefly stopped. Taken before anything is written, so
+    // a refusal leaves the file unchanged.
+    let _start = handle.gates.start_permit().map_err(|_| {
+        apply_error(
+            ApplyErrorKind::Busy,
+            "the node data is being changed; apply the configuration when that has finished",
+        )
+    })?;
+
+    // The restart runs a program saved while the node ran, or nothing is written.
+    handle.program_for_restart().await.map_err(|err| {
+        // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
+        let err = match err {
+            StartError::ProgramNotReady(why) => why,
+            err => err.to_string(),
+        };
+        let why = format!("the node's program is not ready, so nothing was saved: {err}");
+        apply_error(ApplyErrorKind::Busy, why)
+    })?;
+    let keys = handle.managed_keys();
+    apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys).await
 }
 
 #[cfg(test)]
