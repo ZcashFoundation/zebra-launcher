@@ -103,14 +103,14 @@ pub(crate) fn time_of(secs: f64) -> Option<SystemTime> {
 /// A point of a series: `(x, y)` with `x` in Unix seconds, a `None` y a gap.
 pub type Point = (f64, Option<f64>);
 
-/// One kind's series, as the answers so far gave them.
+/// One kind's series, as the answers so far gave them: the Dashboard's, or the Overview's overlay.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Kind {
+pub struct Kind {
     /// When the newest rows the answers read were taken ([`SeriesReply::at`]); `None` before
     /// the first answer.
-    at: Option<u64>,
+    pub at: Option<u64>,
     /// Each name's points, oldest first.
-    lines: Vec<(String, Vec<Point>)>,
+    pub lines: Vec<(String, Vec<Point>)>,
 }
 
 impl Kind {
@@ -123,7 +123,7 @@ impl Kind {
 
     /// The `since` that asks for only the points these lack, of a span read at `step`
     /// ([`DashSeries::asks`]).
-    fn since(&self, step: u64) -> Option<u64> {
+    pub fn since(&self, step: u64) -> Option<u64> {
         self.at.map(|at| {
             if step <= TICK_SECS {
                 at
@@ -135,7 +135,7 @@ impl Kind {
 
     /// Takes `reply`, an answer of `kind` over a span `reach` seconds long ([`DashSeries::apply`]),
     /// and says whether a point changed.
-    fn take(&mut self, kind: SeriesKind, reply: SeriesReply, reach: Option<u64>) -> bool {
+    pub fn take(&mut self, kind: SeriesKind, reply: SeriesReply, reach: Option<u64>) -> bool {
         let before = self.clone();
         match reply.since {
             Some(since) => {
@@ -427,6 +427,70 @@ pub fn value_at(points: &[Point], x: f64) -> f64 {
     }
 }
 
+/// The most x values [`one_grid`] reads the lines of several nodes at.
+pub const GRID_POINTS: usize = 720;
+
+/// Lines of several nodes, each `(name, class, points)`, on one axis of at most `max` evenly
+/// spaced x values, each line read there with [`value_at`]. Their x values differ, so a union of
+/// them would hold every line's own. The axis ends at the newest drawn point of any line, and
+/// starts by time at the oldest, by height at the highest of the lines' first drawn heights,
+/// where all of them have begun; by height its x values are whole, at most one per block. With
+/// `rebase`, each line's value at the start is taken from its values, so all start at 0 (by
+/// height, each node's cost over the same blocks). Without two x values, there are no lines.
+pub fn one_grid(
+    lines: &[(&str, &'static str, &[Point])],
+    x_kind: XKind,
+    max: usize,
+    rebase: bool,
+) -> ChartData {
+    let drawn = |points: &[Point]| -> Option<(f64, f64)> {
+        let first = points.iter().find(|(_, y)| y.is_some())?.0;
+        Some((first, points.iter().rfind(|(_, y)| y.is_some())?.0))
+    };
+    let spans: Vec<(f64, f64)> = lines.iter().filter_map(|line| drawn(line.2)).collect();
+    let starts = spans.iter().map(|span| span.0);
+    let start = match x_kind {
+        XKind::Time => starts.fold(f64::INFINITY, f64::min),
+        XKind::Height => starts.fold(f64::NEG_INFINITY, f64::max),
+    };
+    let span = spans.iter().fold(f64::NEG_INFINITY, |end, s| end.max(s.1)) - start;
+    let count = match x_kind {
+        // Heights are whole numbers below 2^32; `as` saturates whatever else comes, and a NaN
+        // span is 0.
+        XKind::Height => max.min((span.max(0.0) as usize).saturating_add(1)),
+        XKind::Time => max,
+    };
+    if !span.is_finite() || span <= 0.0 || count < 2 {
+        return ChartData {
+            x_kind,
+            ..ChartData::default()
+        };
+    }
+    // `i` and `count` are at most `max`, exact in an f64.
+    let xs: Vec<f64> = (0..count)
+        .map(|i| start + span * i as f64 / (count - 1) as f64)
+        .map(|x| {
+            if x_kind == XKind::Height {
+                x.round()
+            } else {
+                x
+            }
+        })
+        .collect();
+    let series = lines
+        .iter()
+        .map(|&(name, class, points)| {
+            let base = if rebase { value_at(points, start) } else { 0.0 };
+            Series {
+                name: name.to_owned(),
+                class,
+                values: xs.iter().map(|x| value_at(points, *x) - base).collect(),
+            }
+        })
+        .collect();
+    ChartData { x_kind, xs, series }
+}
+
 /// A memo of what `build` makes of the series in the range: it runs again only when the
 /// series' version or the range changes, never on the page's clock or another signal `build`
 /// reads, which it reads untracked. A chart holds NaN at its gaps, and NaN equals nothing, so a
@@ -460,7 +524,7 @@ mod tests {
     use launcher_types::history::{Row, Series as Line_, series_from_rows};
 
     use super::*;
-    use crate::{format::datetime_short, pages::dashboard::tiles::delta_text};
+    use crate::{charts::node_class, format::datetime_short, pages::dashboard::tiles::delta_text};
 
     // The tests' times and counts are far below 2^53, so each `as f64` here is exact.
 
@@ -933,5 +997,99 @@ mod tests {
             DashSeries::new(NODE, Span::H1).change(SeriesKind::Height, Range::Hour1),
             None
         );
+    }
+
+    /// 9 lines of different heights and history lengths, as a network's nodes and Zeal give
+    /// them, on one axis of at most 720 whole heights from where all of them have begun.
+    #[test]
+    fn nine_lines_by_height_share_one_grid_of_at_most_720_heights() {
+        // Line `i` starts at height 1,000 + 37 i and holds 200 + 450 i points, 3 blocks apart.
+        let lines: Vec<(String, Vec<Point>)> = (0..9u32)
+            .map(|i| {
+                let points = (0..200 + 450 * i)
+                    .map(|j| (f64::from(1_000 + 37 * i + 3 * j), Some(f64::from(j))))
+                    .collect();
+                (format!("node {i}"), points)
+            })
+            .collect();
+        let named: Vec<(&str, &'static str, &[Point])> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, (name, points))| (name.as_str(), node_class(i % 8), points.as_slice()))
+            .collect();
+        let data = one_grid(&named, XKind::Height, GRID_POINTS, false);
+        assert_eq!(data.x_kind, XKind::Height);
+        assert_eq!(data.len(), GRID_POINTS);
+        assert_eq!(
+            data.xs[0],
+            f64::from(1_000 + 37 * 8),
+            "the highest first height"
+        );
+        assert_eq!(
+            *data.xs.last().unwrap(),
+            f64::from(1_000 + 37 * 8 + 3 * (200 + 450 * 8 - 1)),
+            "the highest last height"
+        );
+        assert!(data.xs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(data.xs.iter().all(|x| x.fract() == 0.0));
+        assert_eq!(data.series.len(), 9);
+        assert!(data.series.iter().all(|s| s.values.len() == GRID_POINTS));
+        // Line 0 ends long before the last: a gap there, not a value.
+        assert!(data.series[0].values.last().unwrap().is_nan());
+        assert!(data.series[8].values.iter().all(|v| v.is_finite()));
+
+        // By time the axis starts at the oldest point, and a short span holds fewer heights.
+        let by_time = one_grid(&named, XKind::Time, GRID_POINTS, false);
+        assert_eq!((by_time.len(), by_time.xs[0]), (GRID_POINTS, 1_000.0));
+        let short = [("a", node_class(0), &lines[0].1[..20])];
+        assert_eq!(
+            one_grid(&short, XKind::Height, GRID_POINTS, false).len(),
+            58
+        );
+        assert_eq!(
+            one_grid(&short[..0], XKind::Height, GRID_POINTS, false),
+            ChartData {
+                x_kind: XKind::Height,
+                ..ChartData::default()
+            }
+        );
+    }
+
+    /// With `rebase`, every line starts at 0 at the common lowest height, so the axis reads
+    /// each node's cost over the same blocks.
+    #[test]
+    fn rebased_lines_start_at_zero_at_the_common_lowest_height() {
+        let a: Vec<Point> = (0..=200u32)
+            .map(|h| (f64::from(h), Some(2.0 * f64::from(h))))
+            .collect();
+        let b: Vec<Point> = (100..=300u32)
+            .step_by(10)
+            .map(|h| (f64::from(h), Some(3.0 * f64::from(h) + 7.0)))
+            .collect();
+        let lines = [
+            ("a", node_class(0), a.as_slice()),
+            ("b", node_class(1), b.as_slice()),
+        ];
+        let data = one_grid(&lines, XKind::Height, 201, true);
+        assert_eq!(
+            (data.xs[0], data.xs[100], data.xs[200]),
+            (100.0, 200.0, 300.0)
+        );
+        assert_eq!(
+            (data.series[0].values[0], data.series[1].values[0]),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            data.series[0].values[100], 200.0,
+            "2 per block over 100 blocks"
+        );
+        assert_eq!(
+            data.series[1].values[100], 300.0,
+            "3 per block over 100 blocks"
+        );
+        assert_eq!(data.series[1].values[55], 165.0, "read between two points");
+        assert!(data.series[0].values[200].is_nan(), "a ended at 200");
+        let plain = one_grid(&lines, XKind::Height, 201, false);
+        assert_eq!(plain.series[1].values[0], 307.0);
     }
 }

@@ -839,7 +839,7 @@ pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
 pub struct Series {
     pub name: String,
     /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-8` (a node's, by
-    /// [`node_class`]) or `chart-series-muted`.
+    /// [`node_class`]), [`ZEAL_CLASS`] or `chart-series-muted`.
     pub class: &'static str,
     pub values: Vec<f64>,
 }
@@ -856,6 +856,9 @@ pub const NODE_CLASSES: [&str; MAX_NODES] = [
     "chart-series-7",
     "chart-series-8",
 ];
+
+/// Zeal's own line beside its nodes': muted and dashed.
+pub const ZEAL_CLASS: &str = "chart-series-zeal";
 
 /// The class of the node at `position` in its network's node list: its colour in every chart
 /// and table of the network.
@@ -2215,6 +2218,7 @@ mod tests {
                 ".chart-series-{i} {{\n  --series: var(--series-{i});"
             )));
         }
+        assert!(classes.contains(&format!(".{ZEAL_CLASS} {{")));
     }
 
     /// A hidden line leaves the chart, and the axis spans the lines still shown.

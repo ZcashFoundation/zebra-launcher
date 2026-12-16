@@ -1,8 +1,10 @@
 //! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): the network's nodes
-//! compared in one table with Zeal's own row ([`table`]), the network's alerts (docs/ALERTS.md),
+//! compared in one table with Zeal's own row ([`table`]) and over time ([`overlay`]), the
+//! network's alerts (docs/ALERTS.md),
 //! their ports and their data folders. The sidebar opens it; with a single node the shell shows
 //! that node's dashboard instead.
 
+mod overlay;
 mod table;
 
 use std::time::{Duration, UNIX_EPOCH};
@@ -102,6 +104,8 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
     let doc = status_doc(Memo::new(move |_| {
         (state.tab.get() == Tab::Overview && state.shown.get()).then_some(())
     }));
+    // The table and the overlay are built again only when the network has nodes again or none.
+    let empty = Memo::new(move |_| state.scoped_nodes().is_empty());
     let line = move || {
         let phases: Vec<_> = state
             .scoped_nodes()
@@ -146,20 +150,19 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
             <HerdLine />
             <div class="overview-tables">
                 {move || {
-                    let nodes = state.scoped_nodes();
-                    if nodes.is_empty() {
-                        let network = state.network.get();
-                        return view! {
-                            <div class="card overview-empty">
-                                <p>{format!("No {} nodes yet.", network.as_str())}</p>
-                                <button type="button" class="primary" on:click=move |_| on_add.run(())>
-                                    {format!("Add a {} node", network.as_str())}
-                                </button>
-                            </div>
-                        }
-                        .into_any();
+                    if !empty.get() {
+                        return view! { <table::NodeTable doc /><overlay::Overlay /> }.into_any();
                     }
-                    view! { <table::NodeTable doc /> }.into_any()
+                    let network = state.network.get();
+                    view! {
+                        <div class="card overview-empty">
+                            <p>{format!("No {} nodes yet.", network.as_str())}</p>
+                            <button type="button" class="primary" on:click=move |_| on_add.run(())>
+                                {format!("Add a {} node", network.as_str())}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
                 }}
                 <AlertList doc />
                 <PortsTable />

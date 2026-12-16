@@ -505,6 +505,15 @@
   --series: var(--series-muted);
 }
 
+/* Zeal's own line beside its nodes'. */
+.chart-series-zeal {
+  --series: var(--series-muted);
+}
+
+.chart-line.chart-series-zeal {
+  stroke-dasharray: 6 4;
+}
+
 .chart-key {
   display: inline-block;
   width: 14px;

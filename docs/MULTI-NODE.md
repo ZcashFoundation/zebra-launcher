@@ -500,7 +500,19 @@ tooltip ("812 blocks so far; it needs 1,000"). When two full syncs ran beside lo
 on the computer that differ by over 1 core and over 25 %, their Sync time says "synced under
 different load"; the other nodes' load is shown, never marked. The two TCP columns say in their
 tooltip how many QUIC (P2P v2) connections they leave out. The table scrolls sideways inside
-its card with the Node column held. Start all starts the nodes side by side, since each start
+its card with the Node column held.
+
+Under the table, "Compare over time" (`ui/src/pages/overview/overlay.rs`) draws every node's
+history of one kind on one chart, each in its colour, with Zeal's own line, muted and dashed,
+for its CPU, memory, disk and P2P bytes: CPU, memory, height, blocks behind, writes, reads,
+network in and out, data size and peers by time, over the Dashboard's ranges (15 min, 1 h, 4 h,
+All); or the CPU-seconds and bytes written against the height, each line from 0 at the height
+all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
+are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
+differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
+and every 30 s, each time only for the rows after those it holds, as the Dashboard does.
+
+Start all starts the nodes side by side, since each start
 waits for its node's RPC (up to 30 s); Stop all stops them one after the other.
 
 ### Adding a node
