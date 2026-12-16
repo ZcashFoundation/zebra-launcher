@@ -20,6 +20,7 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     impls,
+    perf::summary::page_since,
     registry::StartError,
     supervisor::StartOptions,
     tick::Visibility,
@@ -32,6 +33,7 @@ use launcher_types::{
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
+    perf::PerfView,
     status::StatusDoc,
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
@@ -506,6 +508,20 @@ pub fn get_status_doc(state: State<'_, AppState>, alerts: bool) -> StatusDoc {
         doc.alerts.clear();
     }
     doc
+}
+
+/// `network`'s Performance page (docs/PERF.md) with only the chart points
+/// after `since` (a point's `seq`), or all of them when `since` is past the
+/// newest (Zeal started again); `None` while the network has no perf record.
+#[tauri::command]
+pub fn get_perf_view(
+    state: State<'_, AppState>,
+    network: Network,
+    since: Option<u64>,
+) -> Option<PerfView> {
+    // The Arc is cloned first, so the watch is not held while the page is.
+    let pages = state.perf.borrow().clone();
+    page_since(&pages, network, since)
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and

@@ -40,7 +40,7 @@ use crate::{
     peers::{PeerWatchHandle, Samples},
     perf::{
         PerfEnds, ProbeSet,
-        summary::{Health, KEEP_MS, PerfState, Store, View},
+        summary::{Health, KEEP_MS, PerfPages, Store, View},
         tracker::{Member, Now, PerfTracker, Timing, index},
         wall_ms,
     },
@@ -172,14 +172,19 @@ pub fn channel() -> (mpsc::Sender<Forget>, mpsc::Receiver<Forget>) {
 
 /// Starts the task, which forgets what `forget` names, measures with `perf` if given, and ends
 /// once every receiver of the status document is gone: the Notifier drops its own once the
-/// settings actor ends. Returns that document, following its changes, and the alerts raised,
-/// for the Notifier. Must be called inside a Tokio runtime.
+/// settings actor ends. Returns that document, following its changes, the alerts raised, for
+/// the Notifier, and each network's Performance page, built again with its figures. Must be
+/// called inside a Tokio runtime.
 pub fn spawn(
     config: AlertsConfig,
     sources: Sources,
     forget: mpsc::Receiver<Forget>,
     perf: Option<Perf>,
-) -> (watch::Receiver<Arc<StatusDoc>>, mpsc::Receiver<Alert>) {
+) -> (
+    watch::Receiver<Arc<StatusDoc>>,
+    mpsc::Receiver<Alert>,
+    watch::Receiver<Arc<PerfPages>>,
+) {
     let started_at = unix(SystemTime::now());
     // Until the first tick: Zeal and nothing else.
     let empty = status::build(&Inputs {
@@ -195,24 +200,27 @@ pub fn spawn(
         rules: &RuleState::default(),
         latest: &Latest::default(),
         alerts: &[],
-        perf: &PerfState::default(),
+        perf: &PerfPages::default(),
         p2p: None,
     });
     let (status, doc) = watch::channel(Arc::new(empty));
     let (alerts, raised) = mpsc::channel(QUEUE);
+    let (pages, page) = watch::channel(Arc::default());
     let out = Out {
         status,
         alerts,
+        pages,
         started_at,
     };
     tokio::spawn(supervise(config, sources, forget, perf, out));
-    (doc, raised)
+    (doc, raised, page)
 }
 
 /// What outlives an actor.
 struct Out {
     status: watch::Sender<Arc<StatusDoc>>,
     alerts: mpsc::Sender<Alert>,
+    pages: watch::Sender<Arc<PerfPages>>,
     /// When the task started, in Unix seconds: Zeal's start.
     started_at: u64,
 }
@@ -251,7 +259,6 @@ async fn supervise(
             miners: BTreeMap::new(),
             store: Default::default(),
             health: Health::default(),
-            figures: PerfState::default(),
         };
         if caught(actor.run()).await.is_some() {
             return;
@@ -298,7 +305,6 @@ struct Actor<'a> {
     /// Each network's perf records of the last 7 days.
     store: [Store; 2],
     health: Health,
-    figures: PerfState,
 }
 
 impl Actor<'_> {
@@ -384,7 +390,7 @@ impl Actor<'_> {
             rules: &self.rules.state,
             latest: &latest,
             alerts: &self.recent,
-            perf: &self.figures,
+            perf: &self.out.pages.borrow(),
             p2p: sources
                 .crawl
                 .borrow()
@@ -511,8 +517,8 @@ impl Actor<'_> {
         self.miners.extend(read.await.unwrap_or_default());
     }
 
-    /// Sums each network's figures again where a record finalized since or what they are
-    /// summed with changed ([`Store::changed`]). The baseline is the
+    /// Sums each network's figures and builds its page again where a record finalized since or
+    /// what they are summed with changed ([`Store::refresh`]). The baseline is the
     /// settings', else the network's first zebrad node with figures, else its first node with
     /// figures, and each node's figures restart at the build it runs now.
     fn summarize(
@@ -523,6 +529,7 @@ impl Actor<'_> {
         (measuring, tick_ms, dropped): ([bool; 2], u32, u64),
     ) {
         let settings = self.sources.settings.borrow().perf.clone();
+        let (mut pages, mut changed) = (PerfPages::clone(&self.out.pages.borrow()), false);
         for network in NETWORKS {
             let i = index(network);
             let on = obs.nodes.iter().zip(seen);
@@ -547,11 +554,13 @@ impl Actor<'_> {
                 dropped,
                 min_n: self.rules.thresholds.perf_min_n,
             };
-            if !self.store[i].changed(&view) {
+            let Some(page) = self.store[i].refresh(&view, wall_ms()) else {
                 continue;
-            }
-            self.store[i].prune(wall_ms());
-            self.figures.nets[i] = self.store[i].summary(&view);
+            };
+            (pages[i], changed) = (page.map(Arc::new), true);
+        }
+        if changed {
+            self.out.pages.send_replace(Arc::new(pages));
         }
     }
 
@@ -688,7 +697,7 @@ mod tests {
             crawl: watch::channel(Arc::new(None)).1,
         };
         let (forget, forgets) = channel();
-        let (mut doc, _raised) = spawn(config, sources, forgets, None);
+        let (mut doc, _raised, _) = spawn(config, sources, forgets, None);
         // The first tick publishes its document after its step.
         doc.changed().await.expect("the task runs");
         forget
@@ -736,7 +745,7 @@ mod tests {
             crawl: watch::channel(Arc::new(None)).1,
         };
         let (_forget, forgets) = channel();
-        let (_doc, mut raised) = spawn(config, sources, forgets, None);
+        let (_doc, mut raised, _) = spawn(config, sources, forgets, None);
         let sent = tokio::time::timeout(Duration::from_secs(10), raised.recv()).await;
         let alert = sent.expect("raised").expect("the task runs");
         assert_eq!(alert.text, "ZEAL ERROR recorder: failing for 0s");
@@ -765,7 +774,7 @@ mod tests {
             crawl: watch::channel(Arc::new(None)).1,
         };
         let (raise, raises) = channel();
-        let (mut doc, mut raised) = spawn(config, sources, raises, None);
+        let (mut doc, mut raised, _) = spawn(config, sources, raises, None);
         doc.changed().await.expect("the task runs");
         let alert = Alert {
             at: 1,

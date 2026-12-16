@@ -42,6 +42,7 @@ const COMMANDS: &[&str] = &[
     "get_peer_history",
     "get_herd",
     "get_status_doc",
+    "get_perf_view",
     "set_ui_visible",
     "open_path",
     "get_first_run_info",

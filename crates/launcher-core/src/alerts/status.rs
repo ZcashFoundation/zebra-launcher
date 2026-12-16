@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::rules::{NodeObs, RuleState, SyncRecord, fresh, sample, unix};
 use crate::{
-    perf::{summary::PerfState, tracker::index},
+    perf::{summary::PerfPages, tracker::index},
     recorder::{Latest, Recent},
 };
 
@@ -40,8 +40,8 @@ pub struct Inputs<'a> {
     pub latest: &'a Latest,
     /// The alerts raised, oldest first.
     pub alerts: &'a [Alert],
-    /// Each network's perf figures.
-    pub perf: &'a PerfState,
+    /// Each network's perf figures, on its page.
+    pub perf: &'a PerfPages,
     /// The crawler's cost, while Network crawling is on.
     pub p2p: Option<P2pCost>,
 }
@@ -133,7 +133,7 @@ fn network(i: &Inputs, network: Network) -> NetworkStatus {
         chain_stalled: i.rules.open.contains(&format!("chain_stalled/{network}")),
         splits: splits.collect(),
         unreachable: ours.clone().any(open),
-        perf: i.perf.nets[index(network)].clone(),
+        perf: (i.perf[index(network)].as_ref()).map(|page| page.summary.clone()),
     }
 }
 
@@ -406,6 +406,7 @@ fn whole(rate: f64) -> u64 {
 mod tests {
     use std::{
         collections::BTreeSet,
+        sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -506,7 +507,7 @@ mod tests {
         rules: RuleState,
         latest: Latest,
         alerts: Vec<Alert>,
-        perf: PerfState,
+        perf: PerfPages,
         p2p: Option<P2pCost>,
     }
 
@@ -696,12 +697,10 @@ mod tests {
                 "comparisons": {"zakura-b": {"lag_diff_ms": {"n": 1104, "mean": 240.0,
                     "lo": 211.0, "hi": 269.0}, "getblock": {"ratio": 1.31, "n": 1150,
                     "saving_ms": 0.5, "saving_n": 1150}}}});
-            let perf = PerfState {
-                nets: [
-                    Some(serde_json::from_value(perf).expect("the design's example")),
-                    None,
-                ],
-            };
+            let page = serde_json::json!({"summary": perf, "headline": {}, "points": [], "by_size": [],
+                "by_tx": [], "latest": []});
+            let page = serde_json::from_value(page).expect("the design's example");
+            let perf = [Some(Arc::new(page)), None];
             let alert = |n: u64| Alert {
                 at: T - 100 + n,
                 kind: AlertKind::GaveUp,

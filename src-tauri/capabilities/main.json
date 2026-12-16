@@ -35,6 +35,7 @@
     "allow-get-peer-history",
     "allow-get-herd",
     "allow-get-status-doc",
+    "allow-get-perf-view",
     "allow-set-ui-visible",
     "allow-open-path",
     "allow-get-first-run-info",

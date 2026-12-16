@@ -8,7 +8,7 @@
 //! since a day before from a fake's metrics; DISK LOW and DISK OK from the
 //! volumes; and a panic, after which the task starts again from `alerts.json`, raises
 //! ZEAL ERROR and sends nothing again. With perf on, its probe set probes the synced nodes and
-//! never a syncing one.
+//! never a syncing one, and each record finalized reaches the network's Performance page.
 
 use std::{
     ffi::OsString,
@@ -21,13 +21,14 @@ use std::{
 };
 
 use launcher_core::{
-    alerts::{self, AlertsConfig, Thresholds},
+    alerts::{self, AlertsConfig, Thresholds, digest::arrival_text},
     geo::GeoView,
     herd::{self, HerdConfig},
     monitor::Cadence,
     nodes::NodeSpec,
     paths::Paths,
     peers::{self, PeerWatchHandle},
+    perf::summary::{PerfPages, page_since},
     policy::RestartPolicy,
     recorder::{
         self, RecorderConfig,
@@ -128,6 +129,8 @@ struct Zeal {
     nodes: Vec<NodeHandle>,
     status: watch::Receiver<Arc<StatusDoc>>,
     alerts: mpsc::Receiver<Alert>,
+    /// Each network's Performance page.
+    pages: watch::Receiver<Arc<PerfPages>>,
     /// The control file of each node, by its position.
     controls: Vec<PathBuf>,
     /// The peers file of each node, by its position, when [`Opts::peers_every`] is set.
@@ -360,7 +363,7 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         ..AlertsConfig::new(paths.clone(), Mode::Headless, restarts.clone())
     };
     let perf = perf.map(|_| (ends, recorder.clone()));
-    let (status, alerts) = alerts::spawn(config, sources, forget_rx, perf);
+    let (status, alerts, pages) = alerts::spawn(config, sources, forget_rx, perf);
     let nodes = registry.nodes().to_vec();
     let zeal = Zeal {
         _dir: dir,
@@ -371,6 +374,7 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         nodes,
         status,
         alerts,
+        pages,
         controls,
         peer_files,
         panic,
@@ -975,6 +979,32 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     assert!(served["networks"][0]["perf"].is_object(), "{served}");
     let nodes = served["nodes"].as_array().expect("nodes");
     assert!(nodes.iter().all(|n| n.get("day").is_some()), "{served}");
+    // The page has the records finalized (maybe one more since the document was read), with
+    // A's and B's lags, ordered by time.
+    let pages = zeal.pages.borrow().clone();
+    let page = page_since(&pages, Network::Mainnet, None).expect("Mainnet's page");
+    let summary = &page.summary;
+    assert!(
+        summary.seq >= perf.seq && summary.baseline == perf.baseline,
+        "{summary:?}"
+    );
+    let points = &page.points;
+    assert!(points.len() >= 20, "{} points", points.len());
+    assert!(points.is_sorted_by_key(|p| p.at_ms), "{points:?}");
+    let lags = |id: &NodeId| {
+        points
+            .iter()
+            .filter(|p| p.nodes.get(id).and_then(|n| n[0]).is_some())
+            .count()
+    };
+    assert!(lags(&a) >= 20 && lags(&b) >= 20, "{points:?}");
+    let diff = summary.comparisons[&b].lag_diff_ms;
+    let arrival = arrival_text(diff.as_ref(), summary.min_n);
+    assert_eq!(page.headline[&b].arrival, arrival);
+    let newest = points.iter().map(|p| p.seq).max();
+    let since = page_since(&pages, Network::Mainnet, newest).expect("Mainnet's page");
+    assert!(since.points.is_empty(), "{:?}", since.points);
+    assert!(page_since(&pages, Network::Testnet, None).is_none());
     within_limit(ALERT_WITHIN, "A's ready window", async {
         let mut status = zeal.status.clone();
         let ready = |doc: &Arc<StatusDoc>| doc.nodes[0].day.is_some_and(|d| d.window.secs > 0);

@@ -3,8 +3,8 @@
 //!
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
-//! [`updates`], the `zebrad.toml` simulation in [`config`], and the resource samples and the
-//! stored history `get_series` reads in [`resources`].
+//! [`updates`], the `zebrad.toml` simulation in [`config`], the resource samples and the
+//! stored history `get_series` reads in [`resources`], and the Performance page in [`perf`].
 //!
 //! # URL flags
 //!
@@ -66,6 +66,7 @@ pub mod docs;
 pub mod herd;
 pub mod nodes;
 pub mod peers;
+pub mod perf;
 
 use std::{
     sync::{

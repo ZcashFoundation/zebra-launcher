@@ -78,6 +78,8 @@ pub struct Zeal {
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
     pub status: watch::Receiver<Arc<StatusDoc>>,
+    /// Each network's Performance page, which the Alerts task builds with its perf figures.
+    pub perf: watch::Receiver<Arc<crate::perf::summary::PerfPages>>,
     /// The webhook's health, with what its outbox holds.
     pub notifier: watch::Receiver<NotifierHealth>,
     /// The alpha.4 state size, measured once per launcher session by the app's
@@ -309,7 +311,7 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let mut config = AlertsConfig::new(paths.clone(), mode, restarts.clone());
     config.name = name.clone();
     let perf = Some((perf_ends, recorder.clone()));
-    let (status, raised) = alerts::spawn(config, sources, forget_rx, perf);
+    let (status, raised, pages) = alerts::spawn(config, sources, forget_rx, perf);
     if let Some(addr) = settings.current().status_addr
         && let Err(err) = http::spawn_status(addr, status.clone()).await
     {
@@ -336,6 +338,7 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         recorder,
         herd,
         status,
+        perf: pages,
         notifier,
         sizes,
         #[cfg(target_os = "linux")]

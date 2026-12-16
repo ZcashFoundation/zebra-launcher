@@ -5,7 +5,8 @@ Zeal compares how soon each of its synced nodes shows a new block, and how fast 
 describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and plans the
 Alerts task keeps, and the records it makes of what the probers see, one per block
 (`perf/tracker.rs`), which the Recorder stores for 31 days, the statistics over them
-(`perf/stats.rs`), and the figures the status document and the digest show (`perf/summary.rs`).
+(`perf/stats.rs`), and the figures the status document and the digest show, with the
+Performance page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
 [zeal-headless](HEADLESS.md#config); the desktop's Settings page gets it in M6).
 
@@ -183,17 +184,19 @@ same file. The tests match it to 1e-9, and the texts exactly.
 ## Figures
 
 The Alerts task keeps each network's records of the last 7 days in memory (`summary::Store`),
-compact: per record its time, tick, busy cores and flag, and per node its outcome, lag,
-`getblock`, peer count and build, the node named by its place in a table of ids. It loads them
-from the Recorder when it starts, and adds each record it finalizes. Only then, or when what
-the figures are summed with changes (a node, its build, which a start knows only once the
-binary is hashed, the baseline set, the probe set, or whether it is measured), does it sum them
-again, into the figures the status document reads (`PerfState`). M6's Performance page will
-read them too.
+compact: per record its height, time, size, transactions, tick, busy cores and flag, and per
+node its outcome, lag, `getblock`, peer count and build, the node named by its place in a table
+of ids. There is no hash: the CSV reads the Recorder's files. A record's `seq` is its place
+among the records kept since the task started, and the oldest are dropped first, so a record
+keeps its `seq`. The task loads them from the Recorder when it starts, and adds each record it
+finalizes. Only then, or when what the figures are summed with changes (a node, its build,
+which a start knows only once the binary is hashed, the baseline set, the probe set, or whether
+it is measured), does it sum them again (`Store::refresh`), into the figures the status
+document reads and the network's [Performance page](#the-performance-page) (`PerfPages`).
 
 | Rule | Detail |
 |---|---|
-| Window | The 24 h up to the newest record. The 7 days are for the Performance page's tables (M6) |
+| Window | The 24 h up to the newest record. The 7 days are for the Performance page's tables |
 | Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, figures or not; else its first zebrad node in the list with figures (records of the build it runs in the window), else its first node with figures: a syncing or halted zebrad listed first is passed over. Every other node is compared with it |
 | Nodes shown | The network's nodes now, each with the records of the build it runs now: its figures restart at a new build, as perf.zfnd.org's history restarts at a release. A node not spawned since Zeal started, whose build is not known yet, is shown with the build of its newest record, so a stopped baseline stays one across a restart. A node with no such record is not shown |
 | Stale and split | Counted, and left out of every other figure |
@@ -217,6 +220,28 @@ comparator, "{d} ms sooner (or later) on average (95 % interval lo–hi ms, n bl
 difference (lo to hi ms, n blocks)" when the interval spans 0, or "Needs 100 blocks (n so
 far)", then `comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#digest)).
 
+## The Performance page
+
+With the figures the task builds each network's page (`PerfView`), and publishes both
+networks' in a `watch` (`PerfPages`, which `Zeal` holds as `perf`). The `get_perf_view(network,
+since)` command, which the desktop's page and the website poll while the page is shown, borrows
+it and clones the page, keeping only the chart points whose `seq` is above `since`, or all of
+them when `since` is past the newest (Zeal started again). It answers `null` while the network
+has no record, and at most 720 points with the rest.
+
+| Field | Holds |
+|---|---|
+| `summary` | the status document's `perf` block of the network |
+| `headline.<id>` | each comparator against the baseline in the digest's words: `arrival` (as the digest's line), `getblock` (`comparison_text` of the ratio) and `saving` (`saving_text`, then "(median of n blocks)") |
+| `points` | the newest 720 records not flagged, ordered by `at` (about 5 h at 25 s blocks): `seq`, `at_ms`, `height`, and for each node shown with a lag or a `getblock` time, four values in ms (`nodes.<id>`, `null` where none): its lag, the rolling mean of its lags, its `getblock` time and the rolling median of its `getblock` times (`rolling_means`, `rolling_medians` over its values among these points; a gap over 10 minutes starts a trend again) |
+| `by_size`, `by_tx` | over the 7 days kept, not flagged: "All sizes" and each size bin, and each transactions bin, leaving out a bin without a block. Each row has its blocks (`n`); per node its median `getblock` time and mean lag (`nodes.<id>`, in that order); per comparator `comparison_text` of the `getblock` ratio and the mean lag difference (`comparisons.<id>`, in that order) over the row's blocks both have a value for |
+| `latest` | the newest 10 records by `at`, newest first, flagged ones too: `height`, `size`, `flag` (`stale`, `split`), and each node's outcome, lag and `getblock` (`nodes.<id>`, a list of the three as a record stores them) |
+
+A node's figures on the page are those of its current build, as in the status document's;
+`latest` shows each record as it is stored.
+Building the page costs a sort of the week's records each time a record finalizes; with 4
+nodes, the first answer is about 200 KB and each answer after it a few KB.
+
 ## Cost
 
 Per probed node, about 60 probes a minute, which read a `watch` in the node, one `getblock` per
@@ -235,11 +260,14 @@ errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biase
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 
 `perf/summary.rs`'s tests check the comparisons with the baseline, a build change, the flagged
-records, the window and the probe health. In `tests/alerts.rs`, three synced fakes on one
+records, the window and the probe health, and the page: the newest 720 points not flagged, by
+time, with their trends equal to the statistics' rolling ones; `since`; the bins over the week
+without the empty ones; the latest 10 with their flags; the headline in the digest's words; and
+no new page while the figures did not change. In `tests/alerts.rs`, three synced fakes on one
 schedule, a block every 3 s, and a syncing one run on a 250 ms grid with no warm-up for 2
 minutes: the baseline reads about 1,500 ms sooner than the fake 1,500 ms late, "× faster" than
 the one whose `getblock` is 20 ms slow, which then stalls and misses blocks, the syncing one is
-never probed, and `/status` has `perf` and `day`. With perf off in the settings nothing is
+never probed, `/status` has `perf` and `day`, and the network's page has the records' points. With perf off in the settings nothing is
 probed and a synced node gets M3's requests. An ignored test runs the real 1 s grid for 3
 minutes: 60 ± 2 probes a minute per node and one `getblock` per block (run with
 `--include-ignored`).

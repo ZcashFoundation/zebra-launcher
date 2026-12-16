@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::herd::BuildTag;
+use crate::{NodeId, herd::BuildTag, status::PerfStatus};
+
+/// The chart points of a [`PerfView`] (about 5 h at 25 s blocks), and its latest blocks.
+pub const POINTS: usize = 720;
+pub const LATEST: usize = 10;
 
 /// One block, as the probed nodes of its network showed it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,4 +130,63 @@ pub struct MeanDiff {
     /// mean ∓ 1.96 · s / √n, where s is the sample standard deviation.
     pub lo: f64,
     pub hi: f64,
+}
+
+/// A network's Performance page (docs/PERF.md, "The Performance page"), for `get_perf_view`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerfView {
+    /// The status document's figures of the network.
+    pub summary: PerfStatus,
+    pub headline: BTreeMap<NodeId, Headline>,
+    /// The newest [`POINTS`] records not flagged, by `at`.
+    pub points: Vec<Point>,
+    /// Over the 7 days kept, "All sizes" and each size bin, and each transactions bin, with a
+    /// block.
+    pub by_size: Vec<BinRow>,
+    pub by_tx: Vec<BinRow>,
+    /// The newest [`LATEST`] records, newest first, flagged ones too.
+    pub latest: Vec<LatestBlock>,
+}
+
+/// A comparator against the baseline in the digest's words: arrival, `getblock`'s ratio, and its
+/// median saving with the blocks it spans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Headline {
+    pub arrival: String,
+    pub getblock: String,
+    pub saving: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    /// Its place among the records kept since Zeal started.
+    pub seq: u64,
+    pub at_ms: u64,
+    pub height: u32,
+    /// Each node with a lag or a `getblock` time for it: its lag and their rolling mean, then its
+    /// `getblock` time and their rolling median, in ms. A trend spans the node's last 15 points,
+    /// and a gap over 10 minutes starts it again.
+    pub nodes: BTreeMap<NodeId, [Option<f64>; 4]>,
+}
+
+/// A row of the tables by size and by transactions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BinRow {
+    pub bin: String,
+    /// Its blocks.
+    pub n: usize,
+    /// Each node's median `getblock` time and mean lag over them.
+    pub nodes: BTreeMap<NodeId, [Option<f64>; 2]>,
+    /// Each comparator: `getblock`'s ratio as the headline words it, and its lag less the
+    /// baseline's.
+    pub comparisons: BTreeMap<NodeId, (String, Option<MeanDiff>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LatestBlock {
+    pub height: u32,
+    pub size: Option<u32>,
+    pub flag: Option<Flag>,
+    /// Each node's outcome, lag and `getblock`.
+    pub nodes: BTreeMap<NodeId, (Outcome, Option<u32>, Option<Rtt>)>,
 }

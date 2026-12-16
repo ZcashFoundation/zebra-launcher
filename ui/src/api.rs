@@ -12,6 +12,7 @@ use launcher_types::{
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{PeerHistory, PeersQuery, PeersReport},
+    perf::PerfView,
     status::StatusDoc,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -304,6 +305,22 @@ pub async fn get_status_doc(alerts: bool) -> ApiResult<StatusDoc> {
         return Ok(wire(mock::nodes::get_status_doc(alerts).await)?);
     }
     Ok(tauri::invoke("get_status_doc", &StatusDocArgs { alerts }).await?)
+}
+
+#[derive(Serialize)]
+struct PerfViewArgs {
+    network: Network,
+    since: Option<u64>,
+}
+
+/// `network`'s Performance page ([`PerfView`]) with only the chart points after `since` (a
+/// point's `seq`), or all of them when `since` is past the newest; `None` without a record.
+#[expect(dead_code, reason = "the Performance page (M6 S12) asks for it")]
+pub async fn get_perf_view(network: Network, since: Option<u64>) -> ApiResult<Option<PerfView>> {
+    if !is_tauri() {
+        return Ok(wire(mock::perf::get_perf_view(network, since).await)?);
+    }
+    Ok(tauri::invoke("get_perf_view", &PerfViewArgs { network, since }).await?)
 }
 
 #[derive(Serialize)]

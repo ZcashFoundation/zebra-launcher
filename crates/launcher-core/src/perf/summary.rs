@@ -1,18 +1,29 @@
-//! Perf's figures (docs/PERF.md, "Storage" and "Figures"). Pure.
+//! Perf's figures and the Performance page (docs/PERF.md, "Figures"). Pure.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use launcher_types::{
-    NodeId,
+    Network, NodeId,
     herd::BuildTag,
-    perf::{Flag, Outcome, PerfBlock, Rtt},
+    perf::{
+        BinRow, Flag, Headline, LATEST, LatestBlock, Outcome, POINTS, PerfBlock, PerfView, Point,
+        Rtt,
+    },
     status::{Fails, LagStatus, PerfComparison, PerfNode, PerfStatus, Probes},
 };
 
 use super::{
     ProbeCounts,
-    stats::{distribution, lag_shares, mean, mean_diff, median, paired},
+    stats::{
+        ALL_SIZES, SIZE_BINS, TX_BINS, comparison_text, distribution, lag_shares, mean, mean_diff,
+        median, paired, rolling_means, rolling_medians, saving_text, size_bin, tx_bin,
+    },
+    tracker::index,
 };
+use crate::alerts::{digest::arrival_text, rules::thousands};
 
 /// How long a [`Store`] keeps a record, in ms: 7 days.
 pub const KEEP_MS: u64 = 7 * DAY_MS;
@@ -22,11 +33,9 @@ const DAY_MS: u64 = 86_400_000;
 /// The most node ids a store names.
 const MAX_IDS: usize = 1_024;
 
-/// Each network's figures, Mainnet's then Testnet's, which the Alerts task publishes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PerfState {
-    pub nets: [Option<PerfStatus>; 2],
-}
+/// Each network's Performance page, with its figures, Mainnet's then Testnet's, which the
+/// Alerts task publishes.
+pub type PerfPages = [Option<Arc<PerfView>>; 2];
 
 /// One network's records, each node named by its place in `ids`.
 #[derive(Debug, Default)]
@@ -49,9 +58,13 @@ type Summed = (
     bool,
 );
 
+/// A record, whose seq is its place: the store's `seq` is its newest's.
 #[derive(Debug)]
 struct Rec {
+    height: u32,
     at_ms: u64,
+    size: Option<u32>,
+    tx: Option<u32>,
     tick_ms: u32,
     busy: Option<f32>,
     flag: Option<Flag>,
@@ -100,7 +113,10 @@ impl Store {
             })
         });
         let rec = Rec {
+            height: block.height,
             at_ms: block.at_ms,
+            size: block.size,
+            tx: block.tx_count,
             tick_ms: block.tick_ms,
             busy: block.busy_cores,
             flag: block.flag,
@@ -121,10 +137,121 @@ impl Store {
         changed
     }
 
-    /// Drops the records older than [`KEEP_MS`] before `now_ms`.
+    /// Drops the records older than [`KEEP_MS`] before `now_ms`, from the oldest kept on, so
+    /// that each other record keeps its place.
     pub fn prune(&mut self, now_ms: u64) {
         let since = now_ms.saturating_sub(KEEP_MS);
-        self.recs.retain(|rec| rec.at_ms >= since);
+        while self.recs.front().is_some_and(|rec| rec.at_ms < since) {
+            self.recs.pop_front();
+        }
+    }
+
+    /// The page of `v` once its figures changed ([`Self::changed`]), pruned to `now_ms`; `None`
+    /// while they did not.
+    pub fn refresh(&mut self, v: &View, now_ms: u64) -> Option<Option<PerfView>> {
+        if !self.changed(v) {
+            return None;
+        }
+        self.prune(now_ms);
+        Some(self.page(v))
+    }
+
+    /// The Performance page of `v` ([`PerfView`]); `None` without a record.
+    pub fn page(&self, v: &View) -> Option<PerfView> {
+        let summary = self.summary(v)?;
+        let len = u64::try_from(self.recs.len()).unwrap_or(u64::MAX);
+        let numbered = (self.seq.saturating_sub(len).saturating_add(1)..).zip(&self.recs);
+        let mut kept: Vec<(u64, &Rec)> = numbered.filter(|(_, r)| r.flag.is_none()).collect();
+        let week: Vec<&Rec> = kept.iter().map(|&(_, r)| r).collect();
+        let (by_size, by_tx) = self.bins(v.nodes, &week, summary.baseline.as_ref());
+        kept.sort_by_key(|(_, r)| r.at_ms);
+        let mut latest: Vec<&Rec> = self.recs.iter().collect();
+        latest.sort_by_key(|r| std::cmp::Reverse(r.at_ms));
+        let latest = latest.into_iter().take(LATEST).map(|r| LatestBlock {
+            height: r.height,
+            size: r.size,
+            flag: r.flag,
+            nodes: (r.obs.iter())
+                .filter_map(|o| {
+                    let id = self.ids.get(usize::from(o.node))?.clone();
+                    Some((id, (o.outcome, o.lag_ms, o.getblock)))
+                })
+                .collect(),
+        });
+        Some(PerfView {
+            headline: headline(&summary),
+            summary,
+            points: self.points(v.nodes, &kept[kept.len().saturating_sub(POINTS)..]),
+            by_size,
+            by_tx,
+            latest: latest.collect(),
+        })
+    }
+
+    /// The chart points of `newest`, each node's with its trends over them.
+    fn points(&self, nodes: &[(NodeId, Option<BuildTag>)], newest: &[(u64, &Rec)]) -> Vec<Point> {
+        let recs: Vec<&Rec> = newest.iter().map(|&(_, r)| r).collect();
+        let mut points: Vec<Point> = (newest.iter())
+            .map(|&(seq, r)| Point {
+                seq,
+                at_ms: r.at_ms,
+                height: r.height,
+                nodes: BTreeMap::new(),
+            })
+            .collect();
+        for (id, col) in self.columns(nodes, &recs) {
+            let means = trend(&recs, &col, lag, rolling_means);
+            let medians = trend(&recs, &col, ms, rolling_medians);
+            for (k, point) in points.iter_mut().enumerate() {
+                let node = [lag(&col[k]), means[k], ms(&col[k]), medians[k]];
+                if node[0].is_some() || node[2].is_some() {
+                    point.nodes.insert(id.clone(), node);
+                }
+            }
+        }
+        points
+    }
+
+    /// The rows by size, "All sizes" first, and by transactions of `week`, each with a block.
+    fn bins(
+        &self,
+        nodes: &[(NodeId, Option<BuildTag>)],
+        week: &[&Rec],
+        baseline: Option<&NodeId>,
+    ) -> (Vec<BinRow>, Vec<BinRow>) {
+        let cols = self.columns(nodes, week);
+        // A bin's records: those `key` puts in it, or all of them for "All sizes".
+        let row = |bin: &str, key: fn(&Rec) -> Option<&'static str>| {
+            let mine = |r: &Rec| bin == ALL_SIZES || key(r) == Some(bin);
+            let at: Vec<usize> = (0..week.len()).filter(|&k| mine(week[k])).collect();
+            let pick = |col: &[Option<&Ob>], value: Value| {
+                at.iter()
+                    .filter_map(|&k| value(&col[k]))
+                    .collect::<Vec<f64>>()
+            };
+            let each = cols.iter().map(|(&id, col)| {
+                let figures = [median(&pick(col, ms)), mean(&pick(col, lag))];
+                (id.clone(), figures)
+            });
+            let base = baseline.and_then(|id| cols.get(id));
+            let others = cols.iter().filter(|(id, _)| Some(**id) != baseline);
+            let comparisons = others.filter_map(|(&id, col)| {
+                let (base, both) = (base?, at.iter());
+                let c = compare(both.map(|&k| (&base[k], &col[k])));
+                let text = comparison_text(c.getblock.ratio);
+                Some((id.clone(), (text, c.lag_diff_ms)))
+            });
+            (!at.is_empty()).then(|| BinRow {
+                bin: bin.to_owned(),
+                n: at.len(),
+                nodes: each.collect(),
+                comparisons: comparisons.collect(),
+            })
+        };
+        let by_size = [ALL_SIZES].into_iter().chain(SIZE_BINS);
+        let by_size = by_size.filter_map(|bin| row(bin, |r| r.size.map(size_bin)));
+        let by_tx = TX_BINS.map(|bin| row(bin, |r| r.tx.map(tx_bin)));
+        (by_size.collect(), by_tx.into_iter().flatten().collect())
     }
 
     fn index(&mut self, id: NodeId) -> Option<u16> {
@@ -252,6 +379,45 @@ impl Store {
             })
             .collect()
     }
+}
+
+/// `network`'s page with only the points after `since`, as `get_perf_view` answers it; a
+/// `since` past its newest record's seq (Zeal started again) keeps them all.
+pub fn page_since(pages: &PerfPages, network: Network, since: Option<u64>) -> Option<PerfView> {
+    let mut page = PerfView::clone(pages[index(network)].as_ref()?);
+    let since = since.filter(|&since| since <= page.summary.seq);
+    page.points.retain(|point| point.seq > since.unwrap_or(0));
+    Some(page)
+}
+
+/// Each comparator's headline against the baseline, in the digest's words.
+fn headline(perf: &PerfStatus) -> BTreeMap<NodeId, Headline> {
+    let each = perf.comparisons.iter().map(|(id, c)| {
+        let n = thousands(u64::try_from(c.getblock.saving_n).unwrap_or(u64::MAX));
+        let headline = Headline {
+            arrival: arrival_text(c.lag_diff_ms.as_ref(), perf.min_n),
+            getblock: comparison_text(c.getblock.ratio),
+            saving: format!("{} (median of {n} blocks)", saving_text(c.getblock.saving)),
+        };
+        (id.clone(), headline)
+    });
+    each.collect()
+}
+
+/// [`rolling_means`] or [`rolling_medians`], and a node's value in a record ([`ms`], [`lag`]).
+type Rolling = fn(&[(u64, f64)]) -> Vec<(u64, Option<f64>)>;
+type Value = fn(&Option<&Ob>) -> Option<f64>;
+
+/// `stat` over `col`'s values by `value`, at each of `recs`' places: `None` where it has none.
+fn trend(recs: &[&Rec], col: &[Option<&Ob>], value: Value, stat: Rolling) -> Vec<Option<f64>> {
+    let series: Vec<(u64, f64)> = (recs.iter().zip(col))
+        .filter_map(|(r, o)| Some((r.at_ms, value(o)?)))
+        .collect();
+    // A break row is the only one without a value: the others are the points', in order.
+    let mut trend = stat(&series).into_iter().filter_map(|(_, v)| v);
+    col.iter()
+        .map(|o| value(o).and_then(|_| trend.next()))
+        .collect()
 }
 
 /// A node's `getblock` time in a record, when it answered.
@@ -619,6 +785,254 @@ mod tests {
         store.prune(AT);
         assert_eq!(store.recs.len(), 4);
         assert_eq!(Store::default().summary(&view(&nodes, &base)), None);
+    }
+
+    /// `nodes`' page, against the first.
+    fn page(store: &Store, nodes: &[(NodeId, Option<BuildTag>)]) -> PerfView {
+        store.page(&view(nodes, &nodes[0].0)).expect("records")
+    }
+
+    /// The charts get the newest 720 records not flagged, ordered by time though each pair
+    /// finalized in the other order, each numbered by its place among the records kept.
+    #[test]
+    fn the_points_are_the_newest_720_records_not_flagged_by_time() {
+        let mut store = Store::default();
+        for k in 0..800_u64 {
+            let j = k ^ 1;
+            let mut rec = block(AT + j * MIN, vec![("node-a", seen(0, 1.0, 1))]);
+            rec.height = u32::try_from(j).expect("small");
+            rec.flag = (j % 100 == 6).then_some(Flag::Stale);
+            store.push(&rec);
+        }
+        let page = page(&store, &[(id("node-a"), Some(BuildTag(1)))]);
+        let shown: Vec<u64> = (0..800).filter(|j| j % 100 != 6).collect();
+        let at: Vec<u64> = page.points.iter().map(|p| (p.at_ms - AT) / MIN).collect();
+        assert_eq!(at, shown[shown.len() - POINTS..]);
+        for p in &page.points {
+            let j = (p.at_ms - AT) / MIN;
+            assert_eq!((p.seq, u64::from(p.height)), ((j ^ 1) + 1, j));
+        }
+    }
+
+    /// Each node's trends are `rolling_means` of its lags and `rolling_medians` of its
+    /// `getblock` times over the same points, across a gap that starts them again.
+    #[test]
+    fn the_trends_are_the_rolling_statistics_of_the_points() {
+        let mut store = Store::default();
+        for k in 0..60_u32 {
+            let at = AT + u64::from(k) * MIN + if k >= 30 { 20 * MIN } else { 0 };
+            let mut nodes = vec![("node-a", seen(k * 7 % 13 * 100, f64::from(k % 9) + 0.5, 1))];
+            if k % 3 != 0 {
+                let b = seen(k * 11 % 17 * 50, f64::from(k % 5) + 1.0, 1);
+                nodes.push(("node-b", b));
+            }
+            store.push(&block(at, nodes));
+        }
+        let page = page(
+            &store,
+            &["node-a", "node-b"].map(|n| (id(n), Some(BuildTag(1)))),
+        );
+        for node in ["node-a", "node-b"].map(id) {
+            let mine: Vec<(u64, [Option<f64>; 4])> = (page.points.iter())
+                .filter_map(|p| Some((p.at_ms, *p.nodes.get(&node)?)))
+                .collect();
+            let lags: Vec<(u64, f64)> = (mine.iter())
+                .filter_map(|(at, n)| Some((*at, n[0]?)))
+                .collect();
+            let times: Vec<(u64, f64)> = (mine.iter())
+                .filter_map(|(at, n)| Some((*at, n[2]?)))
+                .collect();
+            let (means, medians) = (rolling_means(&lags), rolling_medians(&times));
+            assert_eq!(means.len(), lags.len() + 1, "one break");
+            let values = |trend: Vec<(u64, Option<f64>)>| -> Vec<Option<f64>> {
+                trend
+                    .into_iter()
+                    .filter(|(_, v)| v.is_some())
+                    .map(|(_, v)| v)
+                    .collect()
+            };
+            let shown: Vec<Option<f64>> = mine.iter().map(|(_, n)| n[1]).collect();
+            assert_eq!(shown, values(means));
+            let shown: Vec<Option<f64>> = mine.iter().map(|(_, n)| n[3]).collect();
+            assert_eq!(shown, values(medians));
+        }
+    }
+
+    /// `get_perf_view` keeps the points after `since`; one past the newest seq (Zeal started
+    /// again) keeps them all, a network without records has no page, and a record keeps its seq
+    /// when older ones are dropped.
+    #[test]
+    fn since_keeps_the_points_after_it() {
+        let mut store = Store::default();
+        for k in 0..30 {
+            store.push(&block(AT + k * MIN, vec![("node-a", seen(0, 1.0, 1))]));
+        }
+        let nodes = [(id("node-a"), Some(BuildTag(1)))];
+        let pages: PerfPages = [Some(Arc::new(page(&store, &nodes))), None];
+        let seqs = |since| {
+            let page = page_since(&pages, Network::Mainnet, since)?;
+            Some(page.points.iter().map(|p| p.seq).collect::<Vec<_>>())
+        };
+        assert_eq!(seqs(None), Some((1..=30).collect()));
+        assert_eq!(seqs(Some(27)), Some(vec![28, 29, 30]));
+        assert_eq!(seqs(Some(30)), Some(vec![]));
+        assert_eq!(seqs(Some(31)), seqs(None), "Zeal started again");
+        assert_eq!(page_since(&pages, Network::Testnet, None), None);
+        store.prune(AT + KEEP_MS + 10 * MIN);
+        let first = page(&store, &nodes).points.first().map(|p| p.seq);
+        assert_eq!(first, Some(11), "k = 10, after 10 dropped");
+    }
+
+    /// The tables by size and by transactions span the 7 days kept, not the day, and leave out
+    /// flagged records and the bins without a block.
+    #[test]
+    fn the_bins_span_the_week_and_hide_empty_ones() {
+        let mut store = Store::default();
+        let (day, hour) = (86_400_000, 3_600_000);
+        let old = block(AT - 8 * day, vec![("node-a", seen(0, 1.0, 1))]);
+        store.push(&old);
+        for k in (0..40_u64).rev() {
+            let b_ms = if k % 2 == 0 { 2.0 } else { 3.0 };
+            let nodes = vec![("node-a", seen(0, 1.0, 1)), ("node-b", seen(500, b_ms, 1))];
+            let mut rec = block(AT - k * 3 * hour, nodes);
+            rec.size = Some(if k % 2 == 0 { 1_500 } else { 50_000 });
+            rec.tx_count = Some(if k % 4 == 0 { 1 } else { 5 });
+            if k == 39 {
+                (rec.size, rec.flag) = (Some(500_000), Some(Flag::Stale));
+            }
+            store.push(&rec);
+        }
+        let nodes = ["node-a", "node-b"].map(|n| (id(n), Some(BuildTag(1))));
+        let v = view(&nodes, &nodes[0].0);
+        let page = store
+            .refresh(&v, AT)
+            .expect("a first build")
+            .expect("records");
+        assert_eq!(page.summary.blocks, 9, "the day: k from 0 to 8");
+        let row = |rows: &[BinRow]| -> Vec<(String, usize)> {
+            rows.iter().map(|r| (r.bin.clone(), r.n)).collect()
+        };
+        let bins = |names: &[(&str, usize)]| -> Vec<(String, usize)> {
+            names.iter().map(|&(b, n)| (b.to_owned(), n)).collect()
+        };
+        let sizes = [(ALL_SIZES, 39), (SIZE_BINS[0], 20), (SIZE_BINS[1], 19)];
+        assert_eq!(row(&page.by_size), bins(&sizes));
+        assert_eq!(
+            row(&page.by_tx),
+            bins(&[(TX_BINS[0], 10), (TX_BINS[1], 29)])
+        );
+        let [all, small, mid] = [0, 1, 2].map(|i| &page.by_size[i]);
+        assert_eq!(all.nodes[&id("node-a")], [Some(1.0), Some(0.0)]);
+        assert_eq!(all.nodes[&id("node-b")], [Some(2.0), Some(500.0)]);
+        let b = |row: &BinRow| row.comparisons[&id("node-b")].clone();
+        assert_eq!(b(small).0, "2.00× faster");
+        assert_eq!(b(mid).0, "3.00× faster");
+        let diff = b(mid).1.expect("19 lags");
+        assert_eq!((diff.n, diff.mean), (19, 500.0));
+        assert!(
+            !small.comparisons.contains_key(&id("node-a")),
+            "the baseline"
+        );
+    }
+
+    /// The latest 10 are the newest records by time, newest first, with stale and split ones
+    /// marked and each node's outcome, lag and `getblock`.
+    #[test]
+    fn the_latest_ten_are_newest_first_and_marked() {
+        let mut store = Store::default();
+        for k in (0..13).chain([14, 13]) {
+            let b = if k == 13 {
+                Obs {
+                    outcome: Outcome::Missing,
+                    lag_ms: None,
+                    getblock: None,
+                    ..seen(0, 0.0, 1)
+                }
+            } else {
+                seen(250, 2.0, 1)
+            };
+            let mut rec = block(
+                AT + k * MIN,
+                vec![("node-a", seen(0, 1.0, 1)), ("node-b", b)],
+            );
+            (rec.height, rec.size) = (100 + u32::try_from(k).expect("small"), Some(1_000));
+            rec.flag = [(14, Flag::Stale), (12, Flag::Split)]
+                .into_iter()
+                .find_map(|(at, flag)| (at == k).then_some(flag));
+            store.push(&rec);
+        }
+        let page = page(
+            &store,
+            &["node-a", "node-b"].map(|n| (id(n), Some(BuildTag(1)))),
+        );
+        let heights: Vec<u32> = page.latest.iter().map(|b| b.height).collect();
+        assert_eq!(heights, (105..=114).rev().collect::<Vec<_>>());
+        let flags: Vec<Option<Flag>> = page.latest[..3].iter().map(|b| b.flag).collect();
+        assert_eq!(flags, [Some(Flag::Stale), None, Some(Flag::Split)]);
+        let b = |i: usize| page.latest[i].nodes[&id("node-b")];
+        assert_eq!(b(1), (Outcome::Missing, None, None));
+        assert_eq!(b(3), (Outcome::Seen, Some(250), Some(Rtt::Ms(2.0))));
+        assert_eq!(page.latest[0].size, Some(1_000));
+    }
+
+    /// The headline's texts are the digest's for the same figures.
+    #[test]
+    fn the_headline_is_worded_as_the_digest() {
+        let mut store = Store::default();
+        for k in 0..30 {
+            let nodes = vec![
+                ("node-a", seen(0, 1.0, 1)),
+                ("node-b", seen(1_500, 1.0, 1)),
+                ("node-c", seen(0, 20.0, 1)),
+            ];
+            store.push(&block(AT + k * MIN, nodes));
+        }
+        let page = page(
+            &store,
+            &["node-a", "node-b", "node-c"].map(|n| (id(n), Some(BuildTag(1)))),
+        );
+        let (perf, headline) = (&page.summary, &page.headline);
+        assert_eq!(
+            headline.keys().collect::<Vec<_>>(),
+            perf.comparisons.keys().collect::<Vec<_>>()
+        );
+        for (id, c) in &perf.comparisons {
+            let saving = format!("{} (median of 30 blocks)", saving_text(c.getblock.saving));
+            let words = Headline {
+                arrival: arrival_text(c.lag_diff_ms.as_ref(), perf.min_n),
+                getblock: comparison_text(c.getblock.ratio),
+                saving,
+            };
+            assert_eq!(headline[id], words);
+        }
+        let c = &headline[&id("node-c")];
+        assert_eq!(
+            (c.getblock.as_str(), c.saving.as_str()),
+            ("20× faster", "Saves 19 ms per block (median of 30 blocks)")
+        );
+    }
+
+    /// The page is built again only when the figures change ([`Store::changed`]).
+    #[test]
+    fn the_page_is_built_again_only_when_the_figures_change() {
+        let mut store = Store::default();
+        let nodes = [(id("node-a"), Some(BuildTag(1)))];
+        let v = view(&nodes, &nodes[0].0);
+        assert_eq!(store.refresh(&v, AT), Some(None), "no record yet");
+        store.push(&block(AT, vec![("node-a", seen(0, 1.0, 1))]));
+        let page = store
+            .refresh(&v, AT)
+            .expect("a record came")
+            .expect("a record");
+        assert_eq!(page.points.len(), 1);
+        assert_eq!(store.refresh(&v, AT), None);
+        store.push(&block(AT + MIN, vec![("node-a", seen(0, 1.0, 1))]));
+        let page = store
+            .refresh(&v, AT)
+            .expect("a record came")
+            .expect("records");
+        assert_eq!(page.points.len(), 2);
+        assert_eq!(store.refresh(&v, AT + MIN), None);
     }
 
     /// A node's probes are those of the last 24 h once it has 144 takes, and since Zeal started
