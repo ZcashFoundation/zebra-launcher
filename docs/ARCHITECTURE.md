@@ -1287,7 +1287,7 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   two running nodes, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
-  NU7, 25 s from it, from zebrad 7.3.0's activation heights in `herd/upgrades.rs`),
+  NU7, 25 s from it, from zebrad 8.0.0's activation heights in `herd/upgrades.rs`),
   measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
   and stalls only at attention.
   zebrad on every channel and Zakura are witnesses, so every node counts and the code has no

@@ -1,6 +1,6 @@
 //! Block spacing and the time rules that follow from it (docs/HERD.md, Block spacing and
 //! thresholds). S is the target spacing at the herd's top: 75 s before NU7, 25 s from it
-//! (zebrad 7.3.0's activation heights, [`super::upgrades`]). Every time rule uses S_eff, the
+//! (zebrad 8.0.0's activation heights, [`super::upgrades`]). Every time rule uses S_eff, the
 //! measured spacing held between S and 3 S, so a slow stretch after NU7 or a drop in hash
 //! power does not read as a stall.
 
@@ -29,7 +29,7 @@ pub fn target_spacing(network: Network, height: u32) -> Duration {
 }
 
 /// The target spacing of the blocks after `from` up to `to` on `network`, each block at its own
-/// height's spacing, as zebrad 7.3.0 adds it up (`NetworkUpgrade::duration_between_heights`);
+/// height's spacing, as zebrad 8.0.0 adds it up (`NetworkUpgrade::duration_between_heights`);
 /// zero when `to` is not above `from`.
 pub fn duration_between(network: Network, from: u32, to: u32) -> Duration {
     let heights = UpgradeHeights::defaults(network);
@@ -189,6 +189,8 @@ mod tests {
         // Blossom's first block is 75 s, NU7's 25 s.
         assert_eq!(between(653_598, 653_601), 150 + 75 + 75);
         assert_eq!(between(3_543_403, 3_543_406), 75 + 25 + 25);
+        // NU8 keeps 25 s.
+        assert_eq!(between(3_684_998, 3_685_001), 3 * 25);
         for (from, to) in [(653_000, 654_000), (3_543_000, 3_544_000), (0, 1_000)] {
             assert_eq!(between(from, to), per_block(from, to), "{from}..={to}");
         }

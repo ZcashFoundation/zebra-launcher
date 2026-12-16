@@ -83,10 +83,10 @@ port or a role twice, or such a role, is refused.
 What each kind needs from Zeal, from its project's releases, documentation and source as of
 2026-11-02. Facts marked "unconfirmed" are to be checked before the phase that adds the kind.
 
-| Kind | Runs on | Binaries | Uses | NU7 (Mainnet 3,543,405) |
-| --- | --- | --- | --- | --- |
-| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 8.0.0 follows it |
-| Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 |
+| Kind | Runs on | Binaries | Uses | NU7 (Mainnet 3,543,405) | NU8 (Mainnet 3,685,000) |
+| --- | --- | --- | --- | --- | --- |
+| zebrad | Linux, macOS, Windows | bundled with Zeal | — | 8.0.0 follows it | 8.0.0 follows it; 7.x does not |
+| Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 | unconfirmed |
 
 Only zebrad runs everywhere. The add-node dialog therefore shows each kind's platforms and
 explains why a kind cannot run on this computer instead of hiding it.

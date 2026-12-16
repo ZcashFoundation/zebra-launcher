@@ -607,8 +607,9 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 
 - S is the target spacing at the herd's top: 75 s below NU7 (Mainnet 3,543,405, Testnet
   4,465,026) and 25 s from it (`POST_NU7_POW_TARGET_SPACING`,
-  `zebra-chain/src/parameters/network_upgrade.rs` at v7.0.0; ZIP 218). Nothing hard-codes 25
-  or 75.
+  `zebra-chain/src/parameters/network_upgrade.rs` at v7.0.0; ZIP 218). NU8 (Mainnet
+  3,685,000, Testnet 4,726,000) keeps 25 s (`Nu7 | Nu8` in `target_spacing` at v8.0.0).
+  Nothing hard-codes 25 or 75.
 - **Every time threshold uses S_eff**: the mean gap between recent blocks at the herd's top,
   held between S and 3 S. Once Zeal has seen 30 new top blocks arrive, it takes the gaps it
   measured with its own clock over the last 100 of them; until then it reads the header times
