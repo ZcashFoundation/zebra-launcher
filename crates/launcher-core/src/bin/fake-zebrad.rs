@@ -87,7 +87,9 @@
 //! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`, and its chain below) and zebrad's `-8` above it,
-//! `getbestblockheightandhash` with its tip, `getblock <hash> 1` with the `hash`, `height`,
+//! `getbestblockheightandhash` with its tip, the hash as zebrad 8.0.0 and Zakura 1.10.0 send it:
+//! 32 numbers, the bytes in internal order (the reverse of `getblockhash`'s hex),
+//! `getblock <hash> 1` with the `hash`, `height`,
 //! `size`, `nTx`, `previousblockhash` and `time` of a block up to 1,000 below its tip (`-8`
 //! for any other hash), `getblock <hash> 2` with the scripted blocks of `fake/chain.rs` (a
 //! benign coinbase, a hostile one and one over 1 MiB, by the hash's first byte) and zebrad's
@@ -1307,7 +1309,8 @@ async fn handle_rpc(body: &[u8]) -> Value {
                     return block_hash_answer(id, request.get("params"), now);
                 }
                 (Some(now), "getbestblockheightandhash") => {
-                    let best = json!({ "height": now.tip, "hash": now.chain.hash(now.tip) });
+                    let hash = internal_order(&now.chain.hash(now.tip));
+                    let best = json!({ "height": now.tip, "hash": hash });
                     return json!({ "jsonrpc": "2.0", "id": id, "result": best });
                 }
                 // `getblock <hash> 2` is Origins', below.
@@ -1465,6 +1468,18 @@ fn verbosity_2(params: Option<&Value>) -> bool {
         .and_then(|params| params.get(1))
         .and_then(Value::as_u64)
         == Some(2)
+}
+
+/// A hash in display order (64 hex digits) as zebrad's and Zakura's `getbestblockheightandhash`
+/// sends it: its 32 bytes in internal order, the reverse of the display's, as numbers.
+fn internal_order(hex: &str) -> Vec<u8> {
+    let byte = |at: usize| u8::from_str_radix(hex.get(at..at + 2).unwrap_or_default(), 16);
+    let mut bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| byte(at).expect("the fake's own hashes are 64 hex digits"))
+        .collect();
+    bytes.reverse();
+    bytes
 }
 
 /// `getblock <hash> 1`: the block of that hash up to 1,000 below the tip, in zebrad's fields

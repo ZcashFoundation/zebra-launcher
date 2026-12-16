@@ -84,6 +84,16 @@ tick. A node has at most 2 in flight; a third new block in the meantime gets no 
 (256 entries, with `try_send`; a sighting that finds it full is dropped and counted) and marks
 the block done in the node's `ProbeTip`.
 
+**The answer's hash.** zebrad (7.0.0 to 8.0.0 at least) and Zakura 1.10.0 send
+`getbestblockheightandhash`'s `hash` as a JSON array of 32 numbers: Zebra's answer holds a
+`block::Hash(pub [u8; 32])`, which serde writes as its bytes, in the hash's internal
+(serialized) order, the reverse of the display order of `getblockhash`'s and `getblock`'s hex.
+`{"height":5,"hash":[65,30,253,…,2,49]}` is the block `getblockhash 5` names
+`31020261…35fd1e41`. The prober reverses the numbers into that display order, so a probe's
+hash, `getblock`'s and its parent's are compared as one, and it reads 64 hex digits in display
+order too. Anything else fails the probe: a number over 255, fewer than 32 numbers, or a 33rd,
+at which the reading stops. `tests/fixtures` keeps a real zebrad 8.0.0's answers.
+
 `getblock`'s answer is checked: a size or transaction count over 2,000,000 (Zcash's largest
 block, in bytes) or a parent that is not 64 hex digits fails the call, and the body is capped at
 1 MiB as for every RPC answer.
@@ -249,4 +259,10 @@ probers on tokio's paused clock against a scripted node: three probers on one gr
 third new block skipped, and each way a probe becomes untimed. It also runs a node's monitor
 against fake-zebrad, whose chain can be put on a shared schedule with lags, jitter, skipped
 heights and block sizes, and slowed (`FAKE_ZEBRAD_RPC_DELAY_MS`,
-`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`; [DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)).
+`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`; [DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)). fake-zebrad
+sends `getbestblockheightandhash`'s hash as zebrad does, as 32 numbers.
+
+`rpc.rs`'s tests read the answers a real zebrad 8.0.0 gave on Regtest
+(`tests/fixtures/zebrad-8.0.0-*.json`): the probe's 32 numbers name the block that
+`getblockhash` and `getblock` name in hex, and `getblock` gives perf its size, transaction count
+and parent; the hex form is read too.
