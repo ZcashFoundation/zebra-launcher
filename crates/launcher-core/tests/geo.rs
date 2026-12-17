@@ -12,13 +12,16 @@ mod support;
 
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     io::Write,
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Poll, ready},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -68,8 +71,6 @@ enum Answer {
     Stalls,
     /// No answer at all.
     Silent,
-    /// The file, a byte every 30 s.
-    Slow(Vec<u8>),
 }
 
 /// The answer for each month's file; any other month is a 404, and `/moved` redirects to
@@ -131,18 +132,6 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, addr: SocketAddr, n: Arc
             tokio::time::sleep(Duration::from_secs(3600)).await;
             return;
         }
-        Some(Answer::Slow(file)) => {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
-            let _ = stream.set_nodelay(true);
-            let _ = stream.write_all(head.as_bytes()).await;
-            for byte in file {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if stream.write_all(&[*byte]).await.is_err() {
-                    return;
-                }
-            }
-            return;
-        }
     };
     let len = body.len();
     let head =
@@ -155,6 +144,52 @@ fn gz(csv: &str) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(csv.as_bytes()).expect("in memory");
     encoder.finish().expect("in memory")
+}
+
+/// December's file in [`slow`]'s answer.
+static SLOW: LazyLock<Vec<u8>> = LazyLock::new(|| gz(CSV));
+
+/// December's file a byte every 30 s, answered within the runtime, not by [`serve`]: a paused
+/// clock moves on to the next timer whenever the runtime waits, and a byte the server wrote may
+/// still be on its way through the socket then (macOS's loopback delivers it later), so the
+/// stall limit could pass with it unread.
+fn slow(get: reqwest_tls::RequestBuilder) -> geo::Sending {
+    let request = get.build().expect("a request");
+    let url = request.url().as_str();
+    assert!(url.ends_with("/dbip-city-lite-2026-12.csv.gz"), "{url}");
+    let first = tokio::time::Instant::now() + Duration::from_secs(30);
+    let body = Slow {
+        file: &SLOW,
+        wait: Box::pin(tokio::time::sleep_until(first)),
+    };
+    let response = reqwest_tls::Response::from(http::Response::new(reqwest_tls::Body::wrap(body)));
+    Box::pin(async { Ok(response) })
+}
+
+/// The rest of a file: its next byte once `wait` ends, and each after it 30 s later.
+struct Slow {
+    file: &'static [u8],
+    wait: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for Slow {
+    type Data = &'static [u8];
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Infallible>>> {
+        if self.file.is_empty() {
+            return Poll::Ready(None);
+        }
+        ready!(self.wait.as_mut().poll(cx));
+        let (byte, rest) = self.file.split_at(1);
+        self.file = rest;
+        let next = self.wait.deadline() + Duration::from_secs(30);
+        self.wait.as_mut().reset(next);
+        Poll::Ready(Some(Ok(http_body::Frame::data(byte))))
+    }
 }
 
 /// The GeoIP folder under `root`, from DB-IP at `addr`, with the test caps, a 1 s stall limit
@@ -367,13 +402,14 @@ async fn a_download_over_the_cap_or_stalled_fails_and_leaves_nothing() {
 /// takes.
 #[tokio::test(start_paused = true)]
 async fn a_slow_download_that_keeps_arriving_becomes_the_table_in_use() {
-    let file = gz(CSV);
     // A byte every 30 s: over an hour in all, within the production stall limit.
-    assert!(file.len() > 2 * 60, "{} bytes", file.len());
-    let (addr, _) = serve(Site::from([("2026-12", Answer::Slow(file))])).await;
+    assert!(SLOW.len() > 2 * 60, "{} bytes", SLOW.len());
+    // The server is asked nothing: `slow` answers.
+    let (addr, requests) = serve(Site::new()).await;
     let root = tempfile::tempdir().expect("tempdir");
     let config = GeoConfig {
         stall: Duration::from_secs(60),
+        send: slow,
         ..config(root.path(), addr)
     };
     let mut handle = geo::spawn(config);
@@ -392,6 +428,7 @@ async fn a_slow_download_that_keeps_arriving_becomes_the_table_in_use() {
     assert_eq!(month(&view), Some("2026-12"));
     let took = began.elapsed();
     assert!(took > Duration::from_secs(60 * 60), "{took:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

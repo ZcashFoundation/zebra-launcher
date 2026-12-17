@@ -7,7 +7,7 @@ pub mod table;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{fs, io::BufReader, sync::Arc};
+use std::{fs, io::BufReader, pin::Pin, sync::Arc};
 
 use flate2::read::GzDecoder;
 use launcher_types::map::{GeoFail, GeoState};
@@ -28,8 +28,10 @@ const TABLE: &str = "dbip-city-lite-";
 /// How often an idle `Ready` reads the clock, to offer a month it has turned to.
 const RECHECK: Duration = Duration::from_secs(3600);
 
-/// Where the table lives, where it comes from, the download's caps, the build's, and the clock
-/// that gives the month; tests replace all but `dir`. An `http:` base is for tests.
+/// Where the table lives, where it comes from and how its request is sent, the download's caps,
+/// the build's, and the clock that gives the month; tests replace all but `dir`. An `http:` base
+/// is for tests, and so is a `send` that answers within the runtime, not over a socket: a paused
+/// clock moves on whenever the runtime waits, a byte still on its way included.
 pub struct GeoConfig {
     pub dir: PathBuf,
     pub base: String,
@@ -37,7 +39,11 @@ pub struct GeoConfig {
     pub stall: Duration,
     pub limits: Limits,
     pub now: fn() -> SystemTime,
+    pub send: fn(reqwest_tls::RequestBuilder) -> Sending,
 }
+
+/// A download's request on its way.
+pub type Sending = Pin<Box<dyn Future<Output = reqwest_tls::Result<reqwest_tls::Response>> + Send>>;
 
 impl GeoConfig {
     pub fn new(paths: &Paths) -> Self {
@@ -48,6 +54,7 @@ impl GeoConfig {
             stall: STALL,
             limits: table::LIMITS,
             now: SystemTime::now,
+            send: |get| Box::pin(get.send()),
         }
     }
 
@@ -142,7 +149,7 @@ async fn download(config: &GeoConfig, out: &Out) -> Result<Option<String>, GeoFa
     for month in months.iter().filter(|m| installed < Some(m.as_str())) {
         progress(0, None);
         let get = client.get(format!("{}/{TABLE}{month}.csv.gz", config.base));
-        let sent = crate::fetch::unstalled(config.stall, get.send()).await;
+        let sent = crate::fetch::unstalled(config.stall, (config.send)(get)).await;
         let response = sent.map_err(|_| GeoFail::Network)?;
         if response.status() == reqwest_tls::StatusCode::NOT_FOUND {
             continue;

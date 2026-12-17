@@ -2488,6 +2488,8 @@ dependencies = [
  "dirs",
  "dunce",
  "flate2",
+ "http",
+ "http-body",
  "launcher-herd",
  "launcher-types",
  "libc",

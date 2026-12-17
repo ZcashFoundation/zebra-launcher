@@ -79,6 +79,10 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
 socket2 = "0.6"
+# A GeoIP answer made within the runtime, for a test whose clock is paused. Already in the tree
+# through reqwest.
+http = "1"
+http-body = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `p2p`: an in-process session bus for the instance module's tests. It adds no crate.
