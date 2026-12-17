@@ -24,12 +24,12 @@ use launcher_core::{
     logfile::RotatingLogConfig,
     perf::{self, ProbeTip, ProberConfig, Sighting},
     process::ZebradCommand,
-    rpc::{RpcClient, hash_hex, parse_hash},
+    rpc::{RpcClient, RpcError, hash_hex, parse_hash},
     supervisor::{Listener, SupervisorConfig, SupervisorError},
 };
 use launcher_types::{ExitClass, NodeId, Phase, PortRole};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::MissedTickBehavior};
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -354,8 +354,46 @@ fn add_miner(node: &Instance) {
     std::fs::write(path, text).expect("write zebrad.toml");
 }
 
-/// Mines `blocks` on the node, within [`START_LIMIT`].
+/// How long [`genesis_committed`] waits between two `getblockhash 0` calls.
+const GENESIS_POLL: Duration = Duration::from_millis(50);
+
+/// Waits until the node has committed its genesis block, within [`START_LIMIT`].
+///
+/// zebrad opens its RPC before it commits the Regtest genesis block, and its
+/// `getblockchaininfo`, which marks the run `Running`, names the genesis block before it is
+/// committed, so a `generate` right after the start fails with "Zebra's state is empty". zebrad
+/// answers `getblockhash 0` once the block is in the state that `generate` reads, and with a
+/// JSON-RPC error ("No blocks in state") until then. zebrad has no call that waits for a block,
+/// so it is asked again every [`GENESIS_POLL`] while it answers with an error; any other failure
+/// fails at once.
+async fn genesis_committed(rpc: &RpcClient) {
+    let mut polls = tokio::time::interval(GENESIS_POLL);
+    polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last = None;
+    let committed = async {
+        loop {
+            polls.tick().await;
+            match rpc.call::<String>("getblockhash", json!([0])).await {
+                Ok(_) => return,
+                Err(err @ RpcError::Rpc { .. }) => last = Some(err),
+                Err(err) => panic!("getblockhash 0: {err}"),
+            }
+        }
+    };
+    let answered = tokio::time::timeout(START_LIMIT, committed).await;
+    answered.unwrap_or_else(|_| {
+        let last = last.map_or_else(|| "nothing".to_string(), |err| err.to_string());
+        panic!(
+            "zebrad did not commit its genesis block within {START_LIMIT:?}; getblockhash 0 \
+             last answered {last}"
+        )
+    })
+}
+
+/// Mines `blocks` on the node within [`START_LIMIT`], once it has committed its genesis block
+/// ([`genesis_committed`]).
 async fn mine(rpc: &RpcClient, blocks: u32) -> Vec<String> {
+    genesis_committed(rpc).await;
     let generate = rpc.call_timeout("generate", json!([blocks]), START_LIMIT);
     within_limit(START_LIMIT, "generate", generate)
         .await
