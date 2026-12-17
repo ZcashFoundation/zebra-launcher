@@ -36,6 +36,15 @@ struct Session {
     releases_offered: bool,
 }
 
+/// The events `web_poll` feeds, each with its key in the answer and whether that key holds a
+/// list of them. The tests list the events it does not feed.
+const FED: [(&str, &str, bool); 4] = [
+    (NODES, "nodes", false),
+    (STATUS, "statuses", true),
+    (HERD, "herds", true),
+    (TICK, "tick", false),
+];
+
 /// An event and its value's JSON: one part of a `web_poll` answer.
 type Part = (&'static str, String);
 
@@ -133,8 +142,7 @@ fn outcome(status: u16) -> Outcome {
 
 /// Invokes `cmd` and returns its value's JSON.
 async fn call(cmd: &str, args: &JsValue) -> Result<String, JsValue> {
-    let body = String::from(js_sys::JSON::stringify(args)?);
-    let (status, text) = fetch("POST", &format!("/api/v1/invoke/{cmd}"), Some(&body)).await?;
+    let (status, text) = fetch("POST", &format!("/api/v1/invoke/{cmd}"), Some(&json(args))).await?;
     match outcome(status) {
         Outcome::Value => Ok(text),
         Outcome::Error => Err(js_sys::JSON::parse(&text)?),
@@ -203,10 +211,13 @@ async fn poll(generation: u32) {
     };
     let local = js_sys::Date::now();
     let tick = get(&answer, "tick");
-    let mut values = vec![(NODES, get(&answer, "nodes"))];
-    values.extend(list(&answer, "statuses").map(|status| (STATUS, status)));
-    values.extend(list(&answer, "herds").map(|herd| (HERD, herd)));
-    values.push((TICK, tick.clone()));
+    let values = by_event(|key, list| match get(&answer, key) {
+        value if value.is_undefined() => Vec::new(),
+        value if list => value
+            .dyn_into::<js_sys::Array>()
+            .map_or(Vec::new(), |list| list.to_vec()),
+        value => vec![value],
+    });
     let parts: Vec<Part> = values
         .iter()
         .map(|(event, value)| (*event, json(value)))
@@ -236,6 +247,16 @@ async fn poll(generation: u32) {
     }
 }
 
+/// An answer's values in [`FED`]'s order, each with its event. `values(key, list)` gives a key's
+/// values: none for a key the answer lacks.
+fn by_event<V>(mut values: impl FnMut(&str, bool) -> Vec<V>) -> Vec<(&'static str, V)> {
+    let mut by_event = Vec::new();
+    for (event, key, list) in FED {
+        by_event.extend(values(key, list).into_iter().map(|value| (event, value)));
+    }
+    by_event
+}
+
 /// Which of an answer's `parts` are fed after the last answer's `last`: the node list, each
 /// status and each herd when the last answer had no part with the same JSON, and the tick always.
 fn fed<'a>(last: &'a HashSet<Part>, parts: &'a [Part]) -> impl Iterator<Item = usize> + 'a {
@@ -261,17 +282,10 @@ fn get(object: &JsValue, key: &str) -> JsValue {
     js_sys::Reflect::get(object, &key.into()).unwrap_or(JsValue::UNDEFINED)
 }
 
-fn list(object: &JsValue, key: &str) -> impl Iterator<Item = JsValue> {
-    let list = get(object, key).dyn_into::<js_sys::Array>();
-    list.map(|list| list.to_vec())
-        .unwrap_or_default()
-        .into_iter()
-}
-
+/// The JSON of `value`: empty for one JSON has none, such as `undefined`.
 pub fn json(value: &JsValue) -> String {
-    js_sys::JSON::stringify(value)
-        .map(String::from)
-        .unwrap_or_default()
+    let text = js_sys::JSON::stringify(value).ok();
+    text.and_then(|text| text.as_string()).unwrap_or_default()
 }
 
 /// Streams a log from its `seq` to its handler while the page is shown (`subscribe_logs`), in
@@ -459,8 +473,24 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_a_key_feeds_nothing_for_it() {
+        let answer = HashMap::from([
+            ("nodes", vec!["[a,b]"]),
+            ("statuses", vec!["a1", "b1"]),
+            ("tick", vec!["t1"]),
+        ]);
+        let values = by_event(|key, _| answer.get(key).cloned().unwrap_or_default());
+        let expected = [
+            (NODES, "[a,b]"),
+            (STATUS, "a1"),
+            (STATUS, "b1"),
+            (TICK, "t1"),
+        ];
+        assert_eq!(values, expected, "no herd part, and the tick last");
+    }
+
+    #[test]
     fn every_event_is_fed_from_web_poll_or_listed_as_not_fed() {
-        let fed_events = [NODES, STATUS, HERD, TICK];
         let not_fed = [
             events::STALE_PROCESS,
             events::UPDATE_STATE,
@@ -468,12 +498,8 @@ mod tests {
             events::UPDATE_HEALTH_FAILED,
             events::WINDOW_SHOWN,
         ];
-        // What `poll` feeds: each part's event, for a first answer with one of each.
-        let one_of_each = parts(&fed_events.map(|event| (event, event)));
-        let polled: HashSet<&str> = fed(&HashSet::new(), &one_of_each)
-            .map(|index| one_of_each[index].0)
-            .collect();
-        assert_eq!(polled, HashSet::from(fed_events));
+        let polled: HashSet<&str> = FED.iter().map(|(event, ..)| *event).collect();
+        assert_eq!(polled.len(), FED.len(), "each event comes from one key");
 
         // Every `pub const` of launcher-types' `events` module.
         let source = include_str!("../../crates/launcher-types/src/lib.rs");
