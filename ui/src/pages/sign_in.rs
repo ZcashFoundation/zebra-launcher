@@ -13,12 +13,14 @@ pub fn may_send_token(is_secure_context: bool) -> bool {
     is_secure_context
 }
 
-/// What a sign-in's status, or its failure (`None`), means: `Ok` once the cookie is set.
+/// What a sign-in's status, or its failure (`None`), means: `Ok` once the cookie is set. A 403
+/// refused the `Origin`, which on a page that loaded is a proxy that rewrote `Host`.
 fn signed_in(status: Option<u16>) -> Result<(), &'static str> {
     match status {
         Some(204) => Ok(()),
         Some(401) => Err("That token is not right."),
         Some(429) => Err("Too many sign-ins: wait a minute and try again."),
+        Some(403) => Err("Refused: the proxy must pass the browser's Host on (docs/WEB.md)."),
         _ => Err("Zeal did not answer: try again."),
     }
 }
@@ -99,6 +101,7 @@ mod tests {
         assert_eq!(signed_in(Some(204)), Ok(()));
         assert_eq!(signed_in(Some(401)), Err("That token is not right."));
         assert!(signed_in(Some(429)).is_err_and(|error| error.contains("Too many")));
+        assert!(signed_in(Some(403)).is_err_and(|error| error.contains("Host")));
         assert_eq!(signed_in(Some(500)), signed_in(None));
     }
 }
