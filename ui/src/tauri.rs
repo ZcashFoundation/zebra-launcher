@@ -121,9 +121,8 @@ where
     listen_raw(event, &function).await.map(drop)
 }
 
-/// Creates a channel whose messages are deserialized and passed to `handler`. Like
-/// [`listen`], the handler lives for the rest of the page's life, and messages that do not
-/// deserialize are reported through [`bad_payload`] as coming from `source`.
+/// Creates a channel whose messages are deserialized and passed to `handler`, as [`handler`]
+/// does.
 pub fn channel<T, F, E>(source: &str, handler: F, on_error: E) -> Channel
 where
     T: DeserializeOwned + 'static,
@@ -131,6 +130,19 @@ where
     E: Fn(String) + 'static,
 {
     let channel = Channel::new_channel();
+    channel.set_onmessage(&self::handler(source, handler, on_error));
+    channel
+}
+
+/// A function that deserializes the value it is called with and passes it to `handler`. Like
+/// [`listen`], the handler lives for the rest of the page's life, and values that do not
+/// deserialize are reported through [`bad_payload`] as coming from `source`.
+pub fn handler<T, F, E>(source: &str, handler: F, on_error: E) -> js_sys::Function
+where
+    T: DeserializeOwned + 'static,
+    F: Fn(T) + 'static,
+    E: Fn(String) + 'static,
+{
     let source = source.to_owned();
     let reported = Cell::new(false);
     let callback =
@@ -138,7 +150,5 @@ where
             Ok(message) => handler(message),
             Err(error) => bad_payload(&source, &error, &reported, &on_error),
         });
-    let function: js_sys::Function = callback.into_js_value().unchecked_into();
-    channel.set_onmessage(&function);
-    channel
+    callback.into_js_value().unchecked_into()
 }
