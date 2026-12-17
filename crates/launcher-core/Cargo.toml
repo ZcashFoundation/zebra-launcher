@@ -85,6 +85,10 @@ windows-sys = { workspace = true, features = [
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
+# A GeoIP answer made within the runtime, for a test whose clock is paused. Already in the tree
+# through reqwest.
+http = "1"
+http-body = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `p2p`: an in-process session bus for the instance module's tests. It adds no crate.
