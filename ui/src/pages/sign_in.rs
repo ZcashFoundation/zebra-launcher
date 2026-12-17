@@ -1,0 +1,104 @@
+//! The website's sign-in page (docs/WEB.md): one field for a token from `zeal-headless token`,
+//! sent once for a session cookie, and kept only in the field. It names no server: without a
+//! session the server tells nothing. The page reloads after sign-in and sign-out.
+
+use leptos::{prelude::*, task::spawn_local};
+use wasm_bindgen::JsValue;
+
+use crate::{backend, web};
+
+/// Whether the page may send a token: only in a secure context (https, or this computer through
+/// an SSH tunnel), so a token never crosses a network in clear.
+pub fn may_send_token(is_secure_context: bool) -> bool {
+    is_secure_context
+}
+
+/// What a sign-in's status, or its failure (`None`), means: `Ok` once the cookie is set.
+fn signed_in(status: Option<u16>) -> Result<(), &'static str> {
+    match status {
+        Some(204) => Ok(()),
+        Some(401) => Err("That token is not right."),
+        Some(429) => Err("Too many sign-ins: wait a minute and try again."),
+        _ => Err("Zeal did not answer: try again."),
+    }
+}
+
+/// The sign-in page, over the app once its session ended, with `note` saying why it shows.
+#[component]
+pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
+    let token = NodeRef::<leptos::html::Input>::new();
+    let error = RwSignal::new(note);
+    let busy = RwSignal::new(false);
+    let submit = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        if !may_send_token(web_sys::window().is_some_and(|window| window.is_secure_context())) {
+            return error.set(Some("Not a secure connection: use https or an SSH tunnel."));
+        }
+        let Some(field) = token.get_untracked() else {
+            return;
+        };
+        busy.set(true);
+        spawn_local(async move {
+            let body = format!("{{\"token\":{}}}", web::json(&JsValue::from(field.value())));
+            let answer = web::fetch("POST", "/api/v1/login", Some(&body)).await;
+            match signed_in(answer.ok().map(|(status, _)| status)) {
+                Ok(()) => reload(),
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(false);
+                }
+            }
+        });
+    };
+    view! {
+        <div class="modal-backdrop">
+            <form class="modal sign-in" aria-labelledby="sign-in-title" on:submit=submit>
+                <h2 id="sign-in-title">"Sign in to Zeal"</h2>
+                <label>
+                    <span>"Token"</span>
+                    <input node_ref=token type="password" autocomplete="current-password" />
+                </label>
+                {move || error.get().map(|error| view! { <p class="error" role="alert">{error}</p> })}
+                <button type="submit" class="primary" disabled=busy>
+                    "Sign in"
+                </button>
+            </form>
+        </div>
+    }
+}
+
+/// The website's Sign out: it ends the session, and the reload shows the sign-in page.
+#[component]
+pub fn SignOut() -> impl IntoView {
+    let sign_out = move |_| {
+        spawn_local(async {
+            let _ = web::fetch("POST", "/api/v1/logout", Some("{}")).await;
+            reload();
+        })
+    };
+    backend::is_web()
+        .then(|| view! { <button type="button" class="link" on:click=sign_out>"Sign out"</button> })
+}
+
+fn reload() {
+    let _ = web_sys::window().map(|window| window.location().reload());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_goes_only_over_a_secure_connection() {
+        assert!(!may_send_token(false));
+        assert!(may_send_token(true));
+    }
+
+    #[test]
+    fn a_sign_in_answer_says_why_it_failed() {
+        assert_eq!(signed_in(Some(204)), Ok(()));
+        assert_eq!(signed_in(Some(401)), Err("That token is not right."));
+        assert!(signed_in(Some(429)).is_err_and(|error| error.contains("Too many")));
+        assert_eq!(signed_in(Some(500)), signed_in(None));
+    }
+}

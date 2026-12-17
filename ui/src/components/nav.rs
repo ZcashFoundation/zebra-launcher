@@ -7,6 +7,7 @@ use wasm_bindgen::JsCast;
 use crate::{
     app::{AppState, Badge, Tab},
     format::{shortcut_label, version_tag},
+    pages::sign_in::SignOut,
 };
 
 /// True on macOS, where the tab shortcuts use the Command key.
@@ -113,6 +114,7 @@ pub fn Nav() -> impl IntoView {
                             }
                         })
                 }}
+                <SignOut />
             </div>
         </div>
     }

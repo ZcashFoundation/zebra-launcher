@@ -13,6 +13,7 @@ use crate::{
     },
     format::version_tag,
     node_summary::summarize,
+    pages::sign_in::SignOut,
 };
 
 /// The tabs a node offers: Docs only with offline documentation, which Zeal has for its bundled
@@ -134,6 +135,7 @@ pub fn HerdHeader() -> impl IntoView {
                 <span class="launcher-version muted" title="Zeal version">
                     {version}
                 </span>
+                <SignOut />
             </div>
         </div>
     }

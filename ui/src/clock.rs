@@ -1,13 +1,26 @@
 //! Wall-clock helpers. `SystemTime::now()` panics on `wasm32-unknown-unknown`, so the current
 //! time comes from JavaScript's `Date`.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::atomic::{AtomicI64, Ordering::Relaxed},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use wasm_bindgen::JsValue;
 
-/// The current time, from `Date.now()`.
+/// How far the website's server clock is ahead of the browser's, in ms; 0 off the website.
+static OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+
+/// The current time, from `Date.now()`, plus the website's [offset](set_offset).
 pub fn now() -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(js_sys::Date::now() as u64)
+    // Both casts are exact far below 2^53 ms; the second saturates a time before 1970 to 1970.
+    let millis = js_sys::Date::now() + OFFSET_MS.load(Relaxed) as f64;
+    UNIX_EPOCH + Duration::from_millis(millis as u64)
+}
+
+/// Sets how far the website's server clock is ahead of the browser's, in ms.
+pub fn set_offset(millis: i64) {
+    OFFSET_MS.store(millis, Relaxed);
 }
 
 /// The page's monotonic clock, `performance.now()`: the time since the page loaded. It stops

@@ -39,6 +39,14 @@ jobs:
           # shellcheck disable=SC2086 # LINUX_PACKAGES is a word list
           sudo apt-get install -y --no-install-recommends ${packages}
       - run: cargo fmt --all --check
+      # On the website a script injected into an admin's page controls the server (docs/WEB.md):
+      # the UI builds no HTML from strings and runs no code it was given.
+      - name: Check that the UI builds no HTML from strings
+        run: |
+          if git grep -nE 'inner_html|outer_html|insert_adjacent_html|js_sys::eval|Function::new|document\(\)\.write' -- ui/src; then
+            echo "::error::the UI builds HTML from a string or runs code it was given (docs/WEB.md)"
+            exit 1
+          fi
       # tauri-build requires every sidecar named in bundle.externalBin.
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh

@@ -1,5 +1,8 @@
 //! Typed wrappers around the backend commands and events. Each one goes to Tauri when the page
-//! runs in the Tauri webview, and to the [mock](crate::mock) backend otherwise.
+//! runs in the Tauri webview, to the website's server ([`web`]) on a page zeal-headless served,
+//! and to the [mock](crate::mock) backend otherwise. On the website the browser handles a few
+//! itself: the visibility and the log's stream (polls), the pickers (a path on the server),
+//! `open_path` (its pages on the web), and the first-run and update answers (from the session).
 
 use std::{cell::Cell, fmt};
 
@@ -18,7 +21,10 @@ use launcher_types::{
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
-use crate::{backend::is_mock, mock, tauri};
+use crate::{
+    backend::{is_mock, is_web},
+    mock, tauri, web,
+};
 
 #[wasm_bindgen]
 extern "C" {
@@ -332,6 +338,10 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
         mock::set_ui_visible(visible);
         return Ok(());
     }
+    if is_web() {
+        web::set_shown(visible);
+        return Ok(());
+    }
     Ok(tauri::invoke("set_ui_visible", &VisibleArgs { visible }).await?)
 }
 
@@ -354,6 +364,11 @@ pub async fn subscribe_logs(
         )
         .map_err(ApiError);
     }
+    if is_web() {
+        let handler = tauri::handler("log batch", on_batch, on_error);
+        web::stream_logs(Some((node.clone(), since.unwrap_or(0), handler)));
+        return Ok(());
+    }
     let channel = tauri::channel("log batch", on_batch, on_error);
     let args = js_sys::Object::new();
     js_sys::Reflect::set(&args, &JsValue::from_str("node"), &tauri::to_js(node)?)?;
@@ -367,6 +382,10 @@ pub async fn subscribe_logs(
 pub async fn unsubscribe_logs() -> ApiResult<()> {
     if is_mock() {
         mock::nodes::unsubscribe_logs();
+        return Ok(());
+    }
+    if is_web() {
+        web::stream_logs(None);
         return Ok(());
     }
     Ok(tauri::invoke0("unsubscribe_logs").await?)
@@ -634,6 +653,9 @@ pub async fn get_first_run_info() -> ApiResult<FirstRunInfo> {
     if is_mock() {
         return Ok(wire(mock::get_first_run_info().await)?);
     }
+    if is_web() {
+        return Ok(web::first_run_info());
+    }
     Ok(tauri::invoke0("get_first_run_info").await?)
 }
 
@@ -642,15 +664,22 @@ pub async fn pick_data_dir() -> ApiResult<Option<String>> {
     if is_mock() {
         return Ok(wire(mock::pick_data_dir().await)?);
     }
+    if is_web() {
+        return Ok(web::ask_path("The data folder's path on the server"));
+    }
     Ok(tauri::invoke0("pick_data_dir").await?)
 }
 
 /// Whether this computer can run the releases Zeal downloads: Linux only, where Zebra and Zakura
 /// publish binaries (the backend refuses them elsewhere too). The webview runs on the backend's
-/// computer, so its platform is the backend's; the mock plays Linux unless `?os=` says otherwise.
+/// computer, so its platform is the backend's; the website's session says the server's; the
+/// mock plays Linux unless `?os=` says otherwise.
 pub fn releases_offered() -> bool {
     if is_mock() {
         return mock::nodes::releases_offered();
+    }
+    if is_web() {
+        return web::releases_offered();
     }
     web_sys::window()
         .and_then(|window| window.navigator().platform().ok())
@@ -661,6 +690,9 @@ pub fn releases_offered() -> bool {
 pub async fn pick_program() -> ApiResult<Option<String>> {
     if is_mock() {
         return Ok(wire(mock::nodes::pick_program().await)?);
+    }
+    if is_web() {
+        return Ok(web::ask_path("The program's path on the server"));
     }
     Ok(tauri::invoke0("pick_program").await?)
 }
@@ -817,6 +849,9 @@ pub async fn get_update_info() -> ApiResult<UpdateInfo> {
     if is_mock() {
         return Ok(wire(mock::get_update_info().await)?);
     }
+    if is_web() {
+        return Ok(web::update_info());
+    }
     Ok(tauri::invoke0("get_update_info").await?)
 }
 
@@ -900,6 +935,9 @@ pub async fn open_path(target: OpenTarget, node: Option<&NodeId>) -> ApiResult<(
     if is_mock() {
         mock::open_path(target, node).await;
         return Ok(());
+    }
+    if is_web() {
+        return web::open(target).map_err(ApiError);
     }
     Ok(tauri::invoke("open_path", &OpenPathArgs { target, node }).await?)
 }
