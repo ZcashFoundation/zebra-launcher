@@ -39,8 +39,9 @@ What the launcher protects:
   written to disk or to the logs. The website shows them to every signed-in session, viewers
   included, as the desktop does ([WEB.md](WEB.md#privacy-who-sees-what)). A node's full address
   book (`getnodeaddresses` with `verbose`), which lists past inbound peers and the addresses
-  the node dialled, is read only while the desktop shows a book view, and is dropped 10
-  minutes after the view last asked for it ([PEERS.md](PEERS.md#address-books)).
+  the node dialled, is read only while a book view shows it, on the desktop or on the website,
+  a viewer's included ([WEB.md](WEB.md#privacy-who-sees-what)), and is dropped 10 minutes after
+  the view last asked for it ([PEERS.md](PEERS.md#address-books)).
 - **Webhook and heartbeat URLs.** They often carry a token, so Zeal treats them as secrets:
   they are never logged (a request's error is logged without its URL), the status document
   and the diagnostics report show only the first 8 hex digits of their sha256, and only the

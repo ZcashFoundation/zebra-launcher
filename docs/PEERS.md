@@ -314,8 +314,8 @@ have cookie authentication, a managed key that config edits cannot turn off.
 These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
 
 - **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends
-  or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
-  after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
+  or three polls in a row fail, and its latest book, which goes 10 minutes after a book view,
+  on the desktop or the website, last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
   Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
   highest protocol version and tip, the IPs their lists hold, their outbound peers, and the
   fewest outbound peers one of them lists ([MAP.md](MAP.md#network-crawling)); their `Debug`
@@ -329,8 +329,8 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   group prefix, agent or book. The one thing it publishes with IPs is Mainnet's own
   nodes (`OwnNet`), which it hands in memory to the crawler alone (Memory only, above), with no
   protocol version while a Running Mainnet node has no list, so the crawler waits. The
-  planned website shows the same interface as the desktop, peer IPs included, to signed-in
-  users only. The map's layer holds 1° cells, country codes and counts only.
+  website shows the same interface as the desktop, peer IPs included, to signed-in users only
+  ([WEB.md](WEB.md#privacy-who-sees-what)). The map's layer holds 1° cells, country codes and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
