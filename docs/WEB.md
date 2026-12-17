@@ -121,6 +121,7 @@ They differ from the desktop's in a few ways:
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
   whatever it is sent: they often hold a token.
 - `add_node` and `update_node` refuse a bundled zebrad, which only the desktop has (422).
+- What `headless.toml` names is the file's ([What headless.toml owns](#what-headlesstoml-owns)).
 - `log_history` answers from `since` as the desktop's stream starts: a gap marker for the lines
   the ring of 2,000 lost, and the whole ring for a `since` past its newest line. An answer holds
   at most 256 KiB of lines, but at least one; the next asks from the last `seq` + 1.
@@ -147,6 +148,26 @@ end (10 s at most) before the nodes stop, and every later write gets 503.
 
 The log has one line per admin write, and one per `check_program`, with the session, the command
 and its node only, never an argument or a path: `web: s3 admin stop_node node=zebrad-testnet`.
+
+### What headless.toml owns
+
+What the file names changes only through the file and a reload
+([HEADLESS.md](HEADLESS.md#the-file-and-launcherjson)). The website refuses a change to it with
+422 and the reason, which the interface shows as it shows any error: nodes and settings carry no
+owner of their own.
+
+| What | Owner | What an admin may do on the website |
+|---|---|---|
+| A node of a `[[node]]` table | The file | Start, stop and restart it, rename it, edit its zebrad.toml, delete its data. Removing it, or changing its program, ports or network, gets 422 "declared in headless.toml: edit the file and reload" |
+| A node follow mode made | `[releases] follow` | The same, with 422 "made by headless.toml's [releases] follow: edit the file and reload" |
+| A node added on the website | The website | Everything. Neither a start nor a reload touches it |
+| `status_addr`, `[alerts]`, `[perf]` and `[map] crawl`, when the file sets them | The file | See them. A change gets the same 422 as a file node |
+| The same settings, when the file leaves them out | The website | Change them: a reload keeps them |
+| `[map] geoip = true` | The file | Fetch the newest table. Cancel gets 422 |
+| The webhook and heartbeat URLs | The file, the environment or `launcher.json` | Neither see nor change them |
+
+`set_settings` also refuses a `status_addr` that is `[web] listen` (422): the status server
+could not listen there.
 
 ### What an admin token can do
 

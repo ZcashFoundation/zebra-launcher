@@ -141,11 +141,14 @@ between runs, ports given at the first start included:
   `prune` are fixed: a change is refused (exit 2), so give the node another id.
 - A node the file named before and no longer names leaves the list. Its folder, with its chain,
   stays in `<data>/nodes/<id>`, and naming it again takes it back.
-- A node the file never named stays as it is. A node follow mode made that the file names
-  becomes the file's: follow mode no longer touches it.
+- A node the file never named, one added on the website say, stays as it is. A node follow mode
+  made that the file names becomes the file's: follow mode no longer touches it.
 - `status_addr`, `[alerts]`, `[perf]` and `[map] crawl` apply when the file sets them; left out,
   `launcher.json` keeps its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
+
+What the file names is the file's: the website cannot remove or move its nodes, or follow
+mode's, or change a setting it sets (422), and changes the rest ([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ### Reloading
 
@@ -168,7 +171,8 @@ nodes in the same way:
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's. `[perf]` applies at the Alerts task's next tick, and `[map] crawl` at
-  once: the crawler starts or stops.
+  once: the crawler starts or stops. Only the settings the file sets change: one the website
+  set that the file leaves out stays.
 - A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key,
   and an `admin_token` added or removed (the website listens only with one), waits for a
   restart, which the log says.

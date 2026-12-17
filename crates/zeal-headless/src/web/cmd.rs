@@ -5,13 +5,14 @@ use std::{fmt::Display, path::PathBuf, sync::Arc, time::SystemTime};
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
-    config, firstrun, impls, nodes,
+    config, firstrun, impls,
+    nodes::{self, NodeSpec},
     paths::Paths,
     perf::summary::page_since,
     settings::apply_from_ui,
     supervisor::StartOptions,
     tick::{TickBuilder, unix_ms},
-    zeal::{BUNDLED_REFUSED, Zeal},
+    zeal::{BUNDLED_REFUSED, Headless, Zeal},
 };
 use launcher_types::{
     ApplyErrorKind, LogLine, MAX_NODES, Network, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
@@ -24,8 +25,14 @@ use launcher_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking};
 
+use crate::config::Config;
+
 /// The most `log_history` answers, in bytes of JSON: at least one line, though.
 const LOG_ANSWER: usize = 256 * 1024;
+/// What `headless.toml` names is the file's (docs/WEB.md, "What headless.toml owns"): 422.
+const DECLARED: &str = "declared in headless.toml: edit the file and reload";
+const FOLLOWED: &str = "made by headless.toml's [releases] follow: edit the file and reload";
+const LISTENS: &str = "the website listens there: give the status server another address";
 
 macro_rules! commands {
     ($($name:ident $variant:ident $role:ident $writes:literal,)*) => {
@@ -164,8 +171,9 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 /// What answers a command once it has run: its value's JSON, or why not.
 pub type Done = Result<Vec<u8>, Fail>;
 
-/// Runs `cmd` with `a` on `zeal`, whose directories are `paths`.
-pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths) -> Done {
+/// Runs `cmd` with `a` on `zeal`, whose directories are `paths`, with `file` the newest
+/// `headless.toml` loaded.
+pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths, file: Arc<Config>) -> Done {
     use WebCmd::*;
     let (registry, recorder) = (&zeal.registry, &zeal.recorder);
     let id = || a.node.as_ref().ok_or(Fail::Bad);
@@ -248,11 +256,20 @@ pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths) -> Done {
             json(registry.add(draft).await?)
         }
         UpdateNode => {
-            let update = has(a.update)?;
+            let (update, spec) = (has(a.update)?, node()?.spec());
             bundled(update.program.as_ref().and_then(NodeProgram::channel))?;
+            if update.program.as_ref().is_some_and(|p| *p != spec.program)
+                || update.ports.as_ref().is_some_and(|p| *p != spec.ports)
+                || update.network.is_some_and(|n| n != spec.network)
+            {
+                owned(&spec)?;
+            }
             json(registry.update(id()?, update).await?)
         }
-        RemoveNode => json(registry.remove(id()?, has(a.delete_data)?).await?),
+        RemoveNode => {
+            owned(&node()?.spec())?;
+            json(registry.remove(id()?, has(a.delete_data)?).await?)
+        }
         StartNode | StartNodeKillingStale => {
             let kill_stale = cmd == StartNodeKillingStale;
             let options = StartOptions {
@@ -276,11 +293,11 @@ pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths) -> Done {
         ResetConfig => json(registry.reset_config(id()?).await?),
         SetSettings => {
             let incoming = has(a.settings)?;
+            check_settings(&file, &zeal.settings.current(), &incoming)?;
+            // Over the settings as the actor holds them then: a reload meanwhile keeps its keys.
             let saved = zeal.settings.update(move |current| {
-                let alerts = &current.alerts;
-                let urls = (alerts.webhook_url.clone(), alerts.heartbeat_url.clone());
-                apply_from_ui(current, incoming);
-                (current.alerts.webhook_url, current.alerts.heartbeat_url) = urls;
+                let next = kept(&file.zeal, current, incoming);
+                apply_from_ui(current, next);
             });
             json(blank(saved.await?))
         }
@@ -294,10 +311,13 @@ pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths) -> Done {
             ok(fetched.map(drop))
         }
         RefreshReleases => ok(zeal.releases.refresh().await),
-        Geoip => match zeal.geo.cmds.try_send(has(a.action)?) {
-            Err(TrySendError::Closed(_)) => Err("the GeoIP task has stopped".into()),
-            // Full only while the table builds, which drops the commands sent meanwhile.
-            Ok(()) | Err(TrySendError::Full(_)) => json(()),
+        Geoip => match has(a.action)? {
+            GeoCmd::Cancel if file.geoip => Err(DECLARED.into()),
+            action => match zeal.geo.cmds.try_send(action) {
+                Err(TrySendError::Closed(_)) => Err("the GeoIP task has stopped".into()),
+                // Full only while the table builds, which drops the commands sent meanwhile.
+                Ok(()) | Err(TrySendError::Full(_)) => json(()),
+            },
         },
         CheckProgram => {
             let path = PathBuf::from(has(a.path)?);
@@ -314,6 +334,51 @@ pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths) -> Done {
 /// A bundled zebrad's `channel`, which only `zeal::start` would refuse: at the next start.
 fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
+}
+
+/// Refuses removing `node`, or changing its program, ports or network, when the file or its
+/// follow mode made it.
+fn owned(node: &NodeSpec) -> Result<(), Fail> {
+    match (node.from_file, node.followed) {
+        (true, _) => Err(DECLARED.into()),
+        (_, true) => Err(FOLLOWED.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses `incoming` when it changes from `current` a key `file` sets, or moves the status
+/// server to the website's address.
+fn check_settings(file: &Config, current: &Settings, incoming: &Settings) -> Result<(), Fail> {
+    let (sets, sets_none) = (&file.zeal, &Headless::default());
+    if kept(sets, current, incoming.clone()) != kept(sets_none, current, incoming.clone()) {
+        return Err(DECLARED.into());
+    }
+    let to = incoming.status_addr;
+    if to.is_some() && to == file.web.listen && to != current.status_addr {
+        return Err(LISTENS.into());
+    }
+    Ok(())
+}
+
+/// `settings` with what the website never changes as `current` has it: the alert URLs, and
+/// each key `file` sets.
+fn kept(file: &Headless, current: &Settings, mut settings: Settings) -> Settings {
+    let alerts = &current.alerts;
+    let urls = (alerts.webhook_url.clone(), alerts.heartbeat_url.clone());
+    if file.alerts.is_some() {
+        settings.alerts = alerts.clone();
+    }
+    (settings.alerts.webhook_url, settings.alerts.heartbeat_url) = urls;
+    if file.status_addr.is_some() {
+        settings.status_addr = current.status_addr;
+    }
+    if file.perf.is_some() {
+        settings.perf = current.perf.clone();
+    }
+    if file.crawl.is_some() {
+        settings.crawl_network = current.crawl_network;
+    }
+    settings
 }
 
 /// `settings` with no alert URL: they often hold a token, and the website never serves one.
@@ -410,6 +475,88 @@ mod tests {
         let large = [line(4, 300), line(5, 1)];
         assert_eq!(lines(cut(&large)), [4]);
         assert_eq!(cut(&[]), b"[]");
+    }
+
+    /// The error a refusal gives, as text.
+    fn said(refused: Result<(), Fail>) -> String {
+        match refused {
+            Err(Fail::Said(json)) => serde_json::from_slice(&json).expect("a JSON string"),
+            Err(Fail::Bad) => "400".into(),
+            Ok(()) => "accepted".into(),
+        }
+    }
+
+    #[test]
+    fn a_node_of_the_file_or_of_follow_mode_is_the_files() {
+        let mut node = NodeSpec::first(Network::Testnet);
+        assert_eq!(said(owned(&node)), "accepted");
+        node.followed = true;
+        assert_eq!(
+            said(owned(&node)),
+            "made by headless.toml's [releases] follow: edit the file and reload"
+        );
+        node.from_file = true;
+        assert_eq!(
+            said(owned(&node)),
+            "declared in headless.toml: edit the file and reload"
+        );
+    }
+
+    /// The `headless.toml` of `text`, from a folder that is gone once it is read.
+    fn file(text: &str) -> Config {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = dir.path().join("data");
+        std::fs::write(&path, format!("data_dir = {data:?}\n{text}")).expect("it is written");
+        crate::config::load(&path).expect("it loads")
+    }
+
+    #[test]
+    fn a_setting_the_file_sets_or_the_websites_address_is_refused() {
+        let declared = "declared in headless.toml: edit the file and reload";
+        let hook = "[alerts]\nwebhook_url = \"http://127.0.0.1:9/hook\"\n";
+        let sets = file(&format!(
+            "status_addr = \"127.0.0.1:9900\"\n[map]\ncrawl = false\n[perf]\n{hook}"
+        ));
+        let mut current = Settings::default();
+        sets.zeal
+            .reconcile(&mut current, &mut Vec::new())
+            .expect("it fits");
+        let changed = |change: fn(&mut Settings)| {
+            let mut incoming = blank(current.clone());
+            change(&mut incoming);
+            incoming
+        };
+        let crawl = changed(|s| s.crawl_network = true);
+        assert_eq!(said(check_settings(&sets, &current, &crawl)), declared);
+        assert_eq!(
+            said(check_settings(&file(""), &current, &crawl)),
+            "accepted"
+        );
+        for incoming in [
+            changed(|s| s.status_addr = None),
+            changed(|s| s.perf.enabled = false),
+            changed(|s| s.alerts.digest = !s.alerts.digest),
+        ] {
+            assert_eq!(said(check_settings(&sets, &current, &incoming)), declared);
+        }
+        // The keys the file leaves out are the website's; the URLs it never sends are kept.
+        let theme = changed(|s| s.theme = launcher_types::Theme::Dark);
+        assert_eq!(said(check_settings(&sets, &current, &theme)), "accepted");
+        let kept = kept(&sets.zeal, &current, theme);
+        assert_eq!(kept.alerts, current.alerts);
+
+        // `[web] listen` is 127.0.0.1:9901 by default.
+        let listen = changed(|s| s.status_addr = "127.0.0.1:9901".parse().ok());
+        assert_eq!(
+            said(check_settings(&file(""), &current, &listen)),
+            "the website listens there: give the status server another address"
+        );
+        let elsewhere = changed(|s| s.status_addr = "127.0.0.1:9902".parse().ok());
+        assert_eq!(
+            said(check_settings(&file(""), &current, &elsewhere)),
+            "accepted"
+        );
     }
 
     #[test]

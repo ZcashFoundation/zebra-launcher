@@ -1815,3 +1815,157 @@ fn the_websites_config_writes_run_as_the_desktops_and_outlive_their_client() {
     let refused = logged.matches("web: s2 admin apply_config node=fake-0\n");
     assert_eq!(refused.count(), 1, "{logged}");
 }
+
+/// What `headless.toml` names is the file's: the website cannot remove or move its nodes, or
+/// follow mode's, or change a setting it sets. A node or a setting the website made outlives a
+/// reload and a restart, which still apply the file's.
+#[test]
+fn the_website_leaves_what_headless_toml_names_to_the_file() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(9);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!(
+        "{web}[map]\ncrawl = false\n{}",
+        node(0, &ports[1..5])
+    ));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let call = |cookie: &str, name: &str, body: serde_json::Value| {
+        invoke(port, cookie, name, &body.to_string())
+    };
+    let refused = |why: &str| ("422".to_string(), format!("{why:?}"));
+    let declared = refused("declared in headless.toml: edit the file and reload");
+    let a = signed_in(port, &admin);
+
+    // The file's node is neither removed nor moved, but renamed.
+    let roles = ["p2p", "rpc", "metrics", "health"];
+    let moved: Vec<_> = (roles.iter().zip(&ports[5..]))
+        .map(|(role, port)| serde_json::json!({"role": role, "port": port}))
+        .collect();
+    let fake0 = |update: serde_json::Value| serde_json::json!({"node": "fake-0", "update": update});
+    for (name, body) in [
+        (
+            "remove_node",
+            serde_json::json!({"node": "fake-0", "deleteData": false}),
+        ),
+        ("update_node", fake0(serde_json::json!({ "ports": moved }))),
+        (
+            "update_node",
+            fake0(serde_json::json!({"network": "mainnet"})),
+        ),
+    ] {
+        assert_eq!(call(&a, name, body), declared, "{name}");
+    }
+    let (status, body) = call(
+        &a,
+        "update_node",
+        fake0(serde_json::json!({"name": "renamed"})),
+    );
+    assert_eq!(status, "200", "{body}");
+
+    // Two nodes the website adds are the website's.
+    let fake = fake_zebrad().display().to_string();
+    let added: Vec<String> = ["web-a", "web-b"]
+        .iter()
+        .map(|name| {
+            let program = serde_json::json!({"from": "file", "path": fake});
+            let draft = serde_json::json!({"kind": "zebrad", "network": "testnet", "name": name,
+                "program": program, "autostart": false});
+            let (status, body) = call(&a, "add_node", serde_json::json!({ "draft": draft }));
+            assert_eq!(status, "200", "{body}");
+            let node: serde_json::Value = serde_json::from_str(&body).expect("json");
+            node["id"].as_str().expect("an id").to_string()
+        })
+        .collect();
+
+    // The crawler and the status address are the file's; perf, which it leaves out, the website's.
+    let (_, body) = call(&a, "get_settings", serde_json::json!({}));
+    let settings: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let set = |key: &str, value: serde_json::Value| {
+        let mut settings = settings.clone();
+        settings[key] = value;
+        call(
+            &a,
+            "set_settings",
+            serde_json::json!({ "settings": settings }),
+        )
+    };
+    assert_eq!(set("crawl_network", true.into()), declared);
+    let listen = format!("127.0.0.1:{port}");
+    assert_eq!(set("status_addr", listen.into()), declared);
+    let (status, body) = set("perf", serde_json::json!({"enabled": false}));
+    assert_eq!(status, "200", "{body}");
+
+    // A reload moves fake-0 and drops `[map] crawl`; the website's nodes and perf stay.
+    setup.write(&format!("{web}{}", node(0, &ports[5..])));
+    sighup(&child);
+    let saved_ports = |node: &serde_json::Value| -> Vec<u64> {
+        let ports = node["ports"].as_array().into_iter().flatten();
+        ports.filter_map(|port| port["port"].as_u64()).collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let saved = setup.saved_nodes();
+        let fake0 = saved.iter().find(|node| node["id"] == "fake-0");
+        if fake0.is_some_and(|node| saved_ports(node).contains(&u64::from(ports[5]))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{saved:?}\n{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let launcher_json = setup.dir.path().join("data/launcher.json");
+    let saved = || -> serde_json::Value {
+        let text = fs::read_to_string(&launcher_json).expect("launcher.json");
+        serde_json::from_str(&text).expect("json")
+    };
+    let ids = |saved: serde_json::Value| -> Vec<String> {
+        let nodes = saved["nodes"].as_array().cloned().unwrap_or_default();
+        (nodes.iter())
+            .filter_map(|node| node["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(ids(saved()), ["fake-0", &added[0], &added[1]]);
+    assert_eq!(saved()["perf"]["enabled"], false);
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+
+    // A restart keeps them too, with web-b made follow mode's as its window would make it.
+    let mut edited = saved();
+    for node in edited["nodes"].as_array_mut().into_iter().flatten() {
+        if node["id"] == added[1].as_str() {
+            node["followed"] = true.into();
+        }
+    }
+    fs::write(&launcher_json, edited.to_string()).expect("launcher.json can be written");
+    fs::remove_file(setup.dir.path().join("notify.sock")).expect("the old socket");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    assert_eq!(ids(saved()), ["fake-0", &added[0], &added[1]]);
+    assert_eq!(saved()["perf"]["enabled"], false);
+    let a = signed_in(port, &admin);
+    let remove = |id: &str| {
+        call(
+            &a,
+            "remove_node",
+            serde_json::json!({"node": id, "deleteData": false}),
+        )
+    };
+    assert_eq!(
+        remove(&added[1]),
+        refused("made by headless.toml's [releases] follow: edit the file and reload")
+    );
+    assert_eq!(remove(&added[0]).0, "200");
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}

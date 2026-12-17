@@ -65,8 +65,12 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
              admin_token added or removed, waits for a restart"
         );
     }
-    // No one else writes the settings in headless.
-    let saved = zeal.settings.update(move |current| *current = settings);
+    // The file's keys, over the settings as the actor holds them then: a key the website set
+    // that the file leaves out stays. A list without nodes has none to refuse.
+    let file = Arc::clone(&next);
+    let saved = zeal.settings.update(move |current| {
+        let _ = file.zeal.reconcile(current, &mut Vec::new());
+    });
     saved.await.map_err(|err| err.to_string())?;
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.

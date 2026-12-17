@@ -89,10 +89,13 @@ pub async fn spawn(
         }
     };
     tracing::info!(%addr, "the website listens");
-    let core = Arc::new((zeal, paths));
+    let core = Arc::new((zeal, paths, config.clone()));
     let run: Run = Arc::new(move |cmd, args| {
         let core = Arc::clone(&core);
-        Box::pin(async move { cmd::run(cmd, args, &core.0, &core.1).await })
+        Box::pin(async move {
+            let file = Arc::clone(&core.2.borrow());
+            cmd::run(cmd, args, &core.0, &core.1, file).await
+        })
     });
     let site = Arc::new(Site::new(&EMBEDDED, config, run));
     let (counted, writes) = (Arc::clone(&site), Arc::clone(&site.writes));
