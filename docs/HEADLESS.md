@@ -205,8 +205,10 @@ An address it cannot bind, one another program holds say, is logged as a warning
 without the website, as with the status server. Serve it to other computers through a reverse
 proxy that does TLS, on a hostname of its own.
 
-Sign-in, sessions and the routes under `/api/` are in [WEB.md](WEB.md), with the reverse proxy's
-setup. The table's last two rows apply to them too.
+Sign-in, sessions and the routes under `/api/`, which run the desktop's commands, are in
+[WEB.md](WEB.md), with the reverse proxy's setup. The table's last three rows apply to them too.
+At `SIGTERM` the website takes no new connection, and the writes in flight on the ones it has
+end (10 s at most) before the nodes stop.
 
 | Request | Answer |
 |---|---|
@@ -215,6 +217,7 @@ setup. The table's last two rows apply to them too.
 | Another method than GET (OPTIONS included) | 405, with `Allow: GET` |
 | No `Host`, two, or one that is not a name or an IP with an optional port | 400, before any of the below |
 | A path over 256 bytes or a query over 512 | 414 |
+| A `GET` with a body | 400 |
 
 - **Caching.** A file whose name holds trunk's content hash (`ui-<hash>_bg.wasm`, `styles-<hash>.css`)
   is cached for a year as `immutable`. The page itself is `no-cache`, checked again at each load

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{NodeEvent, NodeInfo, Status, Tick, herd::HerdView};
+
 /// What a session may do: a viewer reads, and an admin also changes things.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +40,19 @@ pub struct WebSession {
     pub releases_offered: bool,
     /// Whether the server offers a bundled zebrad: never.
     pub bundled_offered: bool,
+}
+
+/// `web_poll`: whole, what the desktop's `nodes`, `status`, `herd` and `tick` events bring.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebPoll {
+    /// The server's clock, in ms since the Unix epoch, which the UI's clock follows.
+    pub server_now_ms: u64,
+    pub nodes: Vec<NodeInfo>,
+    pub statuses: Vec<NodeEvent<Status>>,
+    pub herds: Vec<HerdView>,
+    /// A full tick; `None`, and no key, while there is nothing to tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<Tick>,
 }
 
 #[cfg(test)]

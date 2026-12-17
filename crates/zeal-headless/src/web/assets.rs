@@ -1,10 +1,10 @@
 //! The UI's files, which build.rs embeds (src/web/embed.rs), and the headers on every answer
 //! the website makes.
 
-use http_body_util::Full;
 use hyper::header::{HeaderMap, HeaderName};
 use hyper::{Request, Response, StatusCode, body::Bytes, header};
-use launcher_core::http::Answer;
+
+use super::{Answer, Held};
 
 /// A file of the UI, served at `path`. A `gzip` body is served only to a client that takes it.
 pub struct Asset {
@@ -30,7 +30,7 @@ impl Assets {
     /// An answer of `status` with `body`, plain text unless `headers` give another type, with
     /// `headers`, the CSP and the other headers every answer has.
     pub fn answer(&self, status: StatusCode, body: &'static [u8], headers: Headers) -> Answer {
-        let mut answer = Response::new(Full::new(Bytes::from_static(body)));
+        let mut answer = Response::new(Held(Bytes::from_static(body), None));
         *answer.status_mut() = status;
         let (name, all) = (HeaderName::from_static, answer.headers_mut());
         let every = [

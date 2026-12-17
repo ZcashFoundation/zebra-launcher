@@ -2,9 +2,8 @@
 
 `zeal-headless` serves the desktop's interface to a browser ([HEADLESS.md](HEADLESS.md#the-website)
 covers the listener, the files and their headers). A browser signs in with a token and gets a
-session cookie. An admin session is meant to have every control the desktop has, and a viewer
-session to read and change nothing: the routes that run the commands come in a later version,
-and until then the website answers only the sign-in routes below.
+session cookie. An admin session has every control the desktop has, and a viewer session reads
+what the desktop shows and changes nothing ([Commands](#commands)).
 
 Zeal serves plain HTTP on loopback only by default. Reach it through an SSH tunnel, or serve it
 to other computers through a reverse proxy that does TLS, on a hostname of its own.
@@ -76,8 +75,8 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 
 ## Origin and Host
 
-Every request needs exactly one `Host` (400). A request to `/api/` that is not a `GET` (sign-in,
-sign-out and, later, the commands) must also:
+Every request needs exactly one `Host` (400), and a `GET` has no body (400). A request to
+`/api/` that is not a `GET` (sign-in, sign-out and the commands) must also:
 
 1. carry `Origin: https://<Host>`, or `http://<Host>` when `Host` names this computer
    (`localhost`, `127.0.0.0/8` or `[::1]`, never a name that only starts with one, such as
@@ -101,6 +100,86 @@ and logged at most once a minute, as `web: N failed sign-ins, R refused for thei
 for their origin`. There is no lockout and no
 delay: a 256-bit token cannot be guessed online, and a lockout would let anyone lock the admin
 out.
+
+## Commands
+
+The interface runs the desktop's commands as `POST /api/v1/invoke/<command>`, with the
+argument object the desktop's interface sends (camelCase keys; others are ignored). Its log
+comes from `log_history` every second, and the node list, statuses, herds and a full tick from
+`web_poll` every 5 s, only while its page is shown.
+
+| Role | Commands |
+|---|---|
+| Viewer and admin | `list_nodes`, `get_status`, `log_history`, `read_config`, `get_settings`, `get_node_peers`, `get_peers`, `get_origins`, `get_series`, `compare_nodes`, `get_peer_history`, `get_herd`, `get_status_doc`, `get_perf_view`, `list_releases`, `node_ids_with_files`, `web_poll` |
+| Admin, writes | `add_node`, `update_node`, `remove_node`, `start_node`, `start_node_killing_stale`, `stop_node`, `restart_node`, `apply_config`, `reset_config`, `set_settings`, `choose_data_dir`, `delete_node_data`, `fetch_release`, `refresh_releases`, `geoip` |
+| Admin, reads of the server's files | `check_program`, `free_space` |
+| Not routed (404) | the log stream, the page's visibility, opening a folder and the file pickers, which the browser handles; first run, the bundled zebrad's docs, diagnostics and the updater, which are the desktop's |
+
+They differ from the desktop's in a few ways:
+
+- `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
+  whatever it is sent: they often hold a token.
+- `add_node` and `update_node` refuse a bundled zebrad, which only the desktop has (422).
+- `log_history` answers from `since` as the desktop's stream starts: a gap marker for the lines
+  the ring of 2,000 lost, and the whole ring for a `since` past its newest line. An answer holds
+  at most 256 KiB of lines, but at least one; the next asks from the last `seq` + 1.
+- `get_series` and `compare_nodes` take at most 10 names (8 nodes, `zeal` and `machine`), each
+  repeat counted once (400).
+
+| Answer | When |
+|---|---|
+| 200 with the value as JSON | the command gave one |
+| 422 with the error as JSON | the command failed: the error the desktop's interface gets |
+| 400 | arguments that do not parse or that the command lacks, or more than 10 names |
+| 401 | no session ([Sign-in and sessions](#sign-in-and-sessions)) |
+| 403 | a viewer asks for an admin's command, checked before the body is read; or a refused origin |
+| 404 | a command the website does not route |
+| 405 | another method than `POST` |
+| 408, 413 | a body that does not arrive within 10 s, or over 16 KiB (64 KiB for `apply_config`) |
+| 503 with `Retry-After: 5` | no permit within 10 s, or Zeal is stopping |
+
+Every body but a 200's and a 422's is fixed per status and never repeats the request. A role's
+reads run 4 at a time, so a viewer never slows an admin, and the writes 16, so "Start all"
+runs beside a long config save. A command runs to its end, holding its permit, even when its
+client goes; its answer holds the permit until it is written. At `SIGTERM` the writes in flight
+end (10 s at most) before the nodes stop, and every later write gets 503.
+
+The log has one line per admin write, and one per `check_program`, with the session, the command
+and its node only, never an argument or a path: `web: s3 admin stop_node node=zebrad-testnet`.
+
+### What an admin token can do
+
+Everything the desktop can, which includes running programs as the `zeal` user: a node may run
+any file by its path, `check_program` runs any path with `--version`, and a config edit chooses
+where zebrad writes. Config edits cannot move a node's RPC listener or turn off its cookie
+auth: those keys are Zeal's. Keep the admin token like an SSH key.
+
+What a leaked admin token did can outlast its rotation. After a leak:
+
+1. rotate both tokens ([Tokens](#tokens));
+2. review `launcher.json`'s nodes and the programs they run;
+3. review the data folder and the `zeal` user's crontab and files.
+
+### Privacy: who sees what
+
+**The website shows the IP addresses of your nodes' peers.** Anyone signed in, viewers included,
+sees what the desktop shows. A viewer token is as sensitive as that data.
+
+| Data | Admin | Viewer | Not signed in |
+|---|---|---|---|
+| Nodes, status, resources, charts, herd, alerts, comparison, performance | yes | yes | no |
+| Peer IPs, ports and user agents; the Peers page's prefixes and counts; address books; the map | yes | yes | no |
+| Node logs, which hold peer IPs and paths | yes | yes | no |
+| zebrad.toml, data and program paths, pids, process names | yes | yes | no |
+| `check_program`, `free_space` | yes | no | no |
+| Tokens, session ids, webhook and heartbeat URLs, diagnostics | never | never | never |
+| The page and its files, which hold no data | yes | yes | yes |
+
+Zeal keeps peer data in memory only, as on the desktop: a book view fetches a node's address
+book at most once every 5 minutes, and drops it 10 minutes after the last view. Nothing new is
+written to disk or to a log. Every `/api/` answer is `no-store`, so the browser keeps none on
+its disk; the proxy sees everything in transit (`proxy_max_temp_file_size 0` keeps it off
+nginx's disk).
 
 ## A hostname of its own
 

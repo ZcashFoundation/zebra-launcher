@@ -627,7 +627,7 @@ fn the_environments_webhook_is_never_saved() {
     assert_eq!(wait(&mut child, Duration::from_secs(60)).code(), Some(0));
     let saved = fs::read_to_string(setup.dir.path().join("data/launcher.json"));
     let saved = saved.expect("launcher.json is written at the start");
-    assert!(!saved.contains(ENV_URL), "{saved}");
+    assert!(!saved.contains(ENV_URL), "{saved:?}");
 
     // The variable gone, so is the webhook: after two ticks the Notifier has spoken.
     setup.webhook = String::new();
@@ -1276,4 +1276,537 @@ fn sighup_rotates_the_tokens_even_when_a_new_data_dir_waits_for_a_restart() {
         "{}",
         setup.stderr()
     );
+}
+
+/// `method path` on the website at `port` from its loopback page, as JSON with `cookie`: the
+/// status, the head and the body.
+fn exchange(port: u16, method: &str, path: &str, cookie: &str, body: &str) -> [String; 3] {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
+    let len = body.len();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n\
+         Content-Type: application/json\r\nCookie: {cookie}\r\nContent-Length: {len}\r\n\
+         Connection: close\r\n\r\n{body}"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+    let status = head.split(' ').nth(1).unwrap_or_default();
+    [status, head, body].map(str::to_string)
+}
+
+/// The `name=id` of a session `token` signs in to at `port`.
+fn signed_in(port: u16, token: &str) -> String {
+    let [status, head, _] = exchange(
+        port,
+        "POST",
+        "/api/v1/login",
+        "",
+        &format!("{{\"token\":\"{token}\"}}"),
+    );
+    assert_eq!(status, "204", "{head}");
+    let set = head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "));
+    let cookie = set.and_then(|set| set.split(';').next());
+    cookie.expect("a cookie").to_string()
+}
+
+/// The status and the body of the command `name` with `body`, run by `cookie`'s session.
+fn invoke(port: u16, cookie: &str, name: &str, body: &str) -> (String, String) {
+    let [status, _, body] = exchange(
+        port,
+        "POST",
+        &format!("/api/v1/invoke/{name}"),
+        cookie,
+        body,
+    );
+    (status, body)
+}
+
+/// Every file under `dir`, as bytes, with its path.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else if let Ok(bytes) = fs::read(&path) {
+            found.push((path, bytes));
+        }
+    }
+    found
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// The website's tokens, and the `[web]` table that holds their hashes for a listener at `port`.
+fn web_table(port: u16) -> (String, String, String) {
+    let (admin, viewer) = (
+        format!("zeal_a_{}", "A".repeat(43)),
+        format!("zeal_v_{}", "V".repeat(43)),
+    );
+    let table = format!(
+        "[web]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{}\"\nviewer_token = \"{}\"\n",
+        token_hash(&admin),
+        token_hash(&viewer)
+    );
+    (admin, viewer, table)
+}
+
+/// What the website never serves, logs or saves.
+const SECRET: &str = "SENTINEL-5e7a";
+/// A peer's address, which the website serves but Zeal never logs or saves.
+const PEER_IP: &str = "198.51.100.77";
+
+#[test]
+fn the_website_reads_logs_and_polls_and_never_logs_saves_or_serves_a_secret() {
+    let mut setup = Setup::new(0, "");
+    let ports = free_ports(5);
+    let port = ports[0];
+    let (admin, viewer, web) = web_table(port);
+    let peers = setup.dir.path().join("peers.json");
+    let peer = serde_json::json!({"addr": format!("{PEER_IP}:18233"), "inbound": false,
+        "connection_state": "connected", "subver": "/Zebra:7.3.0/", "version": 170_140});
+    fs::write(&peers, serde_json::json!({ "peers": [peer] }).to_string()).expect("peers");
+    let urls = format!(
+        "[alerts]\nwebhook_url = \"http://127.0.0.1:9/{SECRET}-file-hook\"\n\
+         heartbeat_url = \"http://127.0.0.1:9/{SECRET}-file-beat\"\n"
+    );
+    setup.write(&format!("{web}{urls}{}", node(0, &ports[1..])));
+    setup.webhook = format!("http://127.0.0.1:9/{SECRET}-env-hook");
+    let beat = format!("http://127.0.0.1:9/{SECRET}-env-beat");
+    let peers = peers.display().to_string();
+    let env = [
+        ("ZEAL_LOG", "trace"),
+        ("ZEAL_HEARTBEAT_URL", &beat),
+        ("FAKE_ZEBRAD_PEERS", &peers),
+    ];
+    let (mut child, notify) = setup.run_with("stderr-flood", &env);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    setup.status_until(|doc| doc["nodes"][0]["state"] == "running");
+    let (a, v) = (signed_in(port, &admin), signed_in(port, &viewer));
+    let call = |cookie: &str, name: &str, body: &str| {
+        let (status, body) = invoke(port, cookie, name, body);
+        let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        (status, body, value)
+    };
+    let node = r#""node":"fake-0""#;
+
+    // The peers, with their IPs, once PeerWatch has asked.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !call(&v, "get_node_peers", &format!("{{{node}}}"))
+        .1
+        .contains(PEER_IP)
+    {
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // The log, from `since` on, in answers of at most 256 KiB: a gap marker for the lines the
+    // ring of 2,000 lost, then each line once.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut since, mut seqs, mut flood) = (1, Vec::new(), false);
+    loop {
+        let (status, body, lines) =
+            call(&v, "log_history", &format!("{{{node},\"since\":{since}}}"));
+        assert_eq!(status, "200", "{body}");
+        assert!(body.len() <= 256 * 1024, "{}", body.len());
+        let lines = lines.as_array().cloned().unwrap_or_default();
+        if seqs.is_empty() {
+            let dropped = lines[0]["dropped"].as_u64().expect("a gap marker first");
+            assert!(dropped > 2_000, "{dropped}");
+        }
+        flood |= lines
+            .iter()
+            .any(|line| line["message"] == "flood line 19999");
+        seqs.extend(
+            lines
+                .iter()
+                .filter(|line| line["dropped"].is_null())
+                .map(|line| line["seq"].as_u64().expect("a seq")),
+        );
+        match lines.last() {
+            Some(last) => since = last["seq"].as_u64().expect("a seq") + 1,
+            None if flood => break,
+            None => assert!(Instant::now() < deadline, "{}", setup.stderr()),
+        }
+    }
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{seqs:?}"
+    );
+    let ring = call(
+        &v,
+        "log_history",
+        &format!("{{{node},\"since\":1000000000}}"),
+    )
+    .2;
+    let ring = ring.as_array().cloned().unwrap_or_default();
+    assert!(ring.len() > 1 && ring[0]["dropped"].is_null(), "{ring:?}");
+
+    // A poll gives the snapshots; a node added between two polls is in the next one's list
+    // and tick.
+    let (status, _, poll) = call(&v, "web_poll", "{}");
+    assert_eq!(status, "200");
+    assert_eq!(poll["nodes"], call(&v, "list_nodes", "{}").2);
+    assert_eq!(poll["statuses"][0]["node"], "fake-0");
+    assert_eq!(
+        poll["statuses"][0]["value"]["phase"],
+        call(&v, "get_status", &format!("{{{node}}}")).2["phase"]
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    let server = poll["server_now_ms"].as_u64().expect("the server's clock");
+    assert!(server.abs_diff(u64::try_from(now.as_millis()).expect("ms fit")) < 60_000);
+    let fake = fake_zebrad().display().to_string();
+    let draft = |program: &str| {
+        format!(
+            r#"{{"draft":{{"kind":"zebrad","network":"testnet","name":"web","program":{program},"autostart":false}}}}"#
+        )
+    };
+    let launcher_json = setup.dir.path().join("data").join("launcher.json");
+    let before = fs::read(&launcher_json).expect("launcher.json");
+    for (name, body) in [
+        ("add_node", draft(r#"{"from":"bundled"}"#)),
+        (
+            "update_node",
+            format!(r#"{{{node},"update":{{"program":{{"from":"bundled_nightly"}}}}}}"#),
+        ),
+    ] {
+        let (status, said, _) = call(&a, name, &body);
+        assert_eq!(
+            (status.as_str(), said),
+            ("422", format!("{BUNDLED_REFUSED:?}")),
+            "{name}"
+        );
+    }
+    assert_eq!(fs::read(&launcher_json).expect("launcher.json"), before);
+    let missing = format!(r#"{{"from":"file","path":"/nonexistent/{SECRET}/zebrad"}}"#);
+    assert_eq!(call(&a, "add_node", &draft(&missing)).0, "422");
+    let (status, body, added) = call(
+        &a,
+        "add_node",
+        &draft(&format!(r#"{{"from":"file","path":{fake:?}}}"#)),
+    );
+    assert_eq!(status, "200", "{body}");
+    let poll = call(&v, "web_poll", "{}").2;
+    let listed = |list: &serde_json::Value, key: &str| {
+        (list.as_array().into_iter().flatten()).any(|n| n[key] == added["id"])
+    };
+    assert!(
+        listed(&poll["nodes"], "id") && listed(&poll["tick"]["nodes"], "id"),
+        "{poll}"
+    );
+
+    // Each read answers a viewer, and nothing served holds a secret.
+    let admin_hash = token_hash(&admin);
+    let mut served = vec![exchange(port, "GET", "/api/v1/session", &v, "").join("\n")];
+    for (name, body) in [
+        ("list_nodes", "{}".to_string()),
+        ("get_status", format!("{{{node}}}")),
+        ("log_history", format!("{{{node},\"since\":0}}")),
+        ("read_config", format!("{{{node}}}")),
+        ("get_settings", "{}".into()),
+        ("get_node_peers", format!("{{{node}}}")),
+        (
+            "get_peers",
+            r#"{"query":{"network":"testnet","set":"connected","map":true}}"#.into(),
+        ),
+        ("get_origins", r#"{"network":"testnet","since":0}"#.into()),
+        (
+            "get_series",
+            r#"{"nodes":["fake-0","fake-0","zeal"],"kind":"cpu_cores","span":"h1","since":null}"#
+                .into(),
+        ),
+        ("compare_nodes", r#"{"nodes":["fake-0"]}"#.into()),
+        (
+            "get_peer_history",
+            r#"{"network":"testnet","rangeSecs":3600}"#.into(),
+        ),
+        ("get_herd", "{}".into()),
+        ("get_status_doc", r#"{"alerts":true}"#.into()),
+        ("get_perf_view", r#"{"network":"testnet"}"#.into()),
+        ("list_releases", r#"{"kind":"zebrad","tag":null}"#.into()),
+        ("node_ids_with_files", "{}".into()),
+        ("web_poll", "{}".into()),
+    ] {
+        let (status, body, value) = call(&v, name, &body);
+        assert_eq!(status, "200", "{name}: {body}");
+        if name == "get_series" {
+            let named = |id: &str| {
+                value["series"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s["node"] == id)
+                    .count()
+            };
+            assert!(named("fake-0") <= 1 && named("zeal") <= 1, "{value}");
+        }
+        served.push(body);
+    }
+
+    // Eleven names are one more than 8 nodes, `zeal` and `machine`.
+    let eleven: Vec<String> = (0..11).map(|n| format!("n{n}")).collect();
+    let nodes = serde_json::json!(eleven);
+    let series = format!(r#"{{"nodes":{nodes},"kind":"cpu_cores","span":"h1"}}"#);
+    assert_eq!(call(&v, "get_series", &series).0, "400");
+    let compared = format!(r#"{{"nodes":{nodes}}}"#);
+    assert_eq!(call(&v, "compare_nodes", &compared).0, "400");
+
+    // A save from the web keeps the alert URLs, whatever it sends.
+    let urls_saved = || {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&launcher_json).expect("launcher.json"))
+                .expect("json");
+        [
+            saved["alerts"]["webhook_url"].clone(),
+            saved["alerts"]["heartbeat_url"].clone(),
+        ]
+    };
+    let kept = urls_saved();
+    let mut settings = call(&v, "get_settings", "{}").2;
+    let (status, body, _) = call(
+        &a,
+        "set_settings",
+        &serde_json::json!({ "settings": settings }).to_string(),
+    );
+    assert_eq!(status, "200", "{body}");
+    served.push(body);
+    assert_eq!(urls_saved(), kept);
+    settings["alerts"]["webhook_url"] = format!("http://127.0.0.1:9/{SECRET}-set").into();
+    let (status, body, _) = call(
+        &a,
+        "set_settings",
+        &serde_json::json!({ "settings": settings }).to_string(),
+    );
+    assert_eq!(status, "200", "{body}");
+    assert_eq!(urls_saved(), kept);
+
+    // A config saved from the web, on the node stopped (a restart could find its port taken by
+    // another test's client), and refusals whose path, query and body hold a secret.
+    let (status, body, _) = call(&a, "stop_node", &format!("{{{node}}}"));
+    assert_eq!(status, "200", "{body}");
+    let doc = call(&v, "read_config", &format!("{{{node}}}")).2;
+    let text = format!(
+        "{}\n# {SECRET}-apply\n",
+        doc["text"].as_str().expect("the text")
+    );
+    let apply = serde_json::json!({"node": "fake-0", "text": text, "token": doc["token"]});
+    let (status, body, _) = call(&a, "apply_config", &apply.to_string());
+    assert_eq!(status, "200", "{body}");
+    let path = format!("/api/v1/invoke/{SECRET}?q={SECRET}");
+    for (status, cookie, path, body) in [
+        ("401", "", path.as_str(), SECRET.to_string()),
+        ("403", v.as_str(), "/api/v1/invoke/stop_node", SECRET.into()),
+        ("404", a.as_str(), &path, SECRET.into()),
+        (
+            "413",
+            a.as_str(),
+            "/api/v1/invoke/stop_node",
+            SECRET.repeat(2000),
+        ),
+    ] {
+        let answer = exchange(port, "POST", path, cookie, &body);
+        assert_eq!(answer[0], status, "{answer:?}");
+        served.push(answer.join("\n"));
+    }
+    for body in &served {
+        for secret in [SECRET, &admin_hash[7..], &admin[7..], &viewer[7..]] {
+            assert!(!body.contains(secret), "{secret} served: {body}");
+        }
+    }
+
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(60)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+    let logged = setup.stderr();
+    assert!(logged.contains(" TRACE "), "captured at TRACE");
+    assert!(
+        logged.contains("web: s1 admin apply_config node=fake-0"),
+        "{logged}"
+    );
+    let ids = [&a, &v].map(|cookie| cookie.split('=').nth(1).unwrap_or("none").to_string());
+    // The nodes' logs; launcher.json, which holds the file's alert URLs; and the whole folder.
+    let data = setup.dir.path().join("data");
+    let all = files(&data);
+    let logs: Vec<_> = (all.iter())
+        .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "log"))
+        .collect();
+    assert!(
+        logs.iter().any(|(path, _)| path.ends_with("zebrad.log")),
+        "{all:?}"
+    );
+    for secret in [SECRET, &admin[7..], &viewer[7..], &ids[0], &ids[1], PEER_IP] {
+        assert!(!logged.contains(secret), "{secret} logged");
+        for (path, bytes) in &logs {
+            assert!(!contains(bytes, secret), "{secret} in {}", path.display());
+        }
+    }
+    let saved = fs::read(&launcher_json).expect("launcher.json");
+    for secret in [
+        &format!("{SECRET}-set"),
+        &format!("{SECRET}/"),
+        &admin[7..],
+        &ids[0],
+    ] {
+        assert!(!contains(&saved, secret), "{secret} in launcher.json");
+    }
+    for (path, bytes) in &all {
+        assert!(
+            !contains(bytes, PEER_IP),
+            "the peer's IP in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn the_websites_config_writes_run_as_the_desktops_and_outlive_their_client() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(5);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!("{web}{}", node(0, &ports[1..])));
+    // A stop takes 3 s, so the first save still runs when the second comes.
+    let (mut child, notify) = setup.run_with("ok", &[("FAKE_ZEBRAD_STOP_DELAY_MS", "3000")]);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    setup.status_until(|doc| doc["nodes"][0]["state"] == "running");
+    let pid = setup.pid("fake-0").expect("fake-0 runs");
+    let (one, two) = (signed_in(port, &admin), signed_in(port, &admin));
+    let node = r#"{"node":"fake-0"}"#;
+    let doc: serde_json::Value =
+        serde_json::from_str(&invoke(port, &one, "read_config", node).1).expect("json");
+    let text = doc["text"].as_str().expect("the text").to_string();
+    let apply = |text: &str| {
+        serde_json::json!({"node": "fake-0", "text": text, "token": doc["token"]}).to_string()
+    };
+
+    // The first session's save, whose client goes at once.
+    let body = apply(&format!("{text}\n# one\n"));
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
+    write!(
+        stream,
+        "POST /api/v1/invoke/apply_config HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         Origin: http://localhost:{port}\r\nContent-Type: application/json\r\nCookie: {one}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the request is sent");
+    std::thread::sleep(Duration::from_millis(500));
+    drop(stream);
+    let (status, said) = invoke(
+        port,
+        &two,
+        "apply_config",
+        &apply(&format!("{text}\n# two\n")),
+    );
+    assert_eq!(status, "422", "{said}");
+    assert!(said.contains("\"apply_in_progress\""), "{said}");
+    // The first completes its stop and its start.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let doc: serde_json::Value =
+            serde_json::from_str(&invoke(port, &one, "read_config", node).1).expect("json");
+        let restarted = setup.pid("fake-0").is_some_and(|now| now != pid);
+        if doc["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("# one"))
+            && restarted
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    setup.status_until(|doc| doc["nodes"][0]["state"] == "running");
+
+    // An edit of the managed RPC keys saves the managed values.
+    let doc: serde_json::Value =
+        serde_json::from_str(&invoke(port, &one, "read_config", node).1).expect("json");
+    let text = doc["text"].as_str().expect("the text");
+    let mut section = "";
+    let edited: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with('[') {
+                section = line;
+            }
+            match (section, line.split('=').next().map(str::trim)) {
+                ("[rpc]", Some("listen_addr")) => "listen_addr = \"0.0.0.0:18232\"".into(),
+                ("[rpc]", Some("enable_cookie_auth")) => "enable_cookie_auth = false".into(),
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    assert_ne!(edited.join("\n"), text.trim_end());
+    let body =
+        serde_json::json!({"node": "fake-0", "text": edited.join("\n"), "token": doc["token"]});
+    // Once the first save has let its gate go: it waits for zebrad's RPC after the start.
+    let (deadline, mut tries) = (Instant::now() + Duration::from_secs(60), 0);
+    let (status, said) = loop {
+        tries += 1;
+        let (status, said) = invoke(port, &one, "apply_config", &body.to_string());
+        if !said.contains("apply_in_progress") || Instant::now() > deadline {
+            break (status, said);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(status, "200", "{said}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&invoke(port, &one, "read_config", node).1).expect("json");
+    let saved: toml::Table = doc["text"]
+        .as_str()
+        .expect("the text")
+        .parse()
+        .expect("toml");
+    let rpc = &saved["rpc"];
+    assert_eq!(rpc["enable_cookie_auth"].as_bool(), Some(true), "{saved:?}");
+    let listen = rpc["listen_addr"].as_str().unwrap_or_default();
+    assert!(listen.starts_with("127.0.0.1:"), "{saved:?}");
+
+    // Eight starts at once: each runs, with its audit line.
+    let starts: Vec<_> = (0..8)
+        .map(|_| {
+            let two = two.clone();
+            std::thread::spawn(move || invoke(port, &two, "start_node", r#"{"node":"fake-0"}"#).0)
+        })
+        .collect();
+    for start in starts {
+        let status = start.join().expect("an answer");
+        assert!(status == "200" || status == "422", "{status}");
+    }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(60)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+    let logged = setup.stderr();
+    assert_eq!(
+        logged
+            .matches("web: s2 admin start_node node=fake-0\n")
+            .count(),
+        8,
+        "{logged}"
+    );
+    // The save whose client went, and each try of the managed edit: a line each.
+    let applies = logged.matches("web: s1 admin apply_config node=fake-0\n");
+    assert_eq!(applies.count(), 1 + tries, "{logged}");
+    let refused = logged.matches("web: s2 admin apply_config node=fake-0\n");
+    assert_eq!(refused.count(), 1, "{logged}");
 }

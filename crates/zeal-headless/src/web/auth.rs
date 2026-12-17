@@ -95,7 +95,7 @@ pub struct Session {
     /// The `Host` it signed in through: it answers through no other.
     host: String,
     /// Its number in the logs: `s<n>`.
-    n: u64,
+    pub n: u64,
     pub expires: Instant,
 }
 

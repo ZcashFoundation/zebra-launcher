@@ -3,28 +3,42 @@
 
 pub mod assets;
 pub mod auth;
+mod cmd;
 mod guard;
 
 use std::{
+    convert::Infallible,
+    pin::Pin,
     sync::{Arc, atomic::Ordering::Relaxed},
+    task::{Context, Poll},
     time::Duration,
 };
 
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
-    Method, Request, StatusCode,
-    body::{Body, Bytes},
+    Method, Request, Response, StatusCode,
+    body::{Body, Bytes, Frame, SizeHint},
     header::{self, HeaderValue},
     http::uri::Authority,
 };
-use launcher_core::http::{self, Answer, names_this_computer};
+use launcher_core::{
+    http::{self, names_this_computer},
+    paths::Paths,
+    zeal::Zeal,
+};
 use launcher_types::web::{Role, WebSession};
-use serde::Serialize;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tracing::Instrument;
 
 use crate::config::Config;
 use assets::{Assets, EMBEDDED};
-use auth::Sessions;
+use auth::{Session, Sessions};
+use cmd::{Args, Done, Fail, WebCmd};
 use guard::{Counts, Refusal};
 
 /// The website's connections at once: a new one past them is closed until one ends.
@@ -36,15 +50,36 @@ const MAX_QUERY: usize = 512;
 const SIGN_IN: (usize, Duration) = (256, Duration::from_secs(2));
 /// The body of every 401, which names no server, version or path.
 const NOT_SIGNED_IN: &[u8] = b"not signed in";
+/// The commands run at once: reads, a pool per role, so that a viewer never starves an admin,
+/// and writes, enough for "Start all" beside a long `apply_config`.
+const READS: usize = 4;
+const WRITES: usize = 16;
+/// How long a command waits for its pool's permit (503 past it), and for its body (408).
+const WAIT: Duration = Duration::from_secs(10);
+const BAD_ARGS: Refusal = (
+    StatusCode::BAD_REQUEST,
+    b"the arguments do not fit the command",
+);
+
+/// An answer of the website, whose body may hold its command's permit.
+pub type Answer = Response<Held>;
+
+/// What runs a command: [`cmd::run`] on Zeal's handles, or a test's.
+type Run = Arc<dyn Fn(WebCmd, Args) -> Pin<Box<dyn Future<Output = Done> + Send>> + Send + Sync>;
 
 /// A request's body: hyper's, or a test's.
 trait In: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>> {}
 impl<B: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>>> In for B {}
 
 /// Serves the website at the config's [`Web::serves`](crate::config::Web::serves), with the
-/// tokens of the newest config `config` gives, until the task returned is aborted. An address
-/// that cannot be bound is logged, and Zeal runs without the website.
-pub async fn spawn(config: watch::Receiver<Arc<Config>>) -> Option<JoinHandle<()>> {
+/// tokens of the newest config `config` gives and the commands on `zeal`, whose directories are
+/// `paths`, until the task returned is aborted; with the write pool, which [`drain`] closes. An
+/// address that cannot be bound is logged, and Zeal runs without the website.
+pub async fn spawn(
+    config: watch::Receiver<Arc<Config>>,
+    zeal: Zeal,
+    paths: Paths,
+) -> Option<(JoinHandle<()>, Arc<Semaphore>)> {
     let addr = config.borrow().web.serves()?;
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -54,10 +89,15 @@ pub async fn spawn(config: watch::Receiver<Arc<Config>>) -> Option<JoinHandle<()
         }
     };
     tracing::info!(%addr, "the website listens");
-    let site = Arc::new(Site::new(&EMBEDDED, config));
-    let counted = Arc::clone(&site);
+    let core = Arc::new((zeal, paths));
+    let run: Run = Arc::new(move |cmd, args| {
+        let core = Arc::clone(&core);
+        Box::pin(async move { cmd::run(cmd, args, &core.0, &core.1).await })
+    });
+    let site = Arc::new(Site::new(&EMBEDDED, config, run));
+    let (counted, writes) = (Arc::clone(&site), Arc::clone(&site.writes));
     let route = move |request| Arc::clone(&site).route(request);
-    Some(tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut minute = tokio::time::interval(Duration::from_secs(60));
         let counts = async {
             loop {
@@ -66,7 +106,47 @@ pub async fn spawn(config: watch::Receiver<Arc<Config>>) -> Option<JoinHandle<()
             }
         };
         tokio::join!(http::serve(listener, CONNECTIONS, route), counts);
-    }))
+    });
+    Some((task, writes))
+}
+
+/// Closes the write pool once the writes in flight have ended, or after 10 s: kept-alive
+/// connections outlive the accept loop, and their writes must not start as the nodes stop. A
+/// write that comes meanwhile waits behind the drain, and gets 503 with every later one.
+pub async fn drain(writes: &Arc<Semaphore>) {
+    // 16 fits in a u32.
+    let all = Arc::clone(writes).acquire_many_owned(WRITES as u32);
+    if timeout(WAIT, all).await.is_err() {
+        tracing::warn!("web: writes still run after 10 s; the nodes stop anyway");
+    }
+    writes.close();
+}
+
+/// An answer's body, given 16 KiB at a time, with the permit of the command that made it: hyper
+/// writes out what it holds before it takes more, and drops the body once it took the last byte.
+pub struct Held(Bytes, Option<OwnedSemaphorePermit>);
+
+impl Body for Held {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let rest = &mut self.get_mut().0;
+        let next = rest.split_to(rest.len().min(16 * 1024));
+        Poll::Ready((!next.is_empty()).then(|| Ok(Frame::data(next))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        // A length in memory fits in a u64.
+        SizeHint::with_exact(self.0.len() as u64)
+    }
 }
 
 /// The website, which its connections share.
@@ -77,10 +157,14 @@ struct Site {
     counts: Counts,
     /// The config at the start, whose name and data folder the session answer gives.
     started: Arc<Config>,
+    run: Run,
+    /// The pools of the commands' permits: the reads of a viewer, then of an admin; the writes.
+    reads: [Arc<Semaphore>; 2],
+    writes: Arc<Semaphore>,
 }
 
 impl Site {
-    fn new(assets: &'static Assets, config: watch::Receiver<Arc<Config>>) -> Self {
+    fn new(assets: &'static Assets, config: watch::Receiver<Arc<Config>>, run: Run) -> Self {
         let started = Arc::clone(&config.borrow());
         let (sessions, counts) = (Sessions::new(config), Counts::default());
         Self {
@@ -88,6 +172,9 @@ impl Site {
             sessions,
             counts,
             started,
+            run,
+            reads: [(); 2].map(|()| Arc::new(Semaphore::new(READS))),
+            writes: Arc::new(Semaphore::new(WRITES)),
         }
     }
 
@@ -120,6 +207,9 @@ impl Site {
         let uri = request.uri();
         if uri.path().len() > MAX_PATH || uri.query().map_or(0, str::len) > MAX_QUERY {
             return self.refuse(StatusCode::URI_TOO_LONG, b"the path or query is too long");
+        }
+        if request.method() == Method::GET && !request.body().is_end_stream() {
+            return self.refuse(StatusCode::BAD_REQUEST, b"a GET has no body");
         }
         if uri.path().starts_with("/api/") {
             return self.api(request, &host, loopback).await;
@@ -164,7 +254,7 @@ impl Site {
         match path {
             "v1/session" => {
                 let left = session.expires.saturating_duration_since(Instant::now());
-                self.json(&WebSession {
+                let json = cmd::json_of(&WebSession {
                     role: session.role,
                     expires_in: left.as_secs(),
                     name: self.started.zeal.name.clone(),
@@ -174,20 +264,71 @@ impl Site {
                     // zeal-headless runs on Linux only, where Zebra and Zakura publish binaries.
                     releases_offered: true,
                     bundled_offered: false,
-                })
+                });
+                self.json(StatusCode::OK, json)
             }
             "v1/logout" => {
                 self.sessions.sign_out(&key, &session);
                 let cleared = auth::cookie(secure, host, "", 0);
                 with_cookie(self.refuse(StatusCode::NO_CONTENT, b""), &cleared)
             }
-            // The commands come in a later version; a viewer is refused them already.
-            _ if path.starts_with("v1/invoke/") && session.role != Role::Admin => {
-                self.counts.role.fetch_add(1, Relaxed);
-                self.refuse(StatusCode::FORBIDDEN, b"refused for this session's role")
-            }
-            _ => self.refuse(StatusCode::NOT_FOUND, b"not found"),
+            _ => match path.strip_prefix("v1/invoke/") {
+                Some(name) => self.invoke(name, body, &session).await,
+                None => self.refuse(StatusCode::NOT_FOUND, b"not found"),
+            },
         }
+    }
+
+    /// `POST api/v1/invoke/<name>` with `body` for `session` (docs/WEB.md, "Commands"): the role
+    /// before the body (403), a permit of its pool within 10 s (503), then the body (413, 408)
+    /// and its arguments (400). The command runs in a task of its own, which keeps the permit
+    /// until it ends even when the client goes, and the answer's body keeps it until hyper has
+    /// taken the last byte: 200 with the value, 422 with the error.
+    async fn invoke<B: In>(&self, name: &str, body: B, session: &Session) -> Answer {
+        let Some(cmd) = WebCmd::from_name(name) else {
+            return self.refuse(StatusCode::NOT_FOUND, b"not found");
+        };
+        let (role, writes) = cmd.need();
+        if role == Role::Admin && session.role != Role::Admin {
+            self.counts.role.fetch_add(1, Relaxed);
+            return self.refuse(StatusCode::FORBIDDEN, b"refused for this session's role");
+        }
+        let pool = match writes {
+            true => &self.writes,
+            false => &self.reads[usize::from(session.role == Role::Admin)],
+        };
+        let Ok(Ok(permit)) = timeout(WAIT, Arc::clone(pool).acquire_owned()).await else {
+            let retry = [(header::RETRY_AFTER, "5")];
+            return (self.assets).answer(StatusCode::SERVICE_UNAVAILABLE, b"busy", &retry);
+        };
+        let args = read(body, (cmd.max_body(), WAIT))
+            .await
+            .and_then(|body| serde_json::from_slice::<Args>(&body).map_err(|_| BAD_ARGS));
+        let args = match args {
+            Ok(args) => args,
+            Err((status, why)) => return self.refuse(status, why),
+        };
+        let id = args.node.as_ref();
+        if writes || cmd == WebCmd::CheckProgram {
+            let node = id.map_or(String::new(), |id| format!(" node={id}"));
+            tracing::info!("web: s{} admin {name}{node}", session.n);
+        }
+        // Its node's: what it logs goes to that node's log too, as on the desktop.
+        let span = id.map_or_else(
+            tracing::Span::none,
+            |id| tracing::info_span!("node", node = %id),
+        );
+        let run = Arc::clone(&self.run);
+        let task = tokio::spawn(async move { (run(cmd, args).instrument(span).await, permit) });
+        let (status, json, permit) = match task.await {
+            Ok((Ok(json), permit)) => (StatusCode::OK, json, permit),
+            Ok((Err(Fail::Said(json)), permit)) => (StatusCode::UNPROCESSABLE_ENTITY, json, permit),
+            Ok((Err(Fail::Bad), _)) => return self.refuse(BAD_ARGS.0, BAD_ARGS.1),
+            Err(_) => return self.refuse(StatusCode::INTERNAL_SERVER_ERROR, b"it failed"),
+        };
+        let mut answer = self.json(status, json);
+        answer.body_mut().1 = Some(permit);
+        answer
     }
 
     /// `POST api/v1/login {"token": ...}` with its `body`: 204 with a new session's cookie, else
@@ -206,12 +347,11 @@ impl Site {
         }
     }
 
-    /// 200 with `value` as JSON.
-    fn json(&self, value: &impl Serialize) -> Answer {
-        let json = serde_json::to_vec(value).expect("the answers' types have no map to fail on");
+    /// `status` with `json`.
+    fn json(&self, status: StatusCode, json: Vec<u8>) -> Answer {
         let kind = [(header::CONTENT_TYPE, "application/json")];
-        let mut answer = self.assets.answer(StatusCode::OK, b"", &kind);
-        *answer.body_mut() = Full::new(json.into());
+        let mut answer = self.assets.answer(status, b"", &kind);
+        answer.body_mut().0 = json.into();
         answer
     }
 }

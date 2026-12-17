@@ -103,7 +103,12 @@ mod headless {
     };
     use tracing_subscriber::{EnvFilter, Layer, filter, fmt, prelude::*};
 
-    use crate::{config::Config, reconcile, sd_notify::notify, web::auth};
+    use crate::{
+        config::Config,
+        reconcile,
+        sd_notify::notify,
+        web::{self, auth},
+    };
 
     pub const FAILED: u8 = 1;
     pub const INVALID: u8 = 2;
@@ -281,7 +286,7 @@ mod headless {
         );
         let config = Arc::new(config);
         let started = zeal::start(ZealConfig {
-            paths,
+            paths: paths.clone(),
             // A bundled program never gets here: `start` refuses it in headless.
             resolver: Arc::new(|spec| registry::resolve_program(spec, |_| PathBuf::new())),
             customize: None,
@@ -311,7 +316,7 @@ mod headless {
         }
         // The newest file loaded, whose tokens the website reads: SIGHUP sends each one.
         let (loaded, newest) = watch::channel(Arc::clone(&config));
-        let site = crate::web::spawn(newest).await;
+        let site = web::spawn(newest, zeal.clone(), paths).await;
         // `[map] geoip`: DB-IP's table, fetched when absent and each month.
         if config.geoip {
             geo::keep_current(zeal.geo.clone(), geo::RETRY, std::time::SystemTime::now);
@@ -335,11 +340,19 @@ mod headless {
         tracing::info!("{name}: stopping the nodes");
         notify("STOPPING=1");
         reloads.abort();
+        let (site, writes) = site.unzip();
         if let Some(site) = site {
             site.abort();
         }
+        // The website's writes in flight end first: its kept-alive connections outlive it.
+        let stopped = async {
+            if let Some(writes) = &writes {
+                web::drain(writes).await;
+            }
+            stop(&zeal).await;
+        };
         tokio::select! {
-            () = stop(&zeal) => 0,
+            () = stopped => 0,
             _ = term.recv() => kill_nodes(&zeal),
             _ = int.recv() => kill_nodes(&zeal),
         }

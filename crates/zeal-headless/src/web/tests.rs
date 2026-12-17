@@ -22,13 +22,15 @@ use hyper::{
     Request, StatusCode,
     body::{Body, Bytes, Frame},
 };
-use launcher_core::http::{self, Answer};
+use launcher_core::http;
+use launcher_types::web::Role;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::watch};
 
 use super::{
-    Site,
+    Answer, Run, Site,
     assets::{Asset, Assets, EMBEDDED},
+    cmd::{Fail, WebCmd},
 };
 use crate::config::{self, Config};
 
@@ -90,7 +92,7 @@ fn serve(site: &'static Assets) -> SocketAddr {
             tx.send(listener.local_addr().expect("the port is bound"))
                 .expect("the test waits for the address");
             let (_keep, config) = watch::channel(config(""));
-            let site = Arc::new(Site::new(site, config));
+            let site = Arc::new(Site::new(site, config, fake(watch::channel(true).1).0));
             let route = move |request| Arc::clone(&site).route(request);
             http::serve(listener, 64, route).await;
         });
@@ -357,10 +359,38 @@ fn tokens(admin: &str, viewer: &str) -> String {
     )
 }
 
-/// A site on the test's own UI, with its config's sender for reloads.
+/// A site on the test's own UI, with its config's sender for reloads, and its commands'.
 struct Web {
     site: Arc<Site>,
     config: watch::Sender<Arc<Config>>,
+    /// Lets [`HELD`] commands run, while it says so.
+    open: watch::Sender<bool>,
+    /// The commands run so far.
+    ran: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The commands [`fake`] holds until the test lets them run.
+const HELD: [WebCmd; 2] = [WebCmd::CompareNodes, WebCmd::ApplyConfig];
+
+/// Commands that answer their name, as JSON, and `remove_node`'s 422: [`HELD`] ones once `open`
+/// says so. Also the count of the commands that started.
+fn fake(open: watch::Receiver<bool>) -> (Run, Arc<std::sync::atomic::AtomicUsize>) {
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&ran);
+    let run: Run = Arc::new(move |cmd, _| {
+        counted.fetch_add(1, Relaxed);
+        let mut open = open.clone();
+        Box::pin(async move {
+            if HELD.contains(&cmd) {
+                let _ = open.wait_for(|open| *open).await;
+            }
+            match cmd {
+                WebCmd::RemoveNode => Err(Fail::Said(b"\"refused\"".to_vec())),
+                _ => Ok(format!("\"{cmd:?}\"").into_bytes()),
+            }
+        })
+    });
+    (run, ran)
 }
 
 /// The loopback name a tunnel gives, and its page.
@@ -379,8 +409,15 @@ impl Web {
     fn new(admin: &str, viewer: &str) -> Self {
         lines();
         let (config, loaded) = watch::channel(config(&tokens(admin, viewer)));
-        let site = Arc::new(Site::new(site(), loaded));
-        Self { site, config }
+        let (open, gate) = watch::channel(true);
+        let (run, ran) = fake(gate);
+        let site = Arc::new(Site::new(site(), loaded, run));
+        Self {
+            site,
+            config,
+            open,
+            ran,
+        }
     }
 
     /// A SIGHUP that loads `admin` and `viewer`.
@@ -433,16 +470,9 @@ fn cookie(answer: &Answer) -> Option<String> {
     set.split(';').next().map(str::to_string)
 }
 
-/// `answer`'s body, which a `Full` holds whole, as text.
+/// `answer`'s body, which it holds whole, as text.
 fn text(answer: &Answer) -> String {
-    let mut body = answer.body().clone();
-    let waker = std::task::Waker::noop();
-    let frame = Pin::new(&mut body).poll_frame(&mut Context::from_waker(waker));
-    let bytes = match frame {
-        Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
-        _ => Bytes::new(),
-    };
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(&answer.body().0).into_owned()
 }
 
 thread_local! {
@@ -1119,5 +1149,399 @@ async fn no_token_or_cookie_is_ever_logged() {
     let hash = format!("{:x}", Sha256::digest(id));
     for secret in [&admin[7..], &viewer[7..], &wrong[7..], id, &hash] {
         assert!(!logged.contains(secret), "{secret}: {logged}");
+    }
+}
+
+// The commands: the table, the role, the bounds and the pools, on the fake commands.
+
+/// The desktop's commands the website has no route for, and why.
+const NOT_ROUTED: [(&str, &str); 2] = [
+    (
+        "handled in the browser",
+        "subscribe_logs unsubscribe_logs set_ui_visible open_path pick_data_dir pick_program",
+    ),
+    (
+        "desktop only",
+        "copy_diagnostics get_node_docs get_first_run_info import_legacy_state \
+         delete_legacy_state complete_first_run get_update_state get_update_info \
+         check_for_update install_update cancel_update",
+    ),
+];
+/// The commands a viewer runs, the admin's writes, and the admin's reads of the server's files.
+const VIEWER: &str = "list_nodes get_status log_history read_config get_settings get_node_peers \
+    get_peers get_origins get_series compare_nodes get_peer_history get_herd get_status_doc \
+    get_perf_view list_releases node_ids_with_files web_poll";
+const WRITES: &str = "add_node update_node remove_node start_node start_node_killing_stale \
+    stop_node restart_node apply_config reset_config set_settings choose_data_dir \
+    delete_node_data fetch_release refresh_releases geoip";
+const FILES: &str = "check_program free_space";
+
+fn unrouted() -> impl Iterator<Item = &'static str> {
+    NOT_ROUTED
+        .iter()
+        .flat_map(|(_, names)| names.split_whitespace())
+}
+
+impl Web {
+    /// `POST api/v1/invoke/<name>` with `body`, signed in with `cookie`, from the loopback page.
+    async fn invoke(&self, cookie: &str, name: &str, body: &str) -> Answer {
+        let headers = [LOCAL[0], LOCAL[1], JSON, ("cookie", cookie)];
+        let path = format!("/api/v1/invoke/{name}");
+        self.send("POST", &path, &headers, body).await
+    }
+
+    /// An admin's and a viewer's cookies.
+    async fn both(&self) -> (String, String) {
+        let admin = self.signed_in(LOCAL, &token("zeal_a_", 'a')).await;
+        (admin, self.signed_in(LOCAL, &token("zeal_v_", 'v')).await)
+    }
+}
+
+fn both_tokens() -> Web {
+    Web::new(&token("zeal_a_", 'a'), &token("zeal_v_", 'v'))
+}
+
+#[test]
+fn every_desktop_command_is_routed_with_its_role_or_listed_with_why_not() {
+    let build = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/build.rs");
+    let build = std::fs::read_to_string(build).expect("src-tauri/build.rs");
+    let list = build.split_once("const COMMANDS: &[&str] = &[");
+    let list = list
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .expect("COMMANDS");
+    let commands: Vec<&str> = (list.0.split(','))
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert_eq!(commands.len(), 50, "{commands:?}");
+    let unrouted: Vec<&str> = unrouted().collect();
+    for name in &commands {
+        let routed = WebCmd::from_name(name).is_some();
+        assert_ne!(
+            routed,
+            unrouted.contains(name),
+            "{name}: routed or listed, not both"
+        );
+    }
+    assert!(unrouted.iter().all(|name| commands.contains(name)));
+
+    let mut seen = Vec::new();
+    for (names, need) in [
+        (VIEWER, (Role::Viewer, false)),
+        (WRITES, (Role::Admin, true)),
+        (FILES, (Role::Admin, false)),
+    ] {
+        for name in names.split_whitespace() {
+            let cmd = WebCmd::from_name(name).expect("routed");
+            assert_eq!(cmd.need(), need, "{name}");
+            assert!(!seen.contains(&cmd), "{name} twice");
+            seen.push(cmd);
+        }
+    }
+    assert_eq!(
+        [VIEWER, WRITES, FILES].map(|names| names.split_whitespace().count()),
+        [17, 15, 2]
+    );
+    assert_eq!(seen.len(), WebCmd::ALL.len());
+    let max = |name| WebCmd::from_name(name).expect("routed").max_body();
+    assert_eq!((max("apply_config"), max("start_node")), (65536, 16384));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_viewer_runs_the_reads_gets_403_for_the_rest_and_an_unrouted_name_gets_404() {
+    let web = both_tokens();
+    let (admin, viewer) = web.both().await;
+    for name in WRITES.split_whitespace().chain(FILES.split_whitespace()) {
+        // The role comes first: a body that does not parse is not read.
+        let answer = web.invoke(&viewer, name, "{not json").await;
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+    assert_eq!(web.site.counts.role.load(Relaxed), 17);
+    assert_eq!(web.ran.load(Relaxed), 0);
+    for name in VIEWER.split_whitespace() {
+        let answer = web.invoke(&viewer, name, "{}").await;
+        assert_eq!(answer.status(), StatusCode::OK, "{name}");
+        assert_eq!(
+            text(&answer),
+            format!(
+                "{:?}",
+                format!("{:?}", WebCmd::from_name(name).expect("routed"))
+            )
+        );
+    }
+    for name in unrouted().chain(["nothing", "", "list_nodes/x", "List_Nodes"]) {
+        let answer = web.invoke(&admin, name, "{}").await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    assert_eq!(web.ran.load(Relaxed), 17);
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_and_head_to_a_command_get_405_and_run_nothing() {
+    let web = both_tokens();
+    let (admin, _) = web.both().await;
+    let headers = [
+        LOCAL[0],
+        ("cookie", &admin),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    for method in ["GET", "HEAD"] {
+        for name in WRITES.split_whitespace().chain(FILES.split_whitespace()) {
+            let path = format!("/api/v1/invoke/{name}");
+            let answer = web.send(method, &path, &headers, "").await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {name}"
+            );
+            assert_eq!(answer.headers()["allow"], "POST");
+        }
+    }
+    assert_eq!(web.ran.load(Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_is_at_most_16_kib_or_64_for_apply_config_and_arrives_within_10_s() {
+    let web = both_tokens();
+    let (admin, _) = web.both().await;
+    // `{"node":"fake-0"}` and spaces, to `len` bytes.
+    let body = |len: usize| format!("{{\"node\":\"fake-0\"}}{}", " ".repeat(len - 17));
+    for (name, max) in [("start_node", 16 * 1024), ("apply_config", 64 * 1024)] {
+        let fits = web.invoke(&admin, name, &body(max)).await;
+        assert_eq!(fits.status(), StatusCode::OK, "{name}");
+        let large = web.invoke(&admin, name, &body(max + 1)).await;
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE, "{name}");
+    }
+    let mut slow = Request::post("/api/v1/invoke/apply_config");
+    for (name, value) in [LOCAL[0], LOCAL[1], JSON, ("cookie", &admin)] {
+        slow = slow.header(name, value);
+    }
+    let started = tokio::time::Instant::now();
+    let slow = web.ask(slow.body(Stalled).expect("a request")).await;
+    assert_eq!(slow.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(web.site.writes.available_permits(), 16);
+    let get = [LOCAL[0], ("cookie", admin.as_str())];
+    let with_body = web.send("GET", "/api/v1/session", &get, "{}").await;
+    assert_eq!(with_body.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        web.send("GET", "/api/v1/session", &get, "").await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_have_4_permits_a_role_and_a_command_keeps_its_own_after_its_client_goes() {
+    let web = Arc::new(both_tokens());
+    let (admin, viewer) = web.both().await;
+    web.open.send_replace(false);
+    let asks: Vec<_> = (0..20)
+        .map(|_| {
+            let (web, viewer) = (Arc::clone(&web), viewer.clone());
+            tokio::spawn(async move { web.invoke(&viewer, "compare_nodes", "{}").await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(web.ran.load(Relaxed), 4);
+    assert_eq!(web.site.reads[0].available_permits(), 0);
+
+    // An admin's poll, and a write, run while every viewer permit is held.
+    let poll = web.invoke(&admin, "web_poll", "{}").await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    let apply = {
+        let (web, admin) = (Arc::clone(&web), admin.clone());
+        tokio::spawn(async move { web.invoke(&admin, "apply_config", "{}").await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        web.invoke(&admin, "web_poll", "{}").await.status(),
+        StatusCode::OK
+    );
+
+    // The clients go after their heads: the four that run keep their permits till they end.
+    for ask in &asks {
+        ask.abort();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(web.site.reads[0].available_permits(), 0);
+    let started = tokio::time::Instant::now();
+    let busy = web.invoke(&viewer, "get_herd", "{}").await;
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "5");
+    assert_eq!(busy.headers()["cache-control"], "no-store");
+
+    web.open.send_replace(true);
+    assert_eq!(apply.await.expect("it answers").status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(web.site.reads[0].available_permits(), 4);
+    assert_eq!(web.site.writes.available_permits(), 16);
+    // The 4 held, the 2 polls and the write: no other command ran.
+    assert_eq!(web.ran.load(Relaxed), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_drain_waits_for_the_writes_in_flight_then_every_write_gets_503() {
+    let web = Arc::new(both_tokens());
+    let (admin, _) = web.both().await;
+    web.open.send_replace(false);
+    let apply = {
+        let (web, admin) = (Arc::clone(&web), admin.clone());
+        tokio::spawn(async move {
+            let answer = web.invoke(&admin, "apply_config", "{}").await;
+            (answer.status(), tokio::time::Instant::now())
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let writes = Arc::clone(&web.site.writes);
+    let drained = tokio::spawn(async move {
+        super::drain(&writes).await;
+        tokio::time::Instant::now()
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!drained.is_finished());
+    web.open.send_replace(true);
+    let (status, applied) = apply.await.expect("it answers");
+    assert_eq!(status, StatusCode::OK);
+    assert!(applied <= drained.await.expect("the drain returns"));
+
+    // On a kept-alive connection, after the drain: 503 at once.
+    let started = tokio::time::Instant::now();
+    let late = web
+        .invoke(&admin, "start_node", "{\"node\":\"fake-0\"}")
+        .await;
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(
+        web.invoke(&admin, "list_nodes", "{}").await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_admin_write_is_logged_once_with_its_node_and_never_an_argument() {
+    let web = Arc::new(both_tokens());
+    let (admin, viewer) = web.both().await;
+    let lines = lines();
+    let starts: Vec<_> = (0..8)
+        .map(|n| {
+            let (web, admin) = (Arc::clone(&web), admin.clone());
+            let body = format!("{{\"node\":\"fake-{n}\",\"path\":\"/SECRET-PATH\"}}");
+            tokio::spawn(async move { web.invoke(&admin, "start_node", &body).await.status() })
+        })
+        .collect();
+    for start in starts {
+        assert_eq!(start.await.expect("it answers"), StatusCode::OK);
+    }
+    let check = "{\"kind\":\"zebrad\",\"path\":\"/SECRET-PATH\"}";
+    for (cookie, name) in [
+        (&admin, "check_program"),
+        (&admin, "free_space"),
+        (&viewer, "list_nodes"),
+    ] {
+        assert_eq!(
+            web.invoke(cookie, name, check).await.status(),
+            StatusCode::OK
+        );
+    }
+    let logged: Vec<String> = lines.try_iter().collect();
+    let audit: Vec<&String> = logged
+        .iter()
+        .filter(|line| line.contains("web: s"))
+        .collect();
+    assert_eq!(audit.len(), 9, "{logged:?}");
+    for n in 0..8 {
+        let line = format!("web: s1 admin start_node node=fake-{n}\n");
+        assert_eq!(
+            audit.iter().filter(|l| l.ends_with(&line)).count(),
+            1,
+            "{logged:?}"
+        );
+    }
+    assert!(
+        audit
+            .iter()
+            .any(|l| l.ends_with("web: s1 admin check_program\n"))
+    );
+    assert!(!logged.concat().contains("SECRET"), "{logged:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_has_a_fixed_body_and_every_command_answer_is_no_store_json() {
+    const SENTINEL: &str = "SENTINEL-c0ffee";
+    let web = Arc::new(both_tokens());
+    let (admin, viewer) = web.both().await;
+    let json = [
+        ("content-type", "application/json"),
+        ("x-content-type-options", "nosniff"),
+    ];
+    for (status, answer) in [
+        (200, web.invoke(&admin, "list_nodes", "{}").await),
+        (422, web.invoke(&admin, "remove_node", "{}").await),
+    ] {
+        assert_eq!(answer.status().as_u16(), status);
+        for (name, value) in json.iter().chain([&("cache-control", "no-store")]) {
+            assert_eq!(answer.headers()[*name], *value, "{status} {name}");
+        }
+    }
+    assert_eq!(
+        text(&web.invoke(&admin, "remove_node", "{}").await),
+        "\"refused\""
+    );
+
+    let path = format!("/api/v1/invoke/{SENTINEL}?q={SENTINEL}");
+    let mut slow = Request::post(format!("/api/v1/invoke/apply_config?q={SENTINEL}"));
+    for (name, value) in [LOCAL[0], LOCAL[1], JSON, ("cookie", &admin)] {
+        slow = slow.header(name, value);
+    }
+    let large = format!("{{\"node\":\"{SENTINEL}\"}}{}", SENTINEL.repeat(2000));
+    let admin_post = [LOCAL[0], LOCAL[1], JSON, ("cookie", admin.as_str())];
+    let text_post = [LOCAL[0], LOCAL[1], ("cookie", admin.as_str())];
+    let answers = [
+        (
+            400,
+            web.invoke(
+                &admin,
+                "start_node",
+                &format!("{{\"node\":\"{SENTINEL} x\"}}"),
+            )
+            .await,
+        ),
+        (
+            400,
+            web.invoke(&admin, "start_node", &format!("{{{SENTINEL}"))
+                .await,
+        ),
+        (
+            401,
+            web.send("POST", &path, &[LOCAL[0], LOCAL[1], JSON], SENTINEL)
+                .await,
+        ),
+        (403, web.invoke(&viewer, "stop_node", SENTINEL).await),
+        (
+            403,
+            web.send(
+                "POST",
+                &path,
+                &[LOCAL[0], JSON, ("cookie", &admin)],
+                SENTINEL,
+            )
+            .await,
+        ),
+        (404, web.send("POST", &path, &admin_post, SENTINEL).await),
+        (
+            405,
+            web.send("GET", &path, &[LOCAL[0], ("cookie", &admin)], "")
+                .await,
+        ),
+        (408, web.ask(slow.body(Stalled).expect("a request")).await),
+        (413, web.invoke(&admin, "start_node", &large).await),
+        (415, web.send("POST", &path, &text_post, SENTINEL).await),
+    ];
+    for (status, answer) in &answers {
+        assert_eq!(answer.status().as_u16(), *status);
+        assert_eq!(answer.headers()["cache-control"], "no-store", "{status}");
+        let said = format!("{:?}{}", answer.headers(), text(answer));
+        assert!(!said.contains(SENTINEL), "{status}: {said}");
     }
 }

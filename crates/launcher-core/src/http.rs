@@ -16,7 +16,7 @@ use std::{
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     header::{ALLOW, CONTENT_TYPE, HOST, HeaderValue},
     http::uri::Authority,
     server::conn::http1,
@@ -52,11 +52,13 @@ pub type Answer = Response<Full<Bytes>>;
 const TEXT: &str = "text/plain; charset=utf-8";
 
 /// Serves the connections `listener` accepts with `route`, for as long as Zeal runs: at most
-/// `connections` at once, and one accepted past them is closed at once.
-pub async fn serve<R, F>(listener: TcpListener, connections: usize, route: R)
+/// `connections` at once, and one accepted past them is closed at once. An answer's body is
+/// dropped once hyper has taken its last byte, so it may hold what the answer needs till then.
+pub async fn serve<R, F, B>(listener: TcpListener, connections: usize, route: R)
 where
     R: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
-    F: Future<Output = Answer> + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
 {
     let slots = Arc::new(Semaphore::new(connections));
     loop {
