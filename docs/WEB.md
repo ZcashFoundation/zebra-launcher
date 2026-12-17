@@ -88,12 +88,12 @@ Every request needs exactly one `Host` (400), and a `GET` has no body (400). A r
 A `GET` to `/api/` that the browser says another site's page asked for (`Sec-Fetch-Site:
 cross-site` or `same-site`) gets 403.
 
-There is no allow-list of hosts. The proxy passes the browser's `Host` on, and a proxy that
-rewrites it makes every sign-in fail with 403, so the mistake fails closed (the sign-in page says
-so). A DNS-rebinding page can load the page and its files, which hold no data, but gets no
-cookie and cannot sign in. Zeal reads no `X-Forwarded-For`, `-Proto` or `-Host`: the cookie's
-form and the origin allowed come from `Host` and `Origin` alone, and Zeal decides nothing by a
-client's address.
+There is no allow-list of hosts. The proxy passes the browser's `Host` on, port included, and a
+proxy that rewrites it makes every sign-in fail with 403, so the mistake fails closed (the
+sign-in page says so). A DNS-rebinding page can load the page and its files, which hold no data,
+but gets no cookie and cannot sign in. Zeal reads no `X-Forwarded-For`, `-Proto` or `-Host`: the
+cookie's form and the origin allowed come from `Host` and `Origin` alone, and Zeal decides
+nothing by a client's address.
 
 Failed sign-ins, the requests these checks refuse and those refused for their role are counted,
 and logged at most once a minute, as `web: N failed sign-ins, R refused for their role, O refused
@@ -189,8 +189,9 @@ backend there. Zeal cannot be served under a path prefix.
 
 ## Reverse proxy
 
-Zeal trusts the proxy to end TLS, to pass the browser's `Host` on, and to buffer request bodies,
-so a slow client waits at the proxy rather than in one of Zeal's 64 connections.
+Zeal trusts the proxy to end TLS, to pass the browser's `Host` on as it came, port included, and
+to buffer request bodies, so a slow client waits at the proxy rather than in one of Zeal's 64
+connections.
 
 Caddy, with automatic HTTPS:
 
@@ -220,7 +221,9 @@ server {
     gzip_types application/json;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
-    proxy_set_header Host $host;        # nginx sends 127.0.0.1:9901 otherwise, and every sign-in gets 403
+    # The browser's Host as sent, port included: nginx sends 127.0.0.1:9901 without this
+    # line, and $host drops a port other than 443. Either way every sign-in gets 403.
+    proxy_set_header Host $http_host;
     proxy_read_timeout 180s;            # apply_config waits for a stop, then a start
     proxy_max_temp_file_size 0;         # peer lists and logs never spill to the proxy's disk
     limit_conn zeal_conn 16;            # request bodies are buffered by default (proxy_request_buffering)
