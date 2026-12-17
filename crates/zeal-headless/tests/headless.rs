@@ -1199,22 +1199,19 @@ fn ask_website(port: u16, method: &str, path: &str, headers: &str, body: &str) -
     (head.split(' ').nth(1).unwrap_or_default().to_string(), head)
 }
 
-/// A SIGHUP publishes the file's tokens before its new data_dir waits for a restart.
+/// A SIGHUP publishes the file's tokens before the rest of the file is refused: a node whose
+/// network changed, or a new data_dir that waits for a restart.
 #[test]
-fn sighup_rotates_the_tokens_even_when_a_new_data_dir_waits_for_a_restart() {
+fn sighup_rotates_the_tokens_even_when_the_rest_of_the_file_is_refused() {
     let setup = Setup::new(0, "");
-    let [port] = free_ports(1)[..] else {
-        unreachable!("one port")
-    };
-    let (old, new) = (
-        format!("zeal_a_{}", "o".repeat(43)),
-        format!("zeal_a_{}", "n".repeat(43)),
-    );
+    let ports = free_ports(5);
+    let (port, fake) = (ports[0], node(0, &ports[1..]));
+    let [old, mid, new] = ["o", "m", "n"].map(|c| format!("zeal_a_{}", c.repeat(43)));
     let web = |token: &str| {
         let hash = token_hash(token);
         format!("[web]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{hash}\"\n")
     };
-    setup.write(&web(&old));
+    setup.write(&(web(&old) + &fake));
     let (mut child, notify) = setup.run("ok");
     assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
     let sign_in = |token: &str| {
@@ -1236,38 +1233,46 @@ fn sighup_rotates_the_tokens_even_when_a_new_data_dir_waits_for_a_restart() {
         let cookie = format!("Cookie: {cookie}\r\n");
         ask_website(port, "GET", "/api/v1/session", &cookie, "").0
     };
-    let (status, cookie) = sign_in(&old);
+    let (status, first) = sign_in(&old);
     assert_eq!(status, "204", "{}", setup.stderr());
-    assert!(cookie.starts_with(&format!("zeal-{port}=")), "{cookie}");
-    assert_eq!(session(&cookie), "200");
+    assert!(first.starts_with(&format!("zeal-{port}=")), "{first}");
+    assert_eq!(session(&first), "200");
 
-    let moved = setup.dir.path().join("moved");
+    // Each file is refused after its token replaced the one before: the session signed in with
+    // that one ends, and only the new token signs in.
     let status_addr = format!("status_addr = \"127.0.0.1:{}\"", setup.port);
-    let text = format!(
-        "data_dir = {moved:?}\nname = \"bench\"\n{status_addr}\n{}",
-        web(&new)
-    );
-    fs::write(&setup.config, text).expect("the config can be written");
-    sighup(&child);
+    let file = |dir: &str, rest: String| {
+        let dir = setup.dir.path().join(dir);
+        format!("data_dir = {dir:?}\nname = \"bench\"\n{status_addr}\n{rest}")
+    };
+    let rotate = |text: String, refused: &str, [was, cookie]: [&str; 2], token: &str| {
+        fs::write(&setup.config, text).expect("the config can be written");
+        sighup(&child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !setup.stderr().contains(refused) {
+            assert!(Instant::now() < deadline, "{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(session(cookie), "401");
+        assert_eq!(sign_in(was).0, "401");
+        let (status, fresh) = sign_in(token);
+        assert_eq!((status.as_str(), session(&fresh).as_str()), ("204", "200"));
+        fresh
+    };
+    let mainnet = file("data", web(&mid) + &fake.replace("testnet", "mainnet"));
+    let refused = "node fake-0: launcher.json has it with another kind, network or prune";
+    let second = rotate(mainnet, refused, [&old, &first], &mid);
+    let moved = setup.dir.path().join("moved");
     let waits = format!("a new data_dir, {}, waits for a restart", moved.display());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !setup.stderr().contains(&waits) {
-        assert!(Instant::now() < deadline, "{}", setup.stderr());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let elsewhere = file("moved", web(&new) + &fake);
+    let third = rotate(elsewhere, &waits, [&mid, &second], &new);
     let logged = setup.stderr();
-    assert!(logged.contains("web: tokens reloaded"), "{logged}");
+    let reloads = logged.matches("web: tokens reloaded").count();
+    assert_eq!(reloads, 2, "{logged}");
     assert!(logged.contains("web: s1 admin signed in"), "{logged}");
-    assert_eq!(session(&cookie), "401");
-    assert_eq!(sign_in(&old).0, "401");
-    let (status, fresh) = sign_in(&new);
-    assert_eq!((status.as_str(), session(&fresh).as_str()), ("204", "200"));
-    for secret in [
-        &old[7..],
-        &new[7..],
-        cookie.split('=').nth(1).unwrap_or("none"),
-    ] {
-        assert!(!setup.stderr().contains(secret), "{secret}");
+    let cookies = [&first, &second, &third].map(|c| c.split('=').nth(1).unwrap_or("none"));
+    for secret in [&old[7..], &mid[7..], &new[7..]].into_iter().chain(cookies) {
+        assert!(!logged.contains(secret), "{secret}");
     }
     sigterm(&child);
     assert_eq!(

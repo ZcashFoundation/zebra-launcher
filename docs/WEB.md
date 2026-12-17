@@ -31,10 +31,11 @@ listens only once `admin_token` is set, and binds at the start: the first token 
   whose prefix names the other role (a `zeal_v_` token pasted into `admin_token`) is refused, and
   the log says once: `web: a viewer token matches admin_token; fix headless.toml`.
 - **Rotation.** Run the command again, replace the line, and `systemctl reload zeal-headless`.
-  The reload reads the tokens before anything else it applies, a new `data_dir` that waits for a
-  restart included, and logs `web: tokens reloaded`. Every session signed in with a hash that its
-  role's key no longer holds ends at once: a new `admin_token` ends the admin sessions only,
-  removing `viewer_token` ends every viewer's, and swapping the two ends both.
+  The reload applies the tokens as soon as it reads the file, even one whose new `data_dir`
+  waits for a restart or whose node it refuses ([HEADLESS.md](HEADLESS.md#reloading)), and logs
+  `web: tokens reloaded`. Every session signed in with a hash that its role's key no longer
+  holds ends at once: a new `admin_token` ends the admin sessions only, removing `viewer_token`
+  ends every viewer's, and swapping the two ends both.
 - **Keep the admin token like an SSH key.** Whoever has it controls the nodes as the `zeal`
   user. Whoever can write `headless.toml` can make themselves admin, so `check` warns when the
   file or its folder is writable by group or others.
