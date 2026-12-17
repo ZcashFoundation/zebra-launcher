@@ -56,6 +56,24 @@ What the launcher protects:
   or a token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
   (16 at once, an 8 KiB head within 5 s, dropped once its client takes nothing for 30 s), and
   no client address is logged.
+- **The website's sign-in** ([WEB.md](WEB.md)). `zeal-headless` serves the interface on
+  `127.0.0.1:9901`, to be reached through an SSH tunnel or a reverse proxy that does TLS.
+  - **Tokens** are 32 random bytes, made by `zeal-headless token` and shown once. `headless.toml`
+    holds only their sha256 (no slow hash: they are not passwords, and a slow one would let
+    anyone spend Zeal's CPU). A token signs in as the role of the key that holds its hash, never
+    of its prefix. A reload with a new hash ends the sessions of the old one at once. Treat the
+    admin token like an SSH key.
+  - **Sessions** are 32 random bytes, new at each sign-in, kept in memory under their sha256 and
+    tied to the `Host` they signed in through, for 8 hours (admin) or 24 (viewer). The cookie is
+    `HttpOnly` and `SameSite=Strict`: `__Host-zeal` and `Secure` through https, and
+    `zeal-<port>` only through an http page of this computer.
+  - **No token in a URL**, ever: the token goes only in the sign-in's body, from a secure
+    context. A sign-in or any other request that is not a `GET` needs `Origin` to be the page of
+    its own `Host` (https, or http on loopback) and a JSON body, so another site cannot post to
+    it. `X-Forwarded-*` is never read.
+  - **Never logged:** tokens, cookies, session ids or their hashes, request bodies and client
+    addresses. The log names a session only as `s<n>` with its role, and counts failed sign-ins
+    and refusals in one line a minute at most.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

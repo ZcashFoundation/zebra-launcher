@@ -1,22 +1,36 @@
 //! The website's route through launcher-core's server on 127.0.0.1:0, as a browser or a proxy
-//! reaches it.
+//! reaches it, and its sign-in, sessions and checks in process, on a paused clock.
 
 use std::{
-    future::ready,
+    cell::RefCell,
+    convert::Infallible,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::Ordering::Relaxed,
+        mpsc::{Receiver, Sender, channel},
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use launcher_core::http;
+use http_body_util::Full;
+use hyper::{
+    Request, StatusCode,
+    body::{Body, Bytes, Frame},
+};
+use launcher_core::http::{self, Answer};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 use super::{
+    Site,
     assets::{Asset, Assets, EMBEDDED},
-    route,
 };
+use crate::config::{self, Config};
 
 const HOST: &str = "Host: localhost:9901\r\n";
 const GZIP: &str = "Accept-Encoding: br, gzip;q=0.9\r\n";
@@ -52,6 +66,17 @@ fn site() -> &'static Assets {
     }))
 }
 
+/// The config with `web`, its `[web]` table, from a file in a folder that is gone once it is
+/// read.
+fn config(web: &str) -> Arc<Config> {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("headless.toml");
+    let data = dir.path().join("data");
+    let text = format!("data_dir = {data:?}\nname = \"bench\"\n[web]\n{web}\n");
+    std::fs::write(&path, text).expect("the config can be written");
+    Arc::new(config::load(&path).expect("the config loads"))
+}
+
 /// Serves `site` on 127.0.0.1:0 from a thread of its own, for the rest of the test binary's run.
 fn serve(site: &'static Assets) -> SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -64,7 +89,10 @@ fn serve(site: &'static Assets) -> SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
             tx.send(listener.local_addr().expect("the port is bound"))
                 .expect("the test waits for the address");
-            http::serve(listener, 64, move |request| ready(route(site, &request))).await;
+            let (_keep, config) = watch::channel(config(""));
+            let site = Arc::new(Site::new(site, config));
+            let route = move |request| Arc::clone(&site).route(request);
+            http::serve(listener, 64, route).await;
         });
     });
     rx.recv().expect("the server binds")
@@ -135,7 +163,8 @@ fn every_answer_the_route_makes_has_the_csp_and_the_same_origin_headers() {
         ("200", index),
         ("200", get(own, WASM, &format!("{HOST}{GZIP}"))),
         ("400", get(own, "/", "")),
-        ("404", get(own, "/api/v1/session", HOST)),
+        ("401", get(own, "/api/v1/session", HOST)),
+        ("404", get(own, "/nothing", HOST)),
         ("405", ask(own, options.as_bytes())),
         ("406", get(own, WASM, HOST)),
         ("414", get(own, &format!("/{}", "a".repeat(256)), HOST)),
@@ -158,7 +187,7 @@ fn every_answer_the_route_makes_has_the_csp_and_the_same_origin_headers() {
             .contains("access-control-");
         assert!(!cors, "{answer}");
     }
-    assert_eq!(header(&answers[4].1, "allow"), Some("GET"));
+    assert_eq!(header(&answers[5].1, "allow"), Some("GET"));
 }
 
 #[test]
@@ -309,4 +338,786 @@ fn hyper_is_built_without_tracing() {
     let dependencies = dependencies.split(']').next().unwrap_or_default();
     assert!(dependencies.contains("\"http\""), "{hyper}");
     assert!(!dependencies.contains("\"tracing"), "{hyper}");
+}
+
+// Sign-in, sessions and the checks, in process.
+
+/// A token of `prefix` whose 43 characters are all `c`.
+fn token(prefix: &str, c: char) -> String {
+    format!("{prefix}{}", String::from(c).repeat(43))
+}
+
+/// The `[web]` keys that hold `admin` and `viewer`'s hashes.
+fn tokens(admin: &str, viewer: &str) -> String {
+    let hash = |token: &str| format!("sha256:{:x}", Sha256::digest(token));
+    format!(
+        "admin_token = \"{}\"\nviewer_token = \"{}\"",
+        hash(admin),
+        hash(viewer)
+    )
+}
+
+/// A site on the test's own UI, with its config's sender for reloads.
+struct Web {
+    site: Arc<Site>,
+    config: watch::Sender<Arc<Config>>,
+}
+
+/// The loopback name a tunnel gives, and its page.
+const LOCAL: [(&str, &str); 2] = [
+    ("host", "localhost:9901"),
+    ("origin", "http://localhost:9901"),
+];
+/// An https name through a proxy, and its page.
+const PROXIED: [(&str, &str); 2] = [
+    ("host", "zeal.example.org"),
+    ("origin", "https://zeal.example.org"),
+];
+const JSON: (&str, &str) = ("content-type", "application/json");
+
+impl Web {
+    fn new(admin: &str, viewer: &str) -> Self {
+        lines();
+        let (config, loaded) = watch::channel(config(&tokens(admin, viewer)));
+        let site = Arc::new(Site::new(site(), loaded));
+        Self { site, config }
+    }
+
+    /// A SIGHUP that loads `admin` and `viewer`.
+    fn reload(&self, admin: &str, viewer: &str) {
+        self.config.send_replace(config(&tokens(admin, viewer)));
+    }
+
+    async fn ask<B: super::In>(&self, request: Request<B>) -> Answer {
+        Arc::clone(&self.site).route(request).await
+    }
+
+    /// `method path` with `headers` and `body`.
+    async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = Full::new(Bytes::from(body.to_owned()));
+        self.ask(request.body(body).expect("a valid request")).await
+    }
+
+    /// A sign-in with `token` from the page of `at`, `cookie` presented.
+    async fn sign_in(&self, at: [(&str, &str); 2], token: &str, cookie: &str) -> Answer {
+        let body = format!("{{\"token\":\"{token}\"}}");
+        let headers = [at[0], at[1], JSON, ("cookie", cookie)];
+        self.send("POST", "/api/v1/login", &headers, &body).await
+    }
+
+    /// The `name=id` a sign-in through `at` with `token` sets.
+    async fn signed_in(&self, at: [(&str, &str); 2], token: &str) -> String {
+        let answer = self.sign_in(at, token, "").await;
+        assert_eq!(answer.status(), StatusCode::NO_CONTENT, "{token}");
+        cookie(&answer).expect("a cookie")
+    }
+
+    /// `GET api/v1/session` through `host` with `cookie`.
+    async fn session(&self, host: &str, cookie: &str) -> Answer {
+        let headers = [("host", host), ("cookie", cookie)];
+        self.send("GET", "/api/v1/session", &headers, "").await
+    }
+
+    async fn status(&self, host: &str, cookie: &str) -> StatusCode {
+        self.session(host, cookie).await.status()
+    }
+}
+
+/// The `name=value` of `answer`'s `Set-Cookie`.
+fn cookie(answer: &Answer) -> Option<String> {
+    let set = answer.headers().get("set-cookie")?.to_str().ok()?;
+    set.split(';').next().map(str::to_string)
+}
+
+/// `answer`'s body, which a `Full` holds whole, as text.
+fn text(answer: &Answer) -> String {
+    let mut body = answer.body().clone();
+    let waker = std::task::Waker::noop();
+    let frame = Pin::new(&mut body).poll_frame(&mut Context::from_waker(waker));
+    let bytes = match frame {
+        Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
+        _ => Bytes::new(),
+    };
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+thread_local! {
+    /// Where the lines this thread logs go, while its test reads them.
+    static LINES: RefCell<Option<Sender<String>>> = const { RefCell::new(None) };
+}
+
+/// The lines this thread logs from now on, through one subscriber for the whole test binary.
+/// [`Web::new`] sets it first, before any of the website's events is logged: tracing keeps an
+/// event's interest from its first use, so a subscriber of a test's own could miss an event
+/// that another test's thread logged first.
+fn lines() -> Receiver<String> {
+    struct Lines;
+    impl Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(buf).into_owned();
+            LINES.with_borrow(|tx| tx.as_ref().map(|tx| tx.send(line)));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static ONE: OnceLock<()> = OnceLock::new();
+    ONE.get_or_init(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| Lines);
+        tracing::subscriber::set_global_default(subscriber.finish()).expect("the only one");
+    });
+    let (tx, rx) = channel();
+    LINES.set(Some(tx));
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_session_every_api_route_but_the_sign_in_gets_401() {
+    let web = Web::new(&token("zeal_a_", 'a'), &token("zeal_v_", 'v'));
+    let post = [LOCAL[0], LOCAL[1], JSON];
+    for answer in [
+        web.session("localhost:9901", "").await,
+        web.session("localhost:9901", "zeal-9901=nothing").await,
+        web.send("POST", "/api/v1/logout", &post, "{}").await,
+        web.send("POST", "/api/v1/invoke/stop_node", &post, "{}")
+            .await,
+        web.send("GET", "/api/v1/nothing", &[LOCAL[0]], "").await,
+    ] {
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+        // No name, version, build or path: the same fixed body each time.
+        assert_eq!(text(&answer), "not signed in");
+        assert_eq!(answer.headers()["cache-control"], "no-store");
+        assert!(answer.headers().get("set-cookie").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_signs_in_only_as_the_role_of_the_key_that_holds_it() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let web = Web::new(&admin, &viewer);
+    let wrong = [
+        token("zeal_a_", 'b'),
+        token("zeal_v_", 'b'),
+        format!("{admin}a"),
+        admin[..49].to_string(),
+        admin.replace("zeal_a_", "zeal_x_"),
+        String::new(),
+    ];
+    for token in &wrong {
+        let answer = web.sign_in(LOCAL, token, "").await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{token}");
+        assert_eq!(text(&answer), "not signed in");
+        assert!(cookie(&answer).is_none());
+    }
+    assert_eq!(web.site.counts.failed.load(Relaxed), 6);
+
+    // A viewer: its session says so, and a write is refused for its role.
+    let cookie = web.signed_in(LOCAL, &viewer).await;
+    let session = web.session("localhost:9901", &cookie).await;
+    assert_eq!(session.status(), StatusCode::OK);
+    let about: serde_json::Value = serde_json::from_str(&text(&session)).expect("json");
+    assert_eq!(about["role"], "viewer");
+    assert_eq!(about["name"], "bench");
+    assert_eq!(about["bundled_offered"], false);
+    let stop = [LOCAL[0], LOCAL[1], JSON, ("cookie", &cookie)];
+    let refused = web
+        .send("POST", "/api/v1/invoke/stop_node", &stop, "{}")
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(web.site.counts.role.load(Relaxed), 1);
+
+    // A token whose prefix names the other key's role: 401, and one line in the log.
+    let (as_admin, as_viewer) = (token("zeal_v_", 'x'), token("zeal_a_", 'y'));
+    let web = Web::new(&as_admin, &as_viewer);
+    let lines = lines();
+    for token in [&as_viewer, &as_viewer, &as_admin] {
+        let answer = web.sign_in(LOCAL, token, "").await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{token}");
+    }
+    let lines: Vec<String> = lines.try_iter().collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("web: a admin token matches viewer_token"),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reload_ends_the_sessions_whose_key_holds_another_hash() {
+    let (admin, viewer, other) = (
+        token("zeal_a_", 'a'),
+        token("zeal_v_", 'v'),
+        token("zeal_a_", 'o'),
+    );
+    let web = Web::new(&admin, &viewer);
+    let host = "localhost:9901";
+    let a = web.signed_in(LOCAL, &admin).await;
+    let v = web.signed_in(LOCAL, &viewer).await;
+    // A new admin hash ends the admin sessions only.
+    web.reload(&other, &viewer);
+    assert_eq!(web.status(host, &a).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(web.status(host, &v).await, StatusCode::OK);
+    let a = web.signed_in(LOCAL, &other).await;
+    assert_eq!(web.status(host, &a).await, StatusCode::OK);
+
+    // Swapped keys end both roles' sessions: each hash now names the other role.
+    let (swapped_admin, swapped_viewer) = (token("zeal_v_", 'v'), token("zeal_a_", 'o'));
+    web.reload(&swapped_admin, &swapped_viewer);
+    for cookie in [&a, &v] {
+        assert_eq!(web.status(host, cookie).await, StatusCode::UNAUTHORIZED);
+    }
+    for token in [&other, &viewer] {
+        assert_eq!(
+            web.sign_in(LOCAL, token, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_never_reuses_a_cookie_or_reads_a_token_from_the_url() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    let old = web.signed_in(LOCAL, &admin).await;
+    let logout = [LOCAL[0], LOCAL[1], JSON, ("cookie", &old)];
+    let out = web.send("POST", "/api/v1/logout", &logout, "{}").await;
+    assert_eq!(out.status(), StatusCode::NO_CONTENT);
+    assert_eq!(out.headers()["cache-control"], "no-store");
+    let cleared = "zeal-9901=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+    assert_eq!(out.headers()["set-cookie"], cleared);
+    assert_eq!(
+        web.status("localhost:9901", &old).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    for presented in [old.clone(), "zeal-9901=planted".into()] {
+        let answer = web.sign_in(LOCAL, &admin, &presented).await;
+        let fresh = cookie(&answer).expect("a new cookie");
+        assert!(
+            fresh.starts_with("zeal-9901=") && fresh != presented,
+            "{fresh}"
+        );
+        assert_eq!(fresh.len(), "zeal-9901=".len() + 43);
+        assert_eq!(web.status("localhost:9901", &fresh).await, StatusCode::OK);
+        assert_eq!(
+            web.status("localhost:9901", &presented).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let url = format!("/api/v1/login?token={admin}");
+    for body in [
+        format!("{{\"token\":\"{}\"}}", token("zeal_a_", 'b')),
+        "{}".into(),
+        "".into(),
+    ] {
+        let answer = web
+            .send("POST", &url, &[LOCAL[0], LOCAL[1], JSON], &body)
+            .await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED, "{body}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sessions_expire_at_8_h_for_an_admin_and_24_h_for_a_viewer() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let web = Web::new(&admin, &viewer);
+    let host = "localhost:9901";
+    let a = web.signed_in(LOCAL, &admin).await;
+    let v = web.signed_in(LOCAL, &viewer).await;
+    let about = |answer: Answer| {
+        serde_json::from_str::<serde_json::Value>(&text(&answer)).expect("json")["expires_in"]
+            .clone()
+    };
+    assert_eq!(about(web.session(host, &a).await), 8 * 3600);
+    assert_eq!(about(web.session(host, &v).await), 24 * 3600);
+    let hour = Duration::from_secs(3600);
+    tokio::time::advance(8 * hour - Duration::from_secs(1)).await;
+    assert_eq!(about(web.session(host, &a).await), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(web.status(host, &a).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(web.status(host, &v).await, StatusCode::OK);
+    tokio::time::advance(16 * hour).await;
+    assert_eq!(web.status(host, &v).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_9th_admin_sign_in_ends_the_oldest_admin_session_never_a_viewers() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let web = Web::new(&admin, &viewer);
+    let host = "localhost:9901";
+    let v = web.signed_in(LOCAL, &viewer).await;
+    let mut admins = Vec::new();
+    for _ in 0..9 {
+        admins.push(web.signed_in(LOCAL, &admin).await);
+    }
+    assert_eq!(web.status(host, &admins[0]).await, StatusCode::UNAUTHORIZED);
+    for cookie in admins[1..].iter().chain([&v]) {
+        assert_eq!(web.status(host, cookie).await, StatusCode::OK);
+    }
+    // 32 viewers more: the first viewer's goes, and no admin's.
+    for _ in 0..32 {
+        web.signed_in(LOCAL, &viewer).await;
+    }
+    assert_eq!(web.status(host, &v).await, StatusCode::UNAUTHORIZED);
+    for cookie in &admins[1..] {
+        assert_eq!(web.status(host, cookie).await, StatusCode::OK);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_failed_sign_ins_write_at_most_2_lines_and_the_token_still_works() {
+    let (admin, misnamed) = (token("zeal_a_", 'a'), token("zeal_a_", 'm'));
+    let web = Web::new(&admin, &misnamed);
+    let lines = lines();
+    for n in 0..1000 {
+        let token = match n % 3 {
+            0 => token("zeal_a_", 'b'),
+            1 => misnamed.clone(),
+            _ => "zeal_a_short".into(),
+        };
+        assert_eq!(
+            web.sign_in(LOCAL, &token, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    web.site.counts.log();
+    web.site.counts.log();
+    let logged: Vec<String> = lines.try_iter().collect();
+    assert!(logged.len() <= 2, "{logged:?}");
+    let counted = "web: 1000 failed sign-ins, 0 refused for their role, 0 refused for their origin";
+    assert!(
+        logged.iter().any(|line| line.contains(counted)),
+        "{logged:?}"
+    );
+    web.signed_in(LOCAL, &admin).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cookie_is_host_only_and_secure_through_https_and_per_port_on_loopback() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    for (at, expected) in [
+        (
+            PROXIED,
+            "__Host-zeal=<id>; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800",
+        ),
+        (
+            LOCAL,
+            "zeal-9901=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800",
+        ),
+        (
+            [("host", "127.0.0.1"), ("origin", "http://127.0.0.1")],
+            "zeal-80=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800",
+        ),
+        (
+            [("host", "[::1]:9901"), ("origin", "http://[::1]:9901")],
+            "zeal-9901=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800",
+        ),
+    ] {
+        let answer = web.sign_in(at, &admin, "").await;
+        let set = answer.headers()["set-cookie"].to_str().expect("ascii");
+        let id = set.split_once('=').and_then(|(_, rest)| rest.get(..43));
+        let id = id.expect("the cookie's name, then its id");
+        assert_eq!(set, expected.replace("<id>", id));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_answers_only_through_its_host_and_its_cookies_name() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    let local = web.signed_in(LOCAL, &admin).await;
+    assert_eq!(web.status("localhost:9901", &local).await, StatusCode::OK);
+    assert_eq!(web.status("LocalHost:9901", &local).await, StatusCode::OK);
+    for host in ["127.0.0.1:9901", "localhost:9902", "zeal.example.org"] {
+        let moved = local.replace(
+            "9901=",
+            &format!("{}=", host.rsplit(':').next().unwrap_or("80")),
+        );
+        for cookie in [&local, &moved] {
+            assert_eq!(
+                web.status(host, cookie).await,
+                StatusCode::UNAUTHORIZED,
+                "{host} {cookie}"
+            );
+        }
+    }
+
+    // Through the proxy's name only `__Host-zeal` is read: not a sibling site's `zeal`.
+    let proxied = web.signed_in(PROXIED, &admin).await;
+    let id = proxied.trim_start_matches("__Host-zeal=");
+    assert_eq!(
+        web.status("zeal.example.org", &proxied).await,
+        StatusCode::OK
+    );
+    for name in ["zeal", "zeal-80", "zeal-443", "__host-zeal"] {
+        let cookie = format!("{name}={id}");
+        assert_eq!(
+            web.status("zeal.example.org", &cookie).await,
+            StatusCode::UNAUTHORIZED,
+            "{name}"
+        );
+    }
+    let among = format!("zeal=x; {proxied}; other=1");
+    assert_eq!(web.status("zeal.example.org", &among).await, StatusCode::OK);
+    assert_eq!(
+        web.status("other.example.org", &proxied).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_or_sign_in_comes_from_this_sites_page_as_json() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    let body = format!("{{\"token\":\"{admin}\"}}");
+    let login = |headers: Vec<(&'static str, &'static str)>| {
+        let body = body.clone();
+        let web = &web;
+        async move { web.send("POST", "/api/v1/login", &headers, &body).await }
+    };
+    let refused = [
+        (vec![("host", "zeal.example.org"), JSON], 403),
+        (
+            vec![
+                ("host", "zeal.example.org"),
+                ("origin", "http://zeal.example.org"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![
+                ("host", "zeal.example.org"),
+                ("origin", "https://evil.example"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![("host", "zeal.example.org"), ("origin", "null"), JSON],
+            403,
+        ),
+        (
+            vec![
+                ("host", "localhost:9901"),
+                ("origin", "http://localhost:3000"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![
+                PROXIED[0],
+                PROXIED[1],
+                ("sec-fetch-site", "same-site"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![
+                PROXIED[0],
+                PROXIED[1],
+                ("sec-fetch-site", "cross-site"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![
+                PROXIED[0],
+                PROXIED[1],
+                ("origin", "https://zeal.example.org"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![PROXIED[0], PROXIED[1], ("content-type", "text/plain")],
+            415,
+        ),
+        (vec![PROXIED[0], PROXIED[1]], 415),
+        (
+            vec![
+                ("host", "127.0.0.1.nip.io:9901"),
+                ("origin", "http://127.0.0.1.nip.io:9901"),
+                JSON,
+            ],
+            403,
+        ),
+        (
+            vec![
+                ("host", "localhost.example.org"),
+                ("origin", "http://localhost.example.org"),
+                JSON,
+            ],
+            403,
+        ),
+    ];
+    for (count, (headers, status)) in (1..).zip(&refused) {
+        let answer = login(headers.clone()).await;
+        assert_eq!(answer.status().as_u16(), *status, "{headers:?}");
+        assert_eq!(answer.headers()["cache-control"], "no-store");
+        assert!(cookie(&answer).is_none());
+        assert_eq!(web.site.counts.origin.load(Relaxed), count);
+    }
+    let passed = [
+        vec![PROXIED[0], PROXIED[1], JSON],
+        vec![
+            PROXIED[0],
+            ("origin", "HTTPS://Zeal.Example.ORG"),
+            ("content-type", "Application/JSON; charset=utf-8"),
+        ],
+        vec![
+            PROXIED[0],
+            PROXIED[1],
+            ("sec-fetch-site", "same-origin"),
+            JSON,
+        ],
+        vec![LOCAL[0], LOCAL[1], JSON],
+        vec![
+            ("host", "[::1]:9901"),
+            ("origin", "http://[::1]:9901"),
+            JSON,
+        ],
+        vec![
+            ("host", "127.0.0.1:9901"),
+            ("origin", "http://127.0.0.1:9901"),
+            JSON,
+        ],
+    ];
+    for headers in passed {
+        assert_eq!(
+            login(headers.clone()).await.status(),
+            StatusCode::NO_CONTENT,
+            "{headers:?}"
+        );
+    }
+
+    // A GET that another site's page asked for is refused before its session is looked up.
+    let session = web.signed_in(PROXIED, &admin).await;
+    for (site, status) in [
+        ("cross-site", StatusCode::FORBIDDEN),
+        ("same-site", StatusCode::FORBIDDEN),
+        ("same-origin", StatusCode::OK),
+        ("none", StatusCode::OK),
+    ] {
+        let headers = [PROXIED[0], ("cookie", &session), ("sec-fetch-site", site)];
+        let answer = web.send("GET", "/api/v1/session", &headers, "").await;
+        assert_eq!(answer.status(), status, "{site}");
+    }
+    assert_eq!(web.site.counts.origin.load(Relaxed), 14);
+}
+
+#[tokio::test(start_paused = true)]
+async fn x_forwarded_headers_change_no_byte_of_an_answer() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    let session = web.signed_in(LOCAL, &admin).await;
+    let forwarded = [
+        ("x-forwarded-for", "203.0.113.9"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "zeal.example.org"),
+    ];
+    let login = format!("{{\"token\":\"{admin}\"}}");
+    let asks = [
+        (
+            "GET",
+            "/api/v1/session",
+            vec![LOCAL[0], ("cookie", session.as_str())],
+            "",
+        ),
+        (
+            "GET",
+            "/api/v1/session",
+            vec![PROXIED[0], ("cookie", session.as_str())],
+            "",
+        ),
+        (
+            "POST",
+            "/api/v1/login",
+            vec![LOCAL[0], LOCAL[1], JSON],
+            login.as_str(),
+        ),
+        (
+            "POST",
+            "/api/v1/login",
+            vec![LOCAL[0], ("origin", "https://localhost:9901"), JSON],
+            &login,
+        ),
+        (
+            "POST",
+            "/api/v1/nothing",
+            vec![LOCAL[0], LOCAL[1], JSON, ("cookie", &session)],
+            "{}",
+        ),
+        ("GET", "/", vec![LOCAL[0]], ""),
+    ];
+    // The id a sign-in sets is new each time: the rest of its answer is compared.
+    let seen = |answer: Answer| {
+        let mut headers = format!("{:?} {:?}", answer.status(), answer.headers());
+        if let Some(cookie) = cookie(&answer) {
+            let id = cookie.split_once('=').map_or("", |(_, id)| id);
+            headers = headers.replace(id, "<id>");
+        }
+        (headers, text(&answer))
+    };
+    for (method, path, headers, body) in asks {
+        let plain = seen(web.send(method, path, &headers, body).await);
+        let more: Vec<_> = headers.iter().chain(&forwarded).copied().collect();
+        assert_eq!(
+            seen(web.send(method, path, &more, body).await),
+            plain,
+            "{method} {path}"
+        );
+    }
+}
+
+/// A body that never comes.
+struct Stalled;
+
+impl Body for Stalled {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sign_in_routes_take_only_a_small_quick_post_and_every_api_answer_is_no_store() {
+    let admin = token("zeal_a_", 'a');
+    let web = Web::new(&admin, &token("zeal_v_", 'v'));
+    let host = "localhost:9901";
+    let session = web.signed_in(LOCAL, &admin).await;
+    let headers = [LOCAL[0], LOCAL[1], JSON, ("cookie", &session)];
+    for method in ["GET", "HEAD", "PUT", "OPTIONS"] {
+        for path in ["/api/v1/login", "/api/v1/logout"] {
+            let answer = web.send(method, path, &headers, "").await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+            assert_eq!(answer.headers()["allow"], "POST");
+            assert!(cookie(&answer).is_none());
+        }
+        let get = [LOCAL[0], ("cookie", &session)];
+        let answer = web.send(method, "/api/v1/session", &get, "").await;
+        let expected = if method == "GET" { 200 } else { 405 };
+        assert_eq!(answer.status().as_u16(), expected, "{method}");
+    }
+    assert_eq!(
+        web.status(host, &session).await,
+        StatusCode::OK,
+        "still signed in"
+    );
+
+    // 256 bytes are read, 257 are not.
+    let body = |len: usize| format!("{{\"token\":\"{admin}\"}}{}", " ".repeat(len - 62));
+    assert_eq!(
+        web.send("POST", "/api/v1/login", &headers, &body(256))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let large = web
+        .send("POST", "/api/v1/login", &headers, &body(257))
+        .await;
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let mut slow = Request::post("/api/v1/login");
+    for (name, value) in &headers[..3] {
+        slow = slow.header(*name, *value);
+    }
+    let started = tokio::time::Instant::now();
+    let slow = web.ask(slow.body(Stalled).expect("a request")).await;
+    assert_eq!(slow.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+
+    let forbidden = {
+        let viewer = Web::new(&admin, &token("zeal_v_", 'v'));
+        let cookie = viewer.signed_in(LOCAL, &token("zeal_v_", 'v')).await;
+        let stop = [LOCAL[0], LOCAL[1], JSON, ("cookie", &cookie)];
+        viewer
+            .send("POST", "/api/v1/invoke/stop_node", &stop, "{}")
+            .await
+    };
+    let unsupported = web
+        .send("POST", "/api/v1/login", &[LOCAL[0], LOCAL[1]], "")
+        .await;
+    let answers = [
+        (200, web.session(host, &session).await),
+        (204, web.sign_in(LOCAL, &admin, "").await),
+        (
+            204,
+            web.send("POST", "/api/v1/logout", &headers, "{}").await,
+        ),
+        (401, web.session(host, &session).await),
+        (403, forbidden),
+        (404, {
+            let fresh = web.signed_in(LOCAL, &admin).await;
+            web.send(
+                "GET",
+                "/api/v1/nothing",
+                &[LOCAL[0], ("cookie", &fresh)],
+                "",
+            )
+            .await
+        }),
+        (413, large),
+        (415, unsupported),
+        (408, slow),
+        (400, web.send("GET", "/api/v1/session", &[], "").await),
+        (
+            400,
+            web.send("GET", "/api/v1/session", &[LOCAL[0], LOCAL[0]], "")
+                .await,
+        ),
+    ];
+    for (status, answer) in answers {
+        assert_eq!(answer.status().as_u16(), status);
+        assert_eq!(answer.headers()["cache-control"], "no-store", "{status}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_token_or_cookie_is_ever_logged() {
+    let (admin, viewer) = (token("zeal_a_", 'S'), token("zeal_v_", 'S'));
+    let web = Web::new(&admin, &viewer);
+    let lines = lines();
+    let cookie = web.signed_in(LOCAL, &admin).await;
+    let wrong = token("zeal_a_", 'W');
+    web.sign_in(LOCAL, &wrong, &cookie).await;
+    web.sign_in(LOCAL, &viewer.replace("zeal_v_", "zeal_a_"), "")
+        .await;
+    web.session("localhost:9901", &cookie).await;
+    let headers = [LOCAL[0], LOCAL[1], JSON, ("cookie", &cookie)];
+    web.send("POST", "/api/v1/invoke/stop_node", &headers, "{}")
+        .await;
+    web.send("POST", "/api/v1/logout", &headers, "{}").await;
+    web.send("POST", "/api/v1/login", &headers[..2], "").await;
+    web.site.counts.log();
+    let logged: String = lines.try_iter().collect();
+    assert!(
+        logged.contains("web: s1 admin signed in") && logged.contains("web: s1 admin signed out"),
+        "{logged}"
+    );
+    let id = cookie.trim_start_matches("zeal-9901=");
+    let hash = format!("{:x}", Sha256::digest(id));
+    for secret in [&admin[7..], &viewer[7..], &wrong[7..], id, &hash] {
+        assert!(!logged.contains(secret), "{secret}: {logged}");
+    }
 }

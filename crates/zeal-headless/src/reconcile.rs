@@ -9,26 +9,40 @@ use launcher_core::{
     zeal::Zeal,
 };
 use launcher_types::NodeUpdate;
-use tokio::{signal::unix::Signal, task::JoinSet};
+use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
 
-/// Reads the config again at each SIGHUP and applies it. One that cannot be read or applied is
-/// logged, and the one before stays.
-pub async fn on_sighup(zeal: Zeal, mut config: Arc<Config>, mut hup: Signal) {
+/// Reads the config again at each SIGHUP and applies it. Each file loaded goes to `loaded` at
+/// once, so the website's tokens change before a new data_dir or the nodes can hold them up.
+/// One that cannot be read or applied is logged, and the one before stays.
+pub async fn on_sighup(
+    zeal: Zeal,
+    mut config: Arc<Config>,
+    mut hup: Signal,
+    loaded: watch::Sender<Arc<Config>>,
+) {
     while hup.recv().await.is_some() {
         tracing::info!("SIGHUP: reading the config again");
         let path = config.path.clone();
         let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
-        let applied = match next.map_err(|err| err.to_string()).flatten() {
-            Ok(next) if next.data_dir != config.data_dir => {
-                Err("a new data_dir takes a restart".into())
+        let applied = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
+            Ok(next) => {
+                let old = loaded.send_replace(Arc::clone(&next));
+                if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
+                    tracing::info!("web: tokens reloaded");
+                }
+                if next.data_dir == config.data_dir {
+                    apply(&zeal, &config, next).await
+                } else {
+                    let dir = next.data_dir.display();
+                    Err(format!("a new data_dir, {dir}, waits for a restart"))
+                }
             }
-            Ok(next) => apply(&zeal, &config, next).await,
             Err(err) => Err(err),
         };
         match applied {
-            Ok(next) => config = Arc::new(next),
+            Ok(next) => config = next,
             Err(err) => tracing::error!(%err, "the config was not applied: the running one stays"),
         }
     }
@@ -37,7 +51,7 @@ pub async fn on_sighup(zeal: Zeal, mut config: Arc<Config>, mut hup: Signal) {
 /// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
 /// the rest still applies. The ports of the nodes removed or moved are free before any node
 /// is added or changed.
-async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String> {
+async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Config>, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;

@@ -80,7 +80,7 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
 - [Architecture](docs/ARCHITECTURE.md)
 - [Development](docs/DEVELOPMENT.md)
 - [Grafana dashboards](docs/GRAFANA.md) and the [observability stack](docs/observability/)
-- [Headless](docs/HEADLESS.md) and [alerts](docs/ALERTS.md)
+- [Headless](docs/HEADLESS.md), [its website](docs/WEB.md) and [alerts](docs/ALERTS.md)
 - [Releasing](docs/RELEASING.md)
 - [Security](docs/SECURITY.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

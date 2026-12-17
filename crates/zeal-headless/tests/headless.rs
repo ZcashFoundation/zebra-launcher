@@ -1176,3 +1176,104 @@ fn the_website_stops_taking_connections_at_sigterm_before_the_nodes_stop() {
     assert_eq!(status.code(), Some(0), "{}", setup.stderr());
     assert!(setup.stderr().contains("the nodes have stopped"));
 }
+
+/// The status line and the head of `request`, `method path` with `headers` and `body`, on the
+/// website at `port` through `Host: localhost:<port>`.
+fn ask_website(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
+    let len = body.len();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\n{headers}Content-Length: {len}\r\n\
+         Connection: close\r\n\r\n{body}"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let head = answer
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    (head.split(' ').nth(1).unwrap_or_default().to_string(), head)
+}
+
+/// A SIGHUP publishes the file's tokens before its new data_dir waits for a restart.
+#[test]
+fn sighup_rotates_the_tokens_even_when_a_new_data_dir_waits_for_a_restart() {
+    let setup = Setup::new(0, "");
+    let [port] = free_ports(1)[..] else {
+        unreachable!("one port")
+    };
+    let (old, new) = (
+        format!("zeal_a_{}", "o".repeat(43)),
+        format!("zeal_a_{}", "n".repeat(43)),
+    );
+    let web = |token: &str| {
+        let hash = token_hash(token);
+        format!("[web]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{hash}\"\n")
+    };
+    setup.write(&web(&old));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let sign_in = |token: &str| {
+        let origin =
+            format!("Origin: http://localhost:{port}\r\nContent-Type: application/json\r\n");
+        let body = format!("{{\"token\":\"{token}\"}}");
+        let (status, head) = ask_website(port, "POST", "/api/v1/login", &origin, &body);
+        let set = head
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "));
+        (
+            status,
+            set.and_then(|set| set.split(';').next())
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    let session = |cookie: &str| {
+        let cookie = format!("Cookie: {cookie}\r\n");
+        ask_website(port, "GET", "/api/v1/session", &cookie, "").0
+    };
+    let (status, cookie) = sign_in(&old);
+    assert_eq!(status, "204", "{}", setup.stderr());
+    assert!(cookie.starts_with(&format!("zeal-{port}=")), "{cookie}");
+    assert_eq!(session(&cookie), "200");
+
+    let moved = setup.dir.path().join("moved");
+    let status_addr = format!("status_addr = \"127.0.0.1:{}\"", setup.port);
+    let text = format!(
+        "data_dir = {moved:?}\nname = \"bench\"\n{status_addr}\n{}",
+        web(&new)
+    );
+    fs::write(&setup.config, text).expect("the config can be written");
+    sighup(&child);
+    let waits = format!("a new data_dir, {}, waits for a restart", moved.display());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !setup.stderr().contains(&waits) {
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let logged = setup.stderr();
+    assert!(logged.contains("web: tokens reloaded"), "{logged}");
+    assert!(logged.contains("web: s1 admin signed in"), "{logged}");
+    assert_eq!(session(&cookie), "401");
+    assert_eq!(sign_in(&old).0, "401");
+    let (status, fresh) = sign_in(&new);
+    assert_eq!((status.as_str(), session(&fresh).as_str()), ("204", "200"));
+    for secret in [
+        &old[7..],
+        &new[7..],
+        cookie.split('=').nth(1).unwrap_or("none"),
+    ] {
+        assert!(!setup.stderr().contains(secret), "{secret}");
+    }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(60)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}

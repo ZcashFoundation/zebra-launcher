@@ -27,6 +27,7 @@ pub mod perf;
 mod resources;
 pub mod status;
 mod tick;
+pub mod web;
 mod zebrad;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};

@@ -152,6 +152,9 @@ between runs, ports given at the first start included:
 On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied to the running
 nodes in the same way:
 
+- The website's `admin_token` and `viewer_token` apply first, as soon as the file is read, and
+  the log says `web: tokens reloaded` when they changed. The sessions signed in with a hash that
+  its role's key no longer holds end ([WEB.md](WEB.md#tokens)).
 - A node the file no longer names is stopped and removed, its folder kept, even the last one.
 - A node whose ports changed is stopped, side by side with the removals and before any node is
   added or changed, so that another node may take its old ports in the same reload; then it
@@ -170,8 +173,9 @@ nodes in the same way:
   and an `admin_token` added or removed (the website listens only with one), waits for a
   restart, which the log says.
 
-A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
-`prune` changed are logged as an error, and change nothing: the running config stays. A node
+A file that cannot be read or breaks a rule, and a node whose kind, network or `prune` changed,
+are logged as an error, and change nothing: the running config stays. A new `data_dir` is logged
+the same way, with the folder that waits for a restart, and changes nothing but the tokens. A node
 that cannot be added, changed or removed (one still starting cannot be removed) is logged, and
 the rest applies; a later SIGHUP tries it again. A change refused for a port another change of
 the reload frees is tried again once that one is made, but two nodes cannot swap ports in one
@@ -201,8 +205,8 @@ An address it cannot bind, one another program holds say, is logged as a warning
 without the website, as with the status server. Serve it to other computers through a reverse
 proxy that does TLS, on a hostname of its own.
 
-This version serves the interface's files; the routes under `/api/` answer 404 until sign-in
-comes.
+Sign-in, sessions and the routes under `/api/` are in [WEB.md](WEB.md), with the reverse proxy's
+setup. The table's last two rows apply to them too.
 
 | Request | Answer |
 |---|---|

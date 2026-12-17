@@ -1,28 +1,51 @@
-//! The website (docs/HEADLESS.md, "The website"): the desktop's interface, served to a browser
-//! signed in with a token.
+//! The website (docs/WEB.md): the desktop's interface, served to a browser signed in with a
+//! token.
 
 pub mod assets;
 pub mod auth;
+mod guard;
 
-use std::future::ready;
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
 
-use hyper::{Method, Request, StatusCode, header, http::uri::Authority};
-use launcher_core::http::{self, Answer};
-use tokio::{net::TcpListener, task::JoinHandle};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::{
+    Method, Request, StatusCode,
+    body::{Body, Bytes},
+    header::{self, HeaderValue},
+    http::uri::Authority,
+};
+use launcher_core::http::{self, Answer, names_this_computer};
+use launcher_types::web::{Role, WebSession};
+use serde::Serialize;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
 
-use crate::config::Web;
+use crate::config::Config;
 use assets::{Assets, EMBEDDED};
+use auth::Sessions;
+use guard::{Counts, Refusal};
 
 /// The website's connections at once: a new one past them is closed until one ends.
 const CONNECTIONS: usize = 64;
 /// The longest path and query a request may have, in bytes: 414 past them.
 const MAX_PATH: usize = 256;
 const MAX_QUERY: usize = 512;
+/// A sign-in's largest body, and the time it has to arrive in: 413 and 408 past them.
+const SIGN_IN: (usize, Duration) = (256, Duration::from_secs(2));
+/// The body of every 401, which names no server, version or path.
+const NOT_SIGNED_IN: &[u8] = b"not signed in";
 
-/// Serves the website at [`Web::serves`] until the task returned is aborted. An address that
-/// cannot be bound is logged, and Zeal runs without the website.
-pub async fn spawn(web: &Web) -> Option<JoinHandle<()>> {
-    let addr = web.serves()?;
+/// A request's body: hyper's, or a test's.
+trait In: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>> {}
+impl<B: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>>> In for B {}
+
+/// Serves the website at the config's [`Web::serves`](crate::config::Web::serves), with the
+/// tokens of the newest config `config` gives, until the task returned is aborted. An address
+/// that cannot be bound is logged, and Zeal runs without the website.
+pub async fn spawn(config: watch::Receiver<Arc<Config>>) -> Option<JoinHandle<()>> {
+    let addr = config.borrow().web.serves()?;
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -31,30 +54,186 @@ pub async fn spawn(web: &Web) -> Option<JoinHandle<()>> {
         }
     };
     tracing::info!(%addr, "the website listens");
-    let site = |request| ready(route(&EMBEDDED, &request));
-    Some(tokio::spawn(http::serve(listener, CONNECTIONS, site)))
+    let site = Arc::new(Site::new(&EMBEDDED, config));
+    let counted = Arc::clone(&site);
+    let route = move |request| Arc::clone(&site).route(request);
+    Some(tokio::spawn(async move {
+        let mut minute = tokio::time::interval(Duration::from_secs(60));
+        let counts = async {
+            loop {
+                minute.tick().await;
+                counted.counts.log();
+            }
+        };
+        tokio::join!(http::serve(listener, CONNECTIONS, route), counts);
+    }))
 }
 
-/// The answer to `request` from `site`.
-fn route<B>(site: &Assets, request: &Request<B>) -> Answer {
-    // One `Host`, a name or an IP with an optional port, and nothing more.
-    let mut hosts = request.headers().get_all(header::HOST).iter();
-    let host = hosts.next().filter(|_| hosts.next().is_none());
-    let host = host.and_then(|host| Authority::try_from(host.as_bytes()).ok());
-    let bare = |a: &Authority| a.port_u16().is_some() || a.as_str() == a.host();
-    let (uri, refuse) = (request.uri(), |status, body| site.answer(status, body, &[]));
-    if !host.is_some_and(|host| !host.as_str().contains('@') && bare(&host)) {
-        return refuse(StatusCode::BAD_REQUEST, b"send one Host: a name and a port");
+/// The website, which its connections share.
+struct Site {
+    assets: &'static Assets,
+    sessions: Sessions,
+    /// The refusals, logged once a minute.
+    counts: Counts,
+    /// The config at the start, whose name and data folder the session answer gives.
+    started: Arc<Config>,
+}
+
+impl Site {
+    fn new(assets: &'static Assets, config: watch::Receiver<Arc<Config>>) -> Self {
+        let started = Arc::clone(&config.borrow());
+        let (sessions, counts) = (Sessions::new(config), Counts::default());
+        Self {
+            assets,
+            sessions,
+            counts,
+            started,
+        }
     }
-    if uri.path().len() > MAX_PATH || uri.query().map_or(0, str::len) > MAX_QUERY {
-        return refuse(StatusCode::URI_TOO_LONG, b"the path or query is too long");
+
+    /// An answer of `status` with the fixed `body`.
+    fn refuse(&self, status: StatusCode, body: &'static [u8]) -> Answer {
+        self.assets.answer(status, body, &[])
     }
-    if request.method() != Method::GET {
-        let allow = [(header::ALLOW, "GET")];
-        return site.answer(StatusCode::METHOD_NOT_ALLOWED, b"GET only", &allow);
+
+    /// The answer to `request`, `no-store` under `/api/`.
+    async fn route<B: In>(self: Arc<Self>, request: Request<B>) -> Answer {
+        let api = request.uri().path().starts_with("/api/");
+        let mut answer = self.answer(request).await;
+        if api {
+            let no_store = HeaderValue::from_static("no-store");
+            answer.headers_mut().insert(header::CACHE_CONTROL, no_store);
+        }
+        answer
     }
-    let found = site.serve(uri.path(), request);
-    found.unwrap_or_else(|| refuse(StatusCode::NOT_FOUND, b"not found"))
+
+    async fn answer<B: In>(&self, request: Request<B>) -> Answer {
+        // One `Host`, a name or an IP with an optional port, and nothing more.
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let host = hosts.next().filter(|_| hosts.next().is_none());
+        let loopback = host.is_some_and(names_this_computer);
+        let host = host.and_then(|host| Authority::try_from(host.as_bytes()).ok());
+        let bare = |a: &Authority| a.port_u16().is_some() || a.as_str() == a.host();
+        let Some(host) = host.filter(|host| !host.as_str().contains('@') && bare(host)) else {
+            return self.refuse(StatusCode::BAD_REQUEST, b"send one Host: a name and a port");
+        };
+        let uri = request.uri();
+        if uri.path().len() > MAX_PATH || uri.query().map_or(0, str::len) > MAX_QUERY {
+            return self.refuse(StatusCode::URI_TOO_LONG, b"the path or query is too long");
+        }
+        if uri.path().starts_with("/api/") {
+            return self.api(request, &host, loopback).await;
+        }
+        if request.method() != Method::GET {
+            let allow = [(header::ALLOW, "GET")];
+            return (self.assets).answer(StatusCode::METHOD_NOT_ALLOWED, b"GET only", &allow);
+        }
+        let found = self.assets.serve(uri.path(), &request);
+        found.unwrap_or_else(|| self.refuse(StatusCode::NOT_FOUND, b"not found"))
+    }
+
+    /// The answer to `request` under `/api/` through `host`, checked in this order: the method
+    /// (405), the origin (403, 415), the session (401), which every route but the sign-in needs,
+    /// and the role (403).
+    async fn api<B: In>(&self, request: Request<B>, host: &Authority, loopback: bool) -> Answer {
+        let (head, body) = request.into_parts();
+        let path = head.uri.path().strip_prefix("/api/").unwrap_or_default();
+        let post = matches!(path, "v1/login" | "v1/logout") || path.starts_with("v1/invoke/");
+        let wants = if post { "POST" } else { "GET" };
+        if (post || path == "v1/session") && head.method.as_str() != wants {
+            let allow = [(header::ALLOW, wants)];
+            return (self.assets).answer(StatusCode::METHOD_NOT_ALLOWED, b"another method", &allow);
+        }
+        let get = head.method == Method::GET;
+        let secure = match guard::check(&head.headers, get, host.as_str(), loopback) {
+            Ok(secure) => secure,
+            Err((status, why)) => {
+                self.counts.origin.fetch_add(1, Relaxed);
+                return self.refuse(status, why);
+            }
+        };
+        if path == "v1/login" {
+            return match read(body, SIGN_IN).await {
+                Ok(body) => self.sign_in(&body, host, secure),
+                Err((status, why)) => self.refuse(status, why),
+            };
+        }
+        let Some((key, session)) = self.sessions.find(&head.headers, host, loopback) else {
+            return self.refuse(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN);
+        };
+        match path {
+            "v1/session" => {
+                let left = session.expires.saturating_duration_since(Instant::now());
+                self.json(&WebSession {
+                    role: session.role,
+                    expires_in: left.as_secs(),
+                    name: self.started.zeal.name.clone(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    ui_build: self.assets.build.map(Into::into),
+                    default_data_dir: self.started.data_dir.display().to_string(),
+                    // zeal-headless runs on Linux only, where Zebra and Zakura publish binaries.
+                    releases_offered: true,
+                    bundled_offered: false,
+                })
+            }
+            "v1/logout" => {
+                self.sessions.sign_out(&key, &session);
+                let cleared = auth::cookie(secure, host, "", 0);
+                with_cookie(self.refuse(StatusCode::NO_CONTENT, b""), &cleared)
+            }
+            // The commands come in a later version; a viewer is refused them already.
+            _ if path.starts_with("v1/invoke/") && session.role != Role::Admin => {
+                self.counts.role.fetch_add(1, Relaxed);
+                self.refuse(StatusCode::FORBIDDEN, b"refused for this session's role")
+            }
+            _ => self.refuse(StatusCode::NOT_FOUND, b"not found"),
+        }
+    }
+
+    /// `POST api/v1/login {"token": ...}` with its `body`: 204 with a new session's cookie, else
+    /// 401. A cookie the request presents is never reused.
+    fn sign_in(&self, body: &[u8], host: &Authority, secure: bool) -> Answer {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        match (self.sessions).sign_in(body["token"].as_str().unwrap_or_default(), host.as_str()) {
+            Some((id, lasts)) => {
+                let cookie = auth::cookie(secure, host, &id.0, lasts.as_secs());
+                with_cookie(self.refuse(StatusCode::NO_CONTENT, b""), &cookie)
+            }
+            None => {
+                self.counts.failed.fetch_add(1, Relaxed);
+                self.refuse(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN)
+            }
+        }
+    }
+
+    /// 200 with `value` as JSON.
+    fn json(&self, value: &impl Serialize) -> Answer {
+        let json = serde_json::to_vec(value).expect("the answers' types have no map to fail on");
+        let kind = [(header::CONTENT_TYPE, "application/json")];
+        let mut answer = self.assets.answer(StatusCode::OK, b"", &kind);
+        *answer.body_mut() = Full::new(json.into());
+        answer
+    }
+}
+
+/// `answer` with `cookie` as its `Set-Cookie`.
+fn with_cookie(mut answer: Answer, cookie: &str) -> Answer {
+    let cookie = HeaderValue::from_str(cookie).expect("an id is base64url, a name ASCII");
+    answer.headers_mut().insert(header::SET_COOKIE, cookie);
+    answer
+}
+
+/// `body` whole, if it has at most `max` bytes and arrives `within`; else 413, 408, or 400 for a
+/// body that broke off.
+async fn read<B: In>(body: B, (max, within): (usize, Duration)) -> Result<Bytes, Refusal> {
+    match tokio::time::timeout(within, Limited::new(body, max).collect()).await {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(err)) if err.is::<LengthLimitError>() => {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, b"the body is too large"))
+        }
+        Ok(Err(_)) => Err((StatusCode::BAD_REQUEST, b"the body broke off")),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, b"the body came too slowly")),
+    }
 }
 
 #[cfg(test)]

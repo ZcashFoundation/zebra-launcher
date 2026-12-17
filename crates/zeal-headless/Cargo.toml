@@ -24,9 +24,11 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 sha2 = { workspace = true }
 base64 = { workspace = true }
 getrandom = "0.3"
-# The website's routes, served by launcher-core's hyper server (`launcher_core::http::serve`).
+# The website's routes, served by launcher-core's hyper server (`launcher_core::http::serve`),
+# and their JSON.
 hyper = { workspace = true }
 http-body-util = { workspace = true }
+serde_json = { workspace = true }
 # Logs to stderr, filtered by $ZEAL_LOG. Already in the tree through the app.
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
@@ -36,8 +38,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-serde_json = { workspace = true }
 tempfile = { workspace = true }
+# The website's tests, on a paused clock. Already in the tree through launcher-core's tests.
+tokio = { workspace = true, features = ["test-util"] }
 # src/web/embed.rs's tests, which build.rs's rules run under.
 flate2 = { workspace = true }
 

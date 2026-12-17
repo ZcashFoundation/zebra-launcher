@@ -266,7 +266,7 @@ impl StatusRoutes {
 
 /// Whether `host`, a `Host` header, names this computer: `localhost` or a loopback IP, with or
 /// without a port.
-fn names_this_computer(host: &HeaderValue) -> bool {
+pub fn names_this_computer(host: &HeaderValue) -> bool {
     let Ok(authority) = Authority::try_from(host.as_bytes()) else {
         return false;
     };

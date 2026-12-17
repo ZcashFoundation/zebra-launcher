@@ -11,9 +11,10 @@ use std::{
 };
 
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
-use launcher_types::{FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState};
+use launcher_types::{
+    FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState, web::WebSession,
+};
 use leptos::task::spawn_local;
-use serde::Deserialize;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit, Response};
@@ -27,14 +28,6 @@ const WRITES: &str = "add_node update_node remove_node start_node start_node_kil
 /// A `log_history` answer this long was cut at the server's 256 KiB: the next comes at once.
 const CUT: usize = 192 * 1024;
 const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
-
-/// What the UI reads of `GET /api/v1/session`.
-#[derive(Default, Deserialize)]
-struct Session {
-    version: String,
-    default_data_dir: String,
-    releases_offered: bool,
-}
 
 /// The events `web_poll` feeds, each with its key in the answer and whether that key holds a
 /// list of them. The tests list the events it does not feed.
@@ -66,7 +59,8 @@ struct Feed {
     offsets: VecDeque<i64>,
     /// The sign-in page is up: nothing more is asked.
     signed_out: bool,
-    session: Session,
+    /// `GET /api/v1/session`'s answer, once the app is mounted.
+    session: Option<WebSession>,
 }
 
 thread_local! {
@@ -80,13 +74,13 @@ fn with<R>(change: impl FnOnce(&mut Feed) -> R) -> R {
 /// Reads the session, then mounts the app, or the sign-in page without one.
 pub async fn start() {
     let session = match fetch("GET", "/api/v1/session", None).await {
-        Ok((200, text)) => js_sys::JSON::parse(&text).and_then(tauri::from_js::<Session>),
+        Ok((200, text)) => js_sys::JSON::parse(&text).and_then(tauri::from_js::<WebSession>),
         Ok((401, _)) => return signed_out(None),
         _ => Err(JsValue::NULL),
     };
     match session {
         Ok(session) => {
-            with(|feed| feed.session = session);
+            with(|feed| feed.session = Some(session));
             leptos::mount::mount_to_body(App);
         }
         Err(_) => signed_out(Some("Zeal did not answer: reload the page to try again.")),
@@ -378,14 +372,19 @@ pub fn open(target: OpenTarget) -> Result<(), String> {
 
 /// Whether the server runs the releases Zeal downloads.
 pub fn releases_offered() -> bool {
-    with(|feed| feed.session.releases_offered)
+    with(|feed| feed.session.as_ref().is_some_and(|s| s.releases_offered))
+}
+
+/// A text of the session's, `""` before it is read.
+fn session(text: impl FnOnce(&WebSession) -> String) -> String {
+    with(|feed| feed.session.as_ref().map(text).unwrap_or_default())
 }
 
 /// `get_first_run_info` on the website: never a first run, and the server's data folder.
 pub fn first_run_info() -> FirstRunInfo {
     FirstRunInfo {
         is_first_run: false,
-        default_data_dir: with(|feed| feed.session.default_data_dir.clone()),
+        default_data_dir: session(|s| s.default_data_dir.clone()),
         free_bytes_at_default: None,
         legacy: None,
     }
@@ -396,7 +395,7 @@ pub fn update_info() -> UpdateInfo {
     UpdateInfo {
         state: UpdateState::Idle,
         mode: UpdateMode::Off,
-        current_version: with(|feed| feed.session.version.clone()),
+        current_version: session(|s| s.version.clone()),
         last_successful_check: None,
         stale_check_warning: false,
         can_install: false,
