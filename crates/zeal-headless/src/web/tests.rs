@@ -6,13 +6,13 @@ use std::{
     convert::Infallible,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, OnceLock,
         atomic::Ordering::Relaxed,
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,10 @@ use hyper::{
 use launcher_core::http;
 use launcher_types::web::Role;
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+};
 
 use super::{
     Answer, Run, Site,
@@ -1416,6 +1419,74 @@ async fn the_drain_waits_for_the_writes_in_flight_then_every_write_gets_503() {
         web.invoke(&admin, "list_nodes", "{}").await.status(),
         StatusCode::OK
     );
+}
+
+/// Polls `future` on a thread of its own, at once and then each time it is woken, before its
+/// waker returns: as an idle worker of the multi-thread runtime may poll a task as soon as it is
+/// woken, before the thread that woke it goes on. Each poll's outcome comes out in order.
+fn polled_when_woken<F>(future: F) -> Receiver<Poll<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send,
+{
+    /// Hands the polling thread an end that it drops once the poll is over, and waits for that.
+    struct Woken(SyncSender<SyncSender<()>>);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            let (polled, over) = sync_channel(0);
+            // The thread has ended once the future is ready: nothing is left to poll.
+            if self.0.send(polled).is_ok() {
+                // A disconnect: the poll is over.
+                let _ = over.recv();
+            }
+        }
+    }
+    let (wake, woken) = sync_channel(0);
+    let (polls, outcomes) = channel();
+    std::thread::spawn(move || {
+        let waker = Waker::from(Arc::new(Woken(wake)));
+        let mut future = pin!(future);
+        // The end of the wake that this poll answers, dropped once it is over.
+        let mut _woke = None;
+        loop {
+            let poll = future.as_mut().poll(&mut Context::from_waker(&waker));
+            let ready = poll.is_ready();
+            if polls.send(poll).is_err() || ready {
+                return;
+            }
+            _woke = Some(woken.recv().expect("the thread's own waker keeps it open"));
+        }
+    });
+    outcomes
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_queued_behind_the_drain_never_takes_its_permits() {
+    // The write in flight ends, or outlives the drain's 10 s.
+    for ends in [true, false] {
+        let writes = Arc::new(Semaphore::new(super::WRITES));
+        let in_flight = Arc::clone(&writes)
+            .try_acquire_owned()
+            .expect("the pool is unused");
+        let drained = {
+            let writes = Arc::clone(&writes);
+            tokio::spawn(async move { super::drain(&writes).await })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(writes.available_permits(), 0, "the drain holds the rest");
+        let late = polled_when_woken(Arc::clone(&writes).acquire_owned());
+        assert!(late.recv().expect("it is polled at once").is_pending());
+
+        if ends {
+            drop(in_flight);
+        }
+        drained.await.expect("the drain returns");
+        // Woken by the close, not by the permits the drain gives back.
+        assert!(
+            matches!(late.try_recv(), Ok(Poll::Ready(Err(_)))),
+            "ends: {ends}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

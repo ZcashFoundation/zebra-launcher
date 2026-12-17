@@ -8,7 +8,7 @@ mod guard;
 
 use std::{
     convert::Infallible,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, atomic::Ordering::Relaxed},
     task::{Context, Poll},
     time::Duration,
@@ -115,14 +115,18 @@ pub async fn spawn(
 
 /// Closes the write pool once the writes in flight have ended, or after 10 s: kept-alive
 /// connections outlive the accept loop, and their writes must not start as the nodes stop. A
-/// write that comes meanwhile waits behind the drain, and gets 503 with every later one.
+/// write that comes once the drain has begun never starts: it waits behind the drain, and gets
+/// 503 with every later one.
 pub async fn drain(writes: &Arc<Semaphore>) {
     // 16 fits in a u32.
-    let all = Arc::clone(writes).acquire_many_owned(WRITES as u32);
-    if timeout(WAIT, all).await.is_err() {
+    let mut all = pin!(Arc::clone(writes).acquire_many_owned(WRITES as u32));
+    // The permits the drain took, all or some, go back only after the close: a write they woke
+    // before it, on another thread, would start.
+    let drained = timeout(WAIT, all.as_mut()).await;
+    writes.close();
+    if drained.is_err() {
         tracing::warn!("web: writes still run after 10 s; the nodes stop anyway");
     }
-    writes.close();
 }
 
 /// An answer's body, given 16 KiB at a time, with the permit of the command that made it: hyper
