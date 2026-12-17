@@ -392,9 +392,9 @@ pub async fn unsubscribe_logs() -> ApiResult<()> {
 }
 
 #[derive(Serialize)]
-struct HistoryArgs<'a> {
-    node: &'a NodeId,
-    since: u64,
+pub(crate) struct HistoryArgs<'a> {
+    pub(crate) node: &'a NodeId,
+    pub(crate) since: u64,
 }
 
 /// The lines the backend keeps of a node's log with `seq >= since`, oldest first: what a gap

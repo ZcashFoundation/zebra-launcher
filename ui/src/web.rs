@@ -13,12 +13,12 @@ use std::{
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
 use launcher_types::{FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState};
 use leptos::task::spawn_local;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit, Response};
 
-use crate::{app::App, clock, pages::sign_in::SignIn, tauri};
+use crate::{api::HistoryArgs, app::App, clock, pages::sign_in::SignIn, tauri};
 
 /// The page's writes: while one runs, `web_poll` comes every second, and once more after.
 const WRITES: &str = "add_node update_node remove_node start_node start_node_killing_stale \
@@ -299,12 +299,6 @@ pub fn stream_logs(log: Option<(NodeId, u64, js_sys::Function)>) {
     spawn_local(log_loop(generation));
 }
 
-#[derive(Serialize)]
-struct HistoryArgs {
-    node: NodeId,
-    since: u64,
-}
-
 /// Asks for the log's lines every second, and at once after an answer that was cut, each time
 /// from the last line's `seq` + 1, so no line comes twice.
 async fn log_loop(generation: u32) {
@@ -314,7 +308,7 @@ async fn log_loop(generation: u32) {
             .as_ref()
             .filter(|_| running(feed, generation, feed.logs))?;
         tauri::to_js(&HistoryArgs {
-            node: node.clone(),
+            node,
             since: *since,
         })
         .ok()
