@@ -88,7 +88,10 @@ use launcher_types::{
 };
 use leptos::prelude::*;
 
-use crate::{clock, format};
+use crate::{
+    clock::{self, sleep},
+    format,
+};
 
 use config::SAMPLE_CONFIG;
 use log_lines::{sample_line, startup_left};
@@ -1014,16 +1017,6 @@ fn network_moves_on(network: Network, tick: u64, estimated_height: u64) -> bool 
 fn target_spacing(network: Network, height: u64) -> u64 {
     let heights = launcher_herd::herd::upgrades::UpgradeHeights::defaults(network);
     u64::from(heights.target_spacing(u32::try_from(height).unwrap_or(u32::MAX)))
-}
-
-/// Waits for `millis` milliseconds.
-async fn sleep(millis: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        if let Some(window) = web_sys::window() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
-        }
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 async fn get_status() -> Status {

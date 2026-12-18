@@ -6,53 +6,78 @@ use std::sync::Arc;
 use launcher_core::{
     nodes::{NodeError, NodeSpec},
     registry::NodeHandle,
+    settings::SettingsHandle,
     zeal::Zeal,
 };
 use launcher_types::NodeUpdate;
-use tokio::{signal::unix::Signal, task::JoinSet};
+use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
 
-/// Reads the config again at each SIGHUP and applies it. One that cannot be read or applied is
-/// logged, and the one before stays.
-pub async fn on_sighup(zeal: Zeal, mut config: Arc<Config>, mut hup: Signal) {
+/// Reads the config again at each SIGHUP and applies it over the one `applied` holds. Each file
+/// loaded goes to `loaded` at once, so the website's tokens change before a new data_dir or the
+/// nodes can hold them up; `applied` gets it once it applied. One that cannot be read or applied
+/// is logged, and the one before stays.
+pub async fn on_sighup(
+    zeal: Zeal,
+    mut hup: Signal,
+    loaded: watch::Sender<Arc<Config>>,
+    applied: watch::Sender<Arc<Config>>,
+) {
     while hup.recv().await.is_some() {
         tracing::info!("SIGHUP: reading the config again");
+        let config = Arc::clone(&applied.borrow());
         let path = config.path.clone();
         let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
-        let applied = match next.map_err(|err| err.to_string()).flatten() {
-            Ok(next) if next.data_dir != config.data_dir => {
-                Err("a new data_dir takes a restart".into())
+        let outcome = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
+            Ok(next) => {
+                let old = loaded.send_replace(Arc::clone(&next));
+                if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
+                    tracing::info!("web: tokens reloaded");
+                }
+                if next.data_dir == config.data_dir {
+                    apply(&zeal, &config, next).await
+                } else {
+                    let dir = next.data_dir.display();
+                    Err(format!("a new data_dir, {dir}, waits for a restart"))
+                }
             }
-            Ok(next) => apply(&zeal, &config, next).await,
             Err(err) => Err(err),
         };
-        match applied {
-            Ok(next) => config = Arc::new(next),
+        match outcome {
+            Ok(next) => drop(applied.send_replace(next)),
             Err(err) => tracing::error!(%err, "the config was not applied: the running one stays"),
         }
     }
 }
 
+/// The file's keys, over the settings as the actor holds them then: a key the website set
+/// that the file leaves out stays. A list without nodes has none to refuse.
+async fn file_keys(settings: &SettingsHandle, file: Arc<Config>) -> Result<(), String> {
+    let saved = settings.update(move |current| {
+        let _ = file.zeal.reconcile(current, &mut Vec::new());
+    });
+    saved.await.map(drop).map_err(|err| err.to_string())
+}
+
 /// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
 /// the rest still applies. The ports of the nodes removed or moved are free before any node
 /// is added or changed.
-async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String> {
+async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Config>, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;
     let addr = zeal.settings.current().status_addr;
     let (n, o) = (&next.zeal, &old.zeal);
     if (&n.name, n.revive, n.keep, settings.status_addr) != (&o.name, o.revive, o.keep, addr)
-        || (&n.follow, next.geoip) != (&o.follow, old.geoip)
+        || (&n.follow, next.geoip, next.web.serves()) != (&o.follow, old.geoip, old.web.serves())
     {
         tracing::warn!(
-            "a new name, status_addr, revive, [releases] or [map] geoip waits for a restart"
+            "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
+             admin_token added or removed, waits for a restart"
         );
     }
-    // No one else writes the settings in headless.
-    let saved = zeal.settings.update(move |current| *current = settings);
-    saved.await.map_err(|err| err.to_string())?;
+    file_keys(&zeal.settings, Arc::clone(&next)).await?;
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();
@@ -174,4 +199,51 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
 /// The same ports for each role, in any order.
 fn same_ports(a: &NodeSpec, b: &NodeSpec) -> bool {
     a.ports.len() == b.ports.len() && a.ports.iter().all(|port| b.ports.contains(port))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Waker};
+
+    use launcher_core::{paths::Paths, settings::SettingsStore};
+    use launcher_types::status::Mode;
+
+    use super::*;
+
+    /// A website change the settings actor runs after a reload read the settings, but before the
+    /// reload's change, survives it: the reload applies the file's keys over the settings as the
+    /// actor holds them, not over a copy. The file's keys still apply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_website_change_queued_during_a_reload_survives_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let paths = Paths::new(dir.path(), dir.path(), dir.path().join("logs"));
+        let settings = SettingsStore::open_in(&paths, None, Mode::Headless)
+            .expect("a new folder has no launcher.json to refuse");
+        let (before, path) = (settings.current(), dir.path().join("headless.toml"));
+        assert!(before.perf.enabled);
+        let (data, crawl) = (dir.path().display().to_string(), !before.crawl_network);
+        let text = format!("data_dir = {data:?}\n[map]\ncrawl = {crawl}\n");
+        std::fs::write(&path, text).expect("the test's folder is writable");
+        let file = Arc::new(config::load(&path).expect("the file keeps the rules"));
+
+        // The actor waits for `go` first, with the website's change and then the reload's
+        // queued behind it: each sends its change at its first poll.
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let mut hold = Box::pin(settings.update(move |_| {
+            let _ = held.recv();
+        }));
+        let mut website = Box::pin(settings.update(|s| s.perf.enabled = false));
+        let mut reload = Box::pin(file_keys(&settings, file));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(hold.as_mut().poll(&mut cx).is_pending());
+        assert!(website.as_mut().poll(&mut cx).is_pending());
+        assert!(reload.as_mut().poll(&mut cx).is_pending());
+        go.send(()).expect("the actor waits for `go`");
+        hold.await.expect("the test's folder is writable");
+        website.await.expect("the test's folder is writable");
+        reload.await.expect("the test's folder is writable");
+        let after = settings.current();
+        assert!(!after.perf.enabled, "the website's change stays");
+        assert_eq!(after.crawl_network, crawl, "the file's key applies");
+    }
 }

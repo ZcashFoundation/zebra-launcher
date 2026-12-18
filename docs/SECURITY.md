@@ -36,14 +36,17 @@ What the launcher protects:
   pick fails early. Picking a file trusts it; the check runs it once, as it is picked, and a
   file replaced at that path later runs unchecked ([MULTI-NODE.md](MULTI-NODE.md#picked-programs)).
 - **Peers' addresses.** Peer IPs and user agents stay in Zeal's memory: they are never
-  written to disk or to the logs, and the website will get counts only. A node's full address
+  written to disk or to the logs. The website shows them to every signed-in session, viewers
+  included, as the desktop does ([WEB.md](WEB.md#privacy-who-sees-what)). A node's full address
   book (`getnodeaddresses` with `verbose`), which lists past inbound peers and the addresses
-  the node dialled, is read only while the desktop shows a book view, and is dropped 10
-  minutes after the view last asked for it ([PEERS.md](PEERS.md#address-books)).
+  the node dialled, is read only while a book view shows it, on the desktop or on the website,
+  a viewer's included ([WEB.md](WEB.md#privacy-who-sees-what)), and is dropped 10 minutes after
+  the view last asked for it ([PEERS.md](PEERS.md#address-books)).
 - **Webhook and heartbeat URLs.** They often carry a token, so Zeal treats them as secrets:
   they are never logged (a request's error is logged without its URL), the status document
   and the diagnostics report show only the first 8 hex digits of their sha256, and only the
-  desktop's own settings return them. They must be `http://` or `https://` and at most 2 KiB;
+  desktop's own settings return them: the website's `get_settings` blanks them, and its
+  `set_settings` keeps the current ones whatever it is sent. They must be `http://` or `https://` and at most 2 KiB;
   no redirect is followed, and an answer's body is never read. Alerts' texts are built from
   typed values only, and no peer address enters them ([ALERTS.md](ALERTS.md#webhook)). On
   Linux and macOS `launcher.json`, which keeps them, is owner-only (mode 0600), and so are
@@ -66,6 +69,34 @@ What the launcher protects:
   or a token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
   (16 at once, an 8 KiB head within 5 s, dropped once its client takes nothing for 30 s), and
   no client address is logged.
+- **The website's sign-in** ([WEB.md](WEB.md)). `zeal-headless` serves the interface on
+  `127.0.0.1:9901`, to be reached through an SSH tunnel or a reverse proxy that does TLS.
+  - **Tokens** are 32 random bytes, made by `zeal-headless token` and shown once. `headless.toml`
+    holds only their sha256 (no slow hash: they are not passwords, and a slow one would let
+    anyone spend Zeal's CPU). A token signs in as the role of the key that holds its hash, never
+    of its prefix. A reload with a new hash ends the sessions of the old one at once.
+  - **An admin token is a shell as the `zeal` user.** It runs every command the desktop has:
+    a node may run any file by its path, `check_program` runs any path with `--version`, and a
+    config edit chooses where zebrad writes. Keep it like an SSH key; after a leak, rotate it and
+    review what it may have left ([WEB.md](WEB.md#what-an-admin-token-can-do)). A viewer token
+    reads what the desktop shows, peer IPs and logs included, and changes nothing.
+  - **Sessions** are 32 random bytes, new at each sign-in, kept in memory under their sha256 and
+    tied to the `Host` they signed in through, for 8 hours (admin) or 24 (viewer). The cookie is
+    `HttpOnly` and `SameSite=Strict`: `__Host-zeal` and `Secure` through https, and
+    `zeal-<port>` only through an http page of this computer. `Host` stops a browser, not a
+    replay: browsers send a `localhost` cookie to every local port, and the proxy must refuse
+    other `Host`s ([WEB.md](WEB.md#the-cookie)).
+  - **No token in a URL**, ever: the token goes only in the sign-in's body, from a secure
+    context. A sign-in or any other request that is not a `GET` needs `Origin` to be the page of
+    its own `Host` (https, or http on loopback) and a JSON body, so another site cannot post to
+    it. `X-Forwarded-*` is never read.
+  - **Never logged:** tokens, cookies, session ids or their hashes, request bodies, a
+    command's arguments and client addresses. The log names a session only as `s<n>` with its
+    role, writes one line per admin write with the command and its node only, and counts failed
+    sign-ins and refusals in one line a minute at most.
+  - **Bounded:** a command's body is at most 16 KiB (64 KiB for a config) and must arrive within
+    10 s; a role's reads run 4 at a time and the writes 16, each permit kept until its answer is
+    written, and a request that waits 10 s for one gets 503.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

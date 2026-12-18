@@ -22,16 +22,18 @@ gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --
 tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-From a checkout: `cargo build --release -p zeal-headless`.
+From a checkout: `cd ui && trunk build --release`, then `cargo build --release -p zeal-headless`,
+which embeds the UI for [the website](#the-website).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT; SIGHUP applies the config again ([Reloading](#reloading)) |
-| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
+| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, with the [warnings](#warnings) on stderr, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
 | `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It uses the alert settings a start would: `launcher.json`'s, the file's `[alerts]` over them, then the environment's URLs |
-| `zeal-headless --version` | Prints the version |
+| `zeal-headless token admin\|viewer` | Prints a new random token for the website, `zeal_a_` (or `zeal_v_`) and 43 characters, once, and under it the line for `[web]`: `admin_token = "sha256:<64 hex>"`, the token's sha256. Only that line goes in the file: the token is for the browser's sign-in, and is shown nowhere else. It reads and writes no file, and needs no running Zeal |
+| `zeal-headless --version` | Prints the version, and on a second line the UI the website serves: `ui <16 hex>`, or `ui: placeholder` for a build without one ([The website](#the-website)) |
 
 The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
 `~/.config/zeal/headless.toml` (`$XDG_CONFIG_HOME`).
@@ -77,6 +79,11 @@ crawl = false                        # Network crawling: every reachable Zcash n
 geoip = false                        # true downloads DB-IP's GeoIP table when it is missing and
                                      # each month: 84.5 MB a month, about 1 GB a year
 
+[web]
+listen = "127.0.0.1:9901"            # the website; "" turns it off
+admin_token = ""                     # "sha256:<64 hex>", from `zeal-headless token admin`
+viewer_token = ""                    # optional read-only token, from `zeal-headless token viewer`
+
 [[node]]
 id = "zebrad-v7-3-0"
 kind = "zebrad"                      # "zebrad" or "zakura"
@@ -103,6 +110,7 @@ prune = true                         # Zakura only
 | `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there |
 | `[map]` | `crawl`: [Network crawling](MAP.md#network-crawling), as the desktop's setting, off by default. `geoip`: keep [DB-IP's GeoIP table](MAP.md#geoip) current, off by default; on, Zeal downloads it when it has none and once the month has turned, and after a failure, as before DB-IP publishes the month, tries again a day later, a day that passes while the computer sleeps included (within a minute of the wake). Setting it on is the consent to those downloads |
 | `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
+| `[web]` | The website. `listen`: an address and port, not `status_addr`'s (exit 2). The website stays off until `admin_token` is set and Zeal restarts. `admin_token` and `viewer_token`: `sha256:` and 64 lowercase hex digits, as `zeal-headless token` prints them, the viewer's not the admin's (exit 2); `""` or left out is not set. `check` prints `web http://127.0.0.1:9901/, admin token set, viewer token not set`, or `web off`, and never a hash |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
@@ -110,6 +118,19 @@ and `launcher.json`'s while Zeal runs. They are never saved: unset one and resta
 is gone. They are checked as the file's are: one that does not parse as a URL with a host
 (`http://:8080/hook`, a port over 65535) makes `check` and a start exit 2. The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
 digits of their sha256), and a mistake in the file is shown by its line and column, not its text. Every `ZEAL_*` variable is removed from the nodes' environment.
+
+### Warnings
+
+`check` prints these on stderr, and a start logs them, without exiting:
+
+- The file or its folder can be written by group or others (`chmod go-w`): whoever can write it
+  names the programs Zeal runs and the website's tokens.
+- `[web] listen` is not a loopback address: the hop from the proxy to Zeal is plain HTTP, so
+  only the proxy's address may reach it through the firewall.
+- `[web] listen` is `launcher.json`'s `status_addr` too, when the file sets none: the website
+  cannot listen there.
+- No `admin_token`, unless `listen = ""`: the website is off until one is set with
+  `zeal-headless token admin`, then Zeal restarts.
 
 ### The file and launcher.json
 
@@ -120,17 +141,23 @@ between runs, ports given at the first start included:
   `prune` are fixed: a change is refused (exit 2), so give the node another id.
 - A node the file named before and no longer names leaves the list. Its folder, with its chain,
   stays in `<data>/nodes/<id>`, and naming it again takes it back.
-- A node the file never named stays as it is. A node follow mode made that the file names
-  becomes the file's: follow mode no longer touches it.
+- A node the file never named, one added on the website say, stays as it is. A node follow mode
+  made that the file names becomes the file's: follow mode no longer touches it.
 - `status_addr`, `[alerts]`, `[perf]` and `[map] crawl` apply when the file sets them; left out,
   `launcher.json` keeps its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
+
+What the file names is the file's: the website cannot remove or move its nodes, or those follow
+mode runs, or change a setting it sets (422), and changes the rest ([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ### Reloading
 
 On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied to the running
 nodes in the same way:
 
+- The website's `admin_token` and `viewer_token` apply first, as soon as the file is read, and
+  the log says `web: tokens reloaded` when they changed. The sessions signed in with a hash that
+  its role's key no longer holds end ([WEB.md](WEB.md#tokens)).
 - A node the file no longer names is stopped and removed, its folder kept, even the last one.
 - A node whose ports changed is stopped, side by side with the removals and before any node is
   added or changed, so that another node may take its old ports in the same reload; then it
@@ -144,31 +171,79 @@ nodes in the same way:
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's. `[perf]` applies at the Alerts task's next tick, and `[map] crawl` at
-  once: the crawler starts or stops.
-- A new `name`, `status_addr`, `revive`, `[releases]` or `[map] geoip` key waits for a restart,
-  which the log says.
+  once: the crawler starts or stops. Only the settings the file sets change: one the website
+  set that the file leaves out stays.
+- A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key,
+  and an `admin_token` added or removed (the website listens only with one), waits for a
+  restart, which the log says.
 
-A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
-`prune` changed are logged as an error, and change nothing: the running config stays. A node
-that cannot be added, changed or removed (one still starting cannot be removed) is logged, and
-the rest applies; a later SIGHUP tries it again. A change refused for a port another change of
-the reload frees is tried again once that one is made, but two nodes cannot swap ports in one
-reload (move one to a free port first): a node stopped for new ports it cannot have starts again
-on its old ones. A restart that fails (a release that cannot be downloaded) leaves a node whose
-program alone changed running as it was, with the new program saved for its next start; one
-stopped for new ports fails as a start does.
+A file that cannot be read or breaks a rule is logged as an error and changes nothing: the
+running config stays. A new `data_dir` (the log names the folder that waits for a restart), or a
+node whose kind, network or `prune` changed, is logged as an error and changes nothing but the
+tokens: the rest of the running config stays. A node that cannot be added, changed or removed
+(one still starting cannot be removed) is logged, and the rest applies; a later SIGHUP tries it
+again. A change refused for a port another change of the reload frees is tried again once that
+one is made, but two nodes cannot swap ports in one reload (move one to a free port first): a
+node stopped for new ports it cannot have starts again on its old ones. A restart that fails (a
+release that cannot be downloaded) leaves a node whose program alone changed running as it was,
+with the new program saved for its next start; one stopped for new ports fails as a start does.
 
 ## Running
 
-At the start `zeal-headless` takes the data folder's lock, applies the config, starts the nodes
-set to start at launch (every node the file names), and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
+At the start `zeal-headless` takes the data folder's lock, applies the config, starts
+[the website](#the-website) and the nodes set to start at launch (every node the file names),
+and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
 (`info` by default, the `RUST_LOG` syntax); an event about a node goes to that node's log in its
 folder too. The nodes' own output stays in their folders (`nodes/<id>/zebrad.log`).
 
-On SIGTERM or SIGINT it stops every node, side by side, each within its stop grace (60 s, then it
+On SIGTERM or SIGINT it stops taking the website's connections, stops every node, side by side, each within its stop grace (60 s, then it
 is killed), writes the history's last rows, and waits up to 10 s for the webhook's outbox to
 empty; then it exits 0. An alert left in the outbox is sent after the next start. A second
 SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
+
+## The website
+
+The website serves the desktop's interface to a browser, at `[web] listen` (`127.0.0.1:9901` by
+default). It listens only once `admin_token` is set, from the start after the config is applied.
+An address it cannot bind, one another program holds say, is logged as a warning, and Zeal runs
+without the website, as with the status server. Serve it to other computers through a reverse
+proxy that does TLS, on a hostname of its own.
+
+Sign-in, sessions and the routes under `/api/`, which run the desktop's commands, are in
+[WEB.md](WEB.md), with the reverse proxy's setup. The table's last three rows apply to them too.
+At `SIGTERM` the website takes no new connection, and the writes in flight on the ones it has
+end (10 s at most) before the nodes stop.
+
+| Request | Answer |
+|---|---|
+| `GET /` or a file of the UI | 200 with the file, or 304 when `If-None-Match` names its ETag. The JavaScript, wasm and CSS are sent as gzip only, with `Content-Encoding: gzip` and `Vary: Accept-Encoding`: a request whose `Accept-Encoding` lacks `gzip` gets 406 |
+| Another path | 404 |
+| Another method than GET (OPTIONS included) | 405, with `Allow: GET` |
+| No `Host`, two, or one that is not a name or an IP with an optional port | 400, before any of the below |
+| A path over 256 bytes or a query over 512 | 414 |
+| A `GET` with a body | 400 |
+
+- **Caching.** A file whose name holds trunk's content hash (`ui-<hash>_bg.wasm`, `styles-<hash>.css`)
+  is cached for a year as `immutable`. The page itself is `no-cache`, checked again at each load
+  by its ETag, and the icon is kept for a day.
+- **Headers.** Every answer the website makes carries a `Content-Security-Policy` that allows
+  only the website's own files, its one inline loader script by its sha256, and no framing,
+  with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+  `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy` of `same-origin`. No CORS
+  header: no other site may read it.
+- **Bounds.** At most 64 connections at once; HTTP/1.1 only, no h2c; a request head of at most
+  8 KiB and 32 header lines (431 past them) that arrives within 5 s, which also closes a
+  kept-alive connection that sends nothing; a client that takes nothing of its answer for 30 s
+  is dropped (the status server's bounds, [ALERTS.md](ALERTS.md#status-server)).
+
+The UI is embedded at build time: `cargo build -p zeal-headless` embeds `ui/dist`, or the folder
+`$ZEAL_WEB_DIST` names (absolute, or relative to the checkout's root), as `trunk build --release`
+left it. A file whose name starts with a dot is
+skipped; a symlink, another kind of file, a type other than html, js, wasm, css and png, or an
+index without exactly one inline script breaks the rules. Only `$ZEAL_WEB_DIST` makes a UI that
+breaks them fail the build. Without it, no `ui/dist`, or a `ui/dist` that breaks them (`trunk
+serve` leaves one, with its reload script), makes the build warn, the website serve a page that
+says so, and `--version` say `ui: placeholder`. Release builds embed the release's UI.
 
 ## Follow mode
 
@@ -202,7 +277,9 @@ file dropped keeps its chain there: VERSIONS says "not started" once, and the no
 the folder is gone. A node it adds that cannot be set up or saved takes its new folder with it,
 so the next pass tries again. A kind whose window is empty, as before its release list was first fetched,
 is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
-nodes it made running.
+nodes it made running. From the next start, a node follow mode made and no longer runs, being
+off or following another kind or network, is the website's to remove
+([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ## systemd
 

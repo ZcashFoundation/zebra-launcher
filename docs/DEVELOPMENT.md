@@ -187,6 +187,7 @@ scripts/check-versions.sh
 RUSTFLAGS="-D warnings" cargo clippy -p ui --target wasm32-unknown-unknown --locked
 (cd ui && trunk build --release)
 [ "$(gzip -9 < ui/dist/*.wasm | wc -c)" -le "$(cat ui/wasm-budget)" ]   # the wasm budget, below
+! git grep -nE 'inner_html|outer_html|insert_adjacent_html|js_sys::eval|Function::new|document\(\)\.write' -- ui/src   # no HTML from strings (docs/WEB.md)
 shellcheck scripts/*.sh docs/observability/*.sh && actionlint   # CI pins their versions
 ```
 

@@ -15,13 +15,11 @@ use std::{
 };
 
 use launcher_core::{
-    apply,
-    config::{self, ConfigEditError},
-    diagnostics,
+    apply::{apply_error, apply_gated},
+    config, diagnostics,
     firstrun::{self, LegacyLocations},
     impls,
     perf::summary::page_since,
-    registry::StartError,
     supervisor::StartOptions,
     tick::Visibility,
 };
@@ -257,15 +255,8 @@ pub async fn reset_config(
         .map_err(message)
 }
 
-fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
-    ApplyError {
-        kind,
-        message: message.to_string(),
-    }
-}
-
 /// Saves `text` as the node's `zebrad.toml` and, if the node was running,
-/// restarts it with the new file: [`apply::apply_and_restart`], behind the
+/// restarts it with the new file: [`launcher_core::apply::apply_and_restart`], behind the
 /// node's permits.
 ///
 /// `token` is the one `read_config` returned. When the node is not running
@@ -298,45 +289,7 @@ pub async fn apply_config(
     let handle = state
         .node(&node)
         .map_err(|err| apply_error(ApplyErrorKind::Internal, err))?;
-    let _config = handle
-        .gates
-        .config_writer
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            apply_error(
-                ApplyErrorKind::ApplyInProgress,
-                ConfigEditError::ApplyInProgress,
-            )
-        })?;
-    // Held across the stop and the start, so the node data cannot change
-    // while zebrad is briefly stopped. Taken before anything is written, so
-    // a refusal leaves the file unchanged.
-    let _start = handle.gates.start_permit().map_err(|_| {
-        apply_error(
-            ApplyErrorKind::Busy,
-            "the node data is being changed; apply the configuration when that has finished",
-        )
-    })?;
-
-    // The restart runs a program saved while the node ran, or nothing is written.
-    on_node(&node, handle.program_for_restart())
-        .await
-        .map_err(|err| {
-            // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
-            let err = match err {
-                StartError::ProgramNotReady(why) => why,
-                err => err.to_string(),
-            };
-            let why = format!("the node's program is not ready, so nothing was saved: {err}");
-            apply_error(ApplyErrorKind::Busy, why)
-        })?;
-    let keys = handle.managed_keys();
-    on_node(
-        &node,
-        apply::apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys),
-    )
-    .await
+    on_node(&node, apply_gated(handle, text, token)).await
 }
 
 /// The launcher settings.

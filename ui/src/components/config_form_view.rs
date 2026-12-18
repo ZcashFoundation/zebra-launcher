@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use leptos::prelude::*;
 
 use crate::{
+    backend,
     components::tooltip::Help,
     config_editor::ConfigEditor,
     config_form::{
@@ -631,22 +632,25 @@ fn user_control(
             .into_any()
         }
     };
+    // A website viewer (no Save) cannot change the value or reset it, but can open the help.
     view! {
-        {control}
-        <div class="cfg-meta" id=hint_id>
-            <span class="muted">{move || default_text(field.kind, default.get())}</span>
-            {(field.kind == Kind::Duration)
-                .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
-            <button
-                type="button"
-                class="link cfg-reset"
-                hidden=move || value.get().is_none()
-                on:click=move |_| set(None)
-            >
-                "Reset to default"
-            </button>
-            {move || error.get().map(|message| view! { <span class="error cfg-error">{message}</span> })}
-        </div>
+        <fieldset class="cfg-value" disabled=!backend::can_write()>
+            {control}
+            <div class="cfg-meta" id=hint_id>
+                <span class="muted">{move || default_text(field.kind, default.get())}</span>
+                {(field.kind == Kind::Duration)
+                    .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
+                <button
+                    type="button"
+                    class="link cfg-reset"
+                    hidden=move || value.get().is_none()
+                    on:click=move |_| set(None)
+                >
+                    "Reset to default"
+                </button>
+                {move || error.get().map(|message| view! { <span class="error cfg-error">{message}</span> })}
+            </div>
+        </fieldset>
     }
 }
 

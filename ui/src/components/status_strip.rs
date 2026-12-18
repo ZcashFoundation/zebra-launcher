@@ -7,6 +7,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     app::AppState,
+    backend,
     components::node_commands::NodeCommands,
     format::{
         self, Controls, controls, exit_class_text, is_synced, named, percent, phase_class,
@@ -253,17 +254,19 @@ pub fn StatusStrip() -> impl IntoView {
                     </dd>
                 </div>
             </dl>
-            <div class="controls">
-                <button disabled=move || !can().start on:click=move |_| run(Command::Start)>
-                    "Start"
-                </button>
-                <button disabled=move || !can().stop on:click=move |_| run(Command::Stop)>
-                    "Stop"
-                </button>
-                <button disabled=move || !can().restart on:click=move |_| run(Command::Restart)>
-                    "Restart"
-                </button>
-            </div>
+            {backend::can_write().then(|| view! {
+                <div class="controls">
+                    <button disabled=move || !can().start on:click=move |_| run(Command::Start)>
+                        "Start"
+                    </button>
+                    <button disabled=move || !can().stop on:click=move |_| run(Command::Stop)>
+                        "Stop"
+                    </button>
+                    <button disabled=move || !can().restart on:click=move |_| run(Command::Restart)>
+                        "Restart"
+                    </button>
+                </div>
+            })}
             {move || {
                 state
                     .node()

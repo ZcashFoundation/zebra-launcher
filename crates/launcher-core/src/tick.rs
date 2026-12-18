@@ -1,8 +1,8 @@
 //! Builds one coalesced [`Tick`] of what changed in the nodes' values (their log counts among
-//! them), the computer's resources and Zeal's own row, from the watches that publish them. Each consumer (the
-//! desktop bridge, and later the web feed) owns a [`TickBuilder`], so each sees every change
-//! once, and sends what [`emit_every`] builds every [`TICK_INTERVAL`] while the desktop UI is
-//! shown ([`Visibility`]).
+//! them), the computer's resources and Zeal's own row, from the watches that publish them. The
+//! desktop bridge owns a [`TickBuilder`], so it sees every change once, and sends what
+//! [`emit_every`] builds every [`TICK_INTERVAL`] while the desktop UI is shown ([`Visibility`]).
+//! The website's `web_poll` builds a full tick on a new builder at each poll.
 
 use std::{
     sync::Arc,
@@ -188,8 +188,7 @@ where
     /// UI shows again after being hidden); `None` when nothing changed. `at_ms` is now.
     ///
     /// A full tick marks every value seen for this builder, so a builder shared by several
-    /// viewers must not build one for a single viewer: the web feed gives a joining viewer
-    /// its full state from its `Model`, not from this builder.
+    /// viewers must not build one for a single viewer.
     ///
     /// A value is carried when its watch got a value since the previous tick, even an equal
     /// one, and even when its sender is gone since: the last value before a watch closed is
@@ -299,7 +298,7 @@ fn take<T: Clone>(rx: &mut watch::Receiver<T>, full: bool) -> Option<T> {
 }
 
 /// `at` in milliseconds since the Unix epoch; 0 before it.
-pub(crate) fn unix_ms(at: SystemTime) -> u64 {
+pub fn unix_ms(at: SystemTime) -> u64 {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     // u64 milliseconds reach 584 million years past the epoch.
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)

@@ -21,6 +21,7 @@ pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
 
 use crate::{
+    backend::Backend,
     charts::{eta_text, percent_1},
     format::{
         bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
@@ -129,6 +130,28 @@ impl Action {
             Action::OpenLogsFolder => "Open logs folder",
             Action::OpenReleases => "Open the releases page",
             Action::OpenDataFolder => "Open data folder",
+        }
+    }
+
+    /// Whether the card offers the action on `backend` to a session that may change things or
+    /// not (`can_write`, [`crate::backend::writes`]): the website opens no folder on the server
+    /// and installs no update, and a viewer starts, restarts and resets nothing.
+    pub fn shown(&self, backend: Backend, can_write: bool) -> bool {
+        match self {
+            Action::OpenLogsFolder
+            | Action::OpenDataFolder
+            | Action::Install
+            | Action::CancelUpdate
+            | Action::CheckForUpdates => backend != Backend::Web,
+            Action::Start
+            | Action::StartNow
+            | Action::Restart
+            | Action::StartKillingStale
+            | Action::ResetConfig => can_write,
+            Action::ShowInLogs(_)
+            | Action::OpenConfigure
+            | Action::OpenNodeSettings
+            | Action::OpenReleases => true,
         }
     }
 
@@ -1497,6 +1520,58 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// M8: the website opens no folder and installs nothing for anyone, and a viewer gets no
+    /// action that writes; the desktop and the mock keep every action.
+    #[test]
+    fn the_website_shows_an_admin_no_desktop_action_and_a_viewer_no_write() {
+        let every = [
+            Action::Start,
+            Action::StartKillingStale,
+            Action::StartNow,
+            Action::Restart,
+            Action::ShowInLogs(String::new()),
+            Action::OpenConfigure,
+            Action::OpenNodeSettings,
+            Action::ResetConfig,
+            Action::CheckForUpdates,
+            Action::Install,
+            Action::CancelUpdate,
+            Action::OpenLogsFolder,
+            Action::OpenReleases,
+            Action::OpenDataFolder,
+        ];
+        let shown = |backend, admin| -> Vec<&'static str> {
+            let can_write = crate::backend::writes(backend, admin);
+            every
+                .iter()
+                .filter(|action| action.shown(backend, can_write))
+                .map(Action::label)
+                .collect()
+        };
+        for backend in [Backend::Tauri, Backend::Mock] {
+            assert_eq!(shown(backend, false).len(), every.len(), "{backend:?}");
+        }
+        let reads = [
+            "Show in logs",
+            "Open Configure",
+            "Open Node settings",
+            "Open the releases page",
+        ];
+        let writes = [
+            "Start",
+            "Stop it and start",
+            "Start now",
+            "Restart",
+            "Reset the configuration",
+        ];
+        let mut admin = shown(Backend::Web, true);
+        admin.sort_unstable();
+        let mut expected = [&reads[..], &writes[..]].concat();
+        expected.sort_unstable();
+        assert_eq!(admin, expected);
+        assert_eq!(shown(Backend::Web, false), reads);
     }
 
     /// `secs` after the start.

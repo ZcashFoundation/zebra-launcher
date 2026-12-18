@@ -4,6 +4,8 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io::Read,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -24,6 +26,8 @@ use launcher_types::{
 };
 use serde::{Deserialize, de::IgnoredAny};
 
+use crate::web::auth::TokenHash;
+
 /// The largest config file read.
 const MAX_BYTES: u64 = 1024 * 1024;
 /// The longest `name`, in characters.
@@ -38,6 +42,17 @@ const MAX_FREE_GB: u64 = 1_000_000;
 /// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
 /// and a margin.
 const STOP_MARGIN: Duration = Duration::from_secs(30);
+/// Where the website listens by default.
+const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9901);
+/// The warnings `check` prints and a start logs ([`Config::warnings`]).
+const LOOSE: &str = "the config or its folder can be written by group or others, who could \
+                     then name the programs Zeal runs and make themselves admin: chmod go-w";
+const PUBLIC: &str = "web: plain HTTP between the proxy and Zeal: let only the proxy's address \
+                      reach [web] listen in the firewall";
+const SHARED: &str = "web: [web] listen is launcher.json's status_addr too: change one";
+const OFF: &str = "web: off until admin_token is set: run `zeal-headless token admin`";
+const BAD_HASH: &str = "[web] admin_token and viewer_token must be \"sha256:\" and 64 lowercase \
+                        hex digits, as `zeal-headless token` prints them";
 /// The URLs are secrets: the error does not name them.
 const BAD_URL: &str = "webhook and heartbeat URLs must be http:// or https:// URLs with a host, \
                        of at most 2 KiB, without spaces";
@@ -55,7 +70,18 @@ struct File {
     perf: Option<Perf>,
     map: Option<Map>,
     #[serde(default)]
+    web: WebTable,
+    #[serde(default)]
     node: Vec<Node>,
+}
+
+/// `[web]`: a token left out or `""` is not set.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct WebTable {
+    listen: Option<String>,
+    admin_token: String,
+    viewer_token: String,
 }
 
 /// `[map]` (docs/MAP.md).
@@ -137,7 +163,23 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Keep DB-IP's GeoIP table current: fetch it when absent and each month.
     pub geoip: bool,
+    pub web: Web,
     pub zeal: Headless,
+}
+
+/// `[web]`, checked: `listen` is `None` for `""`, and the website is off without `admin`.
+pub struct Web {
+    pub listen: Option<SocketAddr>,
+    pub admin: Option<TokenHash>,
+    pub viewer: Option<TokenHash>,
+}
+
+impl Web {
+    /// Where the website listens: `listen`, once an admin token is set. It binds at the start
+    /// only, so a reload that changes this waits for a restart.
+    pub fn serves(&self) -> Option<SocketAddr> {
+        self.listen.filter(|_| self.admin.is_some())
+    }
 }
 
 /// Reads and checks the config at `path`; the error names the file.
@@ -218,6 +260,24 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
             format!("status_addr {addr:?} is not an address and port, such as 127.0.0.1:9900")
         }),
     });
+    let status_addr = status_addr.transpose()?;
+    let listen = match file.web.listen.as_deref() {
+        None => Some(LISTEN),
+        Some("") => None,
+        Some(addr) => Some(addr.parse().map_err(|_| {
+            format!("[web] listen {addr:?} is not an address and port, such as {LISTEN}")
+        })?),
+    };
+    if listen.is_some() && status_addr == Some(listen) {
+        return Err("[web] listen must differ from status_addr".into());
+    }
+    // A mistake never shows the text given for a token.
+    let hash = |text: &str| (!text.is_empty()).then(|| TokenHash::parse(text).ok_or(BAD_HASH));
+    let admin = hash(&file.web.admin_token).transpose()?;
+    let viewer = hash(&file.web.viewer_token).transpose()?;
+    if viewer.is_some() && viewer == admin {
+        return Err("[web] viewer_token must differ from admin_token".into());
+    }
     let headless = AlertSettings::for_mode(Mode::Headless);
     let alerts = file.alerts.map(|alerts| AlertSettings {
         webhook_url: Some(alerts.webhook_url).filter(|url| !url.is_empty()),
@@ -273,9 +333,14 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         path: path.to_path_buf(),
         data_dir,
         geoip,
+        web: Web {
+            listen,
+            admin,
+            viewer,
+        },
         zeal: Headless {
             name,
-            status_addr: status_addr.transpose()?,
+            status_addr,
             revive: file.revive.unwrap_or(true),
             alerts,
             perf: file.perf.map(|perf| PerfSettings {
@@ -368,6 +433,11 @@ impl Config {
         });
         let on = |on: bool| ["off", "on"][usize::from(on)].to_string();
         let crawl = z.crawl.map_or(saved.clone(), on);
+        let set = |hash: &Option<TokenHash>| ["not set", "set"][usize::from(hash.is_some())];
+        let web = self.web.listen.map_or("off".into(), |addr| {
+            let (admin, viewer) = (set(&self.web.admin), set(&self.web.viewer));
+            format!("http://{addr}/, admin token {admin}, viewer token {viewer}")
+        });
         let alerts = z.alerts.as_ref();
         let webhook = url(&z.urls.webhook_url, alerts.map(|a| &a.webhook_url));
         let heartbeat = url(&z.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
@@ -383,6 +453,7 @@ impl Config {
             format!("follow        {}", self.follow_plan()),
             format!("perf          {perf}"),
             format!("map           crawl {crawl}, geoip {}", on(self.geoip)),
+            format!("web           {web}"),
         ];
         lines.extend(z.nodes.iter().map(|node| {
             let ports = node
@@ -408,6 +479,21 @@ impl Config {
 }
 
 impl Config {
+    /// The warnings, with `status_addr` the status address in use: launcher.json's, as the
+    /// file's never equals `listen`.
+    pub fn warnings(&self, status_addr: Option<SocketAddr>) -> Vec<&'static str> {
+        let loose = |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.mode() & 0o022 != 0);
+        let folder = self.path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let listen = self.web.listen;
+        let warnings = [
+            (loose(&self.path) || loose(folder.unwrap_or(Path::new(".")))).then_some(LOOSE),
+            (listen.is_some_and(|addr| !addr.ip().is_loopback())).then_some(PUBLIC),
+            (listen.is_some() && listen == status_addr).then_some(SHARED),
+            (listen.is_some() && self.web.admin.is_none()).then_some(OFF),
+        ];
+        warnings.into_iter().flatten().collect()
+    }
+
     /// `zebrad (needs 350 GB free), zakura (needs 40 GB free) on mainnet, Zakura pruned`, or
     /// `off`.
     fn follow_plan(&self) -> String {

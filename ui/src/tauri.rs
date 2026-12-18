@@ -1,6 +1,9 @@
 //! Hand-written bindings to the `window.__TAURI__` global that Tauri injects when
 //! `app.withGlobalTauri` is on. Deliberately small, instead of depending on `tauri-sys`.
 //!
+//! Commands and events go through [`backend`](crate::backend), which sends them to Tauri or to
+//! the website's server.
+//!
 //! Arguments are serialized with serde-wasm-bindgen's JSON-compatible serializer (plain objects,
 //! not `Map`s), so Tauri's `JSON.stringify` of the IPC payload sees ordinary JSON.
 
@@ -9,15 +12,20 @@ use std::cell::Cell;
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::*;
 
+use crate::backend;
+
 #[wasm_bindgen]
 extern "C" {
     /// `window.__TAURI__.core.invoke(cmd, args) -> Promise<result>`.
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"], js_name = invoke, catch)]
-    async fn invoke_raw(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue>;
+    pub(crate) async fn invoke_raw(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue>;
 
     /// `window.__TAURI__.event.listen(event, handler) -> Promise<unlisten>`.
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen, catch)]
-    async fn listen_raw(event: &str, handler: &js_sys::Function) -> Result<JsValue, JsValue>;
+    pub(crate) async fn listen_raw(
+        event: &str,
+        handler: &js_sys::Function,
+    ) -> Result<JsValue, JsValue>;
 
     /// `window.__TAURI__.core.Channel`: passed as a command argument, the backend streams
     /// messages to its `onmessage` handler.
@@ -55,7 +63,7 @@ pub fn from_js<T: DeserializeOwned>(value: JsValue) -> Result<T, JsValue> {
 /// Invokes a command with an already-built argument object and returns the raw result.
 /// The error is whatever the command rejected with.
 pub async fn invoke_js(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue> {
-    invoke_raw(cmd, args).await
+    backend::invoke_raw(cmd, args).await
 }
 
 /// Invokes a command with serializable arguments (a struct or map with camelCase keys).
@@ -64,13 +72,13 @@ where
     A: Serialize + ?Sized,
     R: DeserializeOwned,
 {
-    let result = invoke_raw(cmd, &to_js(args)?).await?;
+    let result = backend::invoke_raw(cmd, &to_js(args)?).await?;
     from_js(result)
 }
 
 /// Invokes a command that takes no arguments.
 pub async fn invoke0<R: DeserializeOwned>(cmd: &str) -> Result<R, JsValue> {
-    let result = invoke_raw(cmd, &js_sys::Object::new().into()).await?;
+    let result = backend::invoke_raw(cmd, &js_sys::Object::new().into()).await?;
     from_js(result)
 }
 
@@ -118,12 +126,11 @@ where
     // The listeners live as long as the page, so the closure is handed to JS and never freed
     // and the returned unlisten function is dropped.
     let function: js_sys::Function = callback.into_js_value().unchecked_into();
-    listen_raw(event, &function).await.map(drop)
+    backend::listen_raw(event, &function).await
 }
 
-/// Creates a channel whose messages are deserialized and passed to `handler`. Like
-/// [`listen`], the handler lives for the rest of the page's life, and messages that do not
-/// deserialize are reported through [`bad_payload`] as coming from `source`.
+/// Creates a channel whose messages are deserialized and passed to `handler`, as [`handler`]
+/// does.
 pub fn channel<T, F, E>(source: &str, handler: F, on_error: E) -> Channel
 where
     T: DeserializeOwned + 'static,
@@ -131,6 +138,19 @@ where
     E: Fn(String) + 'static,
 {
     let channel = Channel::new_channel();
+    channel.set_onmessage(&self::handler(source, handler, on_error));
+    channel
+}
+
+/// A function that deserializes the value it is called with and passes it to `handler`. Like
+/// [`listen`], the handler lives for the rest of the page's life, and values that do not
+/// deserialize are reported through [`bad_payload`] as coming from `source`.
+pub fn handler<T, F, E>(source: &str, handler: F, on_error: E) -> js_sys::Function
+where
+    T: DeserializeOwned + 'static,
+    F: Fn(T) + 'static,
+    E: Fn(String) + 'static,
+{
     let source = source.to_owned();
     let reported = Cell::new(false);
     let callback =
@@ -138,7 +158,5 @@ where
             Ok(message) => handler(message),
             Err(error) => bad_payload(&source, &error, &reported, &on_error),
         });
-    let function: js_sys::Function = callback.into_js_value().unchecked_into();
-    channel.set_onmessage(&function);
-    channel
+    callback.into_js_value().unchecked_into()
 }

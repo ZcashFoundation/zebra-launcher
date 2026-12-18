@@ -8,6 +8,7 @@ use leptos::prelude::*;
 
 use crate::{
     app::{AppState, Tab},
+    backend,
     charts::widgets::focus_sibling,
     components::zebrad_channel::{ProgramChip, program_tag},
     herd_view,
@@ -197,18 +198,20 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 offered.then(|| page_item(Tab::Performance, "Performance", PERFORMANCE_ICON))
             }}
             {list}
-            <button
-                type="button"
-                class="side-item side-add"
-                title=move || state.add_refused().unwrap_or_else(|| "Add node".to_owned())
-                disabled=move || state.add_refused().is_some()
-                on:click=move |_| on_add.run(())
-            >
-                <span class="side-plus" aria-hidden="true">"+"</span>
-                <span class="side-label">"Add node"</span>
-            </button>
+            {backend::can_write().then(|| view! {
+                <button
+                    type="button"
+                    class="side-item side-add"
+                    title=move || state.add_refused().unwrap_or_else(|| "Add node".to_owned())
+                    disabled=move || state.add_refused().is_some()
+                    on:click=move |_| on_add.run(())
+                >
+                    <span class="side-plus" aria-hidden="true">"+"</span>
+                    <span class="side-label">"Add node"</span>
+                </button>
+            })}
             <div class="side-spacer"></div>
-            {page_item(Tab::Grafana, "Grafana", GRAFANA_ICON)}
+            {Tab::Grafana.visible(backend::get()).then(|| page_item(Tab::Grafana, "Grafana", GRAFANA_ICON))}
             {page_item(Tab::Settings, "Settings", SETTINGS_ICON)}
         </nav>
     }
