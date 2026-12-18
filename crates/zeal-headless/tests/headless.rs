@@ -1078,18 +1078,12 @@ fn notify_test_reaches_a_local_sink() {
     assert_eq!(get.0, "GET");
 }
 
-/// `GET /` on the website at `port`: its status line and its `Content-Security-Policy`.
+/// `GET /` on the website at `port`: its status and its `Content-Security-Policy`.
 fn website(port: u16) -> (String, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
-    let request = format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .expect("the request is sent");
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("an answer");
-    let mut lines = answer.lines();
-    let status = lines.next().unwrap_or_default().to_string();
-    let csp = lines.find_map(|line| line.strip_prefix("content-security-policy: "));
+    let [status, head, _] = exchange(port, "GET", "/", "", "");
+    let csp = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-security-policy: "));
     (status, csp.unwrap_or_default().to_string())
 }
 
@@ -1122,7 +1116,7 @@ fn the_website_listens_once_an_admin_token_is_set_and_a_taken_port_only_warns() 
     // With one, the website serves the UI.
     let child = web(port, &admin);
     let (status, csp) = website(port);
-    assert_eq!(status, "HTTP/1.1 200 OK", "{}", setup.stderr());
+    assert_eq!(status, "200", "{}", setup.stderr());
     assert!(
         csp.starts_with("default-src 'none'; script-src 'self'"),
         "{csp}"
@@ -1159,7 +1153,7 @@ fn the_website_stops_taking_connections_at_sigterm_before_the_nodes_stop() {
     let (mut child, notify) = setup.run_with("ok", &[("FAKE_ZEBRAD_STOP_DELAY_MS", "5000")]);
     assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
     setup.status_until(|doc| doc["nodes"][0]["state"] == "running");
-    assert_eq!(website(port).0, "HTTP/1.1 200 OK", "{}", setup.stderr());
+    assert_eq!(website(port).0, "200", "{}", setup.stderr());
     sigterm(&child);
     while next(&notify) != "STOPPING=1" {}
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1175,28 +1169,6 @@ fn the_website_stops_taking_connections_at_sigterm_before_the_nodes_stop() {
     let status = wait(&mut child, Duration::from_secs(60));
     assert_eq!(status.code(), Some(0), "{}", setup.stderr());
     assert!(setup.stderr().contains("the nodes have stopped"));
-}
-
-/// The status line and the head of `request`, `method path` with `headers` and `body`, on the
-/// website at `port` through `Host: localhost:<port>`.
-fn ask_website(port: u16, method: &str, path: &str, headers: &str, body: &str) -> (String, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the website listens");
-    let len = body.len();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\n{headers}Content-Length: {len}\r\n\
-         Connection: close\r\n\r\n{body}"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .expect("the request is sent");
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).expect("an answer");
-    let head = answer
-        .split("\r\n\r\n")
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    (head.split(' ').nth(1).unwrap_or_default().to_string(), head)
 }
 
 /// A SIGHUP publishes the file's tokens before the rest of the file is refused: a node whose
@@ -1215,26 +1187,11 @@ fn sighup_rotates_the_tokens_even_when_the_rest_of_the_file_is_refused() {
     setup.write(&(web(&old) + &fake));
     let (mut child, notify) = setup.run("ok");
     assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
-    let sign_in = |token: &str| {
-        let origin =
-            format!("Origin: http://localhost:{port}\r\nContent-Type: application/json\r\n");
-        let body = format!("{{\"token\":\"{token}\"}}");
-        let (status, head) = ask_website(port, "POST", "/api/v1/login", &origin, &body);
-        let set = head
-            .lines()
-            .find_map(|line| line.strip_prefix("set-cookie: "));
-        (
-            status,
-            set.and_then(|set| set.split(';').next())
-                .unwrap_or_default()
-                .to_string(),
-        )
-    };
     let session = |cookie: &str| {
-        let cookie = format!("Cookie: {cookie}\r\n");
-        ask_website(port, "GET", "/api/v1/session", &cookie, "").0
+        let [status, ..] = exchange(port, "GET", "/api/v1/session", cookie, "");
+        status
     };
-    let (status, first) = sign_in(&old);
+    let (status, first) = sign_in(port, &old);
     assert_eq!(status, "204", "{}", setup.stderr());
     assert!(first.starts_with(&format!("zeal-{port}=")), "{first}");
     assert_eq!(session(&first), "200");
@@ -1255,8 +1212,8 @@ fn sighup_rotates_the_tokens_even_when_the_rest_of_the_file_is_refused() {
             std::thread::sleep(Duration::from_millis(200));
         }
         assert_eq!(session(cookie), "401");
-        assert_eq!(sign_in(was).0, "401");
-        let (status, fresh) = sign_in(token);
+        assert_eq!(sign_in(port, was).0, "401");
+        let (status, fresh) = sign_in(port, token);
         assert_eq!((status.as_str(), session(&fresh).as_str()), ("204", "200"));
         fresh
     };
@@ -1314,21 +1271,24 @@ fn exchange(port: u16, method: &str, path: &str, cookie: &str, body: &str) -> [S
     [status, head, body].map(str::to_string)
 }
 
-/// The `name=id` of a session `token` signs in to at `port`.
-fn signed_in(port: u16, token: &str) -> String {
-    let [status, head, _] = exchange(
-        port,
-        "POST",
-        "/api/v1/login",
-        "",
-        &format!("{{\"token\":\"{token}\"}}"),
-    );
-    assert_eq!(status, "204", "{head}");
+/// A sign-in at `port` with `token`: its status, and the `name=id` of the cookie it sets.
+fn sign_in(port: u16, token: &str) -> (String, String) {
+    let body = format!("{{\"token\":\"{token}\"}}");
+    let [status, head, _] = exchange(port, "POST", "/api/v1/login", "", &body);
     let set = head
         .lines()
         .find_map(|line| line.strip_prefix("set-cookie: "));
-    let cookie = set.and_then(|set| set.split(';').next());
-    cookie.expect("a cookie").to_string()
+    let cookie = set
+        .and_then(|set| set.split(';').next())
+        .unwrap_or_default();
+    (status, cookie.to_string())
+}
+
+/// The `name=id` of a session `token` signs in to at `port`.
+fn signed_in(port: u16, token: &str) -> String {
+    let (status, cookie) = sign_in(port, token);
+    assert!(status == "204" && !cookie.is_empty(), "{status}");
+    cookie
 }
 
 /// The status and the body of the command `name` with `body`, run by `cookie`'s session.
