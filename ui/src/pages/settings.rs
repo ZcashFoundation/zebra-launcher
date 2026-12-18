@@ -595,23 +595,22 @@ pub fn SettingsPage() -> impl IntoView {
     ask_while(cost_wanted, PEERS_EVERY, ask_cost, ask_cost);
     let cost = move || Some(cost_line(&crawl.get().filter(|_| crawling())?));
     // The website never serves the alert URLs (docs/WEB.md): their fields give way to the
-    // first digits of the webhook's sha256, which the status document carries.
+    // first digits of the webhook's sha256, which the status document carries. It is read each
+    // time the page comes on screen, as a reload may change it; `None` until read.
     let web = backend::is_web();
-    let hook = RwSignal::new(None::<String>);
-    if web {
-        spawn_local(async move {
-            let doc = api::get_status_doc(false).await.ok();
-            hook.try_set(
-                doc.and_then(|doc| doc.zeal.webhook)
-                    .map(|webhook| webhook.url_hash),
-            );
-        });
-    }
-    let hook_line = move || match hook.get() {
-        Some(hash) => {
-            format!("The alert URLs are set on the server; the webhook's sha256 begins {hash}.")
+    let hook = RwSignal::new(None::<Option<String>>);
+    Effect::new(move |_| {
+        if web && shown() {
+            spawn_local(async move {
+                let doc = api::get_status_doc(false).await.ok();
+                hook.try_set(doc.map(|doc| doc.zeal.webhook.map(|webhook| webhook.url_hash)));
+            });
         }
-        None => "The alert URLs are set on the server.".to_owned(),
+    });
+    let hook_line = move || match hook.get() {
+        Some(Some(hash)) => format!("The server has a webhook URL; its sha256 begins {hash}."),
+        Some(None) => "The server has no webhook URL.".to_owned(),
+        None => "The alert URLs are kept on the server.".to_owned(),
     };
     view! {
         <Show

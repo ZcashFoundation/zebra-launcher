@@ -131,7 +131,8 @@ They differ from the desktop's in a few ways:
 
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
   whatever it is sent: they often hold a token. Settings shows the first digits of the
-  webhook URL's sha256 in their place.
+  webhook URL's sha256 in their place, or says the server has none, read again each time the
+  page comes on screen.
 - `read_config` gives a viewer the file with the value of each credential key (Zakura's
   `zakura_node_secret_key`, a `password`, `token` or `cookie`, as diagnostics redacts them) as
   `"[redacted]"`, and an empty `token`, which no save takes.
