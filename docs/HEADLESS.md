@@ -147,8 +147,8 @@ between runs, ports given at the first start included:
   `launcher.json` keeps its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
 
-What the file names is the file's: the website cannot remove or move its nodes, or follow
-mode's, or change a setting it sets (422), and changes the rest ([WEB.md](WEB.md#what-headlesstoml-owns)).
+What the file names is the file's: the website cannot remove or move its nodes, or those follow
+mode runs, or change a setting it sets (422), and changes the rest ([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ### Reloading
 
@@ -277,7 +277,8 @@ file dropped keeps its chain there: VERSIONS says "not started" once, and the no
 the folder is gone. A node it adds that cannot be set up or saved takes its new folder with it,
 so the next pass tries again. A kind whose window is empty, as before its release list was first fetched,
 is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
-nodes it made running.
+nodes it made running, and from the next start the website may remove them
+([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ## systemd
 

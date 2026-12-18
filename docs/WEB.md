@@ -163,8 +163,8 @@ owner of their own.
 | What | Owner | What an admin may do on the website |
 |---|---|---|
 | A node of a `[[node]]` table | The file | Start, stop and restart it, rename it, edit its zebrad.toml, delete its data. Removing it, or changing its program, ports or network, gets 422 "declared in headless.toml: edit the file and reload" |
-| A node follow mode made | `[releases] follow` | The same, with 422 "made by headless.toml's [releases] follow: edit the file and reload" |
-| A node added on the website | The website | Everything. Neither a start nor a reload touches it |
+| A node follow mode made, while it runs the node's kind on its network | `[releases] follow` | The same, with 422 "made by headless.toml's [releases] follow, which removes it when its release leaves the window". Follow mode runs the file Zeal started with: a `[releases]` change waits for a restart |
+| A node added on the website, or one follow mode made and no longer runs | The website | Everything. Neither a start nor a reload touches it |
 | `status_addr`, `[alerts]`, `[perf]` and `[map] crawl`, when the file sets them | The file | See them. A change gets the same 422 as a file node |
 | The same settings, when the file leaves them out | The website | Change them: a reload keeps them |
 | `[map] geoip = true` | The file | Fetch the newest table. Cancel gets 422 |

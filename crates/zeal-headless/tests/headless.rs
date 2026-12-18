@@ -1817,8 +1817,9 @@ fn the_websites_config_writes_run_as_the_desktops_and_outlive_their_client() {
 }
 
 /// What `headless.toml` names is the file's: the website cannot remove or move its nodes, or
-/// follow mode's, or change a setting it sets. A node or a setting the website made outlives a
-/// reload and a restart, which still apply the file's.
+/// those follow mode runs, or change a setting it sets. A node or a setting the website made
+/// outlives a reload and a restart, which still apply the file's; a node follow mode made but no
+/// longer runs is the website's.
 #[test]
 fn the_website_leaves_what_headless_toml_names_to_the_file() {
     let setup = Setup::new(0, "");
@@ -1935,7 +1936,8 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
         setup.stderr()
     );
 
-    // A restart keeps them too, with web-b made follow mode's as its window would make it.
+    // A restart keeps them too, with web-b made follow mode's as its window would make it. With
+    // no `[releases] follow` in the file, follow mode never touches web-b: it is the website's.
     let mut edited = saved();
     for node in edited["nodes"].as_array_mut().into_iter().flatten() {
         if node["id"] == added[1].as_str() {
@@ -1956,11 +1958,10 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
             serde_json::json!({"node": id, "deleteData": false}),
         )
     };
-    assert_eq!(
-        remove(&added[1]),
-        refused("made by headless.toml's [releases] follow: edit the file and reload")
-    );
-    assert_eq!(remove(&added[0]).0, "200");
+    for id in &added {
+        let (status, body) = remove(id);
+        assert_eq!(status, "200", "{id}: {body}");
+    }
     sigterm(&child);
     assert_eq!(
         wait(&mut child, Duration::from_secs(100)).code(),

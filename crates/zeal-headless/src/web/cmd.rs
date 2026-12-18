@@ -5,7 +5,9 @@ use std::{fmt::Display, path::PathBuf, sync::Arc, time::SystemTime};
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
-    config, firstrun, impls,
+    config, firstrun,
+    follow::FollowConfig,
+    impls,
     nodes::{self, NodeSpec},
     paths::Paths,
     perf::summary::page_since,
@@ -31,7 +33,8 @@ use crate::config::Config;
 const LOG_ANSWER: usize = 256 * 1024;
 /// What `headless.toml` names is the file's (docs/WEB.md, "What headless.toml owns"): 422.
 const DECLARED: &str = "declared in headless.toml: edit the file and reload";
-const FOLLOWED: &str = "made by headless.toml's [releases] follow: edit the file and reload";
+const FOLLOWED: &str = "made by headless.toml's [releases] follow, which removes it when its \
+                        release leaves the window";
 const LISTENS: &str = "the website listens there: give the status server another address";
 
 macro_rules! commands {
@@ -171,9 +174,16 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 /// What answers a command once it has run: its value's JSON, or why not.
 pub type Done = Result<Vec<u8>, Fail>;
 
-/// Runs `cmd` with `a` on `zeal`, whose directories are `paths`, with `file` the newest
-/// `headless.toml` loaded.
-pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths, file: Arc<Config>) -> Done {
+/// Runs `cmd` with `a` on `zeal`, whose directories are `paths` and whose follow mode runs
+/// `follow`, with `file` the newest `headless.toml` loaded.
+pub async fn run(
+    cmd: WebCmd,
+    a: Args,
+    zeal: &Zeal,
+    paths: &Paths,
+    file: Arc<Config>,
+    follow: &FollowConfig,
+) -> Done {
     use WebCmd::*;
     let (registry, recorder) = (&zeal.registry, &zeal.recorder);
     let id = || a.node.as_ref().ok_or(Fail::Bad);
@@ -262,12 +272,12 @@ pub async fn run(cmd: WebCmd, a: Args, zeal: &Zeal, paths: &Paths, file: Arc<Con
                 || update.ports.as_ref().is_some_and(|p| *p != spec.ports)
                 || update.network.is_some_and(|n| n != spec.network)
             {
-                owned(&spec)?;
+                owned(&spec, follow)?;
             }
             json(registry.update(id()?, update).await?)
         }
         RemoveNode => {
-            owned(&node()?.spec())?;
+            owned(&node()?.spec(), follow)?;
             json(registry.remove(id()?, has(a.delete_data)?).await?)
         }
         StartNode | StartNodeKillingStale => {
@@ -336,10 +346,11 @@ fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
 }
 
-/// Refuses removing `node`, or changing its program, ports or network, when the file or its
-/// follow mode made it.
-fn owned(node: &NodeSpec) -> Result<(), Fail> {
-    match (node.from_file, node.followed) {
+/// Refuses removing `node`, or changing its program, ports or network, when the file made it,
+/// or `follow` made it and still runs its kind on its network.
+fn owned(node: &NodeSpec, follow: &FollowConfig) -> Result<(), Fail> {
+    let runs = follow.kinds.contains(&node.kind) && follow.network == node.network;
+    match (node.from_file, node.followed && runs) {
         (true, _) => Err(DECLARED.into()),
         (_, true) => Err(FOLLOWED.into()),
         _ => Ok(()),
@@ -486,20 +497,41 @@ mod tests {
         }
     }
 
+    /// A node follow mode made is the file's only while follow mode runs its kind on its
+    /// network: off, or following another kind or network, it leaves the node to the website.
     #[test]
     fn a_node_of_the_file_or_of_follow_mode_is_the_files() {
         let mut node = NodeSpec::first(Network::Testnet);
-        assert_eq!(said(owned(&node)), "accepted");
+        let follow = FollowConfig {
+            kinds: vec![NodeKind::Zebrad],
+            network: Network::Testnet,
+            ..FollowConfig::default()
+        };
+        assert_eq!(said(owned(&node, &follow)), "accepted");
         node.followed = true;
         assert_eq!(
-            said(owned(&node)),
-            "made by headless.toml's [releases] follow: edit the file and reload"
+            said(owned(&node, &follow)),
+            "made by headless.toml's [releases] follow, which removes it when its release leaves \
+             the window"
         );
+        let elsewhere = FollowConfig {
+            network: Network::Mainnet,
+            ..follow.clone()
+        };
+        let zakura = FollowConfig {
+            kinds: vec![NodeKind::Zakura],
+            ..follow.clone()
+        };
+        for orphaned in [FollowConfig::default(), elsewhere, zakura] {
+            assert_eq!(said(owned(&node, &orphaned)), "accepted", "{orphaned:?}");
+        }
         node.from_file = true;
-        assert_eq!(
-            said(owned(&node)),
-            "declared in headless.toml: edit the file and reload"
-        );
+        for follow in [follow, FollowConfig::default()] {
+            assert_eq!(
+                said(owned(&node, &follow)),
+                "declared in headless.toml: edit the file and reload"
+            );
+        }
     }
 
     /// The `headless.toml` of `text`, from a folder that is gone once it is read.

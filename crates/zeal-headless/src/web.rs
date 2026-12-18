@@ -89,12 +89,15 @@ pub async fn spawn(
         }
     };
     tracing::info!(%addr, "the website listens");
-    let core = Arc::new((zeal, paths, config.clone()));
+    // Follow mode runs the file Zeal started with, which `config` holds before any SIGHUP: a
+    // `[releases]` change waits for a restart.
+    let follow = config.borrow().zeal.follow.clone();
+    let core = Arc::new((zeal, paths, config.clone(), follow));
     let run: Run = Arc::new(move |cmd, args| {
         let core = Arc::clone(&core);
         Box::pin(async move {
             let file = Arc::clone(&core.2.borrow());
-            cmd::run(cmd, args, &core.0, &core.1, file).await
+            cmd::run(cmd, args, &core.0, &core.1, file, &core.3).await
         })
     });
     let site = Arc::new(Site::new(&EMBEDDED, config, run));
