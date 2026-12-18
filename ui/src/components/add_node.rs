@@ -47,9 +47,10 @@ fn new_node_id(
     NodeId::suggest(kind, network, taken)
 }
 
-/// Where a kind's program comes from, and where it runs, for its card.
+/// Where a kind's program comes from (the website's server bundles none), for its card.
 fn requirement(kind: NodeKind) -> &'static str {
     match kind {
+        NodeKind::Zebrad if crate::backend::is_web() => "A verified release or your own zebrad",
         NodeKind::Zebrad => "Bundled with Zeal, a verified release (Linux) or your own zebrad",
         NodeKind::Zakura => "A verified release (Linux x86-64 and arm64) or your own zakurad",
     }

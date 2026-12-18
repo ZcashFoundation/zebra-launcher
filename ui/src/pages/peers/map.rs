@@ -44,7 +44,7 @@ const ORIGINS_EVERY: Duration = Duration::from_secs(10);
 /// How long after its first announcement a block still pulses when drawn: Origins adds it 10 to
 /// 20 s after that, and the page asks every 10 s.
 const FRESH: Duration = Duration::from_secs(60);
-const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer and are never sent anywhere.";
+const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs and are never sent anywhere.";
 const NO_CRAWL: &str = "Turn on Network crawling in Settings";
 const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
 const NOTHING: &str = "No peers to place yet";
@@ -407,6 +407,8 @@ pub(super) fn MapCard(
     let geo = move || {
         let geo = layer.with(|held| Some(held.as_ref()?.1.geo.clone()))?;
         let (text, button) = geo_line(&geo);
+        // The line before any table tells of a Fetch, which a website viewer does not have.
+        let told = backend::can_write() || geo != GeoState::Absent;
         // With no size known the bar has no value either, so it runs without one.
         let progress = match geo {
             GeoState::Fetching { done, total } => {
@@ -418,7 +420,7 @@ pub(super) fn MapCard(
         let button = button.filter(|_| backend::can_write()).map(|(label, cmd)| {
             view! { <button type="button" on:click=move |_| send(cmd)>{label}</button> }
         });
-        let any = !text.is_empty() || button.is_some();
+        let any = (told && !text.is_empty()) || button.is_some();
         any.then(|| view! { <p class="map-state">{progress}{button}" "{text}</p> })
     };
     let notes = move || {

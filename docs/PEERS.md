@@ -133,8 +133,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   its layers shown, and its entries in each, a bubble's blocks among them ("connected peers:
   1").
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
-  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
-  and are never sent anywhere." That click is the only way the download starts. While it runs,
+  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs
+  and are never sent anywhere." That click is the only way the download starts; a website
+  viewer, who has no such button, sees neither. While it runs,
   the card shows its progress with Cancel and asks for the report every 5 s until the table is
   built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
   installed before stays in use under it. Once a newer month is out, **Update** offers it.
