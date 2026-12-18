@@ -277,7 +277,8 @@ file dropped keeps its chain there: VERSIONS says "not started" once, and the no
 the folder is gone. A node it adds that cannot be set up or saved takes its new folder with it,
 so the next pass tries again. A kind whose window is empty, as before its release list was first fetched,
 is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
-nodes it made running, and from the next start the website may remove them
+nodes it made running. From the next start, a node follow mode made and no longer runs, being
+off or following another kind or network, is the website's to remove
 ([WEB.md](WEB.md#what-headlesstoml-owns)).
 
 ## systemd
