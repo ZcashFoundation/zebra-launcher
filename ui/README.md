@@ -347,7 +347,7 @@ to the CSP when it serves the bundled assets.
 | `src/herd_view.rs` | The herd as the window shows it: the overview's sentence, a node's state on its card, the network tab's mark and the words a sidebar item's title gains, from the `herd` event's `HerdView`. Pure, tested natively |
 | `src/mock/agreement.rs` | The mock's herd: launcher-herd's engine every 5 s per network over the mock's nodes, with the `agree=` scenarios' scripted chain |
 | `src/theme.rs` | Light and dark appearance: resolves the setting against the system preference and applies it to the document |
-| `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm), on the website plus the server clock's offset |
+| `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm), on the website plus the server clock's offset; `sleep`, a `setTimeout` to await, which the website's polls and the mock share |
 | `src/clipboard.rs` | Copying text to the system clipboard |
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
 | `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers and where `log_history` starts to fill them (`gap_start`), level and text filters. Pure, tested natively |

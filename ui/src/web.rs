@@ -197,7 +197,7 @@ async fn poll_loop(generation: u32) {
             waited = 0;
             poll(generation).await;
         }
-        sleep(1000).await;
+        clock::sleep(1000).await;
         waited += 1;
     }
 }
@@ -314,7 +314,7 @@ async fn log_loop(generation: u32) {
     }) {
         let text = call("log_history", &args).await.unwrap_or_default();
         if !(feed_log(generation, &text) && text.len() >= CUT) {
-            sleep(1000).await;
+            clock::sleep(1000).await;
         }
     }
 }
@@ -341,15 +341,6 @@ fn feed_log(generation: u32, text: &str) -> bool {
         let _ = handler.call1(&JsValue::NULL, &lines);
     }
     handler.is_some()
-}
-
-async fn sleep(millis: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-        if let Some(window) = web_sys::window() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
-        }
-    });
-    let _ = JsFuture::from(promise).await;
 }
 
 /// Asks for a path on the server (`pick_data_dir`, `pick_program`), which the server checks as
