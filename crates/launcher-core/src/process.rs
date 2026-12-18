@@ -531,6 +531,31 @@ fn set_env(cmd: &mut Command, imp: &Impl) {
     cmd.envs(imp.set_env.iter().copied());
 }
 
+/// A child that keeps none of this process's descriptors but its standard streams. On Unix it
+/// closes every IPv4 and IPv6 socket of this process as soon as it is forked, and every other
+/// descriptor when it runs its program, so a port probe made on another thread as it was forked
+/// is in the child for only a moment; elsewhere nothing changes. zebrad and its `--version`
+/// child are spawned so.
+pub trait InheritNone {
+    /// Makes the child keep none of this process's descriptors but its standard streams.
+    fn inherit_none(&mut self) -> &mut Self;
+}
+
+impl InheritNone for std::process::Command {
+    fn inherit_none(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        unix::inherit_none(self);
+        self
+    }
+}
+
+impl InheritNone for Command {
+    fn inherit_none(&mut self) -> &mut Self {
+        self.as_std_mut().inherit_none();
+        self
+    }
+}
+
 /// A `--version` probe process placed in its own process group (Unix) or kill-on-close job
 /// (Windows), so any descendants it spawns are killed as soon as the probe finishes or times out.
 pub(crate) struct VersionChild {
@@ -566,7 +591,7 @@ pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChil
     #[cfg(unix)]
     {
         cmd.process_group(0);
-        unix::inherit_none(&mut cmd);
+        unix::inherit_none(cmd.as_std_mut());
     }
     #[cfg(windows)]
     windows::prepare(&mut cmd);

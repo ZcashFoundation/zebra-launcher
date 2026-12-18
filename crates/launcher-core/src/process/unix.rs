@@ -19,7 +19,7 @@ use nix::{
 /// spawning thread dies.
 pub(super) fn prepare(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
-    inherit_none(cmd);
+    inherit_none(cmd.as_std_mut());
     #[cfg(target_os = "linux")]
     {
         // SAFETY: the closure runs in the forked child before exec and only
@@ -33,40 +33,62 @@ pub(super) fn prepare(cmd: &mut tokio::process::Command) {
 }
 
 /// The most descriptors [`inherit_none`] goes through: far more than the launcher opens, and
-/// few enough for the child to go through quickly.
+/// few enough for the child to go through in a few milliseconds.
 const MAX_FDS: libc::rlim_t = 65_536;
 
-/// Makes the child close every descriptor but its standard streams when it runs its program,
-/// whatever their close-on-exec flag in the launcher.
+/// Makes the child keep none of the launcher's descriptors but its standard streams: as soon as
+/// it is forked it closes every IPv4 and IPv6 socket, and marks every other descriptor
+/// close-on-exec, so that it closes those too when it runs its program.
 ///
-/// macOS cannot make a socket close-on-exec as it makes it: std, tokio and socket2 set the flag
-/// with a second call. A child spawned on another thread between the two calls would keep the
-/// socket for as long as it runs. A port probe then binds it, for another node, and macOS
-/// refuses a later bind of that exact address while the copy is open, `SO_REUSEADDR` or not:
-/// that node's zebrad fails to listen, or its next check finds the port in use. Linux sets the
-/// flag as it makes the socket, and allows that bind.
+/// A forked child holds every descriptor that was open at its fork, close-on-exec or not, until
+/// it closes it: when it runs its program if the flag is on, else for as long as it runs. macOS
+/// cannot make a socket close-on-exec as it makes it: std, tokio and socket2 set the flag with a
+/// second call, so a child forked on another thread between the two calls would keep the socket
+/// for as long as it runs. And a child whose program sits on a share that stopped answering does
+/// not run it for minutes, while the spawner gives the next spawn another thread
+/// ([`super::SPAWN_STALL`]). Either way, a port probe made for another node as the child was
+/// forked binds the child's copy too. macOS refuses a later bind of that exact address while the
+/// copy is open, `SO_REUSEADDR` or not, and a copy of a UDP probe holds its port on every Unix:
+/// that node's zebrad fails to listen, or its next check finds the port in use. Closed at once, a
+/// socket stays in the child only until this loop reaches it, moments after the fork. Other
+/// descriptors hold no port, and std reports a failed exec through one: a pipe, or on Linux a
+/// Unix socket.
 ///
 /// A hook means fork and exec, also on macOS, which otherwise spawns with `posix_spawn`.
-pub(super) fn inherit_none(cmd: &mut tokio::process::Command) {
+pub(super) fn inherit_none(cmd: &mut std::process::Command) {
+    use std::{mem::MaybeUninit, os::unix::process::CommandExt};
+
     // Read before the fork: the child may only make async-signal-safe calls.
     let end = getrlimit(Resource::RLIMIT_NOFILE).map_or(MAX_FDS, |(soft, _)| soft.min(MAX_FDS));
     let end = libc::c_int::try_from(end).expect("at most MAX_FDS, which fits in a c_int");
-    // SAFETY: the closure runs in the forked child before exec and only makes the close_range
-    // and fcntl system calls: no allocation and no lock.
+    let storage = std::mem::size_of::<libc::sockaddr_storage>();
+    let storage = libc::socklen_t::try_from(storage).expect("128 bytes fit in a socklen_t");
+    // SAFETY: the closure runs in the forked child before exec and only makes the fstat,
+    // getsockname, close and fcntl system calls, on buffers on its own stack: no allocation and
+    // no lock.
     unsafe {
         cmd.pre_exec(move || {
-            // Linux 5.11 and later mark them all in one call.
-            #[cfg(target_os = "linux")]
-            {
-                let (first, last): (libc::c_uint, libc::c_uint) = (3, libc::c_uint::MAX);
-                let flags = libc::CLOSE_RANGE_CLOEXEC;
-                if libc::syscall(libc::SYS_close_range, first, last, flags) == 0 {
-                    return Ok(());
-                }
-            }
             for fd in 3..end {
-                // A descriptor that is not open fails with EBADF, which is all right.
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let mut stat = MaybeUninit::<libc::stat>::uninit();
+                // A descriptor that is not open fails with EBADF, and is passed over.
+                if libc::fstat(fd, stat.as_mut_ptr()) != 0 {
+                    continue;
+                }
+                let inet = stat.assume_init_ref().st_mode & libc::S_IFMT == libc::S_IFSOCK && {
+                    // An unbound socket has its family too.
+                    let mut addr = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+                    let mut len = storage;
+                    libc::getsockname(fd, addr.as_mut_ptr().cast(), &raw mut len) == 0
+                        && matches!(
+                            libc::c_int::from(addr.assume_init_ref().ss_family),
+                            libc::AF_INET | libc::AF_INET6
+                        )
+                };
+                if inet {
+                    libc::close(fd);
+                } else {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
             }
             Ok(())
         });
