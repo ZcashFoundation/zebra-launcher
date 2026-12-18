@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::RefCell,
     ffi::OsStr,
     future::Future,
     net::{Ipv4Addr, SocketAddr},
@@ -54,6 +55,29 @@ pub async fn within_limit<F: Future>(limit: Duration, what: &str, future: F) -> 
 /// [`within_limit`] with [`LIMIT`].
 pub async fn within<F: Future>(future: F) -> F::Output {
     within_limit(LIMIT, "the operation", future).await
+}
+
+/// Ends the test binary, naming the test, if the calling thread, the test's own, still runs
+/// once `limit` has passed. [`within_limit`] cannot end a test whose runtime is wedged: with
+/// every worker blocked no timer fires, and the test would run until CI cancels the job hours
+/// later. The watch ends with the thread, once the test's runtime is dropped, whether the test
+/// passed or failed.
+pub fn end_if_hung(limit: Duration) {
+    thread_local! {
+        /// The watches armed on this thread: each sees its channel close when the thread ends.
+        static ARMED: RefCell<Vec<std::sync::mpsc::Sender<()>>> = const { RefCell::new(Vec::new()) };
+    }
+    let (armed, ended) = std::sync::mpsc::channel();
+    ARMED.with_borrow_mut(|watches| watches.push(armed));
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Not through libtest's capture of the test's output, which ends with the binary.
+            let line = format!("{test} did not end within {limit:?}: ending the test binary\n");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            std::process::exit(101);
+        }
+    });
 }
 
 /// The ports [`free_ports`] hands out: below every system's ephemeral range (Linux
