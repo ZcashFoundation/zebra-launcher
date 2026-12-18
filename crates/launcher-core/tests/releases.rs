@@ -1246,11 +1246,11 @@ async fn a_config_apply_names_the_release_it_downloads_while_the_node_runs() {
     let prepared = within(apply).await.expect("the apply's task");
     let why = prepared.expect_err("the download stalls").to_string();
     assert!(why.contains("release not downloaded"), "{why}");
-    let status = node.supervisor.status();
-    assert_eq!(
-        (status.phase, status.pid, status.downloading),
-        (Phase::Running, pid, None)
-    );
+    // The apply's last command to the supervisor clears the tag, which the status shows once the
+    // supervisor takes it: that can be after the apply returns.
+    let ended = |s: &Status| s.downloading.is_none();
+    let status = wait_status(&node.supervisor, LIMIT, "no download", ended).await;
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     within(registry.shutdown()).await;
 }
 
