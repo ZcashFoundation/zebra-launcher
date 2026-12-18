@@ -73,7 +73,9 @@ What the launcher protects:
   - **Sessions** are 32 random bytes, new at each sign-in, kept in memory under their sha256 and
     tied to the `Host` they signed in through, for 8 hours (admin) or 24 (viewer). The cookie is
     `HttpOnly` and `SameSite=Strict`: `__Host-zeal` and `Secure` through https, and
-    `zeal-<port>` only through an http page of this computer.
+    `zeal-<port>` only through an http page of this computer. `Host` stops a browser, not a
+    replay: browsers send a `localhost` cookie to every local port, and the proxy must refuse
+    other `Host`s ([WEB.md](WEB.md#the-cookie)).
   - **No token in a URL**, ever: the token goes only in the sign-in's body, from a secure
     context. A sign-in or any other request that is not a `GET` needs `Origin` to be the page of
     its own `Host` (https, or http on loopback) and a JSON body, so another site cannot post to

@@ -73,8 +73,13 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 - Through an http page of this computer (an SSH tunnel to `localhost`, `127.0.0.1` or `[::1]`):
   `zeal-<port>=<id>; Path=/; HttpOnly; SameSite=Strict; Max-Age=<seconds>`, without `Secure`,
   with the port of `Host` (80 without one), so tunnels to two ports keep a cookie each.
-- A session answers only through the `Host` it signed in through. Browsers send a `localhost`
-  cookie to every port of it; this binding keeps a copy taken there from working elsewhere.
+- A session answers only through the `Host` it signed in through, which a browser cannot
+  change. That does not stop a replay: Zeal reads loopback from `Host` alone, and browsers send
+  a `localhost` cookie to every port of it, so another local web app the browser opens (a dev
+  server, say) receives `zeal-<port>`, and whoever reads it there can send it with any HTTP
+  client and `Host: localhost:<port>`. Tunnel to a loopback address of its own, whose cookies
+  no other app receives, and sign out when done: `ssh -L 127.0.0.2:9901:127.0.0.1:9901 server`,
+  then `http://127.0.0.2:9901/` (macOS needs `sudo ifconfig lo0 alias 127.0.0.2` first).
 - Through any other `Host` only `__Host-zeal` is read: a `zeal` cookie a sibling subdomain sets is
   ignored.
 
@@ -224,7 +229,9 @@ backend there. Zeal cannot be served under a path prefix.
 
 Zeal trusts the proxy to end TLS, to pass the browser's `Host` on as it came, port included, and
 to buffer request bodies, so a slow client waits at the proxy rather than in one of Zeal's 64
-connections.
+connections. The proxy must refuse any other `Host`: one such as `localhost:9901` would reach
+Zeal as a request of this computer, which takes the tunnel's `zeal-<port>` cookie. Caddy
+answers only its site's hostname; nginx needs the `if` below.
 
 Caddy, with automatic HTTPS:
 
@@ -247,6 +254,8 @@ server {
     listen 443 ssl;
     http2 on;
     server_name zeal.example.org;       # a hostname that serves nothing else
+    # Any other Host, which nginx would pass on, is refused: none can claim this computer.
+    if ($http_host !~* "^zeal\.example\.org(:443)?$") { return 421; }
     ssl_certificate     /etc/letsencrypt/live/zeal.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/zeal.example.org/privkey.pem;
     add_header Strict-Transport-Security "max-age=31536000" always;
