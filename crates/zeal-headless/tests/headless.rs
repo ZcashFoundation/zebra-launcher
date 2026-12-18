@@ -1200,7 +1200,8 @@ fn ask_website(port: u16, method: &str, path: &str, headers: &str, body: &str) -
 }
 
 /// A SIGHUP publishes the file's tokens before the rest of the file is refused: a node whose
-/// network changed, or a new data_dir that waits for a restart.
+/// network changed, or a new data_dir that waits for a restart. What a refused file names is not
+/// the file's on the website.
 #[test]
 fn sighup_rotates_the_tokens_even_when_the_rest_of_the_file_is_refused() {
     let setup = Setup::new(0, "");
@@ -1259,9 +1260,19 @@ fn sighup_rotates_the_tokens_even_when_the_rest_of_the_file_is_refused() {
         assert_eq!((status.as_str(), session(&fresh).as_str()), ("204", "200"));
         fresh
     };
-    let mainnet = file("data", web(&mid) + &fake.replace("testnet", "mainnet"));
+    let perf = "[perf]\nenabled = false\n";
+    let mainnet = file(
+        "data",
+        web(&mid) + perf + &fake.replace("testnet", "mainnet"),
+    );
     let refused = "node fake-0: launcher.json has it with another kind, network or prune";
     let second = rotate(mainnet, refused, [&old, &first], &mid);
+    let (_, settings) = invoke(port, &second, "get_settings", "{}");
+    let mut settings: serde_json::Value = serde_json::from_str(&settings).expect("json");
+    let enabled = settings["perf"]["enabled"].as_bool().expect("a bool");
+    settings["perf"]["enabled"] = (!enabled).into();
+    let body = serde_json::json!({ "settings": settings }).to_string();
+    assert_eq!(invoke(port, &second, "set_settings", &body).0, "200");
     let moved = setup.dir.path().join("moved");
     let waits = format!("a new data_dir, {}, waits for a restart", moved.display());
     let elsewhere = file("moved", web(&new) + &fake);

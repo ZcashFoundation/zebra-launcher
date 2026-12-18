@@ -314,9 +314,11 @@ mod headless {
         for warning in config.warnings(zeal.settings.current().status_addr) {
             tracing::warn!("{warning}");
         }
-        // The newest file loaded, whose tokens the website reads: SIGHUP sends each one.
+        // The newest file loaded, whose tokens the website reads, and the one applied, which owns
+        // what it names there: SIGHUP sends each.
         let (loaded, newest) = watch::channel(Arc::clone(&config));
-        let site = web::spawn(newest, zeal.clone(), paths).await;
+        let (applied, running) = watch::channel(Arc::clone(&config));
+        let site = web::spawn(newest, running, zeal.clone(), paths).await;
         // `[map] geoip`: DB-IP's table, fetched when absent and each month.
         if config.geoip {
             geo::keep_current(zeal.geo.clone(), geo::RETRY, std::time::SystemTime::now);
@@ -325,7 +327,7 @@ mod headless {
         for node in nodes.iter().filter(|node| node.spec().autostart) {
             node.clone().start_detached(settings.clone(), false);
         }
-        let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), config, hup, loaded));
+        let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), hup, loaded, applied));
         tracing::info!(nodes = nodes.len(), "zeal-headless is ready");
         notify("READY=1");
         // The Alerts task publishes the status document at each tick: the watchdog's beat.

@@ -73,11 +73,13 @@ trait In: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>> {}
 impl<B: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>>> In for B {}
 
 /// Serves the website at the config's [`Web::serves`](crate::config::Web::serves), with the
-/// tokens of the newest config `config` gives and the commands on `zeal`, whose directories are
-/// `paths`, until the task returned is aborted; with the write pool, which [`drain`] closes. An
-/// address that cannot be bound is logged, and Zeal runs without the website.
+/// tokens of the newest config `config` gives, and the commands on `zeal`, whose directories are
+/// `paths`, with the config `running` applied, until the task returned is aborted; with the write
+/// pool, which [`drain`] closes. An address that cannot be bound is logged, and Zeal runs
+/// without the website.
 pub async fn spawn(
     config: watch::Receiver<Arc<Config>>,
+    running: watch::Receiver<Arc<Config>>,
     zeal: Zeal,
     paths: Paths,
 ) -> Option<(JoinHandle<()>, Arc<Semaphore>)> {
@@ -93,7 +95,7 @@ pub async fn spawn(
     // Follow mode runs the file Zeal started with, which `config` holds before any SIGHUP: a
     // `[releases]` change waits for a restart.
     let follow = config.borrow().zeal.follow.clone();
-    let core = Arc::new((zeal, paths, config.clone(), follow));
+    let core = Arc::new((zeal, paths, running, follow));
     let run: Run = Arc::new(move |cmd, args, role| {
         let core = Arc::clone(&core);
         Box::pin(async move {

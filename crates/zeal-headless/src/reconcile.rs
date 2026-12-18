@@ -14,20 +14,22 @@ use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
 
-/// Reads the config again at each SIGHUP and applies it. Each file loaded goes to `loaded` at
-/// once, so the website's tokens change before a new data_dir or the nodes can hold them up.
-/// One that cannot be read or applied is logged, and the one before stays.
+/// Reads the config again at each SIGHUP and applies it over the one `applied` holds. Each file
+/// loaded goes to `loaded` at once, so the website's tokens change before a new data_dir or the
+/// nodes can hold them up; `applied` gets it once it applied. One that cannot be read or applied
+/// is logged, and the one before stays.
 pub async fn on_sighup(
     zeal: Zeal,
-    mut config: Arc<Config>,
     mut hup: Signal,
     loaded: watch::Sender<Arc<Config>>,
+    applied: watch::Sender<Arc<Config>>,
 ) {
     while hup.recv().await.is_some() {
         tracing::info!("SIGHUP: reading the config again");
+        let config = Arc::clone(&applied.borrow());
         let path = config.path.clone();
         let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
-        let applied = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
+        let outcome = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
             Ok(next) => {
                 let old = loaded.send_replace(Arc::clone(&next));
                 if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
@@ -42,8 +44,8 @@ pub async fn on_sighup(
             }
             Err(err) => Err(err),
         };
-        match applied {
-            Ok(next) => config = next,
+        match outcome {
+            Ok(next) => drop(applied.send_replace(next)),
             Err(err) => tracing::error!(%err, "the config was not applied: the running one stays"),
         }
     }

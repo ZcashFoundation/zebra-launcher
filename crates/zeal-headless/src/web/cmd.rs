@@ -180,7 +180,7 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 pub type Done = Result<Vec<u8>, Fail>;
 
 /// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths` and whose
-/// follow mode runs `follow`, with `file` the newest `headless.toml` loaded.
+/// follow mode runs `follow`, with `file` the `headless.toml` applied.
 pub async fn run(
     cmd: WebCmd,
     a: Args,
