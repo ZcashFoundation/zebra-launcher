@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Network, NodeId, RpcProblemKind,
     history::{GAP_STEPS, Row},
+    map::MapLayer,
 };
 
 /// How often Zeal asks each Running node for its connected peers (`getpeerinfo`).
@@ -51,6 +52,9 @@ pub struct PeersQuery {
     /// order.
     pub network: Network,
     pub set: PeerSetKind,
+    /// Whether the report carries the sets by place ([`PeersReport::map`]).
+    #[serde(default)]
+    pub map: bool,
 }
 
 /// The peer sets of a network's Running nodes compared by IP: what `get_peers` answers.
@@ -64,6 +68,9 @@ pub struct PeersReport {
     /// any: most first, then by mask. They sum to the union of the sets.
     pub masks: Vec<(u8, u32)>,
     pub detail: ReportDetail,
+    /// The sets by place, when the query asked for the map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<MapLayer>,
 }
 
 /// One node's set in a [`PeersReport`].
@@ -431,6 +438,7 @@ mod tests {
                 group_labels: vec![vec!["198.51.0.0/16".into(), "2001:db8::/32".into()], vec![]],
                 agents: vec![vec![("/Zebra:7.3.0/".into(), 2)], vec![]],
             },
+            map: None,
         };
         let json = serde_json::to_string(&report).expect("a report serializes");
         let back: PeersReport = serde_json::from_str(&json).expect("and reads back");

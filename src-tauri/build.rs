@@ -34,6 +34,8 @@ const COMMANDS: &[&str] = &[
     "set_settings",
     "get_node_peers",
     "get_peers",
+    "get_origins",
+    "geoip",
     "get_node_docs",
     "get_series",
     "get_peer_history",

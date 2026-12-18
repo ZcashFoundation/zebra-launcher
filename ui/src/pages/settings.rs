@@ -7,8 +7,10 @@
 //! nodes those fields are each node's and leave this page.
 
 use launcher_types::{
-    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
+    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, Phase, STOP_GRACE_SECS, Settings, Theme,
     is_loopback_http_url,
+    map::CrawlLayer,
+    peers::{PEERS_EVERY, PeerSetKind, PeersQuery},
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -22,6 +24,8 @@ use crate::{
         updates::UpdateStatus,
     },
     format::{bytes, data_change_allowed, is_low_space, state_dir},
+    node_state::NodeState,
+    pages::{dashboard::ask_while, peers::cost_line},
     theme::theme_text,
 };
 
@@ -125,12 +129,14 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
         grafana_url,
         first_run_done: _,
         theme,
+        crawl_network,
     } = edited;
     let send = Settings {
         update_mode: pick(update_mode, &base.update_mode, &stored.update_mode),
         close_to_tray: pick(close_to_tray, &base.close_to_tray, &stored.close_to_tray),
         grafana_url: pick(grafana_url, &base.grafana_url, &stored.grafana_url),
         theme: pick(theme, &base.theme, &stored.theme),
+        crawl_network: pick(crawl_network, &base.crawl_network, &stored.crawl_network),
         ..stored.clone()
     };
     (send != *stored).then_some(send)
@@ -256,6 +262,26 @@ enum Mutation {
     Save,
     DataDir,
     DeleteNodeData,
+}
+
+/// The Network crawling setting's text (docs/MAP.md#network-crawling), for the networks it would
+/// crawl now of those the own nodes run on (`running`): Mainnet, once a node runs there.
+fn crawl_text(running: &[Network]) -> String {
+    let on = match running.contains(&Network::Mainnet) {
+        true => "On Mainnet",
+        false => "On Mainnet, once one of your nodes runs there",
+    };
+    format!(
+        "Zeal connects to other Zcash nodes to find the reachable ones, and to hear which node \
+         announces each new block first. It answers their pings, relays nothing, and keeps the \
+         results in memory only. {on}: up to 4 short connections at a time, and up to 8 long \
+         ones per network. Typically about 10–15 MB a day per network, and never more than \
+         100 MB a day in all. Every reachable Zcash node, about 100–400 per network, sees this \
+         computer's public IP at least every 6 hours, labelled /Zeal:{}/, and can follow it \
+         when it moves. While Zeal holds a connection to a node, your nodes on this IP cannot \
+         connect to it, and an operator who blocks Zeal also blocks your nodes on this IP.",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 #[component]
@@ -472,6 +498,31 @@ pub fn SettingsPage() -> impl IntoView {
     };
     // With several nodes, a node's own settings are on its pages, not here.
     let one_node = move || !state.herd();
+    let (nodes, settings) = (state.nodes, state.settings);
+    let running = move || {
+        let runs = |node: &&NodeState| node.status.with(|status| status.phase == Phase::Running);
+        let network = |node: &NodeState| node.info.with(|info| info.network);
+        nodes.with(|nodes| nodes.iter().filter(runs).map(network).collect::<Vec<_>>())
+    };
+    // While crawling is on and the page is shown, its cost once a minute, from the Mainnet map
+    // that PeerWatch answers from memory: no node is asked.
+    let crawl = RwSignal::new(None::<CrawlLayer>);
+    let crawling = move || settings.with(|s| s.as_ref().is_some_and(|s| s.crawl_network));
+    let shown = move || state.tab.get() == Tab::Settings && state.shown.get();
+    let cost_wanted = Memo::new(move |_| (crawling() && shown()).then_some(()));
+    let query = PeersQuery {
+        network: Network::Mainnet,
+        set: PeerSetKind::Connected,
+        map: true,
+    };
+    let ask_cost = move |_: &()| {
+        spawn_local(async move {
+            let report = api::get_peers(query).await.ok();
+            _ = crawl.try_set(report.and_then(|report| report.map?.crawl));
+        })
+    };
+    ask_while(cost_wanted, PEERS_EVERY, ask_cost, ask_cost);
+    let cost = move || Some(cost_line(&crawl.get().filter(|_| crawling())?));
     view! {
         <Show
             when=move || draft.with(Option::is_some) && node_draft.with(Option::is_some)
@@ -511,6 +562,18 @@ pub fn SettingsPage() -> impl IntoView {
                         />
                         "Keep running in the tray when the window is closed"
                     </label>
+                    <label class="check">
+                        <input
+                            type="checkbox"
+                            prop:checked=read(|s| s.crawl_network)
+                            on:change=move |event| {
+                                update(|s, v| s.crawl_network = v, event_target_checked(&event))
+                            }
+                        />
+                        "Network crawling"
+                    </label>
+                    <p class="muted">{move || crawl_text(&running())}</p>
+                    <p class="muted">{cost}</p>
                     <Show when=one_node>
                     <label class="check">
                         <input
@@ -1098,6 +1161,31 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
 mod tests {
     use super::*;
 
+    /// The setting's text names the networks crawled now, of those own nodes run on: Mainnet,
+    /// once a node runs there (Testnet is never crawled), and Zeal's agent with its version.
+    #[test]
+    fn the_crawl_texts_braces_are_filled_for_each_set_of_networks() {
+        let (main, test) = (Network::Mainnet, Network::Testnet);
+        let later = "On Mainnet, once one of your nodes runs there: up to 4 short connections";
+        let now = ". On Mainnet: up to 4 short connections";
+        for (running, on) in [
+            (&[][..], later),
+            (&[test], later),
+            (&[main], now),
+            (&[test, main], now),
+            (&[main, main], now),
+        ] {
+            let text = crawl_text(running);
+            assert!(text.contains(on), "{running:?}: {text}");
+            assert!(!text.contains(['{', '}']), "{text}");
+            assert!(text.contains(&format!("labelled /Zeal:{}/,", env!("CARGO_PKG_VERSION"))));
+            assert!(text.starts_with("Zeal connects to other Zcash nodes"));
+            assert!(
+                text.ends_with("an operator who blocks Zeal also blocks your nodes on this IP.")
+            );
+        }
+    }
+
     #[test]
     fn a_free_space_reading_returning_after_the_row_went_away_is_dropped() {
         let owner = Owner::new();
@@ -1303,6 +1391,18 @@ mod tests {
         assert_eq!(settings_to_send(&base, &base, &dark_elsewhere), None);
         // An edit that matches what is stored now sends nothing either.
         assert_eq!(settings_to_send(&base, &edited, &dark_elsewhere), None);
+        // Network crawling turned on here is sent, over the dashboard connected elsewhere.
+        let crawling = Settings {
+            crawl_network: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            settings_to_send(&base, &crawling, &connected),
+            Some(Settings {
+                crawl_network: true,
+                ..connected.clone()
+            })
+        );
     }
 
     #[test]

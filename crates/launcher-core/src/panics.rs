@@ -7,6 +7,10 @@
 //! panic's message for the caller to report, and the hook leaves them out.
 //! A hook runs before the panic unwinds to `catch_unwind`, so catching alone
 //! would still log "the launcher panicked", in every node's log.
+//!
+//! On Network crawling's threads, named `zeal-p2p*`, a message may hold a
+//! peer's IP or agent, which never reach a log: the hook logs only where the
+//! panic happened, and prints nothing ([MAP.md](../../../docs/MAP.md#memory-only)).
 
 use std::{any::Any, cell::Cell, panic::UnwindSafe, sync::Once};
 
@@ -24,6 +28,14 @@ pub fn install_hook() {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if EXPECTED.get() {
+                return;
+            }
+            let name = std::thread::current().name().map(str::to_owned);
+            if name.is_some_and(|name| name.starts_with("zeal-p2p")) {
+                let at = info
+                    .location()
+                    .map(|at| format!("{}:{}", at.file(), at.line()));
+                tracing::error!(at, "the P2P thread panicked");
                 return;
             }
             tracing::error!(%info, "the launcher panicked");
@@ -118,5 +130,49 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].0, Level::ERROR);
         assert_eq!(events[0].1, "the launcher panicked");
+    }
+
+    /// Sends every field of every event, as text.
+    struct Fields(mpsc::Sender<String>);
+
+    struct All(String);
+
+    impl Visit for All {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!(" {}={value:?}", field.name());
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for Fields {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut all = All(String::new());
+            event.record(&mut all);
+            let _ = self.0.send(all.0);
+        }
+    }
+
+    /// A panic's message on a Network crawling thread may hold a peer's IP or agent: the hook
+    /// logs only where it happened.
+    #[test]
+    fn a_panic_on_a_p2p_thread_logs_only_its_location() {
+        install_hook();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("zeal-p2p-dns".into());
+        let joined = thread.spawn(|| {
+            let subscriber = tracing_subscriber::registry().with(Fields(tx));
+            tracing::subscriber::with_default(subscriber, || -> () {
+                panic!("/Zebra:7.3.0/ at 192.0.2.1:8233")
+            })
+        });
+        assert!(joined.expect("a thread").join().is_err());
+        let events: Vec<String> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert!(event.contains("message=the P2P thread panicked"), "{event}");
+        assert!(event.contains("panics.rs:"), "{event}");
+        assert!(
+            !event.contains("192.0.2.1") && !event.contains("Zebra"),
+            "{event}"
+        );
     }
 }

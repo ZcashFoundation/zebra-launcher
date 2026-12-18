@@ -235,6 +235,12 @@ hidden.
   address book's gauges, so its Makeup bar fills, and a Zakura node's has its P2P v2
   connections, which Overlap captions. Makeup and Churn draw every node's history, a column a minute
   (4 minutes over 4 h, the run's first without churn), asked again each minute with `since`.
+  The map card offers the GeoIP download, which the mock runs in 8 s and builds in 2 while the
+  page asks every 5 s, then places the entries in 12 cities, every 17th not placed; `?map` starts
+  with the table installed, and `?crawl` turns Network crawling on, so Mainnet's map has the
+  reachable nodes' rings, the crawl's lines and its cost, and its block origins a block every
+  25 s over the last 2 h (every 9th not placed, every 5th heard from one node, one tag that is
+  markup, which the list shows as text).
   Overlap compares the chosen nodes' sets, and Diversity counts them, with the mock's group
   prefixes and agents;
 - the chain: the default mock syncs and does not follow the tip. `?attip` puts zebrad at the
@@ -348,7 +354,7 @@ to the CSP when it serves the bundled assets.
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `program_picker.rs` (where a node's program comes from: a bundled channel, a release with its state, or a checked file), `ports_editor.rs` (a field per port role), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
-| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `peers.rs` (the Running nodes of a network compared: chips, the set, the book's state row, and their asks every minute while shown, again every 5 s for a book still waiting, the history's with `since`; its cards in `peers/`: `makeup.rs` and `churn.rs`), `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs`, `settings.rs`) and the first-run wizard (`first_run.rs`) |
+| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `peers.rs` (the Running nodes of a network compared: chips, the set, the book's state row, and their asks every minute while shown, again every 5 s for a book still waiting, the history's with `since`; its cards in `peers/`: `map.rs`, with the land `land.path` that `scripts/land-path.py` draws, and its block list `blocks.rs`, `makeup.rs`, `churn.rs`, `overlap.rs` and `diversity.rs`), `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs`, `settings.rs`) and the first-run wizard (`first_run.rs`) |
 
 Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.
 

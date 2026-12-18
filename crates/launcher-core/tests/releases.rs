@@ -701,7 +701,11 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
 
 #[tokio::test]
 async fn an_oversize_or_stalled_download_fails_and_leaves_nothing() {
-    for (archive, expected) in [(Archive::Endless, "over 1 MiB"), (Archive::Stalls, "2 s")] {
+    // A stalled archive reads as a stalled request or checksum file does.
+    for (archive, expected) in [
+        (Archive::Endless, "the archive is over 1 MiB"),
+        (Archive::Stalls, "nothing arrived for 2 s"),
+    ] {
         let (addr, _) = serve(site(archive)).await;
         let root = tempfile::tempdir().expect("tempdir");
         let config = ReleasesConfig {
@@ -714,7 +718,7 @@ async fn an_oversize_or_stalled_download_fails_and_leaves_nothing() {
         let Err(ReleaseError::Failed(why)) = fetched else {
             panic!("{expected}: {fetched:?}");
         };
-        assert!(why.contains(expected), "{why}");
+        assert_eq!(why, expected);
         assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
     }
 }

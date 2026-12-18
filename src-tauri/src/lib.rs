@@ -6,7 +6,8 @@
 //! first node, load the settings and the node list, start the node registry
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
-//! every node's process tree), the computer's sampler and the history
+//! every node's process tree), the computer's sampler, GeoIP, PeerWatch, the
+//! crawler and Origins ([`p2p::start`]) and the history
 //! recorder, forward their state to the UI (each change of the node list and
 //! of a node's status at once, the other values in a tick every 5 s; see
 //! [`bridge`]), and start the nodes that start at launch. Quitting stops
@@ -31,7 +32,7 @@ use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
     instance::{self, ClaimError},
-    peers,
+    p2p::{self, P2pCounters},
     pidfile::StaleProcess,
     recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
@@ -41,7 +42,7 @@ use launcher_core::{
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
 };
-use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events, peers::PEERS_EVERY};
+use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::Instrument;
@@ -115,6 +116,8 @@ pub fn run() {
             commands::set_settings,
             commands::get_node_peers,
             commands::get_peers,
+            commands::get_origins,
+            commands::geoip,
             commands::get_node_docs,
             commands::get_series,
             commands::get_peer_history,
@@ -285,6 +288,9 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
 /// need.
 async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let paths = paths::resolve(app)?;
+    // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
+    // of the P2P threads, whose messages may hold a peer's IP.
+    launcher_core::panics::install_hook();
     let notes = match logging::init(&paths.launcher_log()) {
         Ok(notes) => Some(notes),
         Err(err) => {
@@ -358,14 +364,18 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PEERS_EVERY);
+    // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
+    let counters = Arc::new(P2pCounters::default());
+    // GeoIP, idle until the map asks for its download; each Running node's peers, asked once a
+    // minute through its own RPC and placed with GeoIP's table; and while Network crawling is
+    // on, the crawler, and Origins, which confirms its first sightings.
+    let (geo, peers, map) = p2p::start(&paths, settings.watch(), &registry, Arc::clone(&counters));
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
-    // peer counts from PeerWatch.
+    // peer counts from PeerWatch and Zeal's P2P bytes.
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
@@ -378,6 +388,8 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         machine,
         herd,
         peers,
+        geo,
+        map,
         recorder,
         instance,
         #[cfg(target_os = "linux")]

@@ -962,7 +962,14 @@ impl ZealSeries {
         }
     }
 
-    pub fn tick(&mut self, sample: Option<NodeResources>, now: SystemTime) -> Option<Row> {
+    /// The row at `now`, with the hub's `sample` of Zeal and Zeal's P2P bytes in and out since
+    /// it started (`p2p`), which the row has from its first byte on.
+    pub fn tick(
+        &mut self,
+        sample: Option<NodeResources>,
+        p2p: [u64; 2],
+        now: SystemTime,
+    ) -> Option<Row> {
         let t = unix(now);
         if !self.series.open(t) {
             self.series.memory = 0;
@@ -986,6 +993,9 @@ impl ZealSeries {
         if let Some(sample) = &sample {
             live.absorb(sample);
         }
+        let counters = &mut live.counters;
+        counters.net_in = counters.net_in.max(p2p[0]);
+        counters.net_out = counters.net_out.max(p2p[1]);
         self.live = Some(live);
         let total = self
             .series
@@ -994,6 +1004,7 @@ impl ZealSeries {
             .map_or_else(Counters::default, SeriesStore::base)
             .plus(live.counters);
         let rss = sample.as_ref().map_or(0, |sample| sample.memory_bytes);
+        let net = total.net_in > 0 || total.net_out > 0;
         Some(Row {
             t,
             up: true,
@@ -1002,6 +1013,8 @@ impl ZealSeries {
             rss_max: self.series.take_memory(rss),
             read: total.read,
             written: total.written,
+            net_in: net.then_some(total.net_in),
+            net_out: net.then_some(total.net_out),
             up_secs: total.up_secs,
             fds: sample.as_ref().and_then(|sample| sample.descriptors),
             threads: sample.as_ref().and_then(|sample| sample.threads),

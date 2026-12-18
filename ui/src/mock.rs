@@ -42,6 +42,8 @@
 //! | `?nofit` | The volume with the main node's data has 40 GB free beside its 248.3 GB of state while it syncs Mainnet: "The chain may not fit" after a minute, at once with `?backfill`. |
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
 //! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). |
+//! | `?map` | The map's GeoIP table is installed from the start; without it the map offers its download, which the mock runs in 10 s ([`peers`]). |
+//! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, Block origins a Mainnet block every 25 s ([`peers`]), and Settings the crawler's cost. |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
 //! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
 //! | `?tip=<h>` | Like `?attip`, at height `h`, a block per the era's target spacing. |
@@ -235,6 +237,10 @@ struct Flags {
     agree: Option<agreement::Agree>,
     /// `?beta=unavailable`.
     beta_unavailable: bool,
+    /// `?map`.
+    map: bool,
+    /// `?crawl`.
+    crawl: bool,
 }
 
 impl Flags {
@@ -287,6 +293,8 @@ impl Flags {
             herd: flag("herd") || flag("agree"),
             agree: value("agree").map(agreement::Agree::parse),
             beta_unavailable: value("beta") == Some("unavailable"),
+            map: flag("map"),
+            crawl: flag("crawl"),
             tip: value("tip")
                 .and_then(|tip| tip.parse().ok())
                 .or_else(|| (flag("attip") || flag("agree")).then_some(AT_TIP_HEIGHT)),
@@ -445,6 +453,7 @@ impl Mock {
             settings: ArcRwSignal::new(Settings {
                 first_run_done: !first_run,
                 update_mode,
+                crawl_network: flags.crawl,
                 ..Settings::default()
             }),
             config: ArcRwSignal::new(ConfigDocument {
@@ -1342,7 +1351,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable&map&crawl"
             ),
             Flags {
                 first_run: true,
@@ -1371,6 +1380,8 @@ mod tests {
                 herd: true,
                 agree: Some(agreement::Agree::Fork),
                 beta_unavailable: true,
+                map: true,
+                crawl: true,
             }
         );
         // A scenario of the herd's agreement brings the herd and the tip along.

@@ -236,3 +236,137 @@
 .peers-track {
   color: var(--series-track);
 }
+
+/* The map card (pages/peers/map.rs): the land and a path per layer in the theme's colours, the
+   layers told apart by shape too: connected peers and book entries seen within 24 h solid, older
+   book entries fainter and outlined, reachable nodes as rings, block origins hatched. */
+.map-plot {
+  position: relative;
+}
+
+.map-plot svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.map-land {
+  fill: var(--border);
+}
+
+.map-now,
+.map-day,
+.map-older {
+  fill: var(--series-1);
+  fill-opacity: 0.75;
+}
+
+.map-older {
+  fill-opacity: 0.3;
+  stroke: var(--series-1);
+}
+
+.map-reachable {
+  fill: none;
+  stroke: var(--series-3);
+  stroke-width: 1.5;
+}
+
+.map-toggles,
+.map-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+
+.map-state progress {
+  width: 160px;
+}
+
+.map-swatch {
+  width: 12px;
+  height: 12px;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+/* A legend key that hides its age bucket when clicked. */
+.map-key {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.map-key[aria-pressed="false"] {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+
+.map-foot {
+  font-size: 12px;
+}
+
+/* Block origins: bubbles hatched in their own colour, the hatch tile in the svg's <defs>. The
+   newest block's pulse grows and fades once (1.2 s), then its ring stays; under reduced motion
+   map.rs draws the ring alone, and the global guard (styles.css) would end the pulse at once. */
+.map-origins {
+  fill: url(#map-hatch);
+  stroke: var(--series-2);
+  stroke-width: 1;
+}
+
+.map-hatch {
+  stroke: var(--series-2);
+  stroke-width: 0.8;
+}
+
+.map-pulse,
+.map-ring {
+  fill: none;
+  stroke: var(--series-2);
+  stroke-width: 1.5;
+}
+
+.map-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: map-pulse 1.2s ease-out 1 forwards;
+}
+
+@keyframes map-pulse {
+  from {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  to {
+    transform: scale(2.5);
+    opacity: 0;
+  }
+}
+
+/* The block list under the map: a row per block, its caption as the row's title. */
+.map-blocks {
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.map-blocks th,
+.map-blocks td {
+  padding: 3px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--grid);
+}
+
+.map-blocks td:nth-child(3) {
+  max-width: 24ch;
+  overflow-wrap: anywhere;
+}
+
+.map-caption {
+  font-size: 12px;
+}

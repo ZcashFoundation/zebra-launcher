@@ -166,9 +166,9 @@ impl LinuxReader {
         }
         if own_process && let Some(own) = members.iter_mut().find(|member| Some(member.id) == root)
         {
-            // Its `io` counts the reaped nodes' I/O too: read it again without theirs. `None`
+            // Its `io` counts the reaped nodes' I/O too: read it apart without theirs. `None`
             // keeps the fold's last figures.
-            let io = own_io(buf);
+            let io = own_io();
             own.read = io.map(|(read, _)| read);
             own.written = io.map(|(_, written)| written);
         }
@@ -223,6 +223,9 @@ impl LinuxReader {
             Ok(()) => Some(procfs::parse_io(buf).ok_or_else(|| malformed(dir, "io"))?),
             Err(err) if gone(&err) && !still_there(dir, id, buf) => return Ok(None),
             Err(err) if gone(&err) => None,
+            // Zeal's own, root's once Network crawling has made the process not dumpable:
+            // `read_tree` reads Zeal's I/O apart ([`own_io`]).
+            Err(err) if refused(&err) && id.pid == std::process::id() => None,
             Err(err) if refused(&err) => {
                 denied.io |= !exiting(dir, buf);
                 None
@@ -312,26 +315,25 @@ fn btime(buf: &mut Vec<u8>) -> io::Result<u64> {
     procfs::parse_btime(buf).ok_or_else(|| malformed(Path::new("/proc"), "stat"))
 }
 
-/// Zeal's own bytes read and written, without its reaped children's: `None` when either read
-/// fails, or on a kernel without I/O accounting.
+/// Zeal's own bytes read and written, without its reaped children's: `None` when the read
+/// fails, or on a kernel without I/O accounting, which gives no process an `io` file.
 ///
-/// A reaped child's I/O counts in its parent's `/proc/<pid>/io`, and its blocks (bytes ÷ 512,
-/// gross of cancelled writes) in the parent's `getrusage(RUSAGE_CHILDREN)`. Zeal reaps every
-/// node, so this takes the blocks back out of `/proc/self/io`. It reads `io` first: a child
-/// reaped between the two reads then lowers this reading, which the fold's clamp hides, and
-/// never raises it. Written is gross too, to match the blocks; Zeal's own cancelled writes
-/// are about 0, since its logs are append-only.
-fn own_io(buf: &mut Vec<u8>) -> Option<(u64, u64)> {
-    read_into(Path::new("/proc/self/io"), buf).ok()?;
-    let io = procfs::parse_io(buf)?;
-    let children = getrusage(UsageWho::RUSAGE_CHILDREN).ok()?;
-    // A negative count, which the kernel never gives, subtracts nothing.
+/// A reaped child's I/O counts in its parent's `/proc/<pid>/io`, and Zeal reaps every node.
+/// `getrusage(RUSAGE_SELF)` leaves it out: its blocks (bytes ÷ 512, gross of cancelled writes)
+/// come from the same counters, summed over the process's threads, exited ones included
+/// (`kernel/sys.c`). It needs no `/proc` file either, and `/proc/self/io` is root's to read
+/// once Network crawling has made the process not dumpable (MAP.md, "Memory only"). Written
+/// is gross, as the blocks are; Zeal's own cancelled writes are about 0, since its logs are
+/// append-only.
+fn own_io() -> Option<(u64, u64)> {
+    // Whether the file exists needs no permission to know.
+    if !Path::new("/proc/self/io").exists() {
+        return None;
+    }
+    let usage = getrusage(UsageWho::RUSAGE_SELF).ok()?;
+    // A negative count, which the kernel never gives, is 0.
     let bytes = |blocks| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
-    Some((
-        io.read_bytes.saturating_sub(bytes(children.block_reads())),
-        io.write_bytes
-            .saturating_sub(bytes(children.block_writes())),
-    ))
+    Some((bytes(usage.block_reads()), bytes(usage.block_writes())))
 }
 
 /// btime as `/proc/stat` gives it now, kept in `now` after the first read.

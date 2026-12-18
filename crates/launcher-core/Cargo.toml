@@ -30,11 +30,19 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
+# Downloads (src/fetch.rs): Zebra and Zakura releases on Linux, and DB-IP's GeoIP file anywhere.
+# All four are already in the tree through Tauri.
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
+flate2 = { workspace = true }
+# A release download's temporary folder, removed whatever fails; the tests' folders.
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
-# "resource": getrusage(RUSAGE_CHILDREN), so Zeal's own row leaves out its reaped nodes' I/O.
-# "time": the thread's CPU clock, so fake-zebrad's spins use the CPU time they are asked for.
+# "resource": getrusage(RUSAGE_SELF), so Zeal's own row leaves out its reaped nodes' I/O.
+# "time": a thread's CPU clock, for the P2P thread's cost and fake-zebrad's spins.
+# "process": also the dumpable flag, off once Network crawling has started.
 nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -42,11 +50,6 @@ nix = { workspace = true, features = ["signal", "process", "fs", "feature", "res
 sigstore-verify = { workspace = true }
 minisign-verify = { workspace = true }
 tar = { workspace = true }
-flate2 = { workspace = true }
-reqwest-tls = { workspace = true }
-rustls = { workspace = true }
-# A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
-tempfile = { workspace = true }
 # Whether a second launch can reach this Zeal over the session D-Bus (src/instance.rs).
 zbus = { workspace = true }
 
@@ -68,7 +71,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # A simulated chain for the agreement actor's tests.
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
@@ -77,6 +79,10 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
 socket2 = "0.6"
+# A GeoIP answer made within the runtime, for a test whose clock is paused. Already in the tree
+# through reqwest.
+http = "1"
+http-body = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # `p2p`: an in-process session bus for the instance module's tests. It adds no crate.

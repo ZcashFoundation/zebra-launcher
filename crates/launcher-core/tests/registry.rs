@@ -2165,6 +2165,7 @@ async fn deleting_a_nodes_data_forgets_its_history() {
             &fx.registry,
             machine.subscribe(),
             watch::channel(Samples::default()).1,
+            Arc::default(),
         ),
     )
     .expect("the recorder's thread");
@@ -2313,6 +2314,7 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
             &fx.registry,
             machine.subscribe(),
             watch::channel(Samples::default()).1,
+            Arc::default(),
         ),
     )
     .expect("the recorder's thread");
