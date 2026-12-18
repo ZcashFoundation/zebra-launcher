@@ -24,7 +24,7 @@ use launcher_core::{
     p2p::P2pCounters,
     paths::Paths,
     peers::Samples,
-    process::TreeProbe,
+    process::{InheritNone, TreeProbe},
     recorder::{self, Recorder, RecorderConfig, Sources, ZEAL},
     resources::{self, platform_reader},
 };
@@ -79,6 +79,7 @@ async fn a_reaped_child_does_not_count_in_zeals_row() {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad starts");
     // Tracked as a node is: its tree has its own row.

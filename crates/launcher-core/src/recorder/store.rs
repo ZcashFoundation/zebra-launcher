@@ -165,6 +165,12 @@ pub struct Counters {
     /// Peers that joined and left, `[joined in, joined out, left in, left out]`.
     #[serde(rename = "pc")]
     pub churn: [u32; 4],
+    /// Failed TCP handshakes, `[obsolete version, timeout, other]`.
+    #[serde(rename = "ht")]
+    pub turned_away: [u32; 3],
+    /// Successful TCP handshakes, `[ms, count]`.
+    #[serde(rename = "hs")]
+    pub handshakes: [u64; 2],
 }
 
 impl Counters {
@@ -179,6 +185,8 @@ impl Counters {
             up_secs: row.up_secs,
             zeal_requests: row.zeal_requests,
             churn: row.churn.unwrap_or_default(),
+            turned_away: row.turned_away.unwrap_or_default(),
+            handshakes: row.handshakes.unwrap_or_default(),
         }
         .sane()
     }
@@ -195,6 +203,8 @@ impl Counters {
             up_secs: a.up_secs.max(b.up_secs),
             zeal_requests: a.zeal_requests.max(b.zeal_requests),
             churn: each(a.churn, b.churn, u32::max),
+            turned_away: each(a.turned_away, b.turned_away, u32::max),
+            handshakes: each(a.handshakes, b.handshakes, u64::max),
         }
     }
 
@@ -210,6 +220,8 @@ impl Counters {
             up_secs: a.up_secs.saturating_add(b.up_secs),
             zeal_requests: a.zeal_requests.saturating_add(b.zeal_requests),
             churn: each(a.churn, b.churn, u32::saturating_add),
+            turned_away: each(a.turned_away, b.turned_away, u32::saturating_add),
+            handshakes: each(a.handshakes, b.handshakes, u64::saturating_add),
         }
         .sane()
     }
@@ -226,6 +238,8 @@ impl Counters {
             up_secs: a.up_secs.saturating_sub(b.up_secs),
             zeal_requests: a.zeal_requests.saturating_sub(b.zeal_requests),
             churn: each(a.churn, b.churn, u32::saturating_sub),
+            turned_away: each(a.turned_away, b.turned_away, u32::saturating_sub),
+            handshakes: each(a.handshakes, b.handshakes, u64::saturating_sub),
         }
     }
 
@@ -239,8 +253,8 @@ impl Counters {
     }
 }
 
-/// `f` of each pair of churn counters.
-fn each(a: [u32; 4], b: [u32; 4], f: fn(u32, u32) -> u32) -> [u32; 4] {
+/// `f` of each pair of counters.
+pub(crate) fn each<T: Copy, const N: usize>(a: [T; N], b: [T; N], f: fn(T, T) -> T) -> [T; N] {
     std::array::from_fn(|i| f(a[i], b[i]))
 }
 
@@ -551,17 +565,24 @@ impl SeriesStore {
 
     /// Buffers `row` for each tier it belongs to, the 10 s tier without its peer counts, which
     /// peer history reads from the coarse tiers, nor `rd`, which a coarse row has when every row
-    /// of its period has it. Nothing reaches the disk before [`flush`](Self::flush) or
+    /// of its period has it; only the 10-minute tier with `ht` and `hs`, which are read a day
+    /// apart. Nothing reaches the disk before [`flush`](Self::flush) or
     /// [`close`](Self::close).
     pub fn append(&mut self, row: &Row) {
+        let minute = Row {
+            turned_away: None,
+            handshakes: None,
+            ..*row
+        };
         let fine = Row {
             churn: None,
             book: None,
             rd: false,
-            ..*row
+            ..minute
         };
         self.buffer(Tier::TenSeconds, &fine);
         for (index, tier) in COARSE.into_iter().enumerate() {
+            let row = if tier == Tier::Minute { &minute } else { row };
             let slot = &mut self.open_rows[index];
             match slot {
                 Some(open) if tier.bucket(open.t) == tier.bucket(row.t) => {
@@ -1252,6 +1273,8 @@ mod tests {
             churn: None,
             book: None,
             rd: false,
+            turned_away: None,
+            handshakes: None,
         }
     }
 
@@ -1448,6 +1471,8 @@ mod tests {
             up_secs: rows.up_secs - 60,
             zeal_requests: rows.zeal_requests,
             churn: rows.churn,
+            turned_away: [5, 0, 0],
+            handshakes: [1_000, 2],
         };
         write_node_json(
             &files.node_json,
@@ -1469,6 +1494,8 @@ mod tests {
             up_secs: rows.up_secs,
             zeal_requests: rows.zeal_requests,
             churn: rows.churn,
+            turned_away: ahead.turned_away,
+            handshakes: ahead.handshakes,
         };
         assert_eq!(store.base(), want);
         let stored: NodeJson = serde_json::from_slice(&fs::read(&files.node_json).expect("read"))

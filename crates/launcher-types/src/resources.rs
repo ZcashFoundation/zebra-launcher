@@ -58,6 +58,10 @@ pub struct NodeResources {
     /// Open files on Unix, handles on Windows.
     #[serde(default)]
     pub descriptors: Option<u32>,
+    /// Linux only: the soft limit of open files of the process Zeal started, read with the
+    /// open files. `None` for `unlimited`, and while that process is not a member.
+    #[serde(default)]
+    pub fd_limit: Option<u32>,
     /// The process Zeal started first, then the others in tree order (each process before
     /// its children, children by start time; on Windows, which reads no parents, by start
     /// time); at most [`MAX_MEMBERS`].
@@ -235,6 +239,7 @@ mod tests {
             processes: 2,
             threads: Some(70),
             descriptors: Some(415),
+            fd_limit: Some(1_024),
             members: vec![
                 ProcessUsage {
                     pid: 4242,
@@ -340,6 +345,7 @@ mod tests {
         assert_eq!(node.cpu_cores, None);
         assert_eq!(node.read_bytes, None);
         assert_eq!(node.threads, None);
+        assert_eq!(node.fd_limit, None);
         assert_eq!(node.members[0].parent, None);
         assert_eq!(node.members[0].memory_bytes, None);
 

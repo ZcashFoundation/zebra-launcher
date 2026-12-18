@@ -22,7 +22,7 @@ use launcher_core::{
         notifier::{self, NotifierConfig, Timing},
         status::{self, Inputs},
     },
-    perf::summary::PerfState,
+    perf::summary::PerfPages,
     recorder::Latest,
 };
 use launcher_types::{
@@ -252,7 +252,7 @@ fn doc(webhook: Option<WebhookStatus>) -> StatusDoc {
         rules: &RuleState::default(),
         latest: &Latest::default(),
         alerts: &[],
-        perf: &PerfState::default(),
+        perf: &PerfPages::default(),
         p2p: None,
     })
 }

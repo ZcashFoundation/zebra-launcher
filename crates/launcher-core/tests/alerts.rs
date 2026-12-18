@@ -4,10 +4,11 @@
 //! side syncing 2,000 blocks behind; a stall of one node and of the whole chain; a first sync
 //! with its times, forgotten with the node's data and at its removal; an end-of-support halt
 //! and a give-up, and a halt that comes after the tip passed the end of support; NO OUTBOUND,
-//! PEERS OK, UNREACHABLE and REACHABLE from PeerWatch's samples; DISK LOW and DISK OK from the
+//! PEERS OK, UNREACHABLE and REACHABLE from PeerWatch's samples, and the peer set's handshakes
+//! since a day before from a fake's metrics; DISK LOW and DISK OK from the
 //! volumes; and a panic, after which the task starts again from `alerts.json`, raises
 //! ZEAL ERROR and sends nothing again. With perf on, its probe set probes the synced nodes and
-//! never a syncing one.
+//! never a syncing one, and each record finalized reaches the network's Performance page.
 
 use std::{
     ffi::OsString,
@@ -20,15 +21,19 @@ use std::{
 };
 
 use launcher_core::{
-    alerts::{self, AlertsConfig, Thresholds},
+    alerts::{self, AlertsConfig, Thresholds, digest::arrival_text},
     geo::GeoView,
     herd::{self, HerdConfig},
     monitor::Cadence,
     nodes::NodeSpec,
     paths::Paths,
     peers::{self, PeerWatchHandle},
+    perf::summary::{PerfPages, page_since},
     policy::RestartPolicy,
-    recorder::{self, RecorderConfig},
+    recorder::{
+        self, RecorderConfig,
+        store::{SeriesFiles, Tier},
+    },
     registry::{self, NodeHandle, RegistryConfig, RegistryHandle},
     settings::{SettingsHandle, SettingsStore},
     supervisor::StartOptions,
@@ -37,8 +42,10 @@ use launcher_types::{
     MachineResources, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, NodeUpdate,
     Phase, PortRole, VolumeUsage,
     alerts::{Alert, AlertKind},
+    history::Row,
     map::GeoState,
     peers::PEERS_EVERY,
+    perf::Point,
     status::{Mode, StatusDoc},
 };
 use serde_json::{Value, json};
@@ -112,6 +119,9 @@ struct Opts {
     machine: Option<watch::Receiver<Option<MachineResources>>>,
     /// Shortens the rules' thresholds beyond the harness's.
     tune: Option<fn(&mut Thresholds)>,
+    /// Each node's history starts with a 10-minute row from a day before, which counted no
+    /// handshake.
+    day_old: bool,
 }
 
 /// Zeal over the fakes, and what its Alerts task publishes.
@@ -124,6 +134,8 @@ struct Zeal {
     nodes: Vec<NodeHandle>,
     status: watch::Receiver<Arc<StatusDoc>>,
     alerts: mpsc::Receiver<Alert>,
+    /// Each network's Performance page.
+    pages: watch::Receiver<Arc<PerfPages>>,
     /// The control file of each node, by its position.
     controls: Vec<PathBuf>,
     /// The peers file of each node, by its position, when [`Opts::peers_every`] is set.
@@ -173,6 +185,7 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         peers_every,
         machine,
         tune,
+        day_old,
     } = opts;
     let dir = tempfile::tempdir().expect("a folder");
     let paths = Paths::under(dir.path());
@@ -275,6 +288,24 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         };
         within(registry.add(draft)).await.expect("added");
     }
+    let since_1970 = std::time::UNIX_EPOCH
+        .elapsed()
+        .expect("the clock is past 1970");
+    for node in registry.nodes().iter().filter(|_| day_old) {
+        let t = since_1970.as_secs() - 86_400 - 300;
+        let row = Row {
+            t,
+            up: true,
+            turned_away: Some([0; 3]),
+            handshakes: Some([0; 2]),
+            ..Row::default()
+        };
+        let dir = SeriesFiles::node(&node.paths).dir;
+        std::fs::create_dir_all(&dir).expect("a history folder");
+        let line = serde_json::to_string(&row).expect("a row") + "\n";
+        let file = dir.join(Tier::TenMinutes.file_name(t));
+        std::fs::write(file, line).expect("a day-old row");
+    }
     let restarts = Arc::new(AtomicU64::new(0));
     // No GeoIP table: PeerWatch places nothing.
     let geo = GeoView {
@@ -338,7 +369,7 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         ..AlertsConfig::new(paths.clone(), Mode::Headless, restarts.clone())
     };
     let perf = perf.map(|_| (ends, recorder.clone()));
-    let (status, alerts) = alerts::spawn(config, sources, forget_rx, perf);
+    let (status, alerts, pages) = alerts::spawn(config, sources, forget_rx, perf);
     let nodes = registry.nodes().to_vec();
     let zeal = Zeal {
         _dir: dir,
@@ -349,6 +380,7 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         nodes,
         status,
         alerts,
+        pages,
         controls,
         peer_files,
         panic,
@@ -608,7 +640,8 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let nodes: Vec<_> = raised.iter().map(|a| a.node.clone()).collect();
     let ids = [&zeal.nodes[1].id, &zeal.nodes[2].id];
     assert_eq!(nodes, ids.map(|id| Some(id.clone())));
-    assert!(raised[1].text.contains(": crash, "), "{}", raised[1].text);
+    // The whole alert: its detail says how the node failed, if not by crashing.
+    assert!(raised[1].text.contains(": crash, "), "{:?}", raised[1]);
 
     zeal.panic.store(true, Ordering::SeqCst);
     let error = zeal.next(AlertKind::ZealError).await;
@@ -698,6 +731,55 @@ async fn the_peer_set_rules_read_peerwatch() {
     assert_eq!(nodes, ids);
     zeal.peers(1, &[(2, false), (4, true)]);
     zeal.next(AlertKind::Reachable).await;
+}
+
+/// A fake's failed and successful handshakes, which rise on its metrics page, show in its peer
+/// set as their rise since its row of a day before: each reason's, and the successful ones'
+/// mean ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_set_shows_the_handshakes_since_a_day_before() {
+    let opts = Opts {
+        peers_every: Some(Duration::from_millis(300)),
+        day_old: true,
+        ..Opts::default()
+    };
+    let mut zeal = start_opts(&[fake("start=3551204")], opts).await;
+    let peer = json!({"addr": "192.0.2.1:8233", "inbound": false,
+        "connection_state": "connected", "subver": "/Zebra:7.3.0/", "version": 170_140});
+    for (failed, (ms, n), want) in [
+        ([1, 2, 3, 0], (0.5, 2), ([1, 2, 3], 250)),
+        ([3, 5, 4, 6], (2.0, 5), ([3, 5, 10], 400)),
+    ] {
+        let reasons = [
+            "obsolete_version",
+            "timeout",
+            "io_error",
+            "connection_closed",
+        ];
+        let mut page = "# TYPE zcash_net_peer_handshake_failures_total counter\n".to_owned();
+        for (reason, n) in reasons.iter().zip(failed) {
+            page +=
+                &format!("zcash_net_peer_handshake_failures_total{{reason=\"{reason}\"}} {n}\n");
+        }
+        page += "# TYPE zcash_net_peer_handshake_duration_seconds histogram\n";
+        page +=
+            &format!("zcash_net_peer_handshake_duration_seconds_sum{{result=\"success\"}} {ms}\n");
+        page +=
+            &format!("zcash_net_peer_handshake_duration_seconds_count{{result=\"success\"}} {n}\n");
+        let file = json!({"peers": [peer.clone()], "metrics": page});
+        support::write_control(&zeal.peer_files[0], &file.to_string());
+        let shown = |doc: &StatusDoc| {
+            let set = doc.nodes[0].peer_set?;
+            Some((set.turned_away_24h?, set.handshake_ms_24h?))
+        };
+        within_limit(ALERT_WITHIN, "the handshakes in the peer set", async {
+            zeal.status
+                .wait_for(|doc| shown(doc) == Some(want))
+                .await
+                .expect("the task runs");
+        })
+        .await;
+    }
 }
 
 /// DISK LOW from the volumes the sampler publishes, at once while critical, then DISK OK.
@@ -900,6 +982,31 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     assert!(served["networks"][0]["perf"].is_object(), "{served}");
     let nodes = served["nodes"].as_array().expect("nodes");
     assert!(nodes.iter().all(|n| n.get("day").is_some()), "{served}");
+    // The page has the records finalized (maybe one more since the document was read), with
+    // A's and B's lags, ordered by time.
+    let pages = zeal.pages.borrow().clone();
+    let page = page_since(&pages, Network::Mainnet, None).expect("Mainnet's page");
+    let summary = &page.summary;
+    assert!(
+        summary.seq >= perf.seq && summary.baseline == perf.baseline,
+        "{summary:?}"
+    );
+    let points = &page.points;
+    assert!(points.len() >= 20, "{} points", points.len());
+    assert!(points.is_sorted_by_key(|p| p.at_ms), "{points:?}");
+    let lags = |id: &NodeId| {
+        let at = page.ids.iter().position(|n| n == id).expect("a node");
+        let lag = |p: &&Point| p.nodes[at].and_then(|n| n[0]).is_some();
+        points.iter().filter(lag).count()
+    };
+    assert!(lags(&a) >= 20 && lags(&b) >= 20, "{points:?}");
+    let diff = summary.comparisons[&b].lag_diff_ms;
+    let arrival = arrival_text(diff.as_ref(), summary.min_n);
+    assert_eq!(page.headline[&b].arrival, arrival);
+    let newest = points.iter().map(|p| p.seq).max();
+    let since = page_since(&pages, Network::Mainnet, newest).expect("Mainnet's page");
+    assert!(since.points.is_empty(), "{:?}", since.points);
+    assert!(page_since(&pages, Network::Testnet, None).is_none());
     within_limit(ALERT_WITHIN, "A's ready window", async {
         let mut status = zeal.status.clone();
         let ready = |doc: &Arc<StatusDoc>| doc.nodes[0].day.is_some_and(|d| d.window.secs > 0);

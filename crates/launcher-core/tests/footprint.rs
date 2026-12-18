@@ -309,7 +309,7 @@ async fn measure(reads: TreeReads) {
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
     // The task ends with the last receiver of its status.
-    let (_status, _) = alerts::spawn(
+    let (_status, _, _) = alerts::spawn(
         AlertsConfig::new(paths.clone(), Mode::Desktop, Arc::default()),
         alerts::Sources::of(&registry, &herd, &recorder, machine.clone(), &peers),
         forget_rx,

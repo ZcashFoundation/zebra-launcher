@@ -54,3 +54,29 @@ candidate_set_disconnected 3
 
 # TYPE zakura_p2p_conn_active gauge
 zakura_p2p_conn_active 4
+
+# TYPE zcash_net_peer_handshake_failures_total counter
+zcash_net_peer_handshake_failures_total{reason="obsolete_version"} 10
+zcash_net_peer_handshake_failures_total{reason="timeout"} 20
+zcash_net_peer_handshake_failures_total{reason="io_error"} 30
+zcash_net_peer_handshake_failures_total{reason="connection_closed"} 40
+
+# TYPE zcash_net_peer_handshake_duration_seconds summary
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0"} 0.5
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0.5"} 1
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0.9"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0.95"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0.99"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="0.999"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="failure",quantile="1"} 1.5
+zcash_net_peer_handshake_duration_seconds_sum{result="failure"} 100
+zcash_net_peer_handshake_duration_seconds_count{result="failure"} 100
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0"} 0.5
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0.5"} 1
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0.9"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0.95"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0.99"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="0.999"} 1.5
+zcash_net_peer_handshake_duration_seconds{result="success",quantile="1"} 1.5
+zcash_net_peer_handshake_duration_seconds_sum{result="success"} 9
+zcash_net_peer_handshake_duration_seconds_count{result="success"} 9

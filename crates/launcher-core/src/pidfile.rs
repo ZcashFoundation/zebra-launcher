@@ -166,6 +166,7 @@ pub fn terminate(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::InheritNone;
 
     /// A child that stays alive until killed.
     /// `executable_of` for a child we just spawned. Right after `spawn` returns,
@@ -202,6 +203,7 @@ mod tests {
         };
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
+            .inherit_none()
             .spawn()
             .expect("a sleeping child process spawns")
     }

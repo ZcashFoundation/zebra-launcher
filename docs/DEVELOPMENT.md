@@ -186,6 +186,7 @@ cargo deny check
 scripts/check-versions.sh
 RUSTFLAGS="-D warnings" cargo clippy -p ui --target wasm32-unknown-unknown --locked
 (cd ui && trunk build --release)
+[ "$(gzip -9 < ui/dist/*.wasm | wc -c)" -le "$(cat ui/wasm-budget)" ]   # the wasm budget, below
 shellcheck scripts/*.sh docs/observability/*.sh && actionlint   # CI pins their versions
 ```
 
@@ -206,6 +207,15 @@ Windows and macOS CI run clippy and tests too, so `cfg(windows)` and
 
 Tests in `launcher-core` drive the `fake-zebrad` binary (`CARGO_BIN_EXE_fake-zebrad`)
 and put a timeout on every await, so a hang fails the test instead of stalling CI.
+
+### The wasm budget
+
+After `trunk build --release`, CI fails when the UI's `.wasm` in `ui/dist`, compressed
+with `gzip -9`, is larger than the byte count in [`ui/wasm-budget`](../ui/wasm-budget).
+The step prints the size. The budget was set at M6 to the size measured then, plus 3 %.
+Only a PR that means to grow the UI raises it, to its new size (as CI prints it) plus 3 %,
+and says why in its description. Any other PR that fails the check shrinks its change
+instead.
 
 ## No mutexes
 

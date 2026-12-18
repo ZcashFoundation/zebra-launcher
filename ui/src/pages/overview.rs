@@ -1,7 +1,13 @@
-//! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): a card per node with
-//! its state and actions, the network's alerts (docs/ALERTS.md), their ports and their data
-//! folders. The sidebar opens it; with a single node the shell shows that node's dashboard
-//! instead.
+//! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): the network's nodes
+//! compared in one table with Zeal's own row ([`table`]), over time ([`overlay`]) and over the
+//! blocks all of them synced ([`common`]), the
+//! network's alerts (docs/ALERTS.md),
+//! their ports and their data folders. The sidebar opens it; with a single node the shell shows
+//! that node's dashboard instead.
+
+mod common;
+mod overlay;
+mod table;
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -11,16 +17,17 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
-    components::zebrad_channel::ProgramChip,
-    format::{controls, local_datetime_short, thousands},
+    components::{outcome_note::OutcomeNote, transient::Transient},
+    format::{controls, local_datetime_short},
     herd_view,
     node_state::NodeState,
-    node_summary::{Tone, summarize},
     pages::dashboard::ask_while,
 };
 
-/// How often the alert list asks for the status document while the Overview is shown.
-const ALERTS_EVERY: Duration = Duration::from_secs(30);
+pub use table::Group;
+
+/// How often the Overview, or a Dashboard with alerts, asks for the status document while shown.
+const DOC_EVERY: Duration = Duration::from_secs(30);
 
 /// "5 nodes · 4 running · 1 stopped": how many there are and how they are doing.
 pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
@@ -95,6 +102,12 @@ async fn join_all<F: Future<Output = ()>>(tasks: Vec<F>) {
 #[component]
 pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
     let state = AppState::get();
+    // One poll of the document for the table and the alerts.
+    let doc = status_doc(Memo::new(move |_| {
+        (state.tab.get() == Tab::Overview && state.shown.get()).then_some(())
+    }));
+    // The table and the overlay are built again only when the network has nodes again or none.
+    let empty = Memo::new(move |_| state.scoped_nodes().is_empty());
     let line = move || {
         let phases: Vec<_> = state
             .scoped_nodes()
@@ -137,26 +150,23 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 </div>
             </div>
             <HerdLine />
-            <div class="node-cards">
-                {move || {
-                    let nodes = state.scoped_nodes();
-                    if nodes.is_empty() {
-                        let network = state.network.get();
-                        return view! {
-                            <div class="card overview-empty">
-                                <p>{format!("No {} nodes yet.", network.as_str())}</p>
-                                <button type="button" class="primary" on:click=move |_| on_add.run(())>
-                                    {format!("Add a {} node", network.as_str())}
-                                </button>
-                            </div>
-                        }
-                        .into_any();
-                    }
-                    nodes.into_iter().map(|node| view! { <NodeCard node /> }).collect_view().into_any()
-                }}
-            </div>
             <div class="overview-tables">
-                <AlertList />
+                {move || {
+                    if !empty.get() {
+                        return view! { <table::NodeTable doc /><overlay::Overlay /><common::CommonRange /> }.into_any();
+                    }
+                    let network = state.network.get();
+                    view! {
+                        <div class="card overview-empty">
+                            <p>{format!("No {} nodes yet.", network.as_str())}</p>
+                            <button type="button" class="primary" on:click=move |_| on_add.run(())>
+                                {format!("Add a {} node", network.as_str())}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                }}
+                <AlertList doc />
                 <PortsTable />
                 <FoldersTable />
             </div>
@@ -165,7 +175,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
 }
 
 /// The network's herd in one sentence (docs/HERD.md): whether its nodes agree, or who is
-/// behind, stuck or on another chain. Nothing for a network without a herd.
+/// behind, stuck or on another chain, and its splits. Nothing for a network without a herd.
 #[component]
 fn HerdLine() -> impl IntoView {
     let state = AppState::get();
@@ -175,6 +185,7 @@ fn HerdLine() -> impl IntoView {
     let announced = Memo::new(move |previous: Option<&Option<herd_view::Announcement>>| {
         herd_view::announcement(previous.and_then(Option::as_ref), herd().as_ref())
     });
+    let splits = Memo::new(move |_| herd().as_ref().map_or(vec![], herd_view::split_lines));
     view! {
         <span class="visually-hidden" role="status">
             {move || announced.with(|said| said.as_ref().map(|said| said.text.clone()))}
@@ -190,120 +201,38 @@ fn HerdLine() -> impl IntoView {
                 </p>
             })
         }}
+        // Keyed by place, so a new tip, which changes a line's text, keeps its button, its
+        // tooltip and its Copy note.
+        <For each=move || 0..splits.with(Vec::len) key=|i| *i let:i>
+            <SplitLine line=line_at(splits, i) />
+        </For>
     }
 }
 
-/// One node's card: name, kind and network, its state with a meter for a syncing full node,
-/// its state in the herd, a line of facts, and Open plus Start or Stop.
+/// Line `i` of `lines`, following its text; empty once it is gone.
+fn line_at(lines: Memo<Vec<(String, String)>>, i: usize) -> Signal<(String, String)> {
+    Signal::derive(move || lines.with(|lines| lines.get(i).cloned().unwrap_or_default()))
+}
+
+/// A split's line, cut, its hashes whole in its title and in what its Copy button copies.
 #[component]
-fn NodeCard(node: NodeState) -> impl IntoView {
-    let state = AppState::get();
-    let summary = Memo::new(move |_| {
-        let (now, woke_at) = (state.now.get(), state.woke_at.get());
-        node.status.with(|status| {
-            node.stats
-                .with(|stats| summarize(status, stats.as_ref(), now, woke_at))
-        })
-    });
-    let facts = move || {
-        let running = node.status.with(|status| status.phase.is_active());
-        node.stats.with(|stats| {
-            stats
-                .as_ref()
-                .filter(|_| running)
-                .map(|stats| format!("{} peers · height {}", stats.peers, thousands(stats.height)))
-        })
-    };
-    let open = move |_| {
-        state.selected.set(node);
-        state.tab.set(Tab::Dashboard);
-    };
-    let can = move || node.status.with(controls);
-    let toggle = move |_| {
-        let starting = can().start;
+fn SplitLine(line: Signal<(String, String)>) -> impl IntoView {
+    let copied = Transient::new();
+    let copy = move |_| {
+        let text = line.with_untracked(|(_, whole)| whole.clone());
         spawn_local(async move {
-            let result = if starting {
-                node.start().await
-            } else {
-                node.stop().await
-            };
-            if let Err(error) = result {
-                state.backend_error.set(Some(error.to_string()));
-            }
-        });
-    };
-    let label = move || node.info.with(|info| info.name.clone());
-    let herd = move || {
-        let (network, id) = node.info.with(|info| (info.network, info.id.clone()));
-        herd_view::node_state(state.herd_of(network).as_ref(), &id)
+            copied.report(match crate::clipboard::copy_to_clipboard(&text).await {
+                Ok(()) => Ok("Copied".to_owned()),
+                Err(error) => Err(format!("Copy failed: {error}")),
+            });
+        })
     };
     view! {
-        <article
-            class="card node-card"
-            class:node-card-problem=move || summary.with(|s| s.tone == Tone::Problem)
-            aria-label=label
-        >
-            <header class="node-card-head">
-                <span
-                    class=move || format!("status-dot {}", summary.with(|s| s.tone.class()))
-                    aria-hidden="true"
-                ></span>
-                <div class="node-card-title">
-                    <h3>{label}</h3>
-                    {move || {
-                        node.info.with(|info| {
-                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
-                        })
-                    }}
-                </div>
-                <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
-            </header>
-            <p class="node-card-state">{move || summary.with(|s| s.text.clone())}</p>
-            {move || {
-                summary
-                    .with(|s| s.progress)
-                    .map(|percent| {
-                        view! {
-                            <div
-                                class="meter node-card-meter"
-                                role="meter"
-                                aria-label="Sync progress"
-                                aria-valuemin="0"
-                                aria-valuemax="100"
-                                aria-valuenow=format!("{percent:.1}")
-                            >
-                                <div class="meter-fill" style:width=format!("{percent}%")></div>
-                            </div>
-                        }
-                    })
-            }}
-            {move || {
-                herd()
-                    .map(|(word, sentence, tone)| {
-                        view! {
-                            <p class=format!("node-card-herd {}", tone.class()) title=sentence>
-                                <span class="node-card-herd-label">"In the herd:"</span>
-                                " "
-                                <span class="herd-word">{word}</span>
-                            </p>
-                        }
-                    })
-            }}
-            <p class="muted node-card-facts">{facts}</p>
-            <div class="buttons node-card-actions">
-                <button type="button" on:click=open>"Open"</button>
-                <button
-                    type="button"
-                    disabled=move || {
-                        let can = can();
-                        !(can.start || can.stop)
-                    }
-                    on:click=toggle
-                >
-                    {move || if can().start { "Start" } else { "Stop" }}
-                </button>
-            </div>
-        </article>
+        <p class="herd-line herd-tone-problem">
+            <span title=move || line.with(|(_, whole)| whole.clone())>{move || line.with(|(cut, _)| cut.clone())}</span>
+            <button class="link" type="button" on:click=copy>"Copy"</button>
+            <OutcomeNote outcome=copied.signal() />
+        </p>
     }
 }
 
@@ -327,13 +256,10 @@ fn alerts_tab(herd: bool) -> Tab {
     if herd { Tab::Overview } else { Tab::Dashboard }
 }
 
-/// The newest alerts (docs/ALERTS.md) about the network shown, from the status document, asked
-/// for at once and every [`ALERTS_EVERY`] while their tab ([`alerts_tab`]) is on screen.
-#[component]
-pub(crate) fn AlertList() -> impl IntoView {
+/// The status document, asked for at once and every [`DOC_EVERY`] while `wanted`.
+fn status_doc(wanted: Memo<Option<()>>) -> RwSignal<Option<StatusDoc>> {
     let state = AppState::get();
     let (doc, failing) = (RwSignal::new(None::<StatusDoc>), StoredValue::new(false));
-    let shown = move || state.tab.get() == alerts_tab(state.herd()) && state.shown.get();
     let ask = move |_: &()| {
         spawn_local(async move {
             let result = api::get_status_doc(true).await;
@@ -343,18 +269,25 @@ pub(crate) fn AlertList() -> impl IntoView {
                 Err(error) if was == Some(false) => {
                     state
                         .backend_error
-                        .set(Some(format!("Reading the alerts: {error}")));
+                        .set(Some(format!("Reading the status document: {error}")));
                 }
                 Err(_) => {}
             }
         });
     };
-    ask_while(
-        Memo::new(move |_| shown().then_some(())),
-        ALERTS_EVERY,
-        ask,
-        ask,
-    );
+    ask_while(wanted, DOC_EVERY, ask, ask);
+    doc
+}
+
+/// The newest alerts (docs/ALERTS.md) about the network shown, from `doc`, or from the status
+/// document it asks for itself while its tab ([`alerts_tab`]) is on screen.
+#[component]
+pub(crate) fn AlertList(
+    #[prop(optional)] doc: Option<RwSignal<Option<StatusDoc>>>,
+) -> impl IntoView {
+    let state = AppState::get();
+    let shown = move || state.tab.get() == alerts_tab(state.herd()) && state.shown.get();
+    let doc = doc.unwrap_or_else(|| status_doc(Memo::new(move |_| shown().then_some(()))));
     let rows = move || doc.with(|doc| Some(alert_rows(doc.as_ref()?, state.network.get())));
     let row = |(at, text)| view! { <li><span class="muted">{at}</span>" "{text}</li> };
     view! {
@@ -629,6 +562,23 @@ mod tests {
         let stalled = now - Duration::from_secs(7_200);
         let rows = alert_rows(&doc, Network::Mainnet);
         assert_eq!(rows[2].0, crate::format::local_datetime_short(stalled));
+    }
+
+    /// S11 review: a new tip changes a split line's text, which rebuilt the line and threw away
+    /// its "Copied" note, a held "Copy failed" and an open tooltip. The lines are keyed by
+    /// place now, and each follows its text; one that is gone reads empty.
+    #[test]
+    fn a_split_line_follows_its_text_in_place() {
+        Owner::new().with(|| {
+            let split = |tip: &str| (format!("A (tip {tip}) and B"), format!("whole {tip}"));
+            let lines = RwSignal::new(vec![split("1")]);
+            let line = line_at(Memo::new(move |_| lines.get()), 0);
+            assert_eq!(line.get_untracked(), split("1"));
+            lines.set(vec![split("2")]);
+            assert_eq!(line.get_untracked(), split("2"));
+            lines.set(vec![]);
+            assert_eq!(line.get_untracked(), Default::default());
+        });
     }
 
     #[test]

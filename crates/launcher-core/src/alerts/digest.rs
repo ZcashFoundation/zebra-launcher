@@ -8,7 +8,7 @@ use launcher_types::{
     alerts::{Alert, AlertKind},
     history::{self, Row},
     perf::MeanDiff,
-    status::{NetworkStatus, NodeStatus, StatusDoc},
+    status::{NetworkStatus, NodeStatus, PerfComparison, PerfStatus, StatusDoc},
 };
 
 use super::rules::{dur, thousands, wire};
@@ -131,12 +131,26 @@ fn perf(net: &NetworkStatus) -> Option<String> {
     let perf = net.perf.as_ref()?;
     let base = perf.baseline.as_ref()?;
     let each = perf.comparisons.iter().map(|(id, c)| {
-        let arrival = arrival_text(c.lag_diff_ms.as_ref(), perf.min_n);
+        let arrival = arrival_of(perf, id, c);
         let getblock = comparison_text(c.getblock.ratio);
         format!("{base} vs {id}: {arrival}, getblock {getblock}")
     });
     let each: Vec<String> = each.collect();
     (!each.is_empty()).then(|| format!("{} perf: {}", net.network, each.join("; ")))
+}
+
+/// What a comparison's arrival reads when it or its baseline mines: a Testnet miner shows its
+/// own blocks at once, so it gets no lag (docs/PERF.md, "Records").
+pub const MINES: &str = "mines: arrival not compared";
+
+/// A comparator's arrival words against the baseline: [`MINES`] when either mines, else
+/// [`arrival_text`].
+pub fn arrival_of(perf: &PerfStatus, id: &NodeId, c: &PerfComparison) -> String {
+    let mines = |id: &NodeId| perf.nodes.get(id).is_some_and(|node| node.mines);
+    if mines(id) || perf.baseline.as_ref().is_some_and(mines) {
+        return MINES.to_owned();
+    }
+    arrival_text(c.lag_diff_ms.as_ref(), perf.min_n)
 }
 
 /// perf's arrival headline (docs/PERF.md, "Figures"): how much sooner on average the baseline
@@ -207,7 +221,8 @@ mod tests {
             "now": {"rss": 3_100_000_000_u64}, "lifetime": {"cpu_secs": 1.0, "read": 0, "written": 0,
             "up_secs": 1, "peak_rss": 3_400_000_000_u64},
             "sync": {"first_started_at": T - 90_000, "synced_at": T - 73_740, "wall_secs": 16_260},
-            "peer_set": {"in": 12, "out": 25, "out_top_group": 3, "reachable": false},
+            "peer_set": {"in": 12, "out": 25, "out_top_group": 3, "reachable": false,
+                         "ping_stalled": 0},
             "book": {"live": 37, "stale": 300, "pending": 2, "new": 2_900, "failed": 1_600}});
         zebrad
             .as_object_mut()

@@ -327,8 +327,9 @@ pub(crate) struct Fold {
     /// Whether any member's I/O was readable this run.
     io_seen: bool,
     peak: u64,
-    /// The open files last published: a reading that lists none keeps them.
+    /// The open files and their soft limit last published: a reading that lists none keeps both.
     descriptors: Option<u32>,
+    fd_limit: Option<u32>,
     /// The previous reading's time and CPU total, for the rate.
     previous: Option<(Instant, f64)>,
     rate: Option<f64>,
@@ -358,6 +359,7 @@ impl Fold {
             io_seen: false,
             peak: 0,
             descriptors: None,
+            fd_limit: None,
             previous: None,
             rate: None,
         }
@@ -441,6 +443,7 @@ impl Fold {
             members,
             denied,
             job,
+            mut fd_limit,
         } = reading;
         if self.root.is_none() {
             self.root = members
@@ -517,11 +520,11 @@ impl Fold {
         }
         self.last = last;
         // A reading whose members' open files were not listed (the hub lists them every sixth
-        // tick) keeps the last count. A refusal or an empty tree is no such gap.
+        // tick) keeps the last count and limit. A refusal or an empty tree is no such gap.
         if descriptors.is_none() && !denied.descriptors && !members.is_empty() {
-            descriptors = self.descriptors;
+            (descriptors, fd_limit) = (self.descriptors, self.fd_limit);
         }
-        self.descriptors = descriptors;
+        (self.descriptors, self.fd_limit) = (descriptors, fd_limit);
         if self.cpu_rollup == Rollup::JobTotal {
             // The members' sum misses the processes that exited; a reading without the job's
             // totals keeps the last ones.
@@ -589,6 +592,7 @@ impl Fold {
             processes: u32::try_from(members.len()).unwrap_or(u32::MAX),
             threads,
             descriptors,
+            fd_limit,
             members: usage,
         }
     }
@@ -1018,6 +1022,7 @@ mod tests {
                 members,
                 denied: Default::default(),
                 job: None,
+                fd_limit: None,
             }
         }
     }
@@ -2042,17 +2047,25 @@ mod tests {
             descriptors: None,
             ..member(pid, ppid, 1.0, 0.0, 0)
         };
-        let listed = fold.fold(clock.reading(
+        let mut listed = clock.reading(
             1,
             vec![member(100, 1, 1.0, 0.0, 0), member(101, 100, 1.0, 0.0, 0)],
-        ));
-        assert_eq!(listed.descriptors, Some(20));
+        );
+        listed.fd_limit = Some(1_024);
+        let listed = fold.fold(listed);
+        assert_eq!(
+            (listed.descriptors, listed.fd_limit),
+            (Some(20), Some(1_024))
+        );
         let between = fold.fold(clock.reading(2, vec![unlisted(100, 1), unlisted(101, 100)]));
         assert_eq!(between.descriptors, Some(20), "the last count is kept");
+        assert_eq!(between.fd_limit, Some(1_024), "and the limit");
         assert_eq!(between.threads, Some(4), "the other counts are read");
         let mut refused = clock.reading(3, vec![unlisted(100, 1), unlisted(101, 100)]);
-        refused.denied.descriptors = true;
-        assert_eq!(fold.fold(refused).descriptors, None, "a refusal is shown");
+        (refused.denied.descriptors, refused.fd_limit) = (true, Some(4_096));
+        let refused = fold.fold(refused);
+        assert_eq!(refused.descriptors, None, "a refusal is shown");
+        assert_eq!(refused.fd_limit, Some(4_096), "the limit read with it");
         let after = fold.fold(clock.reading(4, vec![unlisted(100, 1)]));
         assert_eq!(after.descriptors, None, "kept as the refusal left it");
         let relisted = fold.fold(clock.reading(5, vec![member(100, 1, 1.0, 0.0, 0)]));

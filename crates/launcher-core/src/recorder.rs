@@ -31,11 +31,11 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
-    Status,
+    MAX_NODES, MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources,
+    NodeStats, Status,
     history::{
-        self, GAP_STEPS, ReadyWindow, Row, SeriesKind, SeriesReply, Span, ready_window,
-        series_from_rows,
+        self, CompareReply, GAP_STEPS, MIN_COMPARED_BLOCKS, NodeRange, ReadyWindow, Row,
+        SeriesKind, SeriesReply, Span, ready_window, series_from_rows,
     },
     peers::{COLUMNS, PeerHistory, peer_columns},
     perf::PerfBlock,
@@ -43,6 +43,7 @@ use launcher_types::{
 use tokio::sync::{oneshot, watch};
 
 use crate::{
+    alerts::{self, rules::LoadAt},
     firstrun::{self, Measure},
     p2p::P2pCounters,
     paths::Paths,
@@ -91,6 +92,10 @@ pub const SERIES_WAIT: Duration = Duration::from_secs(10);
 
 /// A day, which a ready window spans.
 const DAY_SECS: u64 = 86_400;
+
+/// The most a node's height falls between two rows of one sync ([`Recorder::compare`]): a
+/// reorganization rolls back far fewer blocks, so a larger fall is a sync started again.
+const MAX_FALL: u32 = 1_000;
 
 /// What a chart's legend calls Zeal's series.
 const ZEAL_LABEL: &str = "Zeal";
@@ -159,6 +164,36 @@ pub enum RecMsg {
     /// A network's perf records from a Unix ms on ([`RecorderHandle::perf_blocks`]), answered
     /// as soon as it comes.
     PerfBlocks(Network, u64, oneshot::Sender<Vec<PerfBlock>>),
+    /// Nodes compared over the range they all synced ([`RecorderHandle::compare`]), answered
+    /// as soon as it comes.
+    Compare(Vec<String>, oneshot::Sender<CompareReply>),
+}
+
+/// The most names a request for series or a comparison reads: every node, Zeal's and the
+/// computer's.
+pub const MAX_NAMES: usize = MAX_NODES + 2;
+
+/// How long a comparison is answered again as it was, in seconds of the ticks' clock: it reads
+/// every stored row of the nodes' chains, and a minute barely moves the figures of a sync, so
+/// viewers asking for it again and again do not keep the Recorder's thread from its ticks.
+const COMPARED_FOR: u64 = 60;
+
+/// The most comparisons kept to answer again, each of other names: the nodes of each network,
+/// and a few more.
+const COMPARED_KEPT: usize = 4;
+
+/// The first [`MAX_NAMES`] of `names`, each once.
+fn bounded(names: Vec<String>) -> Vec<String> {
+    let mut kept = Vec::with_capacity(MAX_NAMES);
+    for name in names {
+        if kept.len() == MAX_NAMES {
+            break;
+        }
+        if !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    kept
 }
 
 /// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
@@ -343,8 +378,8 @@ impl RecorderConfig {
 /// it counts the seconds the clock jumped.
 ///
 /// A node's rows from before its network last changed are kept, as its CPU, memory and disk
-/// are its own whichever chain it ran, but their heights are another chain's: a reader of the
-/// heights takes a row from before through [`Recent::of_chain`].
+/// are its own whichever chain it ran, but their heights, peers and handshakes are another
+/// chain's: a reader of those takes a row from before through [`Recent::of_chain`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recent {
     /// The row of the last tick.
@@ -468,8 +503,9 @@ impl RecorderHandle {
     }
 
     /// The chart series of `nodes` from the stored history, as [`Recorder::series`] builds
-    /// them, answered by the Recorder's thread over a oneshot as soon as the message comes.
-    /// `None` when it does not answer within [`SERIES_WAIT`]: it ended, or its disk stalls.
+    /// them, answered by the Recorder's thread over a oneshot as soon as the message comes:
+    /// of the first [`MAX_NAMES`] names, each once. `None` when it does not answer within
+    /// [`SERIES_WAIT`]: it ended, or its disk stalls.
     pub async fn series(
         &self,
         nodes: Vec<String>,
@@ -479,7 +515,7 @@ impl RecorderHandle {
     ) -> Option<SeriesReply> {
         let (reply, answer) = oneshot::channel();
         let query = SeriesQuery {
-            names: nodes,
+            names: bounded(nodes),
             kind,
             span,
             since,
@@ -500,6 +536,15 @@ impl RecorderHandle {
         let (reply, answer) = oneshot::channel();
         let query = (nodes, range, since, reply);
         self.tx.send(RecMsg::PeerHistory(query)).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
+    }
+
+    /// The first [`MAX_NAMES`] of `nodes`, each once, compared as [`Recorder::compare`] does,
+    /// answered as [`series`](Self::series) are. Only on demand: it reads every stored row of
+    /// each node's chain.
+    pub async fn compare(&self, nodes: Vec<String>) -> Option<CompareReply> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(RecMsg::Compare(bounded(nodes), reply)).ok()?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 
@@ -573,6 +618,9 @@ pub struct Recorder {
     perf: Vec<(Network, PerfBlock)>,
     /// Since when their writes have failed, as a series' `failing_since`.
     perf_failing_since: Option<u64>,
+    /// The comparisons answered in the last [`COMPARED_FOR`] seconds, oldest first, each with
+    /// the names asked and the time of the tick it was of ([`Recorder::answer_compare`]).
+    compared: Vec<(Vec<String>, u64, CompareReply)>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -609,6 +657,7 @@ impl Recorder {
             sizings: Vec::new(),
             perf: Vec::new(),
             perf_failing_since: None,
+            compared: Vec::new(),
         }
     }
 
@@ -718,6 +767,7 @@ impl Recorder {
                 RecMsg::PerfBlocks(network, since, reply) => {
                     self.answer_perf(network, since, reply)
                 }
+                RecMsg::Compare(names, reply) => self.answer_compare(names, reply),
             }
         }
 
@@ -913,6 +963,7 @@ impl Recorder {
             RecMsg::Series(query) => self.answer(query),
             RecMsg::PeerHistory(query) => self.answer_peers(query),
             RecMsg::PerfBlocks(network, since, reply) => self.answer_perf(network, since, reply),
+            RecMsg::Compare(names, reply) => self.answer_compare(names, reply),
             message => self.pending.push(message),
         }
     }
@@ -981,6 +1032,142 @@ impl Recorder {
             })
             .collect();
         SeriesReply { at, since, series }
+    }
+
+    /// `names`' nodes compared over the block range they all synced on their chain now: from
+    /// the highest of their first heights to the lowest of their heights now and of the
+    /// heights at which each first turned ready (`rd`), so no window runs on into time at the
+    /// tip, which grows with time rather than with blocks. Each node's figures run between its
+    /// first rows at or above the two ends, and the load beside it between the computer's
+    /// first rows at or after their times, with every series' CPU-seconds as they stood then,
+    /// as for a sync (`alerts::status::load`); each row is read from the finest tier that
+    /// holds it (`Series::finest_rows`). None over fewer than [`MIN_COMPARED_BLOCKS`] blocks.
+    /// A name of no node is left out, and so is a node on another network than the first node
+    /// named, whose heights are other blocks. A node whose height fell by more than
+    /// [`MAX_FALL`] blocks between two rows (its state deleted, or a new state version) synced
+    /// again from there, so only its rows from its last such fall on are read. It reads every
+    /// stored row of each node's chain, and of every series from the earliest window's start,
+    /// one series at a time.
+    pub fn compare(&self, names: &[String]) -> CompareReply {
+        let at = self.latest.borrow().at;
+        let now = if at == 0 { unix(SystemTime::now()) } else { at };
+        let mut named = (names.iter())
+            .filter_map(|name| self.nodes.iter().find(|node| node.feed.id.as_str() == name))
+            .peekable();
+        let network = named.peek().map(|node| node.feed.network);
+        // Each node's rows of its chain that have a height, from its last fall on, read a node
+        // at a time and kept only up to the first that was ready, as no window ends past it: a
+        // node synced months ago keeps its sync, not its months at the tip. And its height now.
+        let fell =
+            |pair: &[Row]| pair[1].height.map(|h| h.saturating_add(MAX_FALL)) < pair[0].height;
+        let nodes: Vec<(&NodeSeries, Vec<Row>, Option<u32>)> = named
+            .filter(|node| Some(node.feed.network) == network)
+            .map(|node| {
+                let mut rows = node.series.finest_rows(node.series.chain_since(), now);
+                rows.retain(|row| row.height.is_some());
+                if let Some(at) = rows.windows(2).rposition(fell) {
+                    rows.drain(..=at);
+                }
+                let height = rows.last().and_then(|row| row.height);
+                if let Some(ready) = rows.iter().position(|row| row.rd) {
+                    rows.truncate(ready + 1);
+                }
+                rows.shrink_to_fit();
+                (node, rows, height)
+            })
+            .collect();
+        // Its first height, and the lower of the one it first turned ready at and its height now.
+        let ends: Option<Vec<(u32, u32)>> = (nodes.iter())
+            .map(|(_, rows, now)| Some((rows.first()?.height?, rows.last()?.height?.min((*now)?))))
+            .collect();
+        let range = ends.and_then(|ends| {
+            let lo = ends.iter().map(|(first, _)| *first).max()?;
+            Some((lo, ends.iter().map(|(_, last)| *last).min()?))
+        });
+        let enough = |(lo, hi): &(u32, u32)| hi.checked_sub(*lo) >= Some(MIN_COMPARED_BLOCKS);
+        let Some((lo, hi)) = range.filter(enough) else {
+            let nodes = Vec::new();
+            return CompareReply { range, nodes };
+        };
+        let reached =
+            |rows: &[Row], height| rows.iter().copied().find(|row| row.height >= Some(height));
+        let windows: Vec<(&NodeSeries, Row, Row)> = (nodes.iter())
+            .filter_map(|(node, rows, _)| Some((*node, reached(rows, lo)?, reached(rows, hi)?)))
+            .collect();
+        drop(nodes);
+        let from = windows
+            .iter()
+            .map(|(_, first, _)| first.t)
+            .min()
+            .unwrap_or(now);
+        // Each window's ends on the computer's first rows at or after them, when they measured
+        // its CPU, with the load at each to fill in.
+        let mut loads: Vec<Option<[(u64, LoadAt); 2]>> = {
+            let machine = self.machine.series.finest_rows(from, now);
+            let at = |t: u64| {
+                let row = history::cpu(machine.iter().find(|row| row.t >= t)?)?;
+                let load = LoadAt {
+                    machine_cpu: row.cpu_secs,
+                    machine_secs: row.up_secs,
+                    cpu: Vec::new(),
+                };
+                Some((row.t, load))
+            };
+            (windows.iter())
+                .map(|(_, first, last)| Some([at(first.t)?, at(last.t)?]))
+                .collect()
+        };
+        // Every series' CPU-seconds as they stood at those rows, Zeal's and each node's of any
+        // network, as a sync's load takes them (`alerts::actor::load_at`), a series at a time.
+        // None without a window the computer's rows measured: no series is read then.
+        let until = (loads.iter().flatten().flatten()).map(|(t, _)| *t).max();
+        let series = (self.nodes.iter())
+            .map(|node| (node.feed.id.as_str(), &node.series))
+            .chain([(ZEAL, &self.zeal.series)]);
+        for (name, series) in series.filter(|_| until.is_some()) {
+            let rows = series.finest_rows(from, until.unwrap_or(now));
+            for (t, load) in loads.iter_mut().flatten().flatten() {
+                if let Some(row) = rows.iter().rev().find(|row| row.t <= *t) {
+                    load.cpu.push((name.to_owned(), row.cpu_secs));
+                }
+            }
+        }
+        let nodes = windows
+            .iter()
+            .zip(&loads)
+            .filter_map(|((node, first, last), load)| {
+                let id = node.feed.id.to_string();
+                let cores = (load.as_ref()).map_or([None; 2], |[(_, a), (_, b)]| {
+                    alerts::status::load(a, b, &id)
+                });
+                NodeRange::between(id, first, last, cores)
+            });
+        let nodes = nodes.collect();
+        CompareReply { range, nodes }
+    }
+
+    /// Answers a comparison, unless its asker stopped waiting: as it was answered for the same
+    /// names within [`COMPARED_FOR`] seconds of the last tick, or afresh.
+    fn answer_compare(&mut self, names: Vec<String>, reply: oneshot::Sender<CompareReply>) {
+        if reply.is_closed() {
+            return;
+        }
+        let at = self.latest.borrow().at;
+        // One of a later tick is from before a backward step of the clock.
+        (self.compared).retain(|(_, of, _)| *of <= at && at.saturating_sub(*of) < COMPARED_FOR);
+        let answer = match self.compared.iter().find(|(asked, ..)| *asked == names) {
+            Some((.., answer)) => answer.clone(),
+            None => {
+                let answer = self.compare(&names);
+                if self.compared.len() == COMPARED_KEPT {
+                    self.compared.remove(0);
+                }
+                self.compared.push((names, at, answer.clone()));
+                answer
+            }
+        };
+        // The asker may stop waiting meanwhile.
+        let _ = reply.send(answer);
     }
 
     /// Answers a request for series, unless its asker stopped waiting.
@@ -1099,6 +1286,8 @@ impl Recorder {
     /// already, which the next tick follows, and a node still listed gets its row.
     fn forget(&mut self, files: &SeriesFiles, borrowed: bool) -> Result<(), (PathBuf, io::Error)> {
         let mut forgotten_id: Option<NodeId> = None;
+        // A comparison kept may hold the node's figures.
+        self.compared.clear();
         if let Some(node) = self
             .nodes
             .iter_mut()

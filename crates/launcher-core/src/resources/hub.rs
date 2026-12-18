@@ -923,6 +923,7 @@ mod tests {
                 read: 0,
                 written: 0,
             }),
+            fd_limit: None,
         })
     }
 
@@ -1237,6 +1238,29 @@ mod tests {
         assert_eq!(listed, expected);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_open_file_limit_is_read_with_each_listing_of_the_open_files() {
+        // zebrad raises its own soft limit when it opens its database, which can come after the
+        // run's first reading: here from 1,024 to 16,384 between the first two listings.
+        let (reader, _calls) = Fake::new(|n, request| {
+            let raised = u64::from(n) >= DESCRIPTORS_EVERY;
+            let limit = if raised { 16_384 } else { 1_024 };
+            Ok(TreeReading {
+                fd_limit: request.descriptors.then_some(limit),
+                ..steady(n, request)?
+            })
+        });
+        let hub = nodes_only(reader, EVERY);
+        let mut node = track(&hub, "zebrad-mainnet", 100, 1);
+        let mut limits = Vec::new();
+        for _ in 0..=DESCRIPTORS_EVERY {
+            limits.push(next(&mut node.rx).await.expect("a sample").fd_limit);
+        }
+        // At once and kept on ticks 1 to 5, then read anew on tick 6.
+        assert_eq!(limits[..6], [Some(1_024); 6]);
+        assert_eq!(limits[6], Some(16_384));
+    }
+
     /// Windows is left out: there the fold takes the job's totals, not the root's.
     #[cfg(not(windows))]
     #[tokio::test(start_paused = true)]
@@ -1457,6 +1481,7 @@ mod tests {
             ],
             denied: Denied::default(),
             job: None,
+            fd_limit: None,
         };
         // 999 is a node whose process is not in Zeal's tree.
         without_nodes(&mut reading, 10, &[100, 300, 999]);

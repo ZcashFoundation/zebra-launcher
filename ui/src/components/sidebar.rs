@@ -1,7 +1,7 @@
 //! The sidebar of a launcher that runs several nodes (docs/MULTI-NODE.md): a Mainnet and a
-//! Testnet tab that scope the whole window to one network, the overview, that network's nodes
-//! with a status dot and one fact each, adding a node, and the pages that are not about one
-//! node. With a single node the shell keeps its tab bar instead.
+//! Testnet tab that scope the whole window to one network, the overview and the Performance
+//! page, that network's nodes with a status dot and one fact each, adding a node, and the pages
+//! that are not about one node. With a single node the shell keeps its tab bar instead.
 
 use launcher_types::{Network, NodeInfo};
 use leptos::prelude::*;
@@ -62,6 +62,7 @@ fn page_icon(path: &'static str) -> impl IntoView {
 
 const OVERVIEW_ICON: &str =
     "M2.5 2.5h4.5v4.5H2.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z";
+const PERFORMANCE_ICON: &str = "M8 3.5a5 5 0 1 1 0 10 5 5 0 1 1 0-10zM8 8.5l2.5-2.5M6.5 1.5h3";
 const GRAFANA_ICON: &str = "M2 13.5h12M3 11l3-4 3 2.5 4-6";
 const SETTINGS_ICON: &str = "M8 5.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 1 1 0-5zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4";
 
@@ -191,6 +192,10 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 <span class="side-label">"Overview"</span>
                 <span class="side-fact" title="Nodes running">{running}</span>
             </button>
+            {move || {
+                let offered = Tab::Performance.offered(state.herd());
+                offered.then(|| page_item(Tab::Performance, "Performance", PERFORMANCE_ICON))
+            }}
             {list}
             <button
                 type="button"

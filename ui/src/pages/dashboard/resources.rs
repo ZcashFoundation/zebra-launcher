@@ -959,6 +959,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let idle = |pid| idle_line(pid, Some(&last), Some(&summary), "zebrad");
@@ -1086,6 +1087,7 @@ mod tests {
             processes: 16,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![
                 member(10, None, "python3"),
                 member(11, Some(10), "python3"),
@@ -1161,6 +1163,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();
@@ -1189,9 +1192,10 @@ mod tests {
         assert_eq!(text(ChartKind::Cpu, &sample, &empty), "CPU not available");
         // The computer's line alone, still gathering its second point: it is coming.
         let computer = ChartData {
-            times: vec![at(1000)],
+            x_kind: crate::charts::XKind::Time,
+            xs: vec![1000.0],
             series: vec![crate::charts::Series {
-                name: "Whole computer",
+                name: "Whole computer".to_owned(),
                 class: "chart-series-muted",
                 values: vec![2.5],
             }],
@@ -1282,6 +1286,7 @@ mod tests {
             processes: 1,
             threads: None,
             descriptors: None,
+            fd_limit: None,
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();

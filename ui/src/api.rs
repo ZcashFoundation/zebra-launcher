@@ -9,9 +9,10 @@ use launcher_types::{
     NodeUpdate, OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
     UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
-    history::{SeriesKind, SeriesReply, Span},
+    history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{PeerHistory, PeersQuery, PeersReport},
+    perf::PerfView,
     status::StatusDoc,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -307,6 +308,21 @@ pub async fn get_status_doc(alerts: bool) -> ApiResult<StatusDoc> {
 }
 
 #[derive(Serialize)]
+struct PerfViewArgs {
+    network: Network,
+    since: Option<u64>,
+}
+
+/// `network`'s Performance page ([`PerfView`]) with only the chart points after `since` (a
+/// point's `seq`; when the page's `rev` changes, ask again without one); `None` without a record.
+pub async fn get_perf_view(network: Network, since: Option<u64>) -> ApiResult<Option<PerfView>> {
+    if !is_tauri() {
+        return Ok(wire(mock::perf::get_perf_view(network, since).await)?);
+    }
+    Ok(tauri::invoke("get_perf_view", &PerfViewArgs { network, since }).await?)
+}
+
+#[derive(Serialize)]
 struct VisibleArgs {
     visible: bool,
 }
@@ -598,6 +614,21 @@ pub async fn get_series(
         since,
     };
     Ok(tauri::invoke("get_series", &args).await?)
+}
+
+#[derive(Serialize)]
+struct CompareArgs<'a> {
+    nodes: &'a [String],
+}
+
+/// `nodes` (ids) compared over the block range they all synced, from the stored history
+/// ([`CompareReply`]); no figures over fewer than 10,000 blocks. Only on demand, never on a
+/// timer: it reads every stored row of each node's chain.
+pub async fn compare_nodes(nodes: &[String]) -> ApiResult<CompareReply> {
+    if !is_tauri() {
+        return Ok(wire(mock::compare_nodes(nodes).await)?);
+    }
+    Ok(tauri::invoke("compare_nodes", &CompareArgs { nodes }).await?)
 }
 
 /// What the first-run flow shows: the default data directory, its free space and any alpha.4

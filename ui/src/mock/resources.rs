@@ -243,6 +243,9 @@ pub(super) struct Root {
     pub threads: u32,
     pub files: u32,
     pub handles: u32,
+    /// Its soft limit of open files on a usual Linux, whose default is 1,024: zebrad raises its
+    /// own to 16,384 when it opens its database, and Zakura to 1,024 only.
+    pub fd_limit: u32,
 }
 
 /// The mock's zebrad.
@@ -251,6 +254,7 @@ const ZEBRAD: Root = Root {
     threads: THREADS,
     files: OPEN_FILES,
     handles: HANDLES,
+    fd_limit: 16_384,
 };
 
 /// The first process of a `kind` node's tree.
@@ -262,6 +266,7 @@ pub(super) fn root_of(kind: NodeKind) -> Root {
             threads: 64,
             files: 380,
             handles: 1100,
+            fd_limit: 1_024,
         },
     }
 }
@@ -560,6 +565,7 @@ impl MockTree {
             } else {
                 self.root.files + CHILD_FILES * children
             }),
+            fd_limit: (os.platform() == Platform::Linux).then_some(self.root.fd_limit),
             members,
         };
         if flags.unreadable {
@@ -1713,6 +1719,10 @@ mod tests {
             )
         })
         .collect();
+        // Audit of M6: on Linux (the default `?os=`), zebrad has raised its soft limit of open
+        // files to 16,384, and Zakura to 1,024 only.
+        let limits: Vec<Option<u32>> = herd.iter().map(|node| node.fd_limit).collect();
+        assert_eq!(limits, [Some(16_384), Some(1_024), Some(1_024)]);
         let nodes: Vec<&NodeResources> = std::iter::once(&main).chain(&herd).collect();
         let computer = machine(at, 3, OsFlag::Linux, HERD_COMPUTER, &nodes);
         assert_eq!(computer.logical_cpus, 16);

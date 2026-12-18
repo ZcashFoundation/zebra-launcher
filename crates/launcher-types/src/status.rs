@@ -121,6 +121,10 @@ pub struct PerfStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PerfNode {
+    /// A Testnet node whose run mines: it shows its own blocks at once, so it gets no lag and
+    /// its arrival is never compared.
+    #[serde(default)]
+    pub mines: bool,
     pub seen: usize,
     pub untimed: usize,
     pub missing: usize,
@@ -265,6 +269,10 @@ pub struct NowStatus {
     pub net_in_bps: Option<u64>,
     pub net_out_bps: Option<u64>,
     pub blocks_per_min: Option<f64>,
+    /// Open files (handles on Windows), from its newest row.
+    pub fds: Option<u32>,
+    /// Linux only: its main process's soft limit of open files, read with them every 30 s.
+    pub fd_limit: Option<u32>,
 }
 
 /// Its lifetime counters.
@@ -290,6 +298,10 @@ pub struct SyncStatus {
     pub run_secs: Option<u64>,
     pub cpu_secs: Option<f64>,
     pub written: Option<u64>,
+    /// The cores Zeal and the other nodes, then the rest of the computer, used from its first
+    /// start to SYNCED, over the seconds Zeal recorded then; `None` without the load at both.
+    pub sibling_cores: Option<f64>,
+    pub elsewhere_cores: Option<f64>,
 }
 
 /// Costs per block: over the sync, from the first start to the sync or, while it syncs, to now,
@@ -316,8 +328,9 @@ pub struct EosStatus {
     pub estimated_time: u64,
 }
 
-/// Its connected peers, and how many joined and left in the last 24 h: `None` while a row from
-/// a day before is missing, or its counter fell.
+/// Its connected peers, and how many joined and left in the last 24 h, with its failed TCP
+/// handshakes and its successful ones' mean ms: each of these `None` while a row from a day
+/// before is missing, or its counter fell, and the mean also without a handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSetStatus {
     #[serde(rename = "in")]
@@ -330,6 +343,12 @@ pub struct PeerSetStatus {
     pub out_top_group: u16,
     /// From its first inbound peer; not after 6 h of Running without one; `None` before either.
     pub reachable: Option<bool>,
+    /// `[obsolete version, timeout, other]`.
+    pub turned_away_24h: Option<[u32; 3]>,
+    pub handshake_ms_24h: Option<u64>,
+    /// The sample's ping times' p50 and p90, and its peers whose ping has waited over 10 s.
+    pub rtt_ms: Option<[u16; 2]>,
+    pub ping_stalled: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

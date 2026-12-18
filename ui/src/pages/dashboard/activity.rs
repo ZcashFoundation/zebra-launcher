@@ -685,6 +685,8 @@ mod tests {
                 at: at(100),
                 families,
                 peers: None,
+                turned_away: None,
+                handshake: None,
             });
             MetricsFacts::from_history(&history)
         };

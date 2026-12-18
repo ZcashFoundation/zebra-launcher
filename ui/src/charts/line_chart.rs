@@ -1,13 +1,15 @@
-//! A chart card: one or more lines over time, with a hover crosshair, keyboard navigation and
-//! a table view. The geometry comes from [`crate::charts::geometry`]; a non-finite value is a
-//! gap in its line, and a dash in the tooltip and the table.
+//! A chart card: one or more lines over time or height, with a hover crosshair, keyboard
+//! navigation, a legend and a table view. The geometry
+//! comes from [`crate::charts::geometry`]; a value not drawn is a gap in its line, and a
+//! non-finite one a dash in the tooltip and the table.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::charts::{
-    ChartData, Geometry, MAX_POINTS, PAD_B, PAD_L, PAD_R, PAD_T, Unit, VIEW_H, VIEW_W,
-    downsample_indices, geometry, local_day, nearest_index, sample_time, summary, tz_offset_min_at,
+    ChartData, Geometry, MAX_POINTS, PAD_B, PAD_L, PAD_R, PAD_T, Unit, VIEW_H, VIEW_W, XKind,
+    YAxis, dot_path, downsample_indices, geometry, local_day, nearest_index, summary,
+    tz_offset_min_at,
 };
 
 /// A coordinate in `viewBox` units, as an attribute value.
@@ -59,7 +61,21 @@ pub fn LineChart(
     /// gives no total of them, and a lone line is named in the legend.
     #[prop(optional)]
     separate: bool,
+    /// A log y axis, its ticks at 1, 2 and 5 of each decade; a value at or below zero is not
+    /// drawn. Over `from_zero`.
+    #[prop(optional)]
+    y_log: bool,
+    /// The lines come in pairs, each node's values then their trend: the values are drawn as
+    /// dots, one path per line, and the trend as a line in the same class, without end dots and
+    /// labels.
+    #[prop(optional)]
+    dots: bool,
 ) -> impl IntoView {
+    let y_axis = match (y_log, from_zero) {
+        (true, _) => YAxis::Log,
+        (false, true) => YAxis::FromZero,
+        (false, false) => YAxis::Around,
+    };
     // Lines of one quantity (bytes read and written) add up in the tooltip.
     let sums = !separate;
     let table = RwSignal::new(false);
@@ -71,9 +87,8 @@ pub fn LineChart(
     let width = RwSignal::new(VIEW_W);
     // Times read in the browser's zone at each instant (see `tz_offset_min_at`), so the labels
     // stay right across a daylight-saving switch while the launcher runs.
-    let layout = Memo::new(move |_| {
-        data.with(|d| geometry(d, from_zero, unit, tz_offset_min_at, width.get()))
-    });
+    let layout =
+        Memo::new(move |_| data.with(|d| geometry(d, y_axis, unit, tz_offset_min_at, width.get())));
     // Today, from the page clock, so a sample from an earlier day is dated. It changes only at
     // midnight, so the summary and the table are not built again every second.
     let state = crate::app::AppState::get();
@@ -112,7 +127,7 @@ pub fn LineChart(
                                     view! {
                                         <li>
                                             <span class=format!("chart-key {}", s.class) aria-hidden="true"></span>
-                                            {s.name}
+                                            {s.name.clone()}
                                         </li>
                                     }
                                 })
@@ -141,7 +156,7 @@ pub fn LineChart(
                                     }
                                 }
                             >
-                                <Plot layout data label today hover width area unit sums />
+                                <Plot layout data label today hover width area unit sums dots />
                             </Show>
                         }
                     }
@@ -165,6 +180,7 @@ fn Plot(
     area: bool,
     unit: Unit,
     sums: bool,
+    dots: bool,
 ) -> impl IntoView {
     let plot_ref = NodeRef::<leptos::html::Div>::new();
     let count = move || layout.with(|l| l.as_ref().map_or(0, |g| g.xs.len()));
@@ -245,7 +261,7 @@ fn Plot(
             let g = l.as_ref()?;
             let classes = classes();
             let first_class = classes.first().copied().unwrap_or("chart-series-1");
-            let wash = washes(area, &classes);
+            let wash = washes(area && !dots, &classes);
             let right = g.width - PAD_R;
             let label_end = g.ends[g.end_label_series].unwrap_or(g.xs.len() - 1);
             Some(view! {
@@ -288,30 +304,42 @@ fn Plot(
                 {g
                     .lines
                     .iter()
+                    .zip(&g.ys)
                     .zip(classes.iter())
-                    .map(|(d, class)| {
-                        view! { <path class=format!("chart-line {class}") d=d.clone() /> }
+                    .enumerate()
+                    .map(|(i, ((line, ys), class))| {
+                        let (kind, d) = if dots && i % 2 == 0 {
+                            ("chart-dots", dot_path(&g.xs, ys))
+                        } else {
+                            ("chart-line", line.clone())
+                        };
+                        view! { <path class=format!("{kind} {class}") d=d /> }
                     })
                     .collect_view()}
-                {g
-                    .ys
-                    .iter()
-                    .zip(&g.ends)
-                    .zip(classes.iter())
-                    .filter_map(|((ys, end), class)| {
-                        let end = (*end)?;
-                        Some(view! {
-                            <circle class=format!("chart-dot {class}") cx=px(g.xs[end]) cy=px(ys[end]) r="4.5" />
-                        })
-                    })
-                    .collect_view()}
-                <text
-                    class="chart-direct-label"
-                    x=px(g.xs[label_end] + 10.0)
-                    y=px(g.ys[g.end_label_series][label_end] + 4.0)
-                >
-                    {g.end_label.clone()}
-                </text>
+                {(!dots)
+                    .then(|| {
+                        view! {
+                            {g
+                                .ys
+                                .iter()
+                                .zip(&g.ends)
+                                .zip(classes.iter())
+                                .filter_map(|((ys, end), class)| {
+                                    let end = (*end)?;
+                                    Some(view! {
+                                        <circle class=format!("chart-dot {class}") cx=px(g.xs[end]) cy=px(ys[end]) r="4.5" />
+                                    })
+                                })
+                                .collect_view()}
+                            <text
+                                class="chart-direct-label"
+                                x=px(g.xs[label_end] + 10.0)
+                                y=px(g.ys[g.end_label_series][label_end] + 4.0)
+                            >
+                                {g.end_label.clone()}
+                            </text>
+                        }
+                    })}
             })
         })
     };
@@ -339,14 +367,14 @@ fn Plot(
     let tooltip = move || {
         let index = highlighted()?;
         let (x, width) = layout.with(|l| l.as_ref().map(|g| (g.xs[index], g.width)))?;
-        let (time, rows) = data.with(|d| {
+        let (x_kind, at, rows) = data.with(|d| {
             let mut rows: Vec<_> = d
                 .series
                 .iter()
                 .map(|s| {
                     (
                         s.class,
-                        s.name,
+                        s.name.clone(),
                         s.values
                             .get(index)
                             .map_or_else(|| "—".to_owned(), |v| unit.full(*v)),
@@ -356,11 +384,12 @@ fn Plot(
             // Two lines of one quantity (bytes read and written): their sum too, a dash unless
             // both have a reading.
             if d.series.len() >= 2 && sums {
-                rows.push(("chart-series-muted", "Total", unit.full(d.total_at(index))));
+                let total = unit.full(d.total_at(index));
+                rows.push(("chart-series-muted", "Total".to_owned(), total));
             }
-            (d.times.get(index).copied(), rows)
+            (d.x_kind, d.xs.get(index).copied(), rows)
         });
-        let time = time?;
+        let at = at?;
         let class = if x > width * 0.6 {
             "chart-tooltip chart-tooltip-left"
         } else {
@@ -369,7 +398,7 @@ fn Plot(
         Some(view! {
             <div class=class style:left=format!("{:.2}%", x / width * 100.0)>
                 <div class="chart-tooltip-time">
-                    {sample_time(time, today.get(), tz_offset_min_at(time))}
+                    {x_kind.text(at, today.get(), tz_offset_min_at)}
                 </div>
                 {rows
                     .into_iter()
@@ -430,12 +459,12 @@ fn DataTable(
             <table class="chart-table" aria-label=format!("{title} samples")>
                 <thead>
                     <tr>
-                        <th scope="col">"Time"</th>
+                        <th scope="col">{move || data.with(|d| if d.x_kind == XKind::Height { "Height" } else { "Time" })}</th>
                         {move || {
                             data.with(|d| {
                                 d.series
                                     .iter()
-                                    .map(|s| view! { <th scope="col">{s.name}</th> })
+                                    .map(|s| view! { <th scope="col">{s.name.clone()}</th> })
                                     .collect_view()
                             })
                         }}
@@ -450,7 +479,7 @@ fn DataTable(
                                 .map(|index| {
                                     view! {
                                         <tr>
-                                            <td>{sample_time(d.times[index], today, tz_offset_min_at(d.times[index]))}</td>
+                                            <td>{d.x_kind.text(d.xs[index], today, tz_offset_min_at)}</td>
                                             {d
                                                 .series
                                                 .iter()

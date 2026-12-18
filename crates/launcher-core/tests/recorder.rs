@@ -25,11 +25,11 @@ use launcher_core::{
     nodes::NodeSpec,
     paths::Paths,
     peers::{PeerSample, Samples},
-    process::TreeProbe,
+    process::{InheritNone, TreeProbe},
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
-        RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
-        store::{self, RunBuild, RunRecord, SeriesFiles, SeriesStore, Tier},
+        RecorderHandle, RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
+        store::{self, NodeJson, OnNetwork, RunBuild, RunRecord, SeriesFiles, SeriesStore, Tier},
     },
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
@@ -38,7 +38,7 @@ use launcher_types::{
     MetricsSnapshot, Network, NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform,
     Status,
     herd::BuildTag,
-    history::{self, MAX_POINTS, Row, SeriesKind, Span},
+    history::{self, CompareReply, MAX_POINTS, NodeRange, Row, SeriesKind, Span},
     metrics::names,
     peers::PeerGauges,
     perf::{Flag, Obs, Outcome, PerfBlock, Rtt},
@@ -89,6 +89,7 @@ fn sample(run: u64, spawned: u64, read_at: u64, cpu: f64, io: u64, memory: u64) 
         processes: 1,
         threads: Some(40),
         descriptors: Some(300),
+        fd_limit: None,
         members: Vec::new(),
     }
 }
@@ -154,6 +155,18 @@ fn metrics(read_at: u64, net_in: f64, net_out: f64) -> MetricsSnapshot {
             counter(names::NET_OUT_BYTES, net_out),
         ],
         peers: None,
+        turned_away: None,
+        handshake: None,
+    }
+}
+
+/// A page read at `read_at` with `turned_away` handshakes and the successful ones' seconds and
+/// count.
+fn handshakes(read_at: u64, turned_away: [u32; 3], success: (f64, u64)) -> MetricsSnapshot {
+    MetricsSnapshot {
+        turned_away: Some(turned_away),
+        handshake: Some(success),
+        ..metrics(read_at, 0.0, 0.0)
     }
 }
 
@@ -365,6 +378,8 @@ fn assert_not_lower(before: &Row, after: &Row) {
         ]
         .into_iter()
         .chain(row.churn.unwrap_or_default().map(u64::from))
+        .chain(row.turned_away.unwrap_or_default().map(u64::from))
+        .chain(row.handshakes.unwrap_or_default())
     };
     assert!(
         after.cpu_secs >= before.cpu_secs,
@@ -715,6 +730,115 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     node.peers(SERIAL, 1, [5, 0, 0, 1]);
     recorder.tick_at(at(spawned + 10));
     assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
+}
+
+/// `ht` and `hs`, the failed handshakes and the successful ones' ms and count from the metrics
+/// page, count on from the base across a run's close, and after a kill of Zeal from the newest
+/// 10-minute row, the only tier that stores them: the open 10 minutes are lost, and no counter
+/// falls below a stored row. `Recent.now` carries them; rows and a `node.json` from before
+/// them still load.
+#[test]
+fn handshake_counters_count_on_across_runs_and_a_kill_and_ride_only_the_10_minute_tier() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut first, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    let counts = |row: Row| (row.turned_away, row.handshakes);
+
+    // Run 1: the page's counters, the ms rounded; a page from before the run counts nothing.
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 5, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(T0 - 5, [50; 3], (50.0, 50))));
+    for _ in 0..2 {
+        assert_eq!(counts(tick(&mut first, &mut rows)), (None, None));
+    }
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 5, [1, 2, 3], (1.5004, 3))));
+    let row = tick(&mut first, &mut rows);
+    assert_eq!(counts(row), (Some([1, 2, 3]), Some([1_500, 3])));
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 15, [2, 4, 6], (3.0, 6))));
+    tick(&mut first, &mut rows);
+
+    // Run 1 ends: its counts join the base, and run 2's count on from them.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 2, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    let stopped = tick(&mut first, &mut rows);
+    assert_eq!(counts(stopped), (Some([2, 4, 6]), Some([3_000, 6])));
+    node.probe.send_replace(Some(probe(2, T0 + 40)));
+    node.sample(sample(2, T0 + 40, T0 + 45, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 45, [1, 0, 0], (0.25, 1))));
+    while rows.last().expect("rows").t < T0 + 600 {
+        tick(&mut first, &mut rows);
+    }
+    let stored = |tier| -> Vec<Row> {
+        let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
+        let rows = files
+            .iter()
+            .map(|file| store::read_rows(file).expect("the rows read"));
+        rows.flatten().collect()
+    };
+    let ten_minutes = stored(Tier::TenMinutes);
+    assert_eq!(ten_minutes.len(), 1, "the first 10 minutes are written");
+    assert_eq!(counts(ten_minutes[0]), (Some([3, 4, 6]), Some([3_250, 7])));
+    for tier in [Tier::TenSeconds, Tier::Minute] {
+        let rows = stored(tier);
+        assert!(rows.len() > 1, "{tier:?}");
+        assert!(
+            rows.iter().all(|row| counts(*row) == (None, None)),
+            "{tier:?}"
+        );
+    }
+
+    // More counts in the open 10 minutes, then Zeal is killed: no flush, no close.
+    node.metrics
+        .send_replace(Some(handshakes(T0 + 610, [9, 0, 0], (2.0, 9))));
+    let killed = tick(&mut first, &mut rows);
+    assert_eq!(counts(killed), (Some([11, 4, 6]), Some([5_000, 15])));
+    drop(first);
+
+    // Zeal starts again: the base is the larger of node.json's (run 1's) and the 10-minute
+    // row's, and the new runtime's run 1 counts on from it.
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 + 700;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, spawned + 5, 1.0, 1, GIB));
+    node.metrics
+        .send_replace(Some(handshakes(spawned + 5, [1, 1, 1], (0.5, 1))));
+    for secs in [10, 20] {
+        recorder.tick_at(at(spawned + secs));
+    }
+    let after = node_row(&recorder).now;
+    assert_not_lower(&ten_minutes[0], &after);
+    assert_eq!(counts(after), (Some([4, 5, 7]), Some([3_750, 8])));
+
+    // Rows and a node.json from before `ht` and `hs` load, and count from 0.
+    let old = dir.path().join("old");
+    let files = SeriesFiles {
+        node_json: old.join("node.json"),
+        runs_jsonl: old.join("runs.jsonl"),
+        dir: old.join("history"),
+    };
+    fs::create_dir_all(&files.dir).expect("a folder");
+    let line = "{\"t\":1796817600,\"up\":true,\"c\":1.5,\"m\":9,\"mx\":9,\"r\":0,\"w\":0,\"us\":60,\"rq\":0,\"pc\":[1,2,3,4]}\n";
+    fs::write(files.dir.join(Tier::TenMinutes.file_name(T0)), line).expect("an old row");
+    let base = "{\"v\":1,\"base\":{\"c\":1.5,\"r\":0,\"w\":0,\"ni\":0,\"no\":0,\"us\":60,\"rq\":0,\"pc\":[1,2,3,4]},\"open_run\":null}";
+    fs::write(&files.node_json, base).expect("an old node.json");
+    let row = store::newest_row(&files.dir, Tier::TenMinutes).expect("it reads");
+    assert_eq!(row.map(counts), Some((None, None)));
+    let (store, _) = SeriesStore::open(files, T0 + 60).expect("it opens");
+    assert_eq!(
+        (store.base().turned_away, store.base().handshakes),
+        ([0; 3], [0; 2])
+    );
+    assert_eq!(store.base().churn, [1, 2, 3, 4]);
 }
 
 /// A node ready at every sample of a minute has `rd` on that minute's row, and the 10 s rows
@@ -2546,6 +2670,498 @@ async fn machine_and_zeal_series_come_from_their_folders() {
     assert!(handle.flush().await, "the flush is answered");
 }
 
+/// The feed of a node `id` whose watches hold nothing: its rows are those a test stores.
+fn quiet_feed(paths: &Paths, id: &str) -> NodeFeed {
+    let id = NodeId::new(id).expect("a valid id");
+    let folder = paths.node_folder(&id);
+    NodeFeed {
+        serial: 2,
+        name: id.to_string(),
+        network: Network::Mainnet,
+        files: SeriesFiles::node(&folder),
+        state: folder.default_state_dir(),
+        probe: watch::Sender::new(None).subscribe(),
+        status: watch::Sender::new(Status::default()).subscribe(),
+        stats: watch::Sender::new(None).subscribe(),
+        details: watch::Sender::new(None).subscribe(),
+        resources: watch::Sender::new(None).subscribe(),
+        ended: watch::Sender::new(None).subscribe(),
+        metrics: watch::Sender::new(None).subscribe(),
+        requests: Arc::default(),
+        id,
+    }
+}
+
+/// A Recorder in `paths` that reads `feeds`, after its first tick, at `T0`, which fills each
+/// ring from its 10 s files.
+fn ticked(paths: &Paths, feeds: Vec<NodeFeed>) -> (Recorder, RecorderSender) {
+    let (tx, rx) = recorder::channel();
+    let config = RecorderConfig::new(paths.clone());
+    let mut recorder = Recorder::new(config, rx, sources(move || feeds.clone()));
+    recorder.tick_at(at(T0));
+    (recorder, tx)
+}
+
+/// The nodes `handle` answers series of, asked for `names`.
+async fn answered(handle: &RecorderHandle, names: Vec<String>) -> Vec<String> {
+    let series = handle.series(names, SeriesKind::CpuCores, Span::H1, None);
+    let reply = within_limit(LIMIT, "the series", series).await;
+    let reply = reply.expect("the recorder answers");
+    reply.series.into_iter().map(|series| series.node).collect()
+}
+
+/// The handle asks for each name once and for 10 at most (`MAX_NODES` + 2), so a caller
+/// cannot have the Recorder's thread build one series many times: a name repeated is answered
+/// once, and of 11 names the first 10 are. A comparison comes between the ticks too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn series_answers_each_name_once_and_10_at_most() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids: Vec<String> = (1..=11).map(|n| format!("zebrad-{n}")).collect();
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    let config = RecorderConfig {
+        every: Duration::from_secs(3_600),
+        ..RecorderConfig::new(paths.clone())
+    };
+    let sources = sources(move || feeds.clone());
+    let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
+    let mut latest = handle.latest();
+    let first_tick = latest.wait_for(|latest| latest.at > 0);
+    within_limit(LIMIT, "the first tick", first_tick)
+        .await
+        .expect("the recorder publishes");
+
+    let repeated = [&ids[0], &ids[1], &ids[0], &ids[1]].map(String::clone);
+    assert_eq!(answered(&handle, repeated.to_vec()).await, ids[..2]);
+    assert_eq!(answered(&handle, ids.clone()).await, ids[..10]);
+
+    // Nodes with no height have no range in common.
+    let compared = within_limit(LIMIT, "the comparison", handle.compare(ids.clone())).await;
+    assert_eq!(compared, Some(CompareReply::default()));
+    assert!(handle.flush().await, "the flush is answered");
+}
+
+/// A node's row at `t` of a sync from height `h0` at `start`, `per` blocks a 10 s tick:
+/// each counter grows with the ticks since `start`.
+fn syncing(t: u64, start: u64, h0: u32, per: u32) -> Row {
+    let ticks = u32::try_from((t - start) / 10).expect("a test's sync is short");
+    Row {
+        height: Some(h0 + per * ticks),
+        written: 1_000 * u64::from(ticks),
+        net_in: Some(300 * u64::from(ticks)),
+        up_secs: 8 * u64::from(ticks),
+        ..live_row(t, 0.5 * f64::from(ticks))
+    }
+}
+
+/// Stores `row`'s rows from `start` to `T0` in `dir` as each tier holds them, the last row of
+/// each of its steps: 10-minute rows throughout, minute rows over the last 2 days and 10 s
+/// rows over the last 2 hours, which keep no `rd`.
+fn store_tiers(dir: &Path, start: u64, row: impl Fn(u64) -> Row) {
+    for (tier, back) in [
+        (Tier::TenMinutes, T0 - start),
+        (Tier::Minute, 2 * 86_400),
+        (Tier::TenSeconds, 7_200),
+    ] {
+        let step = tier.step_secs();
+        let from = T0 - back.min(T0 - start);
+        let rows: Vec<Row> = (from / step..T0 / step)
+            .map(|k| row(k * step + step - 10))
+            .map(|row| Row {
+                rd: row.rd && tier != Tier::TenSeconds,
+                ..row
+            })
+            .collect();
+        store_rows(dir, tier, &rows);
+    }
+}
+
+/// `zebrad-a` synced from genesis over 20 days, `zakura-b` from 100,000 over the last 3, 3
+/// blocks a tick, and `zebrad-c` from 50,000 over the last 3 hours, 200 a tick. The range runs
+/// from `zakura-b`'s first height to `zebrad-a`'s height now. Each node's figures run between
+/// its first rows at or above both ends, each from the finest tier that holds it, which its
+/// time tells: `zebrad-a`'s start from a 10-minute row, `zakura-b`'s end and `zebrad-c`'s
+/// start from minute rows, and `zebrad-c`'s end from the ring. The load beside each node is
+/// over its own window: the cores Zeal and the other nodes used, then the rest of the
+/// computer's busy cores, not the computer's whole, which held the node's own. Names of no
+/// node, Zeal's among them, are left out.
+#[test]
+fn compare_reads_each_end_of_the_range_from_the_finest_tier_that_holds_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids = ["zebrad-a", "zakura-b", "zebrad-c"];
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    let (a_start, b_start, c_start) = (T0 - 20 * 86_400, T0 - 3 * 86_400, T0 - 10_800);
+    for (feed, start, h0, per) in [
+        (&feeds[0], a_start, 0, 1),
+        (&feeds[1], b_start, 100_000, 3),
+        (&feeds[2], c_start, 50_000, 200),
+    ] {
+        store_tiers(&feed.files.dir, start, |t| syncing(t, start, h0, per));
+    }
+    // One core busy since `zebrad-a` started, and 3 more since `zakura-b` did.
+    let machine = |t: u64| Row {
+        up_secs: t - a_start,
+        ..live_row(t, x_of(t - a_start) + 3.0 * x_of(t.saturating_sub(b_start)))
+    };
+    store_tiers(&SeriesFiles::machine(&paths).dir, a_start, machine);
+    // Zeal's quarter of a core since `zebrad-a` started.
+    let zeal = |t: u64| live_row(t, x_of(t - a_start) / 4.0);
+    store_tiers(&SeriesFiles::zeal(&paths).dir, a_start, zeal);
+    let (recorder, _tx) = ticked(&paths, feeds);
+
+    let names = ["zebrad-a", ZEAL, "zakura-b", "zebrad-gone", "zebrad-c"].map(String::from);
+    let reply = recorder.compare(&names);
+    // zakura-b's first row ends its first 10 minutes, 59 ticks in; zebrad-a's last is 10 s
+    // before T0.
+    assert_eq!(reply.range, Some((100_177, 172_799)));
+    // zebrad-a's first 10-minute row at or above 100,177 is 100,199 ticks in, 8.4 days ago.
+    // Over its 726,000 s, Zeal used 181,500 CPU-seconds, zakura-b 12,959.5 and zebrad-c 539.5
+    // from their starts, and itself 36,300, of the computer's 1,503,570.
+    let expected = [
+        NodeRange {
+            node: "zebrad-a".into(),
+            heights: (100_199, 172_799),
+            cpu_secs: Some(36_300.0),
+            written: Some(72_600_000),
+            net_in: Some(21_780_000),
+            wall_secs: Some(726_000),
+            up_secs: Some(580_800),
+            sibling_cores: Some(194_999.0 / 726_000.0),
+            elsewhere_cores: Some(1_272_271.0 / 726_000.0),
+        },
+        // It passes 172,799 4.6 hours ago, 20 s before a minute row. Of the computer's 4
+        // cores, Zeal used 0.25, zebrad-a 0.05 and itself 0.05; zebrad-c had not started.
+        NodeRange {
+            node: "zakura-b".into(),
+            heights: (100_177, 172_807),
+            cpu_secs: Some(12_105.0),
+            written: Some(24_210_000),
+            net_in: Some(7_263_000),
+            wall_secs: Some(242_100),
+            up_secs: Some(193_680),
+            sibling_cores: Some(0.3),
+            elsewhere_cores: Some(3.65),
+        },
+        // It passes 100,177 on a minute row, 251 ticks in, and 172,799 between two minute
+        // rows of the ring's time, 614 ticks in. Zeal and the other two used 0.35 cores.
+        NodeRange {
+            node: "zebrad-c".into(),
+            heights: (100_200, 172_800),
+            cpu_secs: Some(181.5),
+            written: Some(363_000),
+            net_in: Some(108_900),
+            wall_secs: Some(3_630),
+            up_secs: Some(2_904),
+            sibling_cores: Some(0.35),
+            elsewhere_cores: Some(3.6),
+        },
+    ];
+    assert_eq!(reply.nodes, expected);
+}
+
+/// Review of M6 S3: a node that synced faster than its stored rows passes both ends of the
+/// range, or most of it, within one row. `zebrad-a`'s 10-minute rows step 60,000 blocks, so its
+/// first row at or above each end is the same one, and `zebrad-c`'s two rows are 7,000 blocks
+/// apart: neither gets a figure, where `zebrad-a` had 0 of each and `zebrad-c` a cost over
+/// 7,000 blocks. `zakura-b`'s figures stand, but its bytes written stood still: not 0, none.
+#[test]
+fn compare_gives_no_figures_over_a_nodes_own_rows_fewer_than_10_000_blocks_apart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids = ["zebrad-a", "zakura-b", "zebrad-c"];
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    // 10-minute rows from a day ago at `heights`, each with 100 CPU-seconds, `written` bytes
+    // written, 1 MB received and 600 s live more than the one before.
+    let rows = |heights: &[u32], written: u64| -> Vec<Row> {
+        (heights.iter().zip(0_u64..))
+            .map(|(height, k)| Row {
+                height: Some(*height),
+                written: written * k,
+                net_in: Some(1_000_000 * k),
+                up_secs: 600 * k,
+                ..live_row(T0 - 86_400 + 600 * k, x_of(100 * k))
+            })
+            .collect()
+    };
+    for (feed, heights, written) in [
+        (&feeds[0], &[0, 60_000, 120_000, 180_000][..], 1_000_000),
+        (&feeds[1], &[100_000, 105_000, 110_000, 115_000], 0),
+        (&feeds[2], &[0, 109_000, 116_000], 1_000_000),
+    ] {
+        store_rows(&feed.files.dir, Tier::TenMinutes, &rows(heights, written));
+    }
+    let (recorder, _tx) = ticked(&paths, feeds);
+
+    let reply = recorder.compare(&ids.map(String::from));
+    assert_eq!(reply.range, Some((100_000, 115_000)));
+    let none = |node: &str, heights| NodeRange {
+        node: node.into(),
+        heights,
+        cpu_secs: None,
+        written: None,
+        net_in: None,
+        wall_secs: None,
+        up_secs: None,
+        sibling_cores: None,
+        elsewhere_cores: None,
+    };
+    let b = NodeRange {
+        cpu_secs: Some(300.0),
+        net_in: Some(3_000_000),
+        wall_secs: Some(1_800),
+        up_secs: Some(1_800),
+        ..none("zakura-b", (100_000, 115_000))
+    };
+    let expected = [
+        none("zebrad-a", (120_000, 120_000)),
+        b,
+        none("zebrad-c", (109_000, 116_000)),
+    ];
+    assert_eq!(reply.nodes, expected);
+}
+
+/// A node's row at `t` of a sync from 0 at `start`, `per` blocks a tick, as [`syncing`], until
+/// it reaches the tip, which is at 150,000 until 4 h before `T0` and gains a block every 10 s
+/// from then on. Once there, it follows the tip, and is ready from the next whole minute, so
+/// a minute row is ready only when each of its 10 s rows was.
+fn caught_up(t: u64, start: u64, per: u32) -> Row {
+    let tip = |t: u64| {
+        let since = t.saturating_sub(T0 - 14_400) / 10;
+        150_000 + u32::try_from(since).expect("a test's tip moves for 4 h at most")
+    };
+    let height = |t| {
+        syncing(t, start, 0, per)
+            .height
+            .expect("a syncing row has a height")
+    };
+    let minute = t - t % 60;
+    Row {
+        height: Some(height(t).min(tip(t))),
+        rd: height(minute) >= tip(minute),
+        ..syncing(t, start, 0, per)
+    }
+}
+
+/// Review of M6 S3: `zebrad-a` and `zakura-b` synced side by side from height 0, from 7.5 h
+/// before `T0`, and both follow the tip now. The range ends where `zakura-b` first turned
+/// ready, 1 h 55 min ago, not at their heights now, so each window ends inside the node's sync
+/// rather than at `T0` with hours at the tip in it. Both turned ready within the last 2 h,
+/// whose rows the ring's files keep without `rd`: their minute rows tell when. Alone,
+/// `zebrad-a`'s range ends where it turned ready, 29 min ago.
+#[test]
+fn compare_ends_the_range_where_the_first_node_turned_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let feeds = [
+        quiet_feed(&paths, "zebrad-a"),
+        quiet_feed(&paths, "zakura-b"),
+    ];
+    let start = T0 - 27_000;
+    for (feed, per) in feeds.iter().zip([60, 75]) {
+        store_tiers(&feed.files.dir, start, |t| caught_up(t, start, per));
+    }
+    let (recorder, _tx) = ticked(&paths, feeds.to_vec());
+
+    let reply = recorder.compare(&["zebrad-a", "zakura-b"].map(String::from));
+    assert_eq!(reply.range, Some((375, 150_750)));
+    let window = |node: &NodeRange| (node.heights, node.wall_secs, node.up_secs, node.cpu_secs);
+    let windows: Vec<_> = reply.nodes.iter().map(window).collect();
+    let expected = [
+        // Its row 1,870 s before T0, 70 s before it turned ready.
+        ((660, 150_780), Some(25_020), Some(20_016), Some(1_251.0)),
+        // The row it turned ready at, 6,900 s before T0.
+        ((375, 150_750), Some(20_050), Some(16_040), Some(1_002.5)),
+    ];
+    assert_eq!(windows, expected);
+    let alone = recorder.compare(&["zebrad-a".to_owned()]);
+    assert_eq!(alone.range, Some((300, 151_266)));
+}
+
+/// Review of M6 S3: viewers asking for a comparison again and again kept the Recorder's thread
+/// reading every stored row, and its ticks waited. The same names asked within a minute of
+/// ticks are answered as they were; other names, or a minute later, afresh.
+#[test]
+fn a_comparison_asked_again_within_a_minute_is_answered_as_it_was() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let feed = quiet_feed(&paths, "zebrad-a");
+    let history = feed.files.dir.clone();
+    let at_height = |t: u64, height: u32| Row {
+        height: Some(height),
+        ..live_row(t, 0.0)
+    };
+    let rows = [at_height(T0 - 1_200, 0), at_height(T0 - 600, 5_000)];
+    store_rows(&history, Tier::TenMinutes, &rows);
+    let (mut recorder, tx) = ticked(&paths, vec![feed]);
+    let ask = |recorder: &mut Recorder, names: &[&str]| {
+        let (reply, mut answer) = oneshot::channel();
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        tx.send(RecMsg::Compare(names, reply))
+            .expect("the recorder listens");
+        recorder.receive_between_ticks();
+        answer.try_recv().expect("answered between the ticks").range
+    };
+
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    store_rows(&history, Tier::TenMinutes, &[at_height(T0 - 60, 9_000)]);
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    assert_eq!(
+        ask(&mut recorder, &["zebrad-a", "zebrad-b"]),
+        Some((0, 9_000))
+    );
+    recorder.tick_at(at(T0 + 50));
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 5_000)));
+    recorder.tick_at(at(T0 + 60));
+    assert_eq!(ask(&mut recorder, &["zebrad-a"]), Some((0, 9_000)));
+}
+
+/// `zebrad-a` moved from Mainnet to Testnet: its rows before are another chain's, whose
+/// heights would put the range's start past every node's height now. Over 9,999 blocks the
+/// answer gives the range and no figures; one block more gives them.
+#[test]
+fn compare_reads_each_chain_now_and_needs_10_000_blocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let (a, b) = (
+        quiet_feed(&paths, "zebrad-a"),
+        quiet_feed(&paths, "zakura-b"),
+    );
+    let moved = T0 - 86_400;
+    let on_testnet = NodeJson {
+        network: Some(OnNetwork {
+            network: Network::Testnet,
+            since: moved,
+        }),
+        ..NodeJson::default()
+    };
+    fs::create_dir_all(&a.files.dir).expect("the history folder");
+    let json = serde_json::to_vec(&on_testnet).expect("node.json serializes");
+    fs::write(&a.files.node_json, json).expect("node.json is written");
+    let at_height = |t: u64, height: u32| Row {
+        height: Some(height),
+        ..live_row(t, 0.0)
+    };
+    let a_rows = [
+        at_height(moved - 1_210, 3_100_000),
+        at_height(moved - 610, 3_100_050),
+        at_height(moved + 590, 500),
+        at_height(moved + 1_190, 5_000),
+        at_height(moved + 1_790, 10_499),
+    ];
+    store_rows(&a.files.dir, Tier::TenMinutes, &a_rows);
+    let b_rows = [
+        at_height(moved + 590, 400),
+        at_height(moved + 1_190, 9_000),
+        at_height(moved + 1_790, 20_000),
+    ];
+    store_rows(&b.files.dir, Tier::TenMinutes, &b_rows);
+    let a_dir = a.files.dir.clone();
+    let (recorder, _tx) = ticked(&paths, vec![a, b]);
+
+    let names = ["zebrad-a", "zakura-b"].map(String::from);
+    let short = CompareReply {
+        range: Some((500, 10_499)),
+        nodes: Vec::new(),
+    };
+    assert_eq!(recorder.compare(&names), short);
+
+    store_rows(
+        &a_dir,
+        Tier::TenMinutes,
+        &[at_height(moved + 2_390, 10_500)],
+    );
+    let reply = recorder.compare(&names);
+    assert_eq!(reply.range, Some((500, 10_500)));
+    let heights: Vec<_> = (reply.nodes.iter())
+        .map(|node| (node.node.as_str(), node.heights))
+        .collect();
+    assert_eq!(
+        heights,
+        [("zebrad-a", (500, 10_500)), ("zakura-b", (9_000, 20_000))]
+    );
+}
+
+/// Audit of M6: a Mainnet node and a Testnet node, both syncing from 0, have no blocks in
+/// common, though their heights overlap. Only the nodes on the first named node's network are
+/// compared; the other is left out, as a name of no node is.
+#[test]
+fn compare_leaves_out_a_node_of_another_network() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let main = quiet_feed(&paths, "zebrad-main");
+    let test = NodeFeed {
+        network: Network::Testnet,
+        ..quiet_feed(&paths, "zakura-test")
+    };
+    let at_height = |k: u64, height: u32| Row {
+        height: Some(height),
+        ..live_row(T0 - 86_400 + 600 * k, 0.0)
+    };
+    store_rows(
+        &main.files.dir,
+        Tier::TenMinutes,
+        &[at_height(0, 0), at_height(1, 2_000_000)],
+    );
+    store_rows(
+        &test.files.dir,
+        Tier::TenMinutes,
+        &[at_height(0, 0), at_height(1, 1_500_000)],
+    );
+    let (recorder, _tx) = ticked(&paths, vec![main, test]);
+
+    let names = |names: [&str; 2]| names.map(String::from);
+    let ids = |reply: &CompareReply| -> Vec<String> {
+        reply.nodes.iter().map(|node| node.node.clone()).collect()
+    };
+    let reply = recorder.compare(&names(["zebrad-main", "zakura-test"]));
+    assert_eq!(reply.range, Some((0, 2_000_000)));
+    assert_eq!(ids(&reply), ["zebrad-main"]);
+    let reply = recorder.compare(&names(["zebrad-gone", "zakura-test"]));
+    assert_eq!(reply.range, Some((0, 1_500_000)));
+    assert_eq!(ids(&reply), ["zakura-test"]);
+}
+
+/// Audit of M6: `zebrad-a` synced to 1,500,000, then synced again from 200 (its state deleted,
+/// or a new state version) and stands at 2,000,000. Its window starts after the fall: one over
+/// both passes would count about 3.5 million blocks of work against 2 million of heights.
+#[test]
+fn compare_reads_a_node_from_its_last_fall_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let ids = ["zebrad-a", "zakura-b"];
+    let feeds: Vec<NodeFeed> = ids.iter().map(|id| quiet_feed(&paths, id)).collect();
+    // 10-minute rows from a day ago at `heights`, each with 100 CPU-seconds more.
+    let rows = |heights: &[u32]| -> Vec<Row> {
+        (heights.iter().zip(0_u64..))
+            .map(|(height, k)| Row {
+                height: Some(*height),
+                ..live_row(T0 - 86_400 + 600 * k, x_of(100 * k))
+            })
+            .collect()
+    };
+    let twice = [
+        0, 500_000, 1_000_000, 1_500_000, 200, 500_000, 1_000_000, 1_500_000, 2_000_000,
+    ];
+    store_rows(&feeds[0].files.dir, Tier::TenMinutes, &rows(&twice));
+    let once = [0, 1_000_000, 2_000_000, 2_500_000];
+    store_rows(&feeds[1].files.dir, Tier::TenMinutes, &rows(&once));
+    let (recorder, _tx) = ticked(&paths, feeds);
+
+    let reply = recorder.compare(&ids.map(String::from));
+    assert_eq!(reply.range, Some((200, 2_000_000)));
+    let cost: Vec<_> = (reply.nodes.iter())
+        .map(|node| (node.heights, node.cpu_secs))
+        .collect();
+    assert_eq!(
+        cost,
+        [
+            ((200, 2_000_000), Some(400.0)),
+            ((1_000_000, 2_000_000), Some(100.0))
+        ]
+    );
+}
+
 /// Sweep S3: the Recorder's first tick, at once, often comes before the machine sampler's
 /// first sample. That row said the computer had 0 B in use, so the "Whole computer" line of
 /// every launch started at 0 B, and its CPU-seconds stood still to the next row, a rate of 0
@@ -3093,6 +3709,7 @@ fn a_killed_recorder_resumes_without_lowering_counters() {
         .env(CHILD, dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("the child starts");
     let stdout = child.stdout.take().expect("the child's stdout");
@@ -3230,6 +3847,7 @@ impl Reader for FakeReader {
             }],
             denied: Denied::default(),
             job: None,
+            fd_limit: None,
         })
     }
 }

@@ -97,6 +97,7 @@ impl Reader for WindowsReader {
                 read: accounting.read_bytes,
                 written: accounting.written_bytes,
             }),
+            fd_limit: None,
         })
     }
 }

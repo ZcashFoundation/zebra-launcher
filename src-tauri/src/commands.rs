@@ -20,6 +20,7 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     impls,
+    perf::summary::page_since,
     registry::StartError,
     supervisor::StartOptions,
     tick::Visibility,
@@ -29,9 +30,10 @@ use launcher_types::{
     Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate,
     OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
-    history::{SeriesKind, SeriesReply, Span},
+    history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
+    perf::PerfView,
     status::StatusDoc,
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
@@ -455,6 +457,19 @@ pub async fn get_series(
         .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 
+/// `nodes` (ids; the first 10, each once, an unknown one left out) compared
+/// over the block range they all synced on their chain now
+/// (`history::CompareReply`); no figures over fewer than 10,000 blocks. Only
+/// on demand: it reads every stored row of each node's chain.
+#[tauri::command]
+pub async fn compare_nodes(
+    state: State<'_, AppState>,
+    nodes: Vec<String>,
+) -> Result<CompareReply, String> {
+    (state.recorder.compare(nodes).await)
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
+}
+
 /// The peer history of `network`'s Running nodes, the first 8 in the list's order: each
 /// node's address book and the peers that joined and left it, in at most 60 columns, from
 /// its stored minute rows over `range_secs` back from the newest row (15 min, 1 h and 4 h),
@@ -493,6 +508,20 @@ pub fn get_status_doc(state: State<'_, AppState>, alerts: bool) -> StatusDoc {
         doc.alerts.clear();
     }
     doc
+}
+
+/// `network`'s Performance page (docs/PERF.md) with only the chart points
+/// after `since` (a point's `seq`, which counts within the page's `rev`);
+/// `None` while the network has no perf record.
+#[tauri::command]
+pub fn get_perf_view(
+    state: State<'_, AppState>,
+    network: Network,
+    since: Option<u64>,
+) -> Option<PerfView> {
+    // The Arc is cloned first, so the watch is not held while the page is.
+    let pages = state.perf.borrow().clone();
+    page_since(&pages, network, since)
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and

@@ -71,6 +71,7 @@
 //! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like a daemon's helper |
 //! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms of CPU time and exits, waited for at once |
 //! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms of CPU time and exits; the fake reaps it 15 s later |
+//! | `FAKE_ZEBRAD_NOFILE=2000` | Unix: 2 s later, sets its own soft limit of open files to that, under its hard limit, as zebrad raises its own when it opens its database |
 //! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |
 //!
 //! The children's stdio is null, so they never hold the supervisor's pipes.
@@ -131,6 +132,7 @@
 //! | `verbose` | `"refuse"`: `verbose` gets `-8`, as from a zebrad whose RPC has no authentication; `"ignore"`: it gets the answer without `verbose`, as from a node whose method has bitcoind's two parameters only; `"absent"`: no `getnodeaddresses` (`-32601`), as zebrad 7.3.0 |
 //! | `gauges` | the values of `candidate_set_recently_live`, `_disconnected`, `_pending`, `_gossiped` and `_failed` on `/metrics`, their labels kept |
 //! | `v2` | the value of Zakura's `zakura_p2p_conn_active` on `/metrics` |
+//! | `metrics` | text added at the end of `/metrics`, as it is: more families, such as the handshakes' |
 //!
 //! Without a key, `getpeerinfo` and `getnodeaddresses` answer `[]` and the page keeps its
 //! values. As Zakura the fake has no `getnodeaddresses`, file or not.
@@ -754,8 +756,8 @@ struct Load {
 }
 
 /// Starts what `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`,
-/// `FAKE_ZEBRAD_WRITE_MB` and `FAKE_ZEBRAD_CHILD` ask for. The write is done
-/// when it returns.
+/// `FAKE_ZEBRAD_WRITE_MB`, `FAKE_ZEBRAD_CHILD` and `FAKE_ZEBRAD_NOFILE` ask for.
+/// The write is done when it returns.
 fn start_resource_modes(config: Option<&Path>) -> Load {
     let burn = env_millis("FAKE_ZEBRAD_BURN_MS", 0);
     let burn = (!burn.is_zero()).then(|| std::thread::spawn(move || spin_for(burn)));
@@ -781,7 +783,29 @@ fn start_resource_modes(config: Option<&Path>) -> Load {
     if let Ok(child) = std::env::var("FAKE_ZEBRAD_CHILD") {
         spawn_child(&child);
     }
+    #[cfg(unix)]
+    if let Some(soft) = std::env::var("FAKE_ZEBRAD_NOFILE")
+        .ok()
+        .and_then(|soft| soft.parse().ok())
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            set_open_files_limit(soft);
+        });
+    }
     Load { memory, burn }
+}
+
+/// Sets this process's soft limit of open files to `soft`, or to its hard limit below that.
+#[cfg(unix)]
+fn set_open_files_limit(soft: nix::libc::rlim_t) {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let nofile = Resource::RLIMIT_NOFILE;
+    let set = getrlimit(nofile).and_then(|(_, hard)| setrlimit(nofile, soft.min(hard), hard));
+    if let Err(err) = set {
+        let text = format!("could not set the open files' limit: {err}");
+        log("WARN", None, "fake_zebrad", &text);
+    }
 }
 
 /// Keeps one CPU busy until this thread has used `duration` of CPU time, so a loaded computer

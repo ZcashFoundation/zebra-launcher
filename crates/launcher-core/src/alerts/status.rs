@@ -17,9 +17,9 @@ use launcher_types::{
 };
 use sha2::{Digest, Sha256};
 
-use super::rules::{NodeObs, RuleState, SyncRecord, fresh, sample, unix};
+use super::rules::{LoadAt, NodeObs, RuleState, SyncRecord, fresh, sample, unix};
 use crate::{
-    perf::{summary::PerfState, tracker::index},
+    perf::{summary::PerfPages, tracker::index},
     recorder::{Latest, Recent},
 };
 
@@ -40,8 +40,8 @@ pub struct Inputs<'a> {
     pub latest: &'a Latest,
     /// The alerts raised, oldest first.
     pub alerts: &'a [Alert],
-    /// Each network's perf figures.
-    pub perf: &'a PerfState,
+    /// Each network's perf figures, on its page.
+    pub perf: &'a PerfPages,
     /// The crawler's cost, while Network crawling is on.
     pub p2p: Option<P2pCost>,
 }
@@ -54,6 +54,8 @@ pub struct NodeIn {
     pub pruned: bool,
     /// The most memory its current run used ([`launcher_types::NodeResources`]).
     pub peak_rss: Option<u64>,
+    /// Its main process's soft limit of open files, from the same sample.
+    pub fd_limit: Option<u32>,
 }
 
 /// The status document of `i`.
@@ -131,7 +133,7 @@ fn network(i: &Inputs, network: Network) -> NetworkStatus {
         chain_stalled: i.rules.open.contains(&format!("chain_stalled/{network}")),
         splits: splits.collect(),
         unreachable: ours.clone().any(open),
-        perf: i.perf.nets[index(network)].clone(),
+        perf: (i.perf[index(network)].as_ref()).map(|page| page.summary.clone()),
     }
 }
 
@@ -147,10 +149,14 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
     });
     let day = i.latest.ready.get(id.as_str()).filter(|w| w.secs > 0);
     let peers = sample(obs, i.now).map(|s| {
+        // Peers and handshakes are the network's: none from a day row of the network before.
+        let day_row = recent.and_then(|r| r.of_chain(r.day));
         // Joined and left, each direction's lifetime counter's rise over the last day.
-        let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
+        let day = recent.and_then(|r| r.now.churn.zip(day_row?.churn));
         let rose = |k: usize| day.and_then(|(now, day)| now[k].checked_sub(day[k]));
         let sum = |a, b| rose(a)?.checked_add(rose(b)?);
+        let ht = recent.and_then(|r| r.now.turned_away.zip(day_row?.turned_away));
+        let hs = recent.and_then(|r| r.now.handshakes.zip(day_row?.handshakes));
         PeerSetStatus {
             inbound: s.inbound,
             outbound: s.outbound,
@@ -158,6 +164,16 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
             left_24h: sum(2, 3),
             out_top_group: s.out_top_group,
             reachable: i.rules.reachable.get(id).copied(),
+            turned_away_24h: ht.and_then(|(now, day)| {
+                let [a, b, c] = [0, 1, 2].map(|k| now[k].checked_sub(day[k]));
+                Some([a?, b?, c?])
+            }),
+            handshake_ms_24h: hs.and_then(|([ms, n], [ms_before, n_before])| {
+                ms.checked_sub(ms_before)?
+                    .checked_div(n.checked_sub(n_before)?)
+            }),
+            rtt_ms: s.rtt_ms,
+            ping_stalled: s.ping_stalled,
         }
     });
     NodeStatus {
@@ -191,10 +207,10 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
             warn: n.logs.warn,
             error: n.logs.error,
         },
-        now: recent.map(now),
+        now: recent.map(|r| now(r, n.fd_limit)),
         lifetime: recent.map(|r| lifetime(&r.now, n.peak_rss)),
         data_bytes: recent.and_then(|r| r.now.data),
-        sync: record.map(sync),
+        sync: record.map(|r| sync(r, id.as_str())),
         efficiency: recent.map(|r| efficiency(r, record, day)),
         eos: stats.and_then(|s| s.eos.as_ref()).map(|e| EosStatus {
             block_height: e.block_height,
@@ -231,7 +247,7 @@ fn state(phase: &Phase) -> String {
     }
 }
 
-fn now(r: &Recent) -> NowStatus {
+fn now(r: &Recent, fd_limit: Option<u32>) -> NowStatus {
     let bps = |f: fn(&Row) -> Option<u64>| r.rate(r.min1, |r| f(r).map(float)).map(whole);
     let disk = |f: fn(&Row) -> u64| r.io_rate(r.min1, f).map(whole);
     // Heights of the node's chain now: not those of the rows before its network changed.
@@ -244,6 +260,8 @@ fn now(r: &Recent) -> NowStatus {
         net_in_bps: bps(|r| r.net_in),
         net_out_bps: bps(|r| r.net_out),
         blocks_per_min: blocks.map(|b| b * 60.0),
+        fds: r.now.fds,
+        fd_limit,
     }
 }
 
@@ -259,8 +277,13 @@ fn lifetime(r: &Row, peak_rss: Option<u64>) -> LifetimeStatus {
     }
 }
 
-fn sync(r: &SyncRecord) -> SyncStatus {
+fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
     let span = r.at_start.zip(r.at_synced);
+    // The node's own CPU-seconds, not known, would count as elsewhere.
+    let [sibling_cores, elsewhere_cores] = match (span, &r.load_at_start, &r.load_at_synced) {
+        (Some((a, b)), Some(start), Some(synced)) if cpu_known(&a, &b) => load(start, synced, id),
+        _ => [None; 2],
+    };
     SyncStatus {
         first_started_at: r.first_started_at,
         start_height: r.start_height,
@@ -273,7 +296,43 @@ fn sync(r: &SyncRecord) -> SyncStatus {
             .filter(|c| *c >= 0.0),
         written: (span.filter(|(a, b)| io_known(a, b)))
             .and_then(|(a, b)| b.written.checked_sub(a.written)),
+        sibling_cores,
+        elsewhere_cores,
     }
+}
+
+/// The cores Zeal and the nodes other than `id`, then the rest of the computer, used from `a`
+/// to `b` (a sync's first start and SYNCED, or the ends of a compared node's window,
+/// `Recorder::compare`), over the seconds the computer's row recorded then, never the node's
+/// running time, which a stop shortens. A series missing at `a` counts from 0, as does one
+/// whose CPU-seconds fell (its history forgotten: a new series), and one missing at `b` (a
+/// node removed) counts as the rest. Each `None` over no second, or when it is negative or
+/// not finite.
+pub(crate) fn load(a: &LoadAt, b: &LoadAt, id: &str) -> [Option<f64>; 2] {
+    let secs = b
+        .machine_secs
+        .checked_sub(a.machine_secs)
+        .filter(|&s| s > 0);
+    let before = |name: &str| {
+        a.cpu
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(0.0, |(_, c)| *c)
+    };
+    let rise = |(name, cpu): &(String, f64)| {
+        let before = before(name);
+        if *cpu >= before { cpu - before } else { *cpu }
+    };
+    let ours: f64 = b.cpu.iter().map(rise).sum();
+    let own: f64 = b.cpu.iter().filter(|(name, _)| name == id).map(rise).sum();
+    let cores = |cpu: f64| {
+        secs.map(|s| cpu / float(s))
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    };
+    [
+        cores(ours - own),
+        cores(b.machine_cpu - a.machine_cpu - ours),
+    ]
 }
 
 /// Whether `a` and `b`'s samples both had a CPU figure: the CPU-seconds between them are not
@@ -345,6 +404,7 @@ fn whole(rate: f64) -> u64 {
 mod tests {
     use std::{
         collections::BTreeSet,
+        sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -357,7 +417,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        alerts::{Clock, Observation, Rules},
+        alerts::{Clock, Observation, Rules, rules::LoadAt},
         peers::PeerSample,
     };
 
@@ -445,7 +505,7 @@ mod tests {
         rules: RuleState,
         latest: Latest,
         alerts: Vec<Alert>,
-        perf: PerfState,
+        perf: PerfPages,
         p2p: Option<P2pCost>,
     }
 
@@ -486,8 +546,8 @@ mod tests {
                 churn: [0; 4],
                 stale: false,
                 counts: Default::default(),
-                rtt_ms: None,
-                ping_stalled: 0,
+                rtt_ms: Some([85, 240]),
+                ping_stalled: 2,
             });
             let mut zakura = obs(
                 "zakura-b",
@@ -570,10 +630,19 @@ mod tests {
             latest.series.insert(
                 "zebrad-a".into(),
                 Recent {
-                    now: row(T, 3_651_198, 51_234.0, [210, 230, 105, 100]),
+                    now: Row {
+                        turned_away: Some([100, 500, 250]),
+                        handshakes: Some([9_000_000, 30_000]),
+                        fds: Some(412),
+                        ..row(T, 3_651_198, 51_234.0, [210, 230, 105, 100])
+                    },
                     min1: Some(row(T - 64, 3_651_197, 51_202.0, [0; 4])),
                     min10: Some(row(T - 640, 3_651_182, 51_000.0, [0; 4])),
-                    day: Some(row(T - 86_400, 3_650_000, 41_234.0, [10, 20, 5, 5])),
+                    day: Some(Row {
+                        turned_away: Some([4, 20, 10]),
+                        handshakes: Some([1_000_000, 10_000]),
+                        ..row(T - 86_400, 3_650_000, 41_234.0, [10, 20, 5, 5])
+                    }),
                     chain_since: 0,
                 },
             );
@@ -626,12 +695,10 @@ mod tests {
                 "comparisons": {"zakura-b": {"lag_diff_ms": {"n": 1104, "mean": 240.0,
                     "lo": 211.0, "hi": 269.0}, "getblock": {"ratio": 1.31, "n": 1150,
                     "saving_ms": 0.5, "saving_n": 1150}}}});
-            let perf = PerfState {
-                nets: [
-                    Some(serde_json::from_value(perf).expect("the design's example")),
-                    None,
-                ],
-            };
+            let page = serde_json::json!({"rev": 1, "summary": perf, "headline": {}, "ids": [],
+                "points": [], "by_size": [], "by_tx": [], "latest": []});
+            let page = serde_json::from_value(page).expect("the design's example");
+            let perf = [Some(Arc::new(page)), None];
             let alert = |n: u64| Alert {
                 at: T - 100 + n,
                 kind: AlertKind::GaveUp,
@@ -657,6 +724,7 @@ mod tests {
                         ..LogCounts::new(1)
                     },
                     peak_rss: Some(3_400_000_000),
+                    fd_limit: Some(16_384),
                 })
                 .into(),
                 herds: vec![herd],
@@ -731,8 +799,8 @@ mod tests {
     }
 
     /// The field names of work/DESIGN-M3-M6.md §4.5, with DESIGN-PEERS §4.5's `peer_set` and
-    /// `book`, runziggurat §3.2's `out_top_group` and `reachable`, and DESIGN-PERF §7's `perf`
-    /// and `day`.
+    /// `book`, runziggurat §3.2's `out_top_group` and `reachable`, DESIGN-PERF §7's `perf`
+    /// and `day`, and DESIGN-M6 §2's peer-set figures.
     const SHAPE: &[&str] = &[
         "alerts",
         "alerts[].at",
@@ -781,6 +849,7 @@ mod tests {
         "networks[].perf.nodes.zebrad-a.lag.mean_ms",
         "networks[].perf.nodes.zebrad-a.lag.n",
         "networks[].perf.nodes.zebrad-a.lag.shares",
+        "networks[].perf.nodes.zebrad-a.mines",
         "networks[].perf.nodes.zebrad-a.missing",
         "networks[].perf.nodes.zebrad-a.peers_median",
         "networks[].perf.nodes.zebrad-a.probes",
@@ -863,18 +932,24 @@ mod tests {
         "nodes[].now",
         "nodes[].now.blocks_per_min",
         "nodes[].now.cpu_cores",
+        "nodes[].now.fd_limit",
+        "nodes[].now.fds",
         "nodes[].now.net_in_bps",
         "nodes[].now.net_out_bps",
         "nodes[].now.read_bps",
         "nodes[].now.rss",
         "nodes[].now.write_bps",
         "nodes[].peer_set",
+        "nodes[].peer_set.handshake_ms_24h",
         "nodes[].peer_set.in",
         "nodes[].peer_set.joined_24h",
         "nodes[].peer_set.left_24h",
         "nodes[].peer_set.out",
         "nodes[].peer_set.out_top_group",
+        "nodes[].peer_set.ping_stalled",
         "nodes[].peer_set.reachable",
+        "nodes[].peer_set.rtt_ms",
+        "nodes[].peer_set.turned_away_24h",
         "nodes[].peers",
         "nodes[].program",
         "nodes[].program.commit",
@@ -890,8 +965,10 @@ mod tests {
         "nodes[].state",
         "nodes[].sync",
         "nodes[].sync.cpu_secs",
+        "nodes[].sync.elsewhere_cores",
         "nodes[].sync.first_started_at",
         "nodes[].sync.run_secs",
+        "nodes[].sync.sibling_cores",
         "nodes[].sync.start_height",
         "nodes[].sync.synced_at",
         "nodes[].sync.wall_secs",
@@ -983,11 +1060,25 @@ mod tests {
         );
         assert_eq!(mainnet["splits"][0]["first_divergent"]["b"], "00ee");
         assert_eq!(zebrad["peer_set"]["reachable"], false);
+        assert_eq!(
+            zebrad["peer_set"]["turned_away_24h"],
+            serde_json::json!([96, 480, 240])
+        );
+        assert_eq!(zebrad["peer_set"]["handshake_ms_24h"], 400);
+        assert_eq!(zebrad["peer_set"]["rtt_ms"], serde_json::json!([85, 240]));
+        assert_eq!(zebrad["peer_set"]["ping_stalled"], 2);
         assert_eq!(zebrad["book"]["new"], 2_900);
         // Rates over the last minute and 10 minutes, costs from the lifetime counters.
         assert_eq!(zebrad["now"]["cpu_cores"], 0.5);
         assert_eq!(zebrad["now"]["write_bps"], 100);
         assert_eq!(zebrad["now"]["blocks_per_min"], 1.5);
+        assert_eq!(
+            (
+                zebrad["now"]["fds"].clone(),
+                zebrad["now"]["fd_limit"].clone()
+            ),
+            (412.into(), 16_384.into())
+        );
         assert_eq!(zebrad["zeal_requests_per_min"], 12);
         assert_eq!(json["zeal"]["requests_per_min"], 12);
         assert_eq!(json["zeal"]["p2p"]["bytes_in"], 6_000_000);
@@ -1054,6 +1145,90 @@ mod tests {
         assert_eq!(sync.cpu_secs_per_kblock, 1_000.0 * 51_234.0 / 3_651_198.0);
     }
 
+    /// The load beside a sync over synthetic loads: zebrad-a synced over 100,000 s of Zeal's
+    /// recording, for 52,200 of which it ran (its rows), with 48,000 CPU-seconds. Zakura used a
+    /// core all along, Zeal a quarter, and the rest of the computer half a core.
+    #[test]
+    fn the_load_beside_a_sync_is_over_the_time_zeal_recorded() {
+        let mut world = World::new();
+        let at = |secs, machine, cpu: &[(&str, f64)]| LoadAt {
+            machine_cpu: machine,
+            machine_secs: secs,
+            cpu: cpu.iter().map(|&(name, c)| (name.to_owned(), c)).collect(),
+        };
+        let start = [("zeal", 1_000.0), ("zebrad-a", 0.0), ("zakura-b", 500.0)];
+        let synced = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 100_500.0),
+        ];
+        let mut load = |start: &[(&str, f64)], synced: &[(&str, f64)], machine: f64| {
+            let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+            record.load_at_start = Some(at(5_000, 10_000.0, start));
+            record.load_at_synced = Some(at(105_000, 10_000.0 + machine, synced));
+            let sync = build(&world.inputs()).nodes[0].sync.expect("a record");
+            assert_eq!(sync.run_secs, Some(52_200), "it ran about half the time");
+            (sync.sibling_cores, sync.elsewhere_cores)
+        };
+        // Over its own 52,200 s it would read 2.39 and 0.96 cores.
+        let machine = 48_000.0 + 100_000.0 + 25_000.0 + 50_000.0;
+        assert_eq!(load(&start, &synced, machine), (Some(1.25), Some(0.5)));
+        // Zakura added during the sync: all its CPU-seconds are the sync's.
+        let synced_new = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 100_000.0),
+        ];
+        assert_eq!(
+            load(&start[..2], &synced_new, machine),
+            (Some(1.25), Some(0.5))
+        );
+        // Zakura removed before SYNCED: what it used counts as the rest of the computer.
+        assert_eq!(load(&start, &synced[..2], machine), (Some(0.25), Some(1.5)));
+        // A negative figure, as when the computer counted less than the series, is null.
+        assert_eq!(load(&start, &synced, 100_000.0), (Some(1.25), None));
+        // A counter that fell (a node's data deleted, or the node removed and added again under
+        // its id) counts from 0: what it used before counts as elsewhere, as a removed node's
+        // does, never as a negative rise that lifts the elsewhere figure by its whole count.
+        let earlier = [
+            ("zeal", 1_000.0),
+            ("zebrad-a", 0.0),
+            ("zakura-b", 100_000.0),
+        ];
+        let again = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 0.0),
+        ];
+        assert_eq!(load(&earlier, &again, machine), (Some(0.25), Some(1.5)));
+        let again = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 20_000.0),
+        ];
+        assert_eq!(load(&earlier, &again, machine), (Some(0.45), Some(1.3)));
+        // No recorded second, or no load at either end: null.
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        record.load_at_synced = Some(at(5_000, 10_000.0 + machine, &synced));
+        let sync = |world: &World| build(&world.inputs()).nodes[0].sync.expect("a record");
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        record.load_at_synced = None;
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        (record.load_at_start, record.load_at_synced) = (None, Some(at(105_000, 0.0, &synced)));
+        assert_eq!(
+            (sync(&world).sibling_cores, sync(&world).elsewhere_cores),
+            (None, None)
+        );
+    }
+
     /// A node under Rosetta has no CPU figure, and one whose I/O counters the OS refused has no
     /// bytes read or written: those counters stood still, so the rates, the day's CPU and the
     /// costs per block read 0 cores, 0 B/s and 0 CPU-seconds where the charts show gaps (sweep
@@ -1080,6 +1255,14 @@ mod tests {
         if let Some(synced) = &mut record.at_synced {
             (synced.cpu_unknown, synced.io_unknown) = (true, true);
         }
+        // Loads at both ends that, with its CPU known, give 0.09 and 0.81 cores.
+        let at = |secs, machine_cpu: f64| LoadAt {
+            machine_cpu,
+            machine_secs: secs,
+            cpu: vec![("zeal".to_owned(), machine_cpu / 10.0)],
+        };
+        record.load_at_start = Some(at(5_000, 10_000.0));
+        record.load_at_synced = Some(at(105_000, 100_000.0));
         let node = build(&world.inputs()).nodes.swap_remove(0);
         let now = node.now.expect("a row");
         assert_eq!(
@@ -1097,6 +1280,8 @@ mod tests {
         let sync = node.sync.expect("a record");
         assert_eq!((sync.cpu_secs, sync.written), (None, None));
         assert_eq!(sync.run_secs, Some(52_200));
+        // Its own CPU-seconds stood still, so the computer's would read them as elsewhere.
+        assert_eq!((sync.sibling_cores, sync.elsewhere_cores), (None, None));
 
         // Stopped: its newest row measured nothing.
         let recent = world.latest.series.get_mut(id.as_str()).expect("a series");
@@ -1150,6 +1335,10 @@ mod tests {
         fn recent(world: &mut World) -> &mut Recent {
             world.latest.series.get_mut("zebrad-a").expect("a series")
         }
+        // Moved to Testnet 5 minutes ago: the day row counted Mainnet's peers.
+        recent(&mut world).chain_since = T - 300;
+        assert_eq!(counts(&world), (None, None));
+        recent(&mut world).chain_since = 0;
         // The counter fell: a day ago it stood higher than now in one direction.
         if let Some(day) = &mut recent(&mut world).day {
             day.churn = Some([10, 20, 500, 5]);
@@ -1164,6 +1353,63 @@ mod tests {
             sample.stale = true;
         }
         assert_eq!(build(&world.inputs()).nodes[0].peer_set, None);
+    }
+
+    /// The failed handshakes are null without a row from a day before, with one from before
+    /// the node's network last changed, without them in a row (one stored before them), or
+    /// when a counter fell; their mean ms also when no handshake succeeded. The ping times are
+    /// the sample's.
+    #[test]
+    fn turned_away_and_the_handshake_mean_are_null_under_their_rules() {
+        let mut world = World::new();
+        let peer_set = |world: &World| build(&world.inputs()).nodes[0].peer_set.expect("sampled");
+        let both = |world: &World| {
+            let set = peer_set(world);
+            (set.turned_away_24h, set.handshake_ms_24h)
+        };
+        assert_eq!(both(&world), (Some([96, 480, 240]), Some(400)));
+        assert_eq!(
+            (peer_set(&world).rtt_ms, peer_set(&world).ping_stalled),
+            (Some([85, 240]), 2)
+        );
+        // Moved to Testnet 5 minutes ago: the day row counted Mainnet's handshakes.
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        recent.chain_since = T - 300;
+        assert_eq!(both(&world), (None, None));
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        recent.chain_since = 0;
+        fn day(world: &mut World) -> &mut Row {
+            let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+            recent.day.as_mut().expect("a day row")
+        }
+        // A counter fell: other, then the ms, then the count.
+        day(&mut world).turned_away = Some([4, 20, 251]);
+        day(&mut world).handshakes = Some([9_000_001, 10_000]);
+        assert_eq!(both(&world), (None, None));
+        day(&mut world).handshakes = Some([1_000_000, 30_001]);
+        assert_eq!(both(&world).1, None);
+        // No handshake succeeded in the day, whatever the ms.
+        day(&mut world).handshakes = Some([1_000_000, 30_000]);
+        assert_eq!(both(&world).1, None);
+        // A day row stored before them, then none.
+        day(&mut world).turned_away = None;
+        day(&mut world).handshakes = None;
+        assert_eq!(both(&world), (None, None));
+        world
+            .latest
+            .series
+            .get_mut("zebrad-a")
+            .expect("a series")
+            .day = None;
+        assert_eq!(both(&world), (None, None));
+        // The sample's ping times, as they are.
+        if let Some(sample) = &mut world.obs[0].peers {
+            (sample.rtt_ms, sample.ping_stalled) = (None, 0);
+        }
+        assert_eq!(
+            (peer_set(&world).rtt_ms, peer_set(&world).ping_stalled),
+            (None, 0)
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn count_of(value: f64) -> u64 {
     value.round().max(0.0) as u64
 }
 
-/// `snapshot` with only the kept families, and its address book's gauges.
+/// `snapshot` with only the kept families, and what was read before they were reduced.
 fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
     MetricsSnapshot {
         at: snapshot.at,
@@ -46,6 +46,8 @@ fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
             .cloned()
             .collect(),
         peers: snapshot.peers,
+        turned_away: snapshot.turned_away,
+        handshake: snapshot.handshake,
     }
 }
 
@@ -282,6 +284,8 @@ mod tests {
                 },
             ],
             peers: Some(GAUGES),
+            turned_away: None,
+            handshake: None,
         }
     }
 
@@ -526,6 +530,8 @@ mod tests {
                 family(names::MEMORY_BYTES, MetricKind::Gauge, 5.0),
             ],
             peers: None,
+            turned_away: None,
+            handshake: None,
         });
         assert_eq!(odd.ready_peers(), None);
         assert_eq!(odd.newest_value(names::DOWNLOADS_IN_FLIGHT), None);
@@ -565,6 +571,8 @@ mod tests {
                 at: at(0),
                 families,
                 peers: None,
+                turned_away: None,
+                handshake: None,
             });
             history
         };

@@ -51,6 +51,13 @@
   --series-1: #3987e5;
   --series-2: #d95926;
   --series-3: #199e70;
+  /* 4–8: a network's further nodes, by their place in its list; the 8 pass the colour-blind
+     separation checks against --panel, each pair of neighbours. */
+  --series-4: #d28e05;
+  --series-5: #e24d8b;
+  --series-6: #0aac23;
+  --series-7: #9887ef;
+  --series-8: #eb6263;
   --series-muted: #6f6f6f;
   --series-track: #2f3f55;
   --status-good: #0ca30c;
@@ -102,6 +109,11 @@
   --series-1: #2a78d6;
   --series-2: #eb6834;
   --series-3: #1baf7a;
+  --series-4: #f2a600;
+  --series-5: #ee7fac;
+  --series-6: #008a17;
+  --series-7: #6a4ce2;
+  --series-8: #ec4647;
   --series-muted: #9a9a94;
   --series-track: #d6e4f7;
   --grid: #e1e0d9;

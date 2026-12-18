@@ -10,7 +10,7 @@
 //! not move when they join the base.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -246,6 +246,33 @@ impl Series {
         rows
     }
 
+    /// Every row from `from` on, each from the finest tier that holds its time: the 10-minute
+    /// rows before the first minute row, the minute rows before the ring's first, then the
+    /// ring's, as [`Self::rows`] reads them. A ring row is ready (`rd`) when its minute's row
+    /// is: the ring's files do not keep it, and a minute row has it only when every row of
+    /// its minute was.
+    pub fn finest_rows(&self, from: u64, until: u64) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        for span in [Span::All, Span::D7, Span::H6] {
+            let mut finer = self.rows(span, from, until);
+            if let Some(start) = finer.first().map(|row| row.t) {
+                let minute = |row: &Row| row.t / Tier::Minute.step_secs();
+                if span == Span::H6 {
+                    let ready: BTreeSet<u64> = (rows.iter())
+                        .filter(|row| row.rd && row.t >= start)
+                        .map(minute)
+                        .collect();
+                    for row in &mut finer {
+                        row.rd = ready.contains(&minute(row));
+                    }
+                }
+                rows.retain(|row| row.t < start);
+            }
+            rows.extend(finer);
+        }
+        rows
+    }
+
     /// When the oldest row of `tier` was taken: the first of its oldest file
     /// ([`store::oldest_row`]), or of its rows not written yet when no file has one.
     pub fn oldest(&self, tier: Tier) -> Option<u64> {
@@ -331,6 +358,8 @@ pub struct Live {
     pub counters: Counters,
     /// A network counter came from the node's metrics.
     net_seen: bool,
+    /// Its failed and its successful handshakes came from the node's metrics.
+    handshakes_seen: [bool; 2],
     /// The node's newest height in the run.
     h1: Option<u32>,
     /// The newest time the run was seen live.
@@ -348,6 +377,7 @@ impl Live {
             spawned_at,
             counters: Counters::default(),
             net_seen: false,
+            handshakes_seen: [false; 2],
             h1: None,
             last_seen: spawned_at,
             closing: None,
@@ -385,12 +415,15 @@ pub struct Closed {
     pub exact: bool,
 }
 
-/// What a node's metrics page says of its network bytes.
+/// What a node's metrics page says of its network bytes and its handshakes.
 #[derive(Clone, Copy, Debug)]
 struct Net {
     at: SystemTime,
     net_in: Option<u64>,
     net_out: Option<u64>,
+    turned_away: Option<[u32; 3]>,
+    /// `[ms, count]`.
+    handshakes: Option<[u64; 2]>,
 }
 
 /// What the Recorder borrowed of a node at a tick.
@@ -457,6 +490,10 @@ impl NodeView {
                     at: metrics.at,
                     net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
                     net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
+                    turned_away: metrics.turned_away,
+                    // In whole ms, saturating.
+                    handshakes: (metrics.handshake)
+                        .and_then(|(secs, n)| Some([bytes((secs * 1_000.0).round())?, n])),
                 }),
                 metrics.peers.map(|peers| peers.book),
             ),
@@ -760,6 +797,15 @@ impl NodeSeries {
                         live.net_seen = true;
                     }
                 }
+                let counters = &mut live.counters;
+                if let Some(page) = net.turned_away {
+                    counters.turned_away = store::each(counters.turned_away, page, u32::max);
+                    live.handshakes_seen[0] = true;
+                }
+                if let Some(page) = net.handshakes {
+                    counters.handshakes = store::each(counters.handshakes, page, u64::max);
+                    live.handshakes_seen[1] = true;
+                }
             }
             if view.height.is_some() {
                 live.h1 = view.height;
@@ -953,6 +999,10 @@ impl NodeSeries {
         let rss = sample.map_or(0, |sample| sample.memory_bytes);
         let net_seen =
             self.live.is_some_and(|live| live.net_seen) || base.net_in > 0 || base.net_out > 0;
+        // Since the page of a run gave them, or once the base counts any.
+        let seen = |i: usize, counted: bool| {
+            self.live.is_some_and(|live| live.handshakes_seen[i]) || counted
+        };
         Row {
             t,
             up: view.probe.is_some(),
@@ -982,6 +1032,8 @@ impl NodeSeries {
             estimated_height: view.estimated,
             churn: Some(total.churn),
             book: view.book,
+            turned_away: seen(0, base.turned_away != [0; 3]).then_some(total.turned_away),
+            handshakes: seen(1, base.handshakes != [0; 2]).then_some(total.handshakes),
             // Ready while its statistics are fresh: a hung node keeps its last ones.
             rd: (view.ready).is_some_and(|at| unix(at).saturating_add(STALE_AFTER.as_secs()) >= t)
                 && view.probe.is_some(),
@@ -1221,6 +1273,8 @@ mod tests {
                 samples: (0..50_000).map(sample).collect(),
             }],
             peers: None,
+            turned_away: None,
+            handshake: None,
         };
         let stats = NodeStats {
             height: 3_551_204,
@@ -1337,6 +1391,7 @@ mod tests {
                     processes: 1,
                     threads: None,
                     descriptors: None,
+                    fd_limit: None,
                     members: Vec::new(),
                 }));
                 status_tx.send_modify(|status| {

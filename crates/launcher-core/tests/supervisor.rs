@@ -21,7 +21,7 @@ use launcher_core::{
     logs::Detector,
     pidfile,
     policy::RevivePolicy,
-    process::ZebradCommand,
+    process::{InheritNone, ZebradCommand},
     supervisor::{
         self, BeforeSpawn, Listener, Note, StartOptions, SupervisorConfig, SupervisorError,
         SupervisorHandle,
@@ -1610,6 +1610,7 @@ async fn stale_pidfile_blocks_start_unless_killed() {
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn orphan");
     let pidfile_path = fx.config.pidfile.clone().unwrap();
@@ -1665,6 +1666,7 @@ async fn a_stale_zebrad_that_exits_is_no_longer_reported() {
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn orphan");
     let orphan_pid = orphan.id();
@@ -1764,7 +1766,10 @@ fn an_unreadable_process_of_the_same_user_is_not_stale() {
     // execute-only.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut live = loop {
-        match Command::new(&sleep).arg("30").stdin(Stdio::null()).spawn() {
+        match (Command::new(&sleep).arg("30").stdin(Stdio::null()))
+            .inherit_none()
+            .spawn()
+        {
             Err(err)
                 if err.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && std::time::Instant::now() < deadline =>
@@ -1813,6 +1818,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         .env("FAKE_ZEBRAD_HEARTBEAT_MS", "60000")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn orphan");
     // Its signal handlers are installed before its first line. The rest of its output is
@@ -1923,6 +1929,7 @@ async fn a_start_that_terminated_a_stale_zebrad_waits_for_its_port_on_windows_on
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn orphan");
     // By its first line it runs the binary the pid file names. The rest of its output is read

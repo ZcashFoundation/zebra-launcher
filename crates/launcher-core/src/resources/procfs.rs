@@ -198,6 +198,20 @@ pub fn parse_btime(bytes: &[u8]) -> Option<u64> {
     })
 }
 
+/// The soft limit on its `Max open files` line of `/proc/<pid>/limits`. `None` for
+/// `unlimited`, a value over `u32`, or text without that line as the kernel writes it.
+pub fn parse_open_files_limit(bytes: &[u8]) -> Option<u32> {
+    let line = bytes
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Max open files"))?;
+    std::str::from_utf8(line)
+        .ok()?
+        .split_ascii_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// What `/proc/meminfo` says, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemInfo {
@@ -357,6 +371,35 @@ mod tests {
         assert_eq!(parse_cpu_times(b"cpu0 1 2 3 4\n"), None);
         assert_eq!(parse_cpu_times(b"cpu 1 2\n"), None);
         assert_eq!(parse_btime(b"cpu 1 2 3 4\n"), None);
+    }
+
+    /// `/proc/<pid>/limits` as Linux 6.6 writes it, with `Max open files` set to `{soft}`.
+    fn limits(soft: &str) -> String {
+        format!(
+            "Limit                     Soft Limit           Hard Limit           Units     \n\
+             Max cpu time              unlimited            unlimited            seconds   \n\
+             Max processes             63432                63432                processes \n\
+             Max open files            {soft:<20} 1048576              files     \n\
+             Max locked memory         8388608              8388608              bytes     \n"
+        )
+    }
+
+    #[test]
+    fn limits_give_the_soft_limit_of_open_files() {
+        let soft = |text: &str| parse_open_files_limit(text.as_bytes());
+        assert_eq!(soft(&limits("1024")), Some(1_024));
+        assert_eq!(soft(&limits("16384")), Some(16_384));
+        assert_eq!(soft(&limits("unlimited")), None);
+        assert_eq!(soft(&limits("4294967296")), None, "over u32");
+        assert_eq!(soft(&limits("-1")), None);
+        assert_eq!(soft(&limits("1024x")), None);
+        assert_eq!(soft("Max open files\n"), None, "no value");
+        assert_eq!(
+            soft("Max cpu time unlimited unlimited seconds\n"),
+            None,
+            "no such line"
+        );
+        assert_eq!(soft(""), None);
     }
 
     #[test]

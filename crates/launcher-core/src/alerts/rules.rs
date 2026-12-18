@@ -977,7 +977,7 @@ fn bytes(bytes: u64) -> String {
 }
 
 /// `3551204` as `3,551,204`.
-pub(super) fn thousands(value: impl Into<u64>) -> String {
+pub(crate) fn thousands(value: impl Into<u64>) -> String {
     let value = value.into();
     u32::try_from(value).map_or_else(|_| value.to_string(), verdict::thousands)
 }

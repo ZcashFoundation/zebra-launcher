@@ -65,6 +65,16 @@ tests pin (checked 2026-12-16), so they were not captured again.
 Re-capture when the pinned zebrad changes log wording; the parser tests pin
 the exact lines the supervisor relies on.
 
+Captured from `zebrad 7.2.0` (git `d4f8d4c`, the release tarball, its sha256 checked against the
+release's `SHA256SUMS`) on Linux, 2026-12-15, on Mainnet with an ephemeral state, no peer cache
+file and every listener on loopback, 150 s after its start:
+
+- `zebrad-7.2.0-handshakes.txt`: two families of its `GET /metrics` page, as they were, and
+  nothing else of it: `zcash_net_peer_handshake_failures_total{reason}` and
+  `zcash_net_peer_handshake_duration_seconds{result}`, which 7.2.0 exports as a histogram with
+  `_bucket` samples. Their labels hold no address. The metrics poller's tests append it to the
+  7.0.0 page above.
+
 Captured from `zebrad 8.0.0` (git `55fd7f7`, the release tarball
 `zebrad-8.0.0-x86_64-unknown-linux-gnu.tar.gz`, its sha256 checked against the
 release's `SHA256SUMS` by hand, without the cosign signature) on Linux,
@@ -94,7 +104,11 @@ in the exporter's format of the zebrad page above:
   `zakura_state_static_files_total_disk_size_bytes` gauge (1.9.1), its TCP
   `zcash_net_{in,out}_bytes_total` and its QUIC `zakura_quic_bytes_{received,sent}`
   counters, its address book's unlabelled `candidate_set_*` gauges and its
-  `zakura_p2p_conn_active` gauge, with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
+  `zakura_p2p_conn_active` gauge, its TCP handshakes' `zcash_net_peer_handshake_failures_total{reason}`
+  and `zcash_net_peer_handshake_duration_seconds{result}` (`zakura-network/src/peer/handshake.rs`;
+  a summary, as its exporter writes histograms; its handshake values are round placeholders, not
+  measurements, and say nothing of Zakura's handshakes beside zebrad's), with a few families Zeal
+  keeps from zebrad's page. `fake-zebrad` serves it
   with `FAKE_ZEBRAD_IMPL=zakura`. Replace it with a captured page once a Zakura node runs
   in Zeal.
 

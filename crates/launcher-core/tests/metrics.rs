@@ -7,6 +7,7 @@ use launcher_core::{
     impls::{self, Impl},
     log_span::LogSpan,
     metrics::poller::{self, FAILURE_LIMIT},
+    process::InheritNone,
     supervisor::Listener,
 };
 use launcher_types::{MetricsSnapshot, Phase, PortRole, Status, metrics::names};
@@ -123,6 +124,7 @@ async fn spawn_fake(imp: &Impl) -> Fake {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
@@ -192,6 +194,11 @@ async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
         peers.samples[0].labels,
         [("network".to_owned(), "regtest".to_owned())]
     );
+    // No handshake on Regtest: no failure, and no time.
+    assert_eq!(
+        (snapshot.turned_away, snapshot.handshake),
+        (Some([0; 3]), Some((0.0, 0)))
+    );
     // What the UI gets every read: under 2 KB of JSON.
     let json = serde_json::to_vec(&snapshot).expect("a snapshot serializes");
     assert!(json.len() < 2048, "{} bytes", json.len());
@@ -253,4 +260,10 @@ async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes_and_static_files() {
         assert_eq!(snapshot.counter(name), Some(bytes), "{name}");
         assert_eq!(snapshot.total(name), Some(bytes), "{name}");
     }
+    // Its TCP handshakes, as zebrad's: by reason, and the successful ones' time.
+    assert_eq!(
+        (snapshot.turned_away, snapshot.handshake),
+        (Some([10, 20, 70]), Some((9.0, 9)))
+    );
+    assert_eq!(snapshot.total(names::HANDSHAKE_FAILURES), Some(100.0));
 }

@@ -18,11 +18,11 @@ pub const GAP_STEPS: u64 = 3;
 
 /// One point of a node's history, of Zeal's or of the computer's, stored as one JSON line.
 ///
-/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`) are lifetime totals. The other
-/// fields are values as they stood when the row was taken. A field with no value is left out
-/// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
-/// have no height or peers, the computer's no network, and every row of a stored series is
-/// written, so each byte counts (docs/RESOURCES.md, "History on disk").
+/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`, `ht`, `hs`) are lifetime totals.
+/// The other fields are values as they stood when the row was taken. A field with no value is
+/// left out of the line, not written as `null`, and reads as `None`: Zeal's and the computer's
+/// rows have no height or peers, the computer's no network, and every row of a stored series
+/// is written, so each byte counts (docs/RESOURCES.md, "History on disk").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// When the row was taken, in seconds since the Unix epoch on the backend's clock. Rows
@@ -109,6 +109,13 @@ pub struct Row {
     /// 10-minute tiers store it, and rows stored without it read as not ready.
     #[serde(rename = "rd", default, skip_serializing_if = "std::ops::Not::not")]
     pub rd: bool,
+    /// The node's failed TCP handshakes, `[obsolete version, timeout, other]`
+    /// ([`crate::MetricsSnapshot::turned_away`]). Only the 10-minute tier stores it.
+    #[serde(rename = "ht", default, skip_serializing_if = "Option::is_none")]
+    pub turned_away: Option<[u32; 3]>,
+    /// The node's successful TCP handshakes, `[ms, count]`, as `ht`.
+    #[serde(rename = "hs", default, skip_serializing_if = "Option::is_none")]
+    pub handshakes: Option<[u64; 2]>,
 }
 
 /// What a node used in its ready time ([`ready_window`]), summed over pairs of rows.
@@ -313,6 +320,81 @@ impl SeriesReply {
     /// unless it is later than `at`.
     pub fn follows(since: Option<u64>, at: u64) -> Option<u64> {
         since.filter(|since| *since <= at)
+    }
+}
+
+/// The fewest blocks a comparison of nodes gives figures over ([`CompareReply`]).
+pub const MIN_COMPARED_BLOCKS: u32 = 10_000;
+
+/// Nodes of one network compared over the block range they all synced on their chain now
+/// (`compare_nodes`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompareReply {
+    /// `(lo, hi)`: the highest of the nodes' first heights, and the lowest of their heights
+    /// now and of those at which each first turned ready; `hi` is below `lo` when they have
+    /// no block in common. `None` when no node asked for is known, or one has no height.
+    pub range: Option<(u32, u32)>,
+    /// Each node's figures, in the order asked; none over fewer than
+    /// [`MIN_COMPARED_BLOCKS`] blocks.
+    pub nodes: Vec<NodeRange>,
+}
+
+/// What a node used over a compared range: between its first rows at or above each end, each
+/// row from the finest tier that holds it, with nothing interpolated. Every figure is `None`
+/// when the two rows are fewer than [`MIN_COMPARED_BLOCKS`] apart: the node passed both ends,
+/// or most of the range, within one stored row (a fast sync in the 10-minute tier). Each is
+/// `None` when it did not rise, as a counter that stood still measured nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeRange {
+    /// The node's id.
+    pub node: String,
+    /// The heights of its two rows.
+    pub heights: (u32, u32),
+    /// `None` also when either row did not measure it ([`cpu`]); so are `written` ([`io`])
+    /// and `net_in`.
+    pub cpu_secs: Option<f64>,
+    pub written: Option<u64>,
+    pub net_in: Option<u64>,
+    /// Seconds between the rows on the wall clock.
+    pub wall_secs: Option<u64>,
+    /// Seconds a run of the node was live between them.
+    pub up_secs: Option<u64>,
+    /// The load the node ran beside, as for a sync (StatusDoc `sync`): the cores Zeal and the
+    /// other nodes used, then the rest of the computer, over the seconds the computer recorded
+    /// between its first rows at or after the node's two. `None` also when `cpu_secs` is, as
+    /// the node's own CPU-seconds, not measured, would count as elsewhere.
+    pub sibling_cores: Option<f64>,
+    pub elsewhere_cores: Option<f64>,
+}
+
+impl NodeRange {
+    /// `node`'s figures from its row `from` to its row `to`, with the `[sibling, elsewhere]`
+    /// cores of the load beside it; `None` when either row has no height.
+    pub fn between(node: String, from: &Row, to: &Row, load: [Option<f64>; 2]) -> Option<Self> {
+        let heights = (from.height?, to.height?);
+        let apart = heights.1.checked_sub(heights.0) >= Some(MIN_COMPARED_BLOCKS);
+        let cpu_rose = |a: &Row, b: &Row| {
+            let rose = cpu(b)?.cpu_secs - cpu(a)?.cpu_secs;
+            (rose.is_finite() && rose > 0.0 && apart).then_some(rose)
+        };
+        let rose = |count: fn(&Row) -> Option<u64>| {
+            let rose = count(to)?.checked_sub(count(from)?);
+            rose.filter(|rose| *rose > 0 && apart)
+        };
+        let cpu_secs = cpu_rose(from, to);
+        let [sibling_cores, elsewhere_cores] =
+            load.map(|cores| cores.filter(|_| cpu_secs.is_some()));
+        Some(Self {
+            node,
+            heights,
+            cpu_secs,
+            written: rose(|row| Some(io(row)?.written)),
+            net_in: rose(|row| live(row)?.net_in),
+            wall_secs: rose(|row| Some(row.t)),
+            up_secs: rose(|row| Some(row.up_secs)),
+            sibling_cores,
+            elsewhere_cores,
+        })
     }
 }
 

@@ -23,7 +23,7 @@ use std::{
 use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
-    process::ZebradCommand,
+    process::{InheritNone, ZebradCommand},
     registry::port_refusal,
     rpc::RpcClient,
     supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
@@ -150,10 +150,14 @@ fn next_port() -> u16 {
 
 /// `n` ports that were free a moment ago and that no other test got, of this binary or of
 /// another that runs meanwhile. A port is free when it binds over TCP on every address, as the
-/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so the copy
-/// that a process spawned meanwhile on another thread keeps until it runs its program holds the
-/// port from no probe and no listener after it. A listener's copy would, and so would a UDP
-/// socket's, so the port is not probed over UDP.
+/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens. A process
+/// forked meanwhile on another thread copies the probe's socket, and every process these tests
+/// keep running closes that copy moments after its fork, as zebrad does ([`InheritNone`]). On
+/// macOS a process spawned without it could keep the copy for as long as it runs, and macOS
+/// refuses a bind of that exact address while a copy is open: the probe binds the loopback
+/// addresses that a node's RPC, metrics and health listeners bind. On Linux a copy of a socket
+/// that never listens holds the port from no probe and no listener; a listener's copy would, and
+/// so would a UDP socket's, so the port is not probed over UDP.
 pub fn free_ports(n: usize) -> Vec<u16> {
     std::iter::repeat_with(next_port)
         .filter(|&port| port_refusal(PortRole::P2p, port).is_none())
@@ -270,6 +274,7 @@ pub async fn spawn_fake(env: &[(&str, &OsStr)], health: bool) -> RunningFake {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();

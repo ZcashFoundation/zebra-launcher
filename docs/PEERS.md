@@ -45,6 +45,7 @@ entries" or that no peer came or went only when every column was recorded.
 |---|---|---|---|
 | Connected set: `getpeerinfo`, once a minute | yes | yes | its listed connections |
 | Makeup: the `candidate_set_*` gauges on `/metrics` | yes | yes | its legacy book |
+| Handshakes: `zcash_net_peer_handshake_*` on `/metrics` | its TCP handshakes | its TCP handshakes | its TCP handshakes |
 | Address book: `getnodeaddresses`, while a book view asks | the full book by state, or the gossiped set | none | none |
 
 **The background poll.** PeerWatch asks every Running node for its connected peers with
@@ -207,6 +208,30 @@ their connected peers or their book entries in the state row's state.
   same. Places take 2 bytes per entry: at most 96 KB for 8 nodes' lists (1,000 peers each) and
   full books (5,000 entries each).
 
+### Handshakes
+
+The metrics page also carries each node's TCP handshakes, which the poller reads before it keeps
+the families the UI reads, so none of them rides the tick but their sums:
+
+- **Turned away** (`MetricsSnapshot::turned_away`): the failed handshakes of
+  `zcash_net_peer_handshake_failures_total{reason}`, as `[obsolete version, timeout, other]`. A
+  reason counts as obsolete or timeout only when it is exactly `obsolete_version` or `timeout`;
+  every other reason, known or not, is other. A reason is never stored or shown as text, each
+  sum stops at 4,294,967,295, and a sample that is not a count drops the three. The page's
+  family reaches the Dashboard as its total only.
+- **Handshake time** (`MetricsSnapshot::handshake`): the `_sum` seconds and `_count` of
+  `zcash_net_peer_handshake_duration_seconds{result="success"}`. zebrad 7.2 exports it as a
+  histogram with buckets, Zakura as a summary; neither reaches the tick. A sum that is not finite
+  and at least 0 drops the pair.
+- **Without them** a page counts 0 of each: zebrad shows a family only after its first event.
+
+Both are lifetime counters in each node's history, on its 10-minute rows only (`ht` and `hs`,
+[History on disk](RESOURCES.md#history-on-disk)). The status document's `peer_set` shows their
+rise over the last 24 h: `turned_away_24h`, and `handshake_ms_24h`, the mean ms of the day's
+successful handshakes ([ALERTS.md](ALERTS.md#status-document)), both `null` for a day after the
+node's network changes, since its rows from before counted the other network's. They are TCP
+only: Zakura counts its QUIC (P2P v2) connections apart.
+
 ## What the data can and cannot say
 
 - **zebrad's `getpeerinfo`** lists the peers that answered within 119 s: a departure shows up
@@ -265,7 +290,9 @@ peers whose `pingwait` is over 10 s, since a ping nobody answers never enters th
 
 The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
 `peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
-the last 24 h, and whether it is reachable) and `book` (its address book's gauges by state).
+the last 24 h, whether it is reachable, its handshakes (above) and the sample's `rtt_ms` and
+`ping_stalled`) and `book` (its address book's gauges by state). The joins and departures, like
+the handshakes, are `null` for a day after the node's network changes.
 Never an address, a user agent or a book. The Peers page asks for the document without its
 alerts (`get_status_doc`) with the history, once a minute while it is shown, for Churn's
 caption.

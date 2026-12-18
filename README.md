@@ -51,6 +51,10 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   from a GeoIP table downloaded on request and read on this computer, with the reachable nodes
   and where each new block was first announced, with its pool tag, while the opt-in Network
   crawling is on ([MAP.md](docs/MAP.md)).
+- **Performance:** with several nodes, a sidebar page per network on how soon each synced node
+  sees a new block and how fast it answers `getblock`, against a baseline you pick: the last
+  24 hours' headline, distribution and reliability, 7-day tables by block size and by
+  transactions, and the latest 10 blocks ([PERF.md](docs/PERF.md)).
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
   and an analysis panel (sync stage, deduplicated warnings and errors, lines per
   minute, the startup timeline of the current run).
@@ -67,6 +71,8 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
   [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
   with its free space, the alerts' webhook, heartbeat and digest and the status server,
+  measuring block arrival while two synced nodes share a network (on by default: about 60 tip
+  probes a minute and 2 calls per block to each measured node; [PERF.md](docs/PERF.md#cost)),
   diagnostics for bug reports, and deleting the node data.
 
 ## Documentation

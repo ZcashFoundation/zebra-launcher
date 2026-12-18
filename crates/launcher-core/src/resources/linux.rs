@@ -172,12 +172,16 @@ impl LinuxReader {
             own.read = io.map(|(read, _)| read);
             own.written = io.map(|(_, written)| written);
         }
+        // With the open files: a node can raise its own limit after its first reading.
+        let root = root.filter(|root| *descriptors && members.iter().any(|m| m.id == *root));
+        let fd_limit = root.and_then(|root| open_files_limit(root.pid, buf));
         Ok(TreeReading {
             at,
             mono,
             members,
             denied,
             job: None,
+            fd_limit,
         })
     }
 
@@ -276,6 +280,14 @@ fn read_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
     buf.clear();
     fs::File::open(path)?.read_to_end(buf)?;
     Ok(())
+}
+
+/// The soft limit of open files of the process `pid`, from at most 4 KiB of its `limits`.
+fn open_files_limit(pid: u32, buf: &mut Vec<u8>) -> Option<u32> {
+    buf.clear();
+    let file = fs::File::open(format!("/proc/{pid}/limits")).ok()?;
+    file.take(4096).read_to_end(buf).ok()?;
+    procfs::parse_open_files_limit(buf)
 }
 
 /// The process exited between the scan and the read.
@@ -452,6 +464,8 @@ impl MachineReader for LinuxReader {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+
+    use nix::sys::resource::{Resource, getrlimit};
 
     use super::*;
 
@@ -815,6 +829,10 @@ mod tests {
         assert!(!denied.descriptors, "{denied:?}");
         let listed = member(&readings[1], me.pid);
         assert!(listed.descriptors.unwrap_or(0) > 0, "{listed:?}");
+        // The root's soft limit of open files is read with them.
+        let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE).expect("this process's limit");
+        let limit = |i: usize| readings[i].as_ref().expect("a reading").fd_limit;
+        assert_eq!((limit(0), limit(1)), (None, u32::try_from(soft).ok()));
     }
 
     #[test]

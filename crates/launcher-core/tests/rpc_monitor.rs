@@ -13,7 +13,7 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
-    process::Spawner,
+    process::{InheritNone, Spawner},
     registry::RegistryConfig,
     resources,
     rpc::{BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError},
@@ -141,6 +141,7 @@ async fn start_fake(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();

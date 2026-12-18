@@ -167,6 +167,8 @@ pub struct TreeReading {
     pub denied: Denied,
     /// Windows: the job's totals, which replace the sum over the members.
     pub job: Option<JobTotals>,
+    /// Linux: the root's soft limit of open files, read when the open files are counted.
+    pub fd_limit: Option<u32>,
 }
 
 /// One tree to read in a [`Reader::trees`] call.

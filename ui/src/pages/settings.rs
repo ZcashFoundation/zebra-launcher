@@ -9,7 +9,8 @@
 use std::net::SocketAddr;
 
 use launcher_types::{
-    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, Phase, STOP_GRACE_SECS, Settings, Theme,
+    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, PerfSettings, Phase, STOP_GRACE_SECS,
+    Settings, Theme,
     alerts::{AlertSettings, MAX_URL_LEN, WebhookFormat, is_webhook_url},
     is_loopback_http_url,
     map::CrawlLayer,
@@ -186,7 +187,7 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
                 unreachable,
             },
         status_addr,
-        perf: _,
+        perf,
         crawl_network,
     } = edited;
     let (was, now) = (&base.alerts, &stored.alerts);
@@ -204,6 +205,11 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
         },
         status_addr: pick(status_addr, &base.status_addr, &stored.status_addr),
         crawl_network: pick(crawl_network, &base.crawl_network, &stored.crawl_network),
+        // The baseline is the Performance page's.
+        perf: PerfSettings {
+            enabled: pick(&perf.enabled, &base.perf.enabled, &stored.perf.enabled),
+            ..stored.perf.clone()
+        },
         ..stored.clone()
     };
     (send != *stored).then_some(send)
@@ -637,6 +643,16 @@ pub fn SettingsPage() -> impl IntoView {
                     </label>
                     <p class="muted">{move || crawl_text(&running())}</p>
                     <p class="muted">{cost}</p>
+                    <label class="check">
+                        <input
+                            type="checkbox"
+                            prop:checked=read(|s| s.perf.enabled)
+                            on:change=move |event| {
+                                update(|s, v| s.perf.enabled = v, event_target_checked(&event))
+                            }
+                        />
+                        "Measure block arrival while 2 synced nodes share a network"
+                    </label>
                     <Show when=one_node>
                     <label class="check">
                         <input
@@ -1544,6 +1560,15 @@ mod tests {
                 ..connected.clone()
             })
         );
+        // Measuring turned off here is sent, over a baseline the Performance page set since.
+        let mut picked = connected.clone();
+        picked.perf.baseline.mainnet = NodeId::new("zakura-mainnet");
+        let mut off = base.clone();
+        off.perf.enabled = false;
+        let mut sent = picked.clone();
+        sent.perf.enabled = false;
+        assert_eq!(settings_to_send(&base, &off, &picked), Some(sent));
+        assert_eq!(settings_to_send(&base, &base, &picked), None);
         // Each alert field on its own: the webhook URL and the status server typed here are
         // sent, and the heartbeat URL and the digest set in another window stay.
         let hook = Some("https://hooks.slack.com/services/T0/B0/x".to_owned());

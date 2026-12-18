@@ -475,22 +475,58 @@ stops every node, each within its own stop grace.
 ```text
   Mainnet · 3 nodes · 2 running · 1 stopped           [Start all] [Stop all] [+ Add node]
 
-  +-----------------------------+ +-----------------------------+ +-----------------------+
-  | * Zebra · Mainnet    zebrad | | * Zakura · Mainnet   zakura | | o Zebra · Mainnet 2   |
-  | Syncing 94.5 %              | | Syncing 97.1 %              | | Stopped 2 days ago    |
-  | ##############....  2.95M   | | ###############...  3.03M   | |                       |
-  | 12 peers · block 4 s ago    | | 9 peers · block 6 s ago     | | 290 GB                |
-  | [Open] [Stop] [...]         | | [Open] [Stop] [...]         | | [Start] [...]         |
-  +-----------------------------+ +-----------------------------+ +-----------------------+
-
-  Disk   /mnt/zebra  1.2 TB free, 830 GB used by 3 nodes
-  Ports  8233 8232 9999 Zebra · 28233 28232 19999 Zakura · 38233 38232 29999 Zebra 2
+  Compare   (o) Now  ( ) Efficiency  ( ) Peers
+  | Node                    | State                  | Height     | Sync    | Peers ... |
+  | - Zebra   zebrad archive| 94 % agrees     [Stop] | 2,950,000  | 120/min | 12 · ...  |
+  | - Zakura  zakura pruned | at tip agrees   [Stop] | 3,030,000  | at tip  | 9 · ...   |
+  | - Zebra 2 zebrad        | stopped        [Start] | —          | —       | —         |
+  | Zeal    0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes |
 ```
 
-Each card carries the node's verdict from today's health rules where the kind supports
-them, so "Sync stalled" or "Crash loop" shows on the overview, and its actions. Start all
-starts the nodes side by side, since each start waits for its node's RPC (up to 30 s); Stop
-all stops them one after the other.
+The network's nodes share one table (`ui/src/pages/overview/table.rs`), a row each in the
+list's order, and Zeal's own row last, shaded. A row's swatch is the node's colour in every
+chart; its name opens its Dashboard; its state is the card's summary with a meter while it
+syncs, its word in the herd, STALLED while that alert is open, and Start or Stop. State,
+height and the peer count follow each tick; the other figures follow the status document
+([ALERTS.md](ALERTS.md#status-document)), which the Overview asks for at once and every 30 s
+while it is shown, one ask for the table and the alert list. A switch, kept for the session,
+picks the columns:
+
+| Group | Columns |
+|---|---|
+| Now | height (and how far below the herd's top), blocks a minute or "at tip", peers with inbound and outbound, CPU, memory now and its run's peak, data size and writes, reads, network in and out |
+| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
+| Peers | TCP peers turned away per hour (by reason in the tooltip), mean TCP handshake time, ping p50 · p90 with the stalled pings, bytes and CPU-ms per peer·minute at the tip with the mean peers, open files against the soft limit |
+
+A header sorts its column, a second click the other way, empty values last; Zeal's row stays
+last. In each Efficiency column and in "Per peer at tip" the lowest value is bold when 2 rows
+or more qualify and another is higher: sync figures among full syncs (from height 0) only,
+data per block among one storage mode. A figure under its threshold reads "—", with why in its
+tooltip ("812 blocks so far; it needs 1,000"). When two full syncs ran beside loads elsewhere
+on the computer that differ by over 1 core and over 25 %, their Sync time says "synced under
+different load"; the other nodes' load is shown, never marked. The two TCP columns say in their
+tooltip how many QUIC (P2P v2) connections they leave out. The table scrolls sideways inside
+its card with the Node column held.
+
+Under the table, "Compare over time" (`ui/src/pages/overview/overlay.rs`) draws every node's
+history of one kind on one chart, each in its colour, with Zeal's own line, muted and dashed,
+for its CPU, memory, disk and P2P bytes: CPU, memory, height, blocks behind, writes, reads,
+network in and out, data size and peers by time, over the Dashboard's ranges (15 min, 1 h, 4 h,
+All); or the CPU-seconds and bytes written against the height, each line from 0 at the height
+all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
+are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
+differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
+and every 30 s, each time only for the rows after those it holds, as the Dashboard does.
+
+"Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
+network's nodes only when its Compare button is pressed, as it reads every stored row of each
+node's chain ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Common range"): the block
+range all of them synced, and per node its two rows' heights, CPU-seconds per 1,000 blocks,
+bytes written and received per block, wall and running time, and the load beside it; no
+figures under 10,000 blocks in common.
+
+Start all starts the nodes side by side, since each start
+waits for its node's RPC (up to 30 s); Stop all stops them one after the other.
 
 ### Adding a node
 

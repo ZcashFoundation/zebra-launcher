@@ -537,6 +537,8 @@ mod tests {
             at: at(secs),
             families: Vec::new(),
             peers: None,
+            turned_away: None,
+            handshake: None,
         }
     }
 
@@ -557,6 +559,7 @@ mod tests {
             processes: 1,
             threads: Some(4),
             descriptors: Some(9),
+            fd_limit: None,
             members: Vec::new(),
         }
     }

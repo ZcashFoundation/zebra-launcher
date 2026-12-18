@@ -76,8 +76,8 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Geo, one | a task; the table's build on `spawn_blocking` | the GeoIP table in `geoip/` and its download, only when asked ([MAP.md](MAP.md#geoip)) | `watch<GeoView>`: the job's state and the table, whose lookups take `&self` | PeerWatch, the crawler; `geoip` sends it Fetch or Cancel |
 | Crawler, one | a task that follows the Network crawling setting and, while it is on, runs the crawl on the thread `zeal-p2p` (a current-thread runtime, whose one blocking thread `zeal-p2p-dns` resolves the seeders); each change of the setting ends that crawl, so off and on again, however quickly, starts a fresh one, and after a panic it waits for the setting to turn off ([MAP.md](MAP.md#network-crawling)) | in that thread's memory only: the crawl table, the probes and listener connections, the first sightings, and the limits and budgets, all dropped when crawling turns off | `watch<Arc<CrawlView>>`: cells and counts, no IP; each block's first sighting over `mpsc<Heard>` (32), with no IP; `Arc<P2pCounters>`, atomics that outlive the crawl | Origins (the sightings); `get_peers` (the view, on Mainnet's map); the Recorder (the counters' bytes, as Zeal's `ni` and `no`) |
 | Origins, one | a task; not started again after a panic | while crawling is on, Mainnet's blocks (≤ 1,000) with their counts, the `getblock` bucket and the blocks due to be asked again, cleared at each change of the setting: off, or off and on again ([MAP.md](MAP.md#block-origins)) | `watch<Arc<OriginsView>>`: places, countries, tags and counts, no IP; `OriginsView::origins` answers from it with no round trip | `get_origins` |
-| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history and perf-record answers | `get_series`, `get_peer_history`, the Alerts task |
-| Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder | the app's state (`Zeal::status`), the Notifier, the status server |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history, comparison and perf-record answers | `get_series`, `get_peer_history`, `compare_nodes`, the Alerts task |
+| Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder; `watch<Arc<PerfPages>>`, each network's Performance page, built again with its perf figures ([PERF.md](PERF.md#the-performance-page)) | the app's state (`Zeal::status`, `Zeal::perf`), the Notifier, the status server |
 | Notifier, one | a task, which starts its actor again from `outbox.json` after a panic and counts the restart for ZEAL ERROR; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
 | Status server, one when on | an accept task that gives each connection one of 16 slots and closes one past them, a task per connection, and a task that turns each status document into JSON once ([ALERTS.md](ALERTS.md#status-server)) | its listener | `GET /status` and `/healthz` | HTTP clients |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
@@ -430,6 +430,9 @@ The herd adds the `herd` event (one network's `HerdView`, at most once a second 
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `get_status_doc {alerts}` returns the Alerts task's newest status document,
 without its alert list unless `alerts` ([ALERTS.md](ALERTS.md#status-document)).
+`get_perf_view {network, since}` returns the network's Performance page (`perf::PerfView`),
+with only the chart points whose `seq` is above `since`, or `null` while the network has no
+perf record; a new `rev` voids the points a client holds ([PERF.md](PERF.md#the-performance-page)).
 `set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
 Zeal (`zeal`) or of the computer (`machine`) from the stored history
@@ -444,6 +447,15 @@ with the answer's `since` empty. For a span read
 from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
 row stood for the step while it was open, and replaces its points from there. The mock
 answers from rows it keeps of its own samples.
+`get_series` asks for each name once and for the first 10 at most (every node, `zeal` and
+`machine`). `compare_nodes {nodes}` compares the named nodes of the first one's network (a node of
+another is left out) over the block range they all synced on their chain now (`history::CompareReply`): each node's CPU-seconds, bytes written
+and received, wall and running seconds, and the load beside it (the cores Zeal and the other
+nodes used, and the rest of the computer's), between its first stored rows at or above the
+range's two ends; no figures over fewer than 10,000 blocks. It
+reads every stored row of each node's chain, so it is asked only on demand, and the same
+names asked again within a minute are answered as they were (see "Common range" in [The
+Recorder thread](RESOURCES.md#the-recorder-thread)). The mock answers a made-up range.
 
 Events carry changes the UI did not ask for:
 
@@ -1024,9 +1036,12 @@ zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
 `launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
 `watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
 (`launcher_types::metrics`), the ones the UI reads, and their samples as exported
-(`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores): about
-1 KB as JSON where the whole page is 17 KB, plus the address book's gauges, read before that
-filter into `peers` (`launcher_types::peers::PeerGauges`, about 30 B);
+(`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores), except
+the failed TCP handshakes, which keep only their total: about 1 KB as JSON where the whole page
+is 17 KB, plus the address book's gauges, the failed handshakes by reason and the successful
+ones' seconds and count, read before that filter into `peers`
+(`launcher_types::peers::PeerGauges`, about 30 B), `turned_away` and `handshake`
+([PEERS.md](PEERS.md#handshakes));
 the snapshot is `None` while zebrad is not running and after three failed reads in a
 row. That feeds the status strip and the dashboard, the primary metrics view;
 `OpenTarget::MetricsEndpoint` opens the raw page in the browser. Grafana is optional and
@@ -1116,7 +1131,9 @@ Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hou
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
 `history::series_from_rows`, for the `get_series` command. Peer history comes the same way
 (`RecorderHandle::peer_history` sends `RecMsg::PeerHistory`): each node's `ab` and `pc` in at
-most 60 columns, for the `get_peer_history` command. `Zeal::recorder` keeps its
+most 60 columns, for the `get_peer_history` command. So do comparisons over the block range a
+list of nodes all synced (`RecorderHandle::compare` sends `RecMsg::Compare`), for the
+`compare_nodes` command. `Zeal::recorder` keeps its
 handle. The Dashboard's charts and sparklines read it (below).
 
 **Dashboard.** The Dashboard's charts and sparklines draw the stored history.
@@ -1259,7 +1276,11 @@ value is a gap in its line. The x axis has at most four times on a clean step, f
 52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
 across a midnight a tick on a midnight reads as its date (`15 Dec`), or over more than a year
 as its month and year (`Oct 2025`), and the tooltip, the table and the summary date a sample
-from an earlier day than today (`9 Dec, 03:10:00`, `charts::sample_time`). `resources.rs` is
+from an earlier day than today (`9 Dec, 03:10:00`, `charts::sample_time`). A chart's x values
+are numbers (`ChartData.xs`), Unix seconds or, by its `XKind`, block heights: a chart by height
+has whole heights on its axis, at most four on a 1, 2 or 5 step, or five where four would leave
+one and no scale (`charts::height_ticks`), and writes every height with thousands separators
+(`3,651,200`). `resources.rs` is
 the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
 over the last minute and sparklines and three charts of the stored history on the range
@@ -1494,9 +1515,11 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   watch as the `herd` event and answers `get_herd` (`src-tauri/src/bridge.rs`,
   `commands.rs`).
 - **The UI** keeps each network's view (`AppState.herds`). For the network the window shows,
-  the overview starts with the herd's sentence, each counted node's card says where it stands
-  ("In the herd: agrees"), the network's tab in the sidebar has a check while the nodes agree,
-  a warning mark or a cross for a problem, and a node's sidebar item has its state in its title
+  the overview starts with the herd's sentence and a line per split (sides, tips, the last
+  common block and both first divergent hashes, cut, and whole in its tooltip and Copy), each
+  counted node's row in the overview's table says where it stands ("agrees"), the network's tab in the
+  sidebar has a check while the nodes agree, a warning mark or a cross for a problem, and a
+  node's sidebar item has its state in its title
   (`ui/src/herd_view.rs`, pure and tested natively). The sentence names the top block, so a
   screen reader hears it only when the herd's state or level changes (`announcement`), and
   the tab's accessible name carries the state without heights (`tab_state`); the tooltip has

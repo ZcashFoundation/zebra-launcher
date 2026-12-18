@@ -3,8 +3,8 @@
 //!
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
-//! [`updates`], the `zebrad.toml` simulation in [`config`], and the resource samples and the
-//! stored history `get_series` reads in [`resources`].
+//! [`updates`], the `zebrad.toml` simulation in [`config`], the resource samples and the
+//! stored history `get_series` reads in [`resources`], and the Performance page in [`perf`].
 //!
 //! # URL flags
 //!
@@ -59,6 +59,7 @@ mod details;
 mod log_lines;
 mod metrics;
 mod resources;
+mod status;
 mod updates;
 
 pub mod agreement;
@@ -66,6 +67,7 @@ pub mod docs;
 pub mod herd;
 pub mod nodes;
 pub mod peers;
+pub mod perf;
 
 use std::{
     sync::{
@@ -80,7 +82,9 @@ use launcher_types::{
     LogCounts, LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network,
     NodeDataDirChoice, NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase,
     RpcProblem, RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure,
-    UpdateInfo, UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
+    UpdateInfo, UpdateMode, UpdateState,
+    history::{CompareReply, NodeRange},
+    metrics::METRICS_INTERVAL,
 };
 use leptos::prelude::*;
 
@@ -410,6 +414,9 @@ struct Mock {
     /// The user clicked Install, so the download ends in an install (Auto mode's background
     /// download waits instead).
     install_requested: Arc<AtomicBool>,
+    /// When Settings turned perf measuring off, in ms since 1970; 0 while it is on. The perf
+    /// pages' blocks stop there, as the backend's records do.
+    perf_off_at: Arc<AtomicU64>,
 }
 
 thread_local! {
@@ -499,6 +506,7 @@ impl Mock {
             update_generation: Arc::new(AtomicU64::new(0)),
             health_event: ArcRwSignal::new(None),
             install_requested: Arc::new(AtomicBool::new(false)),
+            perf_off_at: Arc::new(AtomicU64::new(0)),
         };
         // `?stale` simulates a zebrad left behind by an earlier launcher run.
         if flags.stale {
@@ -1110,6 +1118,36 @@ fn log_lines(mock: Mock) {
     );
 }
 
+/// `names`' mock nodes compared over a made-up 100,000 blocks they all synced, every one with
+/// the same round figures, so the mock (and a screenshot of it) compares no node, nor any
+/// implementation, with another; a name of no node is left out, as the backend leaves it.
+pub async fn compare_nodes(names: &[String]) -> CompareReply {
+    sleep(50).await;
+    // As the backend: the named nodes of the first one's network.
+    let list = nodes::list();
+    let info = |name: &String| list.iter().find(|info| info.id.as_str() == *name);
+    let network = names.iter().find_map(info).map(|info| info.network);
+    let known = names
+        .iter()
+        .filter(|name| info(name).is_some_and(|info| Some(info.network) == network));
+    let (lo, hi) = (1_000_000, 1_100_000);
+    let nodes = known.map(|name| NodeRange {
+        node: name.clone(),
+        heights: (lo, hi),
+        cpu_secs: Some(10_000.0),
+        written: Some(10_000_000_000),
+        net_in: Some(10_000_000_000),
+        wall_secs: Some(10_000),
+        up_secs: Some(10_000),
+        sibling_cores: Some(1.0),
+        elsewhere_cores: Some(0.5),
+    });
+    CompareReply {
+        range: Some((lo, hi)),
+        nodes: nodes.collect(),
+    }
+}
+
 pub async fn get_settings() -> Settings {
     sleep(50).await;
     mock().settings.get_untracked()
@@ -1125,6 +1163,13 @@ pub async fn set_settings(settings: Settings) -> Settings {
         ..settings
     });
     mock.settings.set(stored.clone());
+    // Like the backend: no perf record arrives while measuring is off.
+    if stored.perf.enabled {
+        mock.perf_off_at.store(0, Ordering::Relaxed);
+    } else if let Some(now) = perf::clock_ms() {
+        let off = &mock.perf_off_at;
+        let _ = off.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
     // Like the updater actor: turning updates off stops everything but an install.
     let mode = stored.update_mode;
     if mode == UpdateMode::Off && !matches!(mock.update_state(), UpdateState::Installing { .. }) {

@@ -465,8 +465,37 @@
   --series: var(--series-3);
 }
 
+.chart-series-4 {
+  --series: var(--series-4);
+}
+
+.chart-series-5 {
+  --series: var(--series-5);
+}
+
+.chart-series-6 {
+  --series: var(--series-6);
+}
+
+.chart-series-7 {
+  --series: var(--series-7);
+}
+
+.chart-series-8 {
+  --series: var(--series-8);
+}
+
 .chart-series-muted {
   --series: var(--series-muted);
+}
+
+/* Zeal's own line beside its nodes'. */
+.chart-series-zeal {
+  --series: var(--series-muted);
+}
+
+.chart-line.chart-series-zeal {
+  stroke-dasharray: 6 4;
 }
 
 .chart-key {
@@ -544,6 +573,15 @@
   fill: var(--series);
   fill-opacity: 0.1;
   stroke: none;
+}
+
+/* A line's values as dots: each a zero-length segment that the round cap draws. */
+.chart-dots {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-opacity: 0.55;
 }
 
 .chart-dot {
