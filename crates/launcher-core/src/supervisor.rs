@@ -649,7 +649,9 @@ impl SupervisorHandle {
     }
 
     /// Shows in the status the release a start, a restart or a config apply waits for while it
-    /// downloads, or none once it ends ([`Status::downloading`]).
+    /// downloads, or none once it ends ([`Status::downloading`]). It returns once the command is
+    /// queued: the status shows the tag when the supervisor takes it, which can be after this
+    /// returns, and before any command sent later.
     pub async fn set_downloading(&self, tag: Option<String>) -> Result<(), SupervisorError> {
         self.send(Cmd::Downloading(tag)).await
     }
