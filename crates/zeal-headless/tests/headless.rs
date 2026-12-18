@@ -1601,14 +1601,29 @@ fn the_website_reads_logs_and_polls_and_never_logs_saves_or_serves_a_secret() {
     // another test's client), and refusals whose path, query and body hold a secret.
     let (status, body, _) = call(&a, "stop_node", &format!("{{{node}}}"));
     assert_eq!(status, "200", "{body}");
-    let doc = call(&v, "read_config", &format!("{{{node}}}")).2;
+    let doc = call(&a, "read_config", &format!("{{{node}}}")).2;
+    // A Zakura node key's line, which the file keeps and a viewer never reads.
     let text = format!(
-        "{}\n# {SECRET}-apply\n",
+        "{}\n# zakura_node_secret_key = \"{SECRET}-apply\"\n",
         doc["text"].as_str().expect("the text")
     );
     let apply = serde_json::json!({"node": "fake-0", "text": text, "token": doc["token"]});
     let (status, body, _) = call(&a, "apply_config", &apply.to_string());
     assert_eq!(status, "200", "{body}");
+    let (status, body, read) = call(&v, "read_config", &format!("{{{node}}}"));
+    assert_eq!(status, "200", "{body}");
+    let redacted = "# zakura_node_secret_key = \"[redacted]\"";
+    assert!(
+        read["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(redacted)),
+        "{body}"
+    );
+    assert_eq!(
+        read["token"], "",
+        "a viewer has no token to apply the text with"
+    );
+    served.push(body);
     let path = format!("/api/v1/invoke/{SECRET}?q={SECRET}");
     for (status, cookie, path, body) in [
         ("401", "", path.as_str(), SECRET.to_string()),

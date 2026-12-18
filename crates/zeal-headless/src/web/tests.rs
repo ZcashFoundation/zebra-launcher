@@ -380,7 +380,7 @@ const HELD: [WebCmd; 2] = [WebCmd::CompareNodes, WebCmd::ApplyConfig];
 fn fake(open: watch::Receiver<bool>) -> (Run, Arc<std::sync::atomic::AtomicUsize>) {
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&ran);
-    let run: Run = Arc::new(move |cmd, _| {
+    let run: Run = Arc::new(move |cmd, _, _| {
         counted.fetch_add(1, Relaxed);
         let mut open = open.clone();
         Box::pin(async move {

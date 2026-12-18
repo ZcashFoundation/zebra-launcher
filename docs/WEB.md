@@ -125,6 +125,9 @@ They differ from the desktop's in a few ways:
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
   whatever it is sent: they often hold a token. Settings shows the first digits of the
   webhook URL's sha256 in their place.
+- `read_config` gives a viewer the file with the value of each credential key (Zakura's
+  `zakura_node_secret_key`, a `password`, `token` or `cookie`, as diagnostics redacts them) as
+  `"[redacted]"`, and an empty `token`, which no save takes.
 - `add_node` and `update_node` refuse a bundled zebrad, which only the desktop has (422).
 - What `headless.toml` names is the file's ([What headless.toml owns](#what-headlesstoml-owns)).
 - `log_history` answers from `since` as the desktop's stream starts: a gap marker for the lines
@@ -198,6 +201,7 @@ sees what the desktop shows. A viewer token is as sensitive as that data.
 | Peer IPs, ports and user agents; the Peers page's prefixes and counts; address books; the map | yes | yes | no |
 | Node logs, which hold peer IPs and paths | yes | yes | no |
 | zebrad.toml, data and program paths, pids, process names | yes | yes | no |
+| The credentials in a node's config file, such as Zakura's `zakura_node_secret_key` | yes | no | no |
 | `check_program`, `free_space` | yes | no | no |
 | Tokens, session ids, webhook and heartbeat URLs, diagnostics | never | never | never |
 | The page and its files, which hold no data | yes | yes | yes |

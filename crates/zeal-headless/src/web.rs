@@ -64,8 +64,9 @@ const BAD_ARGS: Refusal = (
 /// An answer of the website, whose body may hold its command's permit.
 pub type Answer = Response<Held>;
 
-/// What runs a command: [`cmd::run`] on Zeal's handles, or a test's.
-type Run = Arc<dyn Fn(WebCmd, Args) -> Pin<Box<dyn Future<Output = Done> + Send>> + Send + Sync>;
+/// What runs a command for a session of a role: [`cmd::run`] on Zeal's handles, or a test's.
+type Run =
+    Arc<dyn Fn(WebCmd, Args, Role) -> Pin<Box<dyn Future<Output = Done> + Send>> + Send + Sync>;
 
 /// A request's body: hyper's, or a test's.
 trait In: Body<Error: Into<Box<dyn std::error::Error + Send + Sync>>> {}
@@ -93,11 +94,11 @@ pub async fn spawn(
     // `[releases]` change waits for a restart.
     let follow = config.borrow().zeal.follow.clone();
     let core = Arc::new((zeal, paths, config.clone(), follow));
-    let run: Run = Arc::new(move |cmd, args| {
+    let run: Run = Arc::new(move |cmd, args, role| {
         let core = Arc::clone(&core);
         Box::pin(async move {
             let file = Arc::clone(&core.2.borrow());
-            cmd::run(cmd, args, &core.0, &core.1, file, &core.3).await
+            cmd::run(cmd, args, role, &core.0, &core.1, file, &core.3).await
         })
     });
     let site = Arc::new(Site::new(&EMBEDDED, config, run));
@@ -328,8 +329,8 @@ impl Site {
             tracing::Span::none,
             |id| tracing::info_span!("node", node = %id),
         );
-        let run = Arc::clone(&self.run);
-        let task = tokio::spawn(async move { (run(cmd, args).instrument(span).await, permit) });
+        let call = (self.run)(cmd, args, session.role).instrument(span);
+        let task = tokio::spawn(async move { (call.await, permit) });
         let (status, json, permit) = match task.await {
             Ok((Ok(json), permit)) => (StatusCode::OK, json, permit),
             Ok((Err(Fail::Said(json)), permit)) => (StatusCode::UNPROCESSABLE_ENTITY, json, permit),

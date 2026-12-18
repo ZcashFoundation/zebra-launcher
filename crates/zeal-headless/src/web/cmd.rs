@@ -5,7 +5,7 @@ use std::{fmt::Display, path::PathBuf, sync::Arc, time::SystemTime};
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
-    config, firstrun,
+    config, diagnostics, firstrun,
     follow::FollowConfig,
     impls,
     nodes::{self, NodeSpec},
@@ -174,11 +174,12 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 /// What answers a command once it has run: its value's JSON, or why not.
 pub type Done = Result<Vec<u8>, Fail>;
 
-/// Runs `cmd` with `a` on `zeal`, whose directories are `paths` and whose follow mode runs
-/// `follow`, with `file` the newest `headless.toml` loaded.
+/// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths` and whose
+/// follow mode runs `follow`, with `file` the newest `headless.toml` loaded.
 pub async fn run(
     cmd: WebCmd,
     a: Args,
+    role: Role,
     zeal: &Zeal,
     paths: &Paths,
     file: Arc<Config>,
@@ -200,7 +201,12 @@ pub async fn run(
         }
         ReadConfig => {
             let paths = node()?.paths;
-            json(spawn_blocking(move || config::read(&paths)).await??)
+            let mut doc = spawn_blocking(move || config::read(&paths)).await??;
+            // A viewer sees no credential, such as Zakura's node key, and cannot apply the text.
+            if role == Role::Viewer {
+                (doc.text, doc.token) = (diagnostics::redact_config(&doc.text), String::new());
+            }
+            json(doc)
         }
         GetSettings => json(blank(zeal.settings.current())),
         GetNodePeers => {
