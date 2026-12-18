@@ -5,8 +5,8 @@ covers the listener, the files and their headers). A browser signs in with a tok
 session cookie. An admin session has every control the desktop has, but for what only works on
 the server's own screen: the Grafana and Docs pages, the folder buttons, diagnostics, the
 updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
-says "read-only" beside Sign out, and has no control that changes anything
-([Commands](#commands)). A server with no node opens on the overview, which says so.
+says "read-only" beside Sign out, shows its forms read-only, and has no control that changes
+anything ([Commands](#commands)). A server with no node opens on the overview, which says so.
 
 Zeal serves plain HTTP on loopback only by default. Reach it through an SSH tunnel, or serve it
 to other computers through a reverse proxy that does TLS, on a hostname of its own.

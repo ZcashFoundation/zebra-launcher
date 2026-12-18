@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use leptos::prelude::*;
 
 use crate::{
+    backend,
     components::tooltip::Help,
     config_editor::ConfigEditor,
     config_form::{
@@ -186,7 +187,9 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
                 }
             })
     };
-    let disabled = move || editor.saving() || editor.parsed.with(Result::is_err);
+    // A website viewer reads the form: it has no Save, so an edit could not be undone.
+    let disabled =
+        move || editor.saving() || editor.parsed.with(Result::is_err) || !backend::can_write();
     let sections = SECTIONS
         .iter()
         .map(|section| section_view(section, editor, shown, closed))

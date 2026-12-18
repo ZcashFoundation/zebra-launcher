@@ -417,6 +417,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
                         editor.parsed.with(Result::is_err).then_some("cfg-text-error")
                     }
                     disabled=move || editor.saving()
+                    readonly=!backend::can_write()
                     prop:value=move || editor.draft.get()
                     on:input=move |event| editor.set_text(event_target_value(&event))
                 ></textarea>

@@ -642,7 +642,7 @@ pub fn SettingsPage() -> impl IntoView {
                     </fieldset>
                 })}
 
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Behaviour"</legend>
                     {(!web).then(|| view! {
                         <label class="check">
@@ -710,7 +710,7 @@ pub fn SettingsPage() -> impl IntoView {
                     </Show>
                 </fieldset>
 
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Appearance"</legend>
                     <RadioChoice
                         name="theme"
@@ -735,7 +735,7 @@ pub fn SettingsPage() -> impl IntoView {
                 </fieldset>
 
                 <Show when=one_node>
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Node"</legend>
                     <label class="field">
                         <span>"Network"</span>
@@ -795,7 +795,7 @@ pub fn SettingsPage() -> impl IntoView {
                     </fieldset>
                 })}
 
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Alerts"</legend>
                     {web.then(|| view! { <p class="muted">{hook_line}</p> })}
                     {(!web).then(|| text_field(

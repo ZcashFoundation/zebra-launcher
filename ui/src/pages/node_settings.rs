@@ -323,7 +323,7 @@ pub fn NodeSettings() -> impl IntoView {
         >
             <form class="settings node-settings" on:submit=save>
                 <h2>"Node settings"</h2>
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Node"</legend>
                     <label class="field">
                         <span>"Name"</span>
@@ -362,12 +362,12 @@ pub fn NodeSettings() -> impl IntoView {
                         "Start this node when Zeal opens"
                     </label>
                 </fieldset>
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Program"</legend>
                     <ProgramPicker choice kind on_screen downloading beta_unavailable />
                     {refusal(Field::Program)}
                 </fieldset>
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Ports"</legend>
                     <PortsEditor
                         ports=Signal::derive(move || {
