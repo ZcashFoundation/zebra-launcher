@@ -554,8 +554,9 @@ impl Drop for VersionChild {
     }
 }
 
-/// Spawns `binary --version` with `imp`'s environment, piped output, and full process-tree
-/// cleanup on drop ([`crate::impls::check_program`]).
+/// Spawns `binary --version` with `imp`'s environment, piped output, none of the launcher's
+/// other descriptors (on Unix, as zebrad), and full process-tree cleanup on drop
+/// ([`crate::impls::check_program`]).
 pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChild> {
     let mut cmd = Command::new(binary);
     cmd.arg("--version").stdin(Stdio::null());
@@ -563,7 +564,10 @@ pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChil
     cmd.kill_on_drop(true);
     set_env(&mut cmd, imp);
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        cmd.process_group(0);
+        unix::inherit_none(&mut cmd);
+    }
     #[cfg(windows)]
     windows::prepare(&mut cmd);
     #[cfg_attr(not(windows), allow(unused_mut))]
