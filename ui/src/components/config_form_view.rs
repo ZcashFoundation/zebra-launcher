@@ -187,9 +187,7 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
                 }
             })
     };
-    // A website viewer reads the form: it has no Save, so an edit could not be undone.
-    let disabled =
-        move || editor.saving() || editor.parsed.with(Result::is_err) || !backend::can_write();
+    let disabled = move || editor.saving() || editor.parsed.with(Result::is_err);
     let sections = SECTIONS
         .iter()
         .map(|section| section_view(section, editor, shown, closed))
@@ -634,22 +632,25 @@ fn user_control(
             .into_any()
         }
     };
+    // A website viewer (no Save) cannot change the value or reset it, but can open the help.
     view! {
-        {control}
-        <div class="cfg-meta" id=hint_id>
-            <span class="muted">{move || default_text(field.kind, default.get())}</span>
-            {(field.kind == Kind::Duration)
-                .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
-            <button
-                type="button"
-                class="link cfg-reset"
-                hidden=move || value.get().is_none()
-                on:click=move |_| set(None)
-            >
-                "Reset to default"
-            </button>
-            {move || error.get().map(|message| view! { <span class="error cfg-error">{message}</span> })}
-        </div>
+        <fieldset class="cfg-value" disabled=!backend::can_write()>
+            {control}
+            <div class="cfg-meta" id=hint_id>
+                <span class="muted">{move || default_text(field.kind, default.get())}</span>
+                {(field.kind == Kind::Duration)
+                    .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
+                <button
+                    type="button"
+                    class="link cfg-reset"
+                    hidden=move || value.get().is_none()
+                    on:click=move |_| set(None)
+                >
+                    "Reset to default"
+                </button>
+                {move || error.get().map(|message| view! { <span class="error cfg-error">{message}</span> })}
+            </div>
+        </fieldset>
     }
 }
 
