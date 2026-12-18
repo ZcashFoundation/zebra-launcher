@@ -282,10 +282,10 @@ fn read_on_screen(
 
 /// The program picker: the sources a node of `kind` may take, and the pick of the one chosen.
 /// The release list is read each time the picker comes on screen, and while it is, when the
-/// kind changes or a start of the node begins or ends a download ([`read_on_screen`]); then
-/// again every 2 s while a release downloads, until the choice starts over. While it lists
-/// none, "Look now" fetches the lists and says why one was not. Off Linux there are no
-/// releases to pick.
+/// kind changes or a start of the node begins or ends a download ([`read_on_screen`]); then every
+/// 2 s while a release downloads, till the picker leaves the screen or the choice starts over.
+/// While it lists none, "Look now" fetches the lists and says why one was not. Off Linux there
+/// are no releases to pick.
 #[component]
 pub fn ProgramPicker(
     choice: ProgramChoice,
@@ -314,6 +314,8 @@ pub fn ProgramPicker(
         read_on_screen(kind, on_screen, downloading, move |kind| {
             choice.read_releases(kind)
         });
+        // Off screen, a new read ends a download's polls; back on screen, a read starts them.
+        Effect::new(move |_| (!on_screen.get()).then(|| choice.new_read()));
     }
     let picked = move || {
         let tag = choice.tag.with(|tag| tag.trim().to_owned());
