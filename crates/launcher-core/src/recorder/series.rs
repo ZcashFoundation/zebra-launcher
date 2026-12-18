@@ -424,34 +424,41 @@ pub struct NodeView {
 }
 
 impl NodeView {
-    /// What `feed` holds, with PeerWatch's `sample` of a node of its id.
+    /// What `feed` holds, with PeerWatch's `sample` of a node of its id. Each watch is
+    /// borrowed once, in a statement of its own that copies out what the view keeps: a writer
+    /// waiting for a watch blocks every new reader of it, so a view that borrowed a watch while
+    /// it held one could wait for a writer that waits for it, for good.
     pub fn of(feed: &NodeFeed, sample: Option<&PeerSample>) -> Self {
-        let stats = feed.stats.borrow().as_ref().map(|stats| {
-            (
-                small(stats.height),
-                small(stats.estimated_height),
-                u16::try_from(stats.peers).unwrap_or(u16::MAX),
-            )
-        });
-        let status = feed.status.borrow();
-        let metrics = feed.metrics.borrow();
-        let book = metrics.as_ref().and_then(|page| page.peers);
-        // Another node of the same id, removed and added again, has another serial.
-        let sample = sample.filter(|sample| sample.serial == feed.serial);
-        Self {
-            probe: feed
-                .probe
-                .borrow()
-                .as_ref()
-                .map(|probe| (probe.run, probe.spawned_at)),
+        let (stats, version, ready) = match feed.stats.borrow().as_ref() {
+            Some(stats) => (
+                Some((
+                    small(stats.height),
+                    small(stats.estimated_height),
+                    u16::try_from(stats.peers).unwrap_or(u16::MAX),
+                )),
+                Some(&stats.zebrad_version)
+                    .filter(|version| !version.is_empty() && version.len() <= MAX_VERSION)
+                    .cloned(),
+                (stats.ready)
+                    .unwrap_or_else(|| {
+                        at_tip(
+                            stats.height,
+                            stats.estimated_height,
+                            stats.verification_progress,
+                        )
+                    })
+                    .then_some(stats.updated_at),
+            ),
+            None => (None, None, None),
+        };
+        let (exit, build) = {
+            let status = feed.status.borrow();
             // The status holds one exit, with no run number. The supervisor numbers its runs
             // 1, 2, … in spawn order and runs one at a time: it publishes a run's exit as it
             // clears `started_at`, and the next run's number as it sets it. So while no run
             // lives the exit is that of the run the status names, and while one lives it is
             // the previous run's.
-            exit: status
-                .last_exit
-                .as_ref()
+            let exit = (status.last_exit.as_ref())
                 .filter(|exit| exit.spawned)
                 .map(|exit| {
                     let run = if status.started_at.is_some() {
@@ -460,46 +467,50 @@ impl NodeView {
                         status.run
                     };
                     (run, exit.class, exit.code)
-                }),
-            build: (
+                });
+            let build = (
                 status.run,
                 status.build.as_ref().map(|build| build.sha256.clone()),
                 (status.program.as_ref())
                     .map(|program| verification(program, status.commit.as_deref())),
+            );
+            (exit, build)
+        };
+        let (net, book) = match feed.metrics.borrow().as_ref() {
+            Some(metrics) => (
+                Some(Net {
+                    at: metrics.at,
+                    net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
+                    net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
+                }),
+                metrics.peers.map(|peers| peers.book),
             ),
-            version: feed
-                .stats
-                .borrow()
-                .as_ref()
-                .map(|stats| &stats.zebrad_version)
-                .filter(|version| !version.is_empty() && version.len() <= MAX_VERSION)
-                .cloned(),
+            None => (None, None),
+        };
+        let probe = (feed.probe.borrow().as_ref()).map(|probe| (probe.run, probe.spawned_at));
+        let headers = (feed.details.borrow().as_ref())
+            .and_then(|details| details.headers)
+            .map(small);
+        let resources = feed.resources.borrow().clone();
+        let ended = feed.ended.borrow().clone();
+        // Another node of the same id, removed and added again, has another serial.
+        let sample = sample.filter(|sample| sample.serial == feed.serial);
+        Self {
+            probe,
+            exit,
+            build,
+            version,
             height: stats.map(|stats| stats.0),
             estimated: stats.map(|stats| stats.1),
             peers: stats.map(|stats| stats.2),
-            headers: feed
-                .details
-                .borrow()
-                .as_ref()
-                .and_then(|details| details.headers)
-                .map(small),
-            resources: feed.resources.borrow().clone(),
-            ended: feed.ended.borrow().clone(),
-            net: metrics.as_ref().map(|metrics| Net {
-                at: metrics.at,
-                net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
-                net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
-            }),
+            headers,
+            resources,
+            ended,
+            net,
             requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
             churn: sample.map(|sample| (sample.run, sample.churn)),
-            book: book.map(|peers| peers.book),
-            ready: (feed.stats.borrow().as_ref())
-                .filter(|s| {
-                    (s.ready).unwrap_or_else(|| {
-                        at_tip(s.height, s.estimated_height, s.verification_progress)
-                    })
-                })
-                .map(|s| s.updated_at),
+            book,
+            ready,
         }
     }
 
@@ -1153,5 +1164,102 @@ impl MachineSeries {
             zeal_requests: base.zeal_requests,
             ..Row::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, atomic::AtomicU64, mpsc},
+        thread,
+        time::{Duration, SystemTime},
+    };
+
+    use launcher_types::{
+        MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network, NodeId, NodeStats,
+        Status, metrics::names,
+    };
+    use tokio::sync::watch;
+
+    use super::NodeView;
+    use crate::{
+        paths::Paths,
+        recorder::{NodeFeed, store::SeriesFiles},
+    };
+
+    /// How long the views may take: a fraction of a second when no view waits.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// A writer that waits for a watch blocks every new reader of it (tokio's watch keeps its
+    /// value under std's `RwLock`, which prefers writers), so a reader that borrows a watch it
+    /// already holds waits for the writer, which waits for that reader. The Recorder's view of a
+    /// node never waits so while the node's monitor publishes its statistics: the Recorder's
+    /// thread, the monitor, and every task that then reads or writes a watch the view held
+    /// would stop for good (Tokio's workers with them, and every timer they drive).
+    #[test]
+    fn a_view_never_waits_for_a_watch_it_holds() {
+        let id = NodeId::new("zebrad-mainnet").expect("a valid id");
+        let folder = Paths::under(std::env::temp_dir()).node_folder(&id);
+        // A long page of the counter the view sums: a view takes a while to read it.
+        let sample = |i: u32| MetricSample {
+            name: names::NET_IN_BYTES.into(),
+            labels: vec![("peer".into(), i.to_string())],
+            value: 1.0,
+        };
+        let metrics = MetricsSnapshot {
+            at: SystemTime::now(),
+            families: vec![MetricFamily {
+                name: names::NET_IN_BYTES.into(),
+                kind: MetricKind::Counter,
+                help: None,
+                samples: (0..50_000).map(sample).collect(),
+            }],
+            peers: None,
+        };
+        let stats = NodeStats {
+            height: 3_551_204,
+            estimated_height: 3_551_204,
+            best: None,
+            verification_progress: 1.0,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "8.0.0".into(),
+            warning: None,
+            ready: Some(true),
+            eos: None,
+            updated_at: SystemTime::now(),
+        };
+        let stats_tx = watch::Sender::new(Some(stats.clone()));
+        let feed = NodeFeed {
+            id,
+            serial: 1,
+            name: "Zebra · Mainnet".into(),
+            network: Network::Mainnet,
+            files: SeriesFiles::node(&folder),
+            state: folder.default_state_dir(),
+            probe: watch::channel(None).1,
+            status: watch::channel(Status::default()).1,
+            stats: stats_tx.subscribe(),
+            details: watch::channel(None).1,
+            resources: watch::channel(None).1,
+            ended: watch::channel(None).1,
+            metrics: watch::channel(Some(metrics)).1,
+            requests: Arc::new(AtomicU64::new(0)),
+        };
+        // The monitor publishes until the view's feed, the only receiver, is dropped.
+        let writer = thread::spawn(move || while stats_tx.send(Some(stats.clone())).is_ok() {});
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..200 {
+                NodeView::of(&feed, None);
+            }
+            drop(feed);
+            let _ = done_tx.send(());
+        });
+        done.recv_timeout(LIMIT).unwrap_or_else(|_| {
+            panic!("200 views did not finish within {LIMIT:?}: a view waits for a watch it holds")
+        });
+        writer.join().expect("the writer does not panic");
     }
 }
