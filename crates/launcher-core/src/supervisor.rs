@@ -230,9 +230,10 @@ fn refused<T>(bound: io::Result<T>) -> Option<Refusal> {
 
 /// Why binding a UDP socket to `addr`, an IPv6 address, for IPv6 alone is [`refused`], as it is
 /// while a program holds the port there, for IPv6 alone or for both. IPv6 alone, as the IPv4
-/// probe before it has IPv4: a process spawned meanwhile on another thread (another node's
-/// zebrad) keeps a copy of that probe's socket until it runs its program, and a bind for both
-/// would find the port in use by it. A host without IPv6 fails the bind, which does not count.
+/// probe before it has IPv4: a process forked meanwhile on another thread (another node's
+/// zebrad) keeps a copy of that probe's socket for a moment ([`crate::process::InheritNone`]),
+/// and a bind for both would find the port in use by it. A host without IPv6 fails the bind,
+/// which does not count.
 fn udp_v6_refusal(addr: SocketAddr) -> Option<Refusal> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).ok()?;
     socket.set_only_v6(true).ok()?;
@@ -649,7 +650,9 @@ impl SupervisorHandle {
     }
 
     /// Shows in the status the release a start, a restart or a config apply waits for while it
-    /// downloads, or none once it ends ([`Status::downloading`]).
+    /// downloads, or none once it ends ([`Status::downloading`]). It returns once the command is
+    /// queued: the status shows the tag when the supervisor takes it, which can be after this
+    /// returns, and before any command sent later.
     pub async fn set_downloading(&self, tag: Option<String>) -> Result<(), SupervisorError> {
         self.send(Cmd::Downloading(tag)).await
     }

@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::RefCell,
     ffi::OsStr,
     future::Future,
     net::{Ipv4Addr, SocketAddr},
@@ -22,7 +23,7 @@ use std::{
 use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
-    process::ZebradCommand,
+    process::{InheritNone, ZebradCommand},
     registry::port_refusal,
     rpc::RpcClient,
     supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
@@ -54,6 +55,29 @@ pub async fn within_limit<F: Future>(limit: Duration, what: &str, future: F) -> 
 /// [`within_limit`] with [`LIMIT`].
 pub async fn within<F: Future>(future: F) -> F::Output {
     within_limit(LIMIT, "the operation", future).await
+}
+
+/// Ends the test binary, naming the test, if the calling thread, the test's own, still runs
+/// once `limit` has passed. [`within_limit`] cannot end a test whose runtime is wedged: with
+/// every worker blocked no timer fires, and the test would run until CI cancels the job hours
+/// later. The watch ends with the thread, once the test's runtime is dropped, whether the test
+/// passed or failed.
+pub fn end_if_hung(limit: Duration) {
+    thread_local! {
+        /// The watches armed on this thread: each sees its channel close when the thread ends.
+        static ARMED: RefCell<Vec<std::sync::mpsc::Sender<()>>> = const { RefCell::new(Vec::new()) };
+    }
+    let (armed, ended) = std::sync::mpsc::channel();
+    ARMED.with_borrow_mut(|watches| watches.push(armed));
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Not through libtest's capture of the test's output, which ends with the binary.
+            let line = format!("{test} did not end within {limit:?}: ending the test binary\n");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            std::process::exit(101);
+        }
+    });
 }
 
 /// The ports [`free_ports`] hands out: below every system's ephemeral range (Linux
@@ -126,10 +150,14 @@ fn next_port() -> u16 {
 
 /// `n` ports that were free a moment ago and that no other test got, of this binary or of
 /// another that runs meanwhile. A port is free when it binds over TCP on every address, as the
-/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so the copy
-/// that a process spawned meanwhile on another thread keeps until it runs its program holds the
-/// port from no probe and no listener after it. A listener's copy would, and so would a UDP
-/// socket's, so the port is not probed over UDP.
+/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens. A process
+/// forked meanwhile on another thread copies the probe's socket, and every process these tests
+/// keep running closes that copy moments after its fork, as zebrad does ([`InheritNone`]). On
+/// macOS a process spawned without it could keep the copy for as long as it runs, and macOS
+/// refuses a bind of that exact address while a copy is open: the probe binds the loopback
+/// addresses that a node's RPC, metrics and health listeners bind. On Linux a copy of a socket
+/// that never listens holds the port from no probe and no listener; a listener's copy would, and
+/// so would a UDP socket's, so the port is not probed over UDP.
 pub fn free_ports(n: usize) -> Vec<u16> {
     std::iter::repeat_with(next_port)
         .filter(|&port| port_refusal(PortRole::P2p, port).is_none())
@@ -246,6 +274,7 @@ pub async fn spawn_fake(env: &[(&str, &OsStr)], health: bool) -> RunningFake {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();

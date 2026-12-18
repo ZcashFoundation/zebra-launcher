@@ -7,6 +7,7 @@ use launcher_core::{
     impls::{self, Impl},
     log_span::LogSpan,
     metrics::poller::{self, FAILURE_LIMIT},
+    process::InheritNone,
     supervisor::Listener,
 };
 use launcher_types::{MetricsSnapshot, Phase, PortRole, Status, metrics::names};
@@ -123,6 +124,7 @@ async fn spawn_fake(imp: &Impl) -> Fake {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
+        .inherit_none()
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();

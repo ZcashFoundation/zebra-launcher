@@ -531,6 +531,31 @@ fn set_env(cmd: &mut Command, imp: &Impl) {
     cmd.envs(imp.set_env.iter().copied());
 }
 
+/// A child that keeps none of this process's descriptors but its standard streams. On Unix it
+/// closes every IPv4 and IPv6 socket of this process as soon as it is forked, and every other
+/// descriptor when it runs its program, so a port probe made on another thread as it was forked
+/// is in the child for only a moment; elsewhere nothing changes. zebrad and its `--version`
+/// child are spawned so.
+pub trait InheritNone {
+    /// Makes the child keep none of this process's descriptors but its standard streams.
+    fn inherit_none(&mut self) -> &mut Self;
+}
+
+impl InheritNone for std::process::Command {
+    fn inherit_none(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        unix::inherit_none(self);
+        self
+    }
+}
+
+impl InheritNone for Command {
+    fn inherit_none(&mut self) -> &mut Self {
+        self.as_std_mut().inherit_none();
+        self
+    }
+}
+
 /// A `--version` probe process placed in its own process group (Unix) or kill-on-close job
 /// (Windows), so any descendants it spawns are killed as soon as the probe finishes or times out.
 pub(crate) struct VersionChild {
@@ -554,8 +579,9 @@ impl Drop for VersionChild {
     }
 }
 
-/// Spawns `binary --version` with `imp`'s environment, piped output, and full process-tree
-/// cleanup on drop ([`crate::impls::check_program`]).
+/// Spawns `binary --version` with `imp`'s environment, piped output, none of the launcher's
+/// other descriptors (on Unix, as zebrad), and full process-tree cleanup on drop
+/// ([`crate::impls::check_program`]).
 pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChild> {
     let mut cmd = Command::new(binary);
     cmd.arg("--version").stdin(Stdio::null());
@@ -563,7 +589,10 @@ pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChil
     cmd.kill_on_drop(true);
     set_env(&mut cmd, imp);
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        cmd.process_group(0);
+        unix::inherit_none(cmd.as_std_mut());
+    }
     #[cfg(windows)]
     windows::prepare(&mut cmd);
     #[cfg_attr(not(windows), allow(unused_mut))]

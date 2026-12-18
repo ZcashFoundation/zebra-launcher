@@ -63,6 +63,10 @@ const H: u64 = 3_551_204;
 /// How long an alert may take: a few steps of the rules, each 0.6 s apart, and a few rounds of
 /// the herd.
 const ALERT_WITHIN: Duration = Duration::from_secs(30);
+/// How long a test may run before it ends the test binary, as one whose runtime is wedged would
+/// otherwise run for hours ([`support::end_if_hung`]): the longest, the ignored real grid's,
+/// takes about 4 minutes.
+const HUNG_AFTER: Duration = Duration::from_secs(600);
 
 /// One fake node: its chain (`FAKE_ZEBRAD_CHAIN`), its mode (`FAKE_ZEBRAD_MODE`) and how slowly
 /// it answers `getblock` (`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`).
@@ -175,6 +179,7 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
 
 /// [`start`], with what `opts` changes.
 async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
+    support::end_if_hung(HUNG_AFTER);
     let Opts {
         perf,
         peers_every,
@@ -635,7 +640,8 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let nodes: Vec<_> = raised.iter().map(|a| a.node.clone()).collect();
     let ids = [&zeal.nodes[1].id, &zeal.nodes[2].id];
     assert_eq!(nodes, ids.map(|id| Some(id.clone())));
-    assert!(raised[1].text.contains(": crash, "), "{}", raised[1].text);
+    // The whole alert: its detail says how the node failed, if not by crashing.
+    assert!(raised[1].text.contains(": crash, "), "{:?}", raised[1]);
 
     zeal.panic.store(true, Ordering::SeqCst);
     let error = zeal.next(AlertKind::ZealError).await;

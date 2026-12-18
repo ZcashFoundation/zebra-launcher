@@ -25,7 +25,7 @@ use launcher_core::{
     nodes::NodeSpec,
     paths::Paths,
     peers::{PeerSample, Samples},
-    process::TreeProbe,
+    process::{InheritNone, TreeProbe},
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
         RecorderHandle, RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
@@ -3709,6 +3709,7 @@ fn a_killed_recorder_resumes_without_lowering_counters() {
         .env(CHILD, dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("the child starts");
     let stdout = child.stdout.take().expect("the child's stdout");

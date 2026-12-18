@@ -24,7 +24,7 @@ use launcher_core::{
     peers::Samples,
     pidfile,
     policy::{RestartPolicy, RevivePolicy},
-    process::TreeProbe,
+    process::{InheritNone, TreeProbe},
     recorder::{
         self, Latest, RecorderConfig, Sources,
         store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
@@ -2911,6 +2911,7 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn the orphan");
     pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
@@ -2962,6 +2963,7 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_data_from_being
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn the orphan");
     pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
@@ -3019,6 +3021,7 @@ async fn a_zakurad_left_by_an_earlier_launcher_run_is_named_as_zakurad() {
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn the orphan");
     pidfile::write(&node.paths.pidfile(), orphan.id(), &zakurad).expect("pid file");
@@ -3059,6 +3062,7 @@ async fn the_node_list_shows_a_zebrad_left_by_an_earlier_launcher_run() {
         .env("FAKE_ZEBRAD_MODE", "ok")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .inherit_none()
         .spawn()
         .expect("spawn the orphan");
     pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
