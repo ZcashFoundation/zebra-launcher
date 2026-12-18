@@ -150,10 +150,11 @@ fn next_port() -> u16 {
 
 /// `n` ports that were free a moment ago and that no other test got, of this binary or of
 /// another that runs meanwhile. A port is free when it binds over TCP on every address, as the
-/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so the copy
-/// that a process spawned meanwhile on another thread keeps until it runs its program holds the
-/// port from no probe and no listener after it. A listener's copy would, and so would a UDP
-/// socket's, so the port is not probed over UDP.
+/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so on Linux
+/// the copy that a process spawned meanwhile on another thread keeps until it runs its program
+/// holds the port from no probe and no listener after it (macOS refuses a bind of that exact
+/// address until then). A listener's copy would, and so would a UDP socket's, so the port is not
+/// probed over UDP.
 pub fn free_ports(n: usize) -> Vec<u16> {
     std::iter::repeat_with(next_port)
         .filter(|&port| port_refusal(PortRole::P2p, port).is_none())

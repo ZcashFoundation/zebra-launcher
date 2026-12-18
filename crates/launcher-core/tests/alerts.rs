@@ -640,7 +640,8 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let nodes: Vec<_> = raised.iter().map(|a| a.node.clone()).collect();
     let ids = [&zeal.nodes[1].id, &zeal.nodes[2].id];
     assert_eq!(nodes, ids.map(|id| Some(id.clone())));
-    assert!(raised[1].text.contains(": crash, "), "{}", raised[1].text);
+    // The whole alert: its detail says how the node failed, if not by crashing.
+    assert!(raised[1].text.contains(": crash, "), "{:?}", raised[1]);
 
     zeal.panic.store(true, Ordering::SeqCst);
     let error = zeal.next(AlertKind::ZealError).await;
