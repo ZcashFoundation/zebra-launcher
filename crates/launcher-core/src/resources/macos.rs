@@ -542,6 +542,7 @@ fn sysctl<T: Plain>(name: &CStr) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::InheritNone;
 
     fn me() -> Info {
         info(std::process::id()).expect("this process")
@@ -605,6 +606,7 @@ mod tests {
         };
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .inherit_none()
             .spawn()
             .expect("sleep starts");
         let pid = child.id();
@@ -668,6 +670,7 @@ mod tests {
         // Any other process, here a child, keeps the spawn check.
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .inherit_none()
             .spawn()
             .expect("sleep starts");
         let theirs = probe(child.id(), UNIX_EPOCH);
