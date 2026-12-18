@@ -198,3 +198,50 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
 fn same_ports(a: &NodeSpec, b: &NodeSpec) -> bool {
     a.ports.len() == b.ports.len() && a.ports.iter().all(|port| b.ports.contains(port))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Waker};
+
+    use launcher_core::{paths::Paths, settings::SettingsStore};
+    use launcher_types::status::Mode;
+
+    use super::*;
+
+    /// A website change the settings actor runs after a reload read the settings, but before the
+    /// reload's change, survives it: the reload applies the file's keys over the settings as the
+    /// actor holds them, not over a copy. The file's keys still apply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_website_change_queued_during_a_reload_survives_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let paths = Paths::new(dir.path(), dir.path(), dir.path().join("logs"));
+        let settings = SettingsStore::open_in(&paths, None, Mode::Headless)
+            .expect("a new folder has no launcher.json to refuse");
+        let (before, path) = (settings.current(), dir.path().join("headless.toml"));
+        assert!(before.perf.enabled);
+        let (data, crawl) = (dir.path().display().to_string(), !before.crawl_network);
+        let text = format!("data_dir = {data:?}\n[map]\ncrawl = {crawl}\n");
+        std::fs::write(&path, text).expect("the test's folder is writable");
+        let file = Arc::new(config::load(&path).expect("the file keeps the rules"));
+
+        // The actor waits for `go` first, with the website's change and then the reload's
+        // queued behind it: each sends its change at its first poll.
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let mut hold = Box::pin(settings.update(move |_| {
+            let _ = held.recv();
+        }));
+        let mut website = Box::pin(settings.update(|s| s.perf.enabled = false));
+        let mut reload = Box::pin(file_keys(&settings, file));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(hold.as_mut().poll(&mut cx).is_pending());
+        assert!(website.as_mut().poll(&mut cx).is_pending());
+        assert!(reload.as_mut().poll(&mut cx).is_pending());
+        go.send(()).expect("the actor waits for `go`");
+        hold.await.expect("the test's folder is writable");
+        website.await.expect("the test's folder is writable");
+        reload.await.expect("the test's folder is writable");
+        let after = settings.current();
+        assert!(!after.perf.enabled, "the website's change stays");
+        assert_eq!(after.crawl_network, crawl, "the file's key applies");
+    }
+}
