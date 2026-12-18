@@ -470,7 +470,8 @@ fn RemoveNode() -> impl IntoView {
         keep.set(Keep::Data);
         outcome.clear();
     });
-    let last = move || state.nodes.with(Vec::len) < 2;
+    // The desktop needs a node; the website's server may run none.
+    let last = move || !backend::is_web() && state.nodes.with(Vec::len) < 2;
     let name = move || node().info.with(|info| info.name.clone());
     let remove = move || {
         if removing.get_untracked() {

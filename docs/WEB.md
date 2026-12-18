@@ -7,7 +7,8 @@ the server's own screen: the Grafana and Docs pages, the folder buttons, diagnos
 updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
 says "read-only" beside Sign out, shows its forms read-only, and has no control that changes
 anything ([Commands](#commands)). A server with no node, none yet or none left after a
-reload, shows the overview, which says so, and no node page.
+reload or a removal (an admin may remove the last node, which the desktop keeps), shows the
+overview, which says so, and no node page.
 
 Zeal serves plain HTTP on loopback only by default. Reach it through an SSH tunnel, or serve it
 to other computers through a reverse proxy that does TLS, on a hostname of its own.
