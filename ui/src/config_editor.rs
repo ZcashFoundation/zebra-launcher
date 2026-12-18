@@ -29,6 +29,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::{AppState, Tab},
+    backend,
     components::transient::Transient,
     config_form::{
         Control, FIELDS, Field, FieldId, FormState, ParsedConfig, field_named, normalize,
@@ -996,8 +997,10 @@ impl ConfigEditor {
         })
     }
 
+    /// Whether Save (and Ctrl+S) applies the draft: never in a website viewer's session.
     pub fn can_save(self) -> bool {
-        self.load.with(|load| *load == Load::Ready)
+        backend::can_write()
+            && self.load.with(|load| *load == Load::Ready)
             && !self.saving()
             && self.dirty.get()
             && self.parsed.with(Result::is_ok)

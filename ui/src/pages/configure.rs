@@ -20,7 +20,8 @@ use leptos::{html, prelude::*};
 use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
-    app::AppState,
+    app::{AppState, Tab},
+    backend,
     components::{config_form_view::ZebradConfigForm, reset_config::ResetConfigButton},
     config_editor::{
         ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, not_started_message,
@@ -243,7 +244,7 @@ pub fn Configure() -> impl IntoView {
                             }
                         }}
                     </p>
-                    <p class="muted cfg-docs-link" hidden=move || !form_offered()>
+                    <p class="muted cfg-docs-link" hidden=move || !(form_offered() && Tab::Docs.visible(backend::get()))>
                         "Need the details of a setting? "
                         <button
                             type="button"
@@ -313,32 +314,34 @@ pub fn Configure() -> impl IntoView {
                         }}
                     </div>
                     <p class="cfg-status ok" role="status">{saved_view}</p>
-                    <div class="buttons">
-                        <button
-                            type="button"
-                            disabled=move || {
-                                editor.saving()
-                                    || !(editor.edited.get() || editor.has_invalid_edit())
-                            }
-                            on:click=move |_| editor.discard()
-                        >
-                            "Discard"
-                        </button>
-                        <button
-                            type="button"
-                            class="primary"
-                            disabled=move || !editor.can_save()
-                            on:click=move |_| editor.save()
-                        >
-                            {move || {
-                                if editor.saving() {
-                                    "Saving…".to_owned()
-                                } else {
-                                    save_label(editor.restarts(), program())
+                    {backend::can_write().then(|| view! {
+                        <div class="buttons">
+                            <button
+                                type="button"
+                                disabled=move || {
+                                    editor.saving()
+                                        || !(editor.edited.get() || editor.has_invalid_edit())
                                 }
-                            }}
-                        </button>
-                    </div>
+                                on:click=move |_| editor.discard()
+                            >
+                                "Discard"
+                            </button>
+                            <button
+                                type="button"
+                                class="primary"
+                                disabled=move || !editor.can_save()
+                                on:click=move |_| editor.save()
+                            >
+                                {move || {
+                                    if editor.saving() {
+                                        "Saving…".to_owned()
+                                    } else {
+                                        save_label(editor.restarts(), program())
+                                    }
+                                }}
+                            </button>
+                        </div>
+                    })}
                 </div>
             </div>
             <section class="config-reset">

@@ -69,7 +69,8 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
     }
 }
 
-/// The website's Sign out: it ends the session, and the reload shows the sign-in page.
+/// The website's Sign out: it ends the session, and the reload shows the sign-in page. A
+/// viewer's session shows a "read-only" badge before it.
 #[component]
 pub fn SignOut() -> impl IntoView {
     let sign_out = move |_| {
@@ -78,8 +79,11 @@ pub fn SignOut() -> impl IntoView {
             reload();
         })
     };
-    backend::is_web()
-        .then(|| view! { <button type="button" class="link" on:click=sign_out>"Sign out"</button> })
+    backend::is_web().then(|| {
+        let badge =
+            (!backend::can_write()).then(|| view! { <span class="chip">"read-only"</span> });
+        view! { {badge}<button type="button" class="link" on:click=sign_out>"Sign out"</button> }
+    })
 }
 
 fn reload() {

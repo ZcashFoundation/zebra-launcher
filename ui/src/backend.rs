@@ -25,7 +25,12 @@ impl Backend {
 }
 
 thread_local! {
-    static BACKEND: Backend = Backend::detect(tauri::is_tauri(), has_web_meta());
+    // A native build (the tests) has no page to look at: it plays the mock.
+    static BACKEND: Backend = if cfg!(target_arch = "wasm32") {
+        Backend::detect(tauri::is_tauri(), has_web_meta())
+    } else {
+        Backend::Mock
+    };
 }
 
 /// This page's backend, detected once.
@@ -41,6 +46,18 @@ pub fn is_mock() -> bool {
 /// Returns true on a page the website served.
 pub fn is_web() -> bool {
     get() == Backend::Web
+}
+
+/// Whether this page may change things ([`writes`]), which never changes while it is up: a
+/// sign-out reloads it.
+pub fn can_write() -> bool {
+    writes(get(), web::is_admin())
+}
+
+/// Whether a page on `backend` may change things: anywhere but in a website session that is
+/// not an admin's (`admin`). The UI only hides what it may not do: the server is the gate.
+pub fn writes(backend: Backend, admin: bool) -> bool {
+    backend != Backend::Web || admin
 }
 
 fn has_web_meta() -> bool {
@@ -79,5 +96,15 @@ mod tests {
         assert_eq!(Backend::detect(true, true), Backend::Tauri);
         assert_eq!(Backend::detect(false, true), Backend::Web);
         assert_eq!(Backend::detect(false, false), Backend::Mock);
+    }
+
+    #[test]
+    fn only_a_websites_viewer_may_not_write() {
+        for admin in [true, false] {
+            assert!(writes(Backend::Tauri, admin));
+            assert!(writes(Backend::Mock, admin));
+        }
+        assert!(writes(Backend::Web, true));
+        assert!(!writes(Backend::Web, false));
     }
 }

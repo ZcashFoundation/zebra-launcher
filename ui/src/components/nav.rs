@@ -6,6 +6,7 @@ use wasm_bindgen::JsCast;
 
 use crate::{
     app::{AppState, Badge, Tab},
+    backend,
     format::{shortcut_label, version_tag},
     pages::sign_in::SignOut,
 };
@@ -21,6 +22,10 @@ pub(crate) fn is_mac() -> bool {
 pub fn Nav() -> impl IntoView {
     let state = AppState::get();
     let mac = is_mac();
+    let tabs: Vec<Tab> = Tab::ALL
+        .into_iter()
+        .filter(|tab| tab.visible(backend::get()))
+        .collect();
     // The tab bar is the single node's: its network.
     let network = move || {
         state
@@ -40,15 +45,17 @@ pub fn Nav() -> impl IntoView {
                 <span class="brand-name">"Zeal"</span>
             </div>
             <nav class="tabs" role="tablist" aria-label="Pages">
-                {Tab::ALL
+                {tabs
+                    .clone()
                     .into_iter()
                     .map(|tab| {
                         let selected = move || state.tab.get() == tab;
                         // The ARIA tabs pattern: Tab reaches the active tab only (roving
                         // tabindex); the arrow keys, Home and End move within the bar and show
                         // the tab they land on.
+                        let tabs = tabs.clone();
                         let keydown = move |event: web_sys::KeyboardEvent| {
-                            let Some(next) = tab_for_key(tab, &event.key()) else {
+                            let Some(next) = tab_for_key_in(&tabs, tab, &event.key()) else {
                                 return;
                             };
                             event.prevent_default();
@@ -120,19 +127,9 @@ pub fn Nav() -> impl IntoView {
     }
 }
 
-/// The tab a key moves to from `current` in the tab bar: the neighbours for the arrow keys
-/// (wrapping around), the first and last tab for Home and End; `None` for any other key.
-fn tab_for_key(current: Tab, key: &str) -> Option<Tab> {
-    Some(match key {
-        "ArrowRight" => current.step(1),
-        "ArrowLeft" => current.step(-1),
-        "Home" => Tab::ALL[0],
-        "End" => Tab::ALL[Tab::ALL.len() - 1],
-        _ => return None,
-    })
-}
-
-/// The same keyboard rule for a node header's shorter tab list.
+/// The tab a key moves to from `current` among `tabs`, a tab bar's: the neighbours for the
+/// arrow keys (wrapping around), the first and last tab for Home and End; `None` for any other
+/// key.
 pub(crate) fn tab_for_key_in(tabs: &[Tab], current: Tab, key: &str) -> Option<Tab> {
     let index = tabs.iter().position(|tab| *tab == current)?;
     let next = match key {
@@ -176,6 +173,10 @@ pub(crate) fn network_class(network: Network) -> &'static str {
 mod tests {
     use super::*;
 
+    fn tab_for_key(current: Tab, key: &str) -> Option<Tab> {
+        tab_for_key_in(&Tab::ALL, current, key)
+    }
+
     #[test]
     fn arrow_keys_step_and_home_end_jump() {
         assert_eq!(tab_for_key(Tab::Dashboard, "ArrowRight"), Some(Tab::Peers));
@@ -200,6 +201,16 @@ mod tests {
         assert_eq!(tab_for_key(Tab::Grafana, "ArrowDown"), None);
         assert_eq!(tab_for_key(Tab::Grafana, "Enter"), None);
         assert_eq!(tab_for_key(Tab::Grafana, "Tab"), None);
+        // The website's bar, without Grafana and Docs, steps over them.
+        let web = [Tab::Logs, Tab::Configure, Tab::NodeSettings];
+        assert_eq!(
+            tab_for_key_in(&web, Tab::Logs, "ArrowRight"),
+            Some(Tab::Configure)
+        );
+        assert_eq!(
+            tab_for_key_in(&web, Tab::Configure, "ArrowRight"),
+            Some(Tab::NodeSettings)
+        );
     }
 
     #[test]

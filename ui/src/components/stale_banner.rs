@@ -5,7 +5,7 @@
 use launcher_types::{NodeKind, StaleProcessInfo};
 use leptos::{prelude::*, task::spawn_local};
 
-use crate::{api, app::AppState, components::node_commands::NodeCommands};
+use crate::{api, app::AppState, backend, components::node_commands::NodeCommands};
 
 /// What the banner says of `stale`, the earlier run's program still holding a node of `kind`.
 /// The program is named from the kind, not through `format::named`, which would rename a
@@ -47,9 +47,11 @@ pub fn StaleBanner() -> impl IntoView {
         Some(view! {
             <div class="banner banner-warn" role="alert">
                 <span>{text}</span>
-                <button class="primary" disabled=busy on:click=kill_and_start>
-                    {move || if busy() { "Stopping it…" } else { "Stop it and start" }}
-                </button>
+                {backend::can_write().then(|| view! {
+                    <button class="primary" disabled=busy on:click=kill_and_start>
+                        {move || if busy() { "Stopping it…" } else { "Stop it and start" }}
+                    </button>
+                })}
                 {move || error().map(|error| view! { <span class="error">{error}</span> })}
             </div>
         })

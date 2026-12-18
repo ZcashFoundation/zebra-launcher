@@ -18,6 +18,7 @@ use super::{PeersPage, blocks::BlockList, chosen};
 use crate::{
     api,
     app::AppState,
+    backend,
     charts::Range,
     clock,
     format::{bytes, thousands},
@@ -413,7 +414,8 @@ pub(super) fn MapCard(
             }
             _ => None,
         };
-        let button = button.map(|(label, cmd)| {
+        // Fetch and Cancel write the server's GeoIP table, which a website viewer may not.
+        let button = button.filter(|_| backend::can_write()).map(|(label, cmd)| {
             view! { <button type="button" on:click=move |_| send(cmd)>{label}</button> }
         });
         let any = !text.is_empty() || button.is_some();

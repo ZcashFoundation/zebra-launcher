@@ -11,6 +11,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::Tab,
+    backend,
     charts::{phase_note, sync_summary, widgets::Meter},
     clipboard::copy_to_clipboard,
     components::{
@@ -249,7 +250,13 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     // the chip or the buttons under the pointer.
     let level = Memo::new(move |_| verdict.with(|verdict| verdict.level));
     let headline = Memo::new(move |_| verdict.with(|verdict| verdict.headline.clone()));
-    let actions = Memo::new(move |_| verdict.with(|verdict| verdict.actions.clone()));
+    // The actions the backend and the session allow ([`Action::shown`]).
+    let (backend, can_write) = (backend::get(), backend::can_write());
+    let actions = Memo::new(move |_| {
+        let mut actions = verdict.with(|verdict| verdict.actions.clone());
+        actions.retain(|action| action.shown(backend, can_write));
+        actions
+    });
     // Per node: the card stays mounted while the user picks another node.
     let commands = RwSignal::new(NodeCommands::<String>::default());
 

@@ -370,6 +370,15 @@ pub fn open(target: OpenTarget) -> Result<(), String> {
         .map_err(|_| "the browser did not open it".into())
 }
 
+/// Whether the session is an admin's, who may change things: a viewer only reads.
+pub fn is_admin() -> bool {
+    with(|feed| {
+        feed.session
+            .as_ref()
+            .is_some_and(|s| s.role == launcher_types::web::Role::Admin)
+    })
+}
+
 /// Whether the server runs the releases Zeal downloads.
 pub fn releases_offered() -> bool {
     with(|feed| feed.session.as_ref().is_some_and(|s| s.releases_offered))

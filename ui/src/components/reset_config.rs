@@ -6,8 +6,8 @@ use launcher_types::NodeId;
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
-    api, app::AppState, components::node_commands::NodeCommands, format::data_change_allowed,
-    node_state::NodeState,
+    api, app::AppState, backend, components::node_commands::NodeCommands,
+    format::data_change_allowed, node_state::NodeState,
 };
 
 /// Whether the reset confirmation opened for `confirming` shows, and acts, while `selected` is
@@ -20,7 +20,8 @@ pub fn confirmation_open(confirming: Option<&NodeId>, selected: &NodeId) -> bool
 /// The reset button, its confirmation and the outcome, for `node`, or the selected node when
 /// it is not given. The backend only resets while the node is stopped or failed, so the button
 /// is disabled otherwise. A reset bumps [`NodeState::config_changed`] of the node; `disabled`
-/// blocks the button while the caller is busy (an edit or a save in progress).
+/// blocks the button while the caller is busy (an edit or a save in progress). A website viewer
+/// gets nothing.
 #[component]
 pub fn ResetConfigButton(
     #[prop(into, optional)] disabled: Signal<bool>,
@@ -75,7 +76,7 @@ pub fn ResetConfigButton(
         });
     };
 
-    view! {
+    backend::can_write().then(|| view! {
         <div class="reset-config">
             <div class="buttons">
                 <button
@@ -145,7 +146,7 @@ pub fn ResetConfigButton(
                     })
             }}
         </div>
-    }
+    })
 }
 
 #[cfg(test)]

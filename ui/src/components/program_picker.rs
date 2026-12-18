@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use launcher_types::{NodeKind, NodeProgram, ReleaseInfo, ReleaseState, ZebradChannel};
 use leptos::{prelude::*, task::spawn_local};
 
-use crate::{api, clock, components::zebrad_channel::ZebradChannelPicker, format};
+use crate::{api, backend, clock, components::zebrad_channel::ZebradChannelPicker, format};
 
 /// How often the release list is read again while a release downloads.
 const POLL: Duration = Duration::from_secs(2);
@@ -104,16 +104,16 @@ impl ProgramChoice {
         }
     }
 
-    /// Starts over for a new node of `kind`: Stable for Zebra; for Zakura the newest release on
-    /// Linux (picked once the list comes), a file elsewhere. The releases are not read again
-    /// until a picker shows.
+    /// Starts over for a new node of `kind`: Stable for Zebra off the website, which offers no
+    /// bundled zebrad; otherwise the newest release on Linux (picked once the list comes), a
+    /// file elsewhere. The releases are not read again until a picker shows.
     pub fn start_over(&self, kind: NodeKind) {
         self.show(&NodeProgram::Bundled);
         self.new_read();
         self.fetching.set(false);
         self.unlisted.set(None);
         self.releases.set(Vec::new());
-        self.source.set(if kind.bundled() {
+        self.source.set(if kind.bundled() && bundled_offered() {
             Source::Bundled
         } else if api::releases_offered() {
             Source::Release
@@ -256,6 +256,11 @@ impl ProgramChoice {
     }
 }
 
+/// Whether the backend offers the bundled zebrad: the website's server does not run it.
+fn bundled_offered() -> bool {
+    !backend::is_web()
+}
+
 /// Reads `kind`'s releases with `read` each time the picker comes `on_screen`, and while it is
 /// on screen, when the kind changes or a start of the node begins or ends the download of its
 /// release (`downloading`). Node settings stays mounted ([`crate::app::Tab::stays_mounted`]):
@@ -383,7 +388,7 @@ pub fn ProgramPicker(
             {choice.releases.with(Vec::is_empty).then(|| view! {
                 <p class="muted form-note">
                     "Zeal has not listed any releases yet. "
-                    <button type="button" on:click=refresh>"Look now"</button>
+                    {backend::can_write().then(|| view! { <button type="button" on:click=refresh>"Look now"</button> })}
                 </p>
                 {move || choice.unlisted.get().map(|text| view! { <p class="error" role="alert">{text}</p> })}
             })}
@@ -407,9 +412,9 @@ pub fn ProgramPicker(
                     prop:value=move || choice.tag.get()
                     on:input=move |event| choice.tag.set(event_target_value(&event))
                 />
-                <button type="button" disabled=move || !can_fetch() on:click=fetch>
-                    "Download now"
-                </button>
+                {backend::can_write().then(|| view! {
+                    <button type="button" disabled=move || !can_fetch() on:click=fetch>"Download now"</button>
+                })}
             </div>
             <p class="muted form-note">
                 "Verified with its project's signature. Zeal downloads it when the node starts, unless it has it already."
@@ -436,7 +441,7 @@ pub fn ProgramPicker(
         view! {
             <div class="form-row">
                 <code>{move || choice.file.get().unwrap_or_else(|| "No file chosen".to_owned())}</code>
-                <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button>
+                {backend::can_write().then(|| view! { <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button> })}
             </div>
             {file_note}
         }
@@ -446,7 +451,7 @@ pub fn ProgramPicker(
         [Source::Bundled, Source::Release, Source::File]
             .into_iter()
             .filter(move |source| match source {
-                Source::Bundled => kind.bundled(),
+                Source::Bundled => kind.bundled() && bundled_offered(),
                 Source::Release => offered,
                 Source::File => true,
             })

@@ -9,6 +9,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::{AppState, Tab},
+    backend,
     components::{
         outcome_note::OutcomeNote,
         ports_editor::{PortsEditor, ports_problem},
@@ -217,7 +218,12 @@ pub fn NodeSettings() -> impl IntoView {
     };
     let save = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if saving.get_untracked() || untrack(problem).is_some() || untrack(bad_ports).is_some() {
+        // Enter in a field submits the form, which a website viewer has no Save for.
+        if !backend::can_write()
+            || saving.get_untracked()
+            || untrack(problem).is_some()
+            || untrack(bad_ports).is_some()
+        {
             return;
         }
         let Some(change) = untrack(update) else {
@@ -381,39 +387,43 @@ pub fn NodeSettings() -> impl IntoView {
                     </p>
                     {refusal(Field::Ports)}
                 </fieldset>
-                <div class="buttons">
-                    <button
-                        type="button"
-                        disabled=move || saving.get() || (update().is_none() && program_problem().is_none())
-                        on:click=move |_| {
-                            show(node().info.with_untracked(Fields::of));
-                            outcome.clear();
-                        }
-                    >
-                        "Revert"
-                    </button>
-                    <button
-                        type="submit"
-                        class="primary"
-                        disabled=move || {
-                            saving.get() || update().is_none() || problem().is_some() || bad_ports().is_some()
-                        }
-                        title=move || program_problem().unwrap_or_default()
-                    >
-                        {move || if saving.get() { "Saving…" } else { "Save" }}
-                    </button>
-                    <OutcomeNote outcome=outcome.signal() />
-                </div>
+                {backend::can_write().then(|| view! {
+                    <div class="buttons">
+                        <button
+                            type="button"
+                            disabled=move || saving.get() || (update().is_none() && program_problem().is_none())
+                            on:click=move |_| {
+                                show(node().info.with_untracked(Fields::of));
+                                outcome.clear();
+                            }
+                        >
+                            "Revert"
+                        </button>
+                        <button
+                            type="submit"
+                            class="primary"
+                            disabled=move || {
+                                saving.get() || update().is_none() || problem().is_some() || bad_ports().is_some()
+                            }
+                            title=move || program_problem().unwrap_or_default()
+                        >
+                            {move || if saving.get() { "Saving…" } else { "Save" }}
+                        </button>
+                        <OutcomeNote outcome=outcome.signal() />
+                    </div>
+                })}
                 {move || restart_due().map(|what| view! {
                     <div class="banner" role="status">
                         {format!("The node takes its new {what} when it starts again. ")}
-                        <button
-                            type="button"
-                            disabled=move || restarting.with(|nodes| nodes.contains(&node()))
-                            on:click=restart_now
-                        >
-                            "Restart now"
-                        </button>
+                        {backend::can_write().then(|| view! {
+                            <button
+                                type="button"
+                                disabled=move || restarting.with(|nodes| nodes.contains(&node()))
+                                on:click=restart_now
+                            >
+                                "Restart now"
+                            </button>
+                        })}
                     </div>
                 })}
                 <fieldset>
@@ -436,9 +446,9 @@ pub fn NodeSettings() -> impl IntoView {
                     }}
                 </fieldset>
             </form>
-            <section class="settings node-settings">
-                <RemoveNode />
-            </section>
+            {backend::can_write().then(|| view! {
+                <section class="settings node-settings"><RemoveNode /></section>
+            })}
         </Show>
     }
 }

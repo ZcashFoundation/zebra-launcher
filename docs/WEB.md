@@ -2,8 +2,11 @@
 
 `zeal-headless` serves the desktop's interface to a browser ([HEADLESS.md](HEADLESS.md#the-website)
 covers the listener, the files and their headers). A browser signs in with a token and gets a
-session cookie. An admin session has every control the desktop has, and a viewer session reads
-what the desktop shows and changes nothing ([Commands](#commands)).
+session cookie. An admin session has every control the desktop has, but for what only works on
+the server's own screen: the Grafana and Docs pages, the folder buttons, diagnostics, the
+updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
+says "read-only" beside Sign out, and has no control that changes anything
+([Commands](#commands)). A server with no node opens on the overview, which says so.
 
 Zeal serves plain HTTP on loopback only by default. Reach it through an SSH tunnel, or serve it
 to other computers through a reverse proxy that does TLS, on a hostname of its own.
@@ -119,7 +122,8 @@ comes from `log_history` every second, and the node list, statuses, herds and a 
 They differ from the desktop's in a few ways:
 
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
-  whatever it is sent: they often hold a token.
+  whatever it is sent: they often hold a token. Settings shows the first digits of the
+  webhook URL's sha256 in their place.
 - `add_node` and `update_node` refuse a bundled zebrad, which only the desktop has (422).
 - What `headless.toml` names is the file's ([What headless.toml owns](#what-headlesstoml-owns)).
 - `log_history` answers from `since` as the desktop's stream starts: a gap marker for the lines
