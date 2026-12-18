@@ -133,10 +133,10 @@ impl NodeKind {
         self == NodeKind::Zebrad
     }
 
-    /// One sentence for the add-node dialog: what the kind is.
+    /// One sentence for the add-node card: what the kind is, not where its program comes from.
     pub fn summary(self) -> &'static str {
         match self {
-            NodeKind::Zebrad => "The Zcash Foundation's node. Bundled with Zeal.",
+            NodeKind::Zebrad => "The Zcash Foundation's node.",
             NodeKind::Zakura => {
                 "A Zebra fork built for scale, with block pruning and snapshots for a fast start."
             }
@@ -789,6 +789,18 @@ mod tests {
             serde_json::to_value(&event).unwrap(),
             serde_json::json!({"node": "zebrad-mainnet", "value": 7})
         );
+    }
+
+    #[test]
+    fn a_kinds_summary_says_nothing_of_where_its_program_comes_from() {
+        // The add-node card shows it on the desktop and on the website, whose server bundles
+        // no zebrad: the card's other line says where each one's program comes from.
+        for kind in NodeKind::ALL {
+            assert!(
+                !kind.summary().to_lowercase().contains("bundled"),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
