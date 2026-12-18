@@ -1181,7 +1181,8 @@ pub fn App() -> impl IntoView {
     set_interval(
         move || {
             let now = clock::now();
-            page_clock.wake_check(now, clock::mono());
+            // No wake on the website: the server never slept, and its times say what is stale.
+            (!backend::is_web()).then(|| page_clock.wake_check(now, clock::mono()));
             page_clock.second(now);
         },
         Duration::from_secs(1),

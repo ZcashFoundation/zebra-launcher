@@ -520,7 +520,8 @@ does: a step 30 s longer by the wall clock than by the monotonic one, which stop
 on Linux and macOS, or, the page shown throughout, a step of a minute or more by the
 monotonic clock, which counts a sleep on Windows (a sleep while hidden goes unnoticed there).
 It sets `AppState::woke_at`, from which the health verdict and the node summaries count a
-node's silence. `set_ui_visible` carries `AppState.shown` too, from the page's
+node's silence. The website skips it: the browser's computer may sleep, but the server kept
+watching its nodes, and its server clock's offset may step. `set_ui_visible` carries `AppState.shown` too, from the page's
 `visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
 window is in the tray does not start the ticks, and the last call has the state of now.
 
