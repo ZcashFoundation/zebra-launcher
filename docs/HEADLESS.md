@@ -1,0 +1,237 @@
+# zeal-headless
+
+`zeal-headless` is Zeal without a window, for a Linux server: it runs the nodes its config file
+names, serves the status document over HTTP and sends the alerts to a webhook
+([ALERTS.md](ALERTS.md)), on the same core as the desktop app (`launcher_core::zeal::start` in
+headless mode). It runs under systemd, or by hand.
+
+It is Linux only, as Zebra and Zakura publish Linux binaries only: built for another system it
+only says so and exits 2.
+
+## Install
+
+Each release has `zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz` and
+`zeal-headless-<version>-aarch64-unknown-linux-gnu.tar.gz` (glibc 2.35 or newer), listed in its
+signed `SHA256SUMS` and with a build provenance attestation
+([RELEASING.md](RELEASING.md)). Each holds the binary, `zeal-headless.service` and this
+file.
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --repo ZcashFoundation/zebra-launcher
+tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
+```
+
+From a checkout: `cargo build --release -p zeal-headless`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT; SIGHUP applies the config again ([Reloading](#reloading)) |
+| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
+| `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It uses the alert settings a start would: `launcher.json`'s, the file's `[alerts]` over them, then the environment's URLs |
+| `zeal-headless --version` | Prints the version |
+
+The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
+`~/.config/zeal/headless.toml` (`$XDG_CONFIG_HOME`).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Stopped cleanly |
+| 1 | Zeal could not start, a second signal cut the stop short, or `notify-test` got no 2xx |
+| 2 | The config is invalid, or `launcher.json` is from a newer Zeal (or this is not Linux) |
+| 3 | Another `zeal-headless` holds the data folder (`<data>/zeal.lock`) |
+
+## Config
+
+The file is TOML, at most 1 MiB. A key it does not know is an error, so a typo exits 2 instead
+of being ignored. The whole file is checked before anything starts.
+
+```toml
+data_dir = "/var/lib/zeal"           # default: $STATE_DIRECTORY, else $XDG_DATA_HOME/zeal-headless
+name = "bench-1"                     # default: the hostname; starts each webhook text
+status_addr = "127.0.0.1:9900"       # "" serves nothing
+revive = true                        # default true
+
+[alerts]
+webhook_url = ""                     # better: ZEAL_WEBHOOK_URL in an EnvironmentFile
+webhook_format = "text"              # "text" or "json"
+heartbeat_url = ""
+digest = true
+unreachable = true
+
+[releases]
+keep = 2                             # newest stable releases offered per kind, 1 to 10
+follow = []                          # ["zebrad", "zakura"] runs them as nodes (Follow mode)
+follow_network = "mainnet"
+follow_prune = true                  # Zakura only
+follow_min_free_gb = { zebrad = 350, zakura = 40 }
+
+[perf]
+enabled = true                       # default true
+baseline = { mainnet = "zebrad-v7-3-0" }   # default: each network's first zebrad node with figures
+
+[map]
+crawl = false                        # Network crawling: every reachable Zcash node sees this IP
+geoip = false                        # true downloads DB-IP's GeoIP table when it is missing and
+                                     # each month: 84.5 MB a month, about 1 GB a year
+
+[[node]]
+id = "zebrad-v7-3-0"
+kind = "zebrad"                      # "zebrad" or "zakura"
+program = { release = "v7.3.0" }     # or { file = "/opt/zebrad-main/zebrad" }
+network = "mainnet"                  # "mainnet" or "testnet"
+# ports = { p2p = 28233, rpc = 28232, metrics = 19999, health = 18080 }   # each optional
+
+[[node]]
+id = "zakura-v1-9-1"
+kind = "zakura"
+program = { release = "v1.9.1" }
+network = "mainnet"
+prune = true                         # Zakura only
+```
+
+| Key | Rule |
+|---|---|
+| `data_dir` | An absolute path. Zeal's files and each node's folder (`nodes/<id>`) go there |
+| `name` | 1 to 64 characters, none a control |
+| `status_addr` | An address and port. A loopback one by default; another is served with a warning ([ALERTS.md](ALERTS.md#status-server)) |
+| `revive` | A node that gave up is started again an hour later, doubling to a day ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)) |
+| `[alerts]` | As in [ALERTS.md](ALERTS.md#webhook); a key left out takes headless's default, in which `unreachable` is on |
+| `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
+| `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there |
+| `[map]` | `crawl`: [Network crawling](MAP.md#network-crawling), as the desktop's setting, off by default. `geoip`: keep [DB-IP's GeoIP table](MAP.md#geoip) current, off by default; on, Zeal downloads it when it has none and once the month has turned, and after a failure, as before DB-IP publishes the month, tries again a day later, a day that passes while the computer sleeps included (within a minute of the wake). Setting it on is the consent to those downloads |
+| `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
+| `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
+
+`ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
+and `launcher.json`'s while Zeal runs. They are never saved: unset one and restart, and its URL
+is gone. They are checked as the file's are: one that does not parse as a URL with a host
+(`http://:8080/hook`, a port over 65535) makes `check` and a start exit 2. The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
+digits of their sha256), and a mistake in the file is shown by its line and column, not its text. Every `ZEAL_*` variable is removed from the nodes' environment.
+
+### The file and launcher.json
+
+At each start the file is applied to `<data>/launcher.json`, which keeps everything Zeal needs
+between runs, ports given at the first start included:
+
+- A node the file names takes its program and the ports the file gives. Its kind, network and
+  `prune` are fixed: a change is refused (exit 2), so give the node another id.
+- A node the file named before and no longer names leaves the list. Its folder, with its chain,
+  stays in `<data>/nodes/<id>`, and naming it again takes it back.
+- A node the file never named stays as it is. A node follow mode made that the file names
+  becomes the file's: follow mode no longer touches it.
+- `status_addr`, `[alerts]`, `[perf]` and `[map] crawl` apply when the file sets them; left out,
+  `launcher.json` keeps its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
+  unless the file turns it off.
+
+### Reloading
+
+On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied to the running
+nodes in the same way:
+
+- A node the file no longer names is stopped and removed, its folder kept, even the last one.
+- A node whose ports changed is stopped, side by side with the removals and before any node is
+  added or changed, so that another node may take its old ports in the same reload; then it
+  starts on the new ones. A node whose program alone changed is restarted with it; any other
+  node runs on.
+- A node follow mode made that the file names becomes the file's at once, running on: follow
+  mode no longer touches it, even with a removal it planned before the reload. One whose
+  removal had already begun goes all the same, and the log says so.
+- A new node is added and started. One the file names again finds its folder, with its chain,
+  where it was left.
+- `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
+  environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
+  win over the file's. `[perf]` applies at the Alerts task's next tick, and `[map] crawl` at
+  once: the crawler starts or stops.
+- A new `name`, `status_addr`, `revive`, `[releases]` or `[map] geoip` key waits for a restart,
+  which the log says.
+
+A file that cannot be read or breaks a rule, a new `data_dir`, and a node whose kind, network or
+`prune` changed are logged as an error, and change nothing: the running config stays. A node
+that cannot be added, changed or removed (one still starting cannot be removed) is logged, and
+the rest applies; a later SIGHUP tries it again. A change refused for a port another change of
+the reload frees is tried again once that one is made, but two nodes cannot swap ports in one
+reload (move one to a free port first): a node stopped for new ports it cannot have starts again
+on its old ones. A restart that fails (a release that cannot be downloaded) leaves a node whose
+program alone changed running as it was, with the new program saved for its next start; one
+stopped for new ports fails as a start does.
+
+## Running
+
+At the start `zeal-headless` takes the data folder's lock, applies the config, starts the nodes
+set to start at launch (every node the file names), and tells systemd it is ready. Logs go to stderr without colours, filtered by `$ZEAL_LOG`
+(`info` by default, the `RUST_LOG` syntax); an event about a node goes to that node's log in its
+folder too. The nodes' own output stays in their folders (`nodes/<id>/zebrad.log`).
+
+On SIGTERM or SIGINT it stops every node, side by side, each within its stop grace (60 s, then it
+is killed), writes the history's last rows, and waits up to 10 s for the webhook's outbox to
+empty; then it exits 0. An alert left in the outbox is sent after the next start. A second
+SIGTERM or SIGINT during the stop kills the nodes at once and exits 1.
+
+## Follow mode
+
+Off by default. With `follow = ["zebrad", "zakura"]`, Zeal runs the newest stable releases of
+each kind as nodes on `follow_network`, as consmon does: the window of `[releases] keep`
+releases ([MULTI-NODE.md](MULTI-NODE.md#releases)). Once a minute, from a minute after the
+start:
+
+- A release new in the window gets a node `<kind>-<tag>-<network>` (`zebrad-v7-3-0-mainnet`) in
+  `<data>/nodes`, running that release, set to start at launch, pruned if it is a Zakura and
+  `follow_prune` is on, and started at once. Only when the volume of `<data>/nodes` has
+  `follow_min_free_gb` free for it beyond what each node follow mode made, the newer releases'
+  new nodes in the same minute included, may still take of its own `follow_min_free_gb` (a node
+  made a minute ago is nearly empty; their chain states are the Recorder's sizes, taken every 10
+  minutes, a node made since or a state too large to size as empty); otherwise VERSIONS says
+  "not started: low disk" once, with the free space left after that, and the node is made once
+  there is room.
+- A node follow mode made whose release left the window (superseded, published over 120 days
+  ago, or halted at its end of support) is stopped and removed **with its data**: two archives
+  take about 600 GB. One still starting is removed at a later minute.
+- A release of the window whose download or verification has failed for 2 days is unavailable:
+  VERSIONS says so, its node is removed as above, and none is made for it until a download of it
+  verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`, read up to
+  1 MiB), and so does which releases VERSIONS already said were not started.
+- Each change raises a VERSIONS alert ([ALERTS.md](ALERTS.md)).
+
+Follow mode touches only the nodes it made. A node the config file names, one with the id it
+would give, and one it made on another network or of a kind it no longer follows are never
+changed or removed. Nor does it make a node in a folder it finds in `<data>/nodes`, as one the
+file dropped keeps its chain there: VERSIONS says "not started" once, and the node is made once
+the folder is gone. A node it adds that cannot be set up or saved takes its new folder with it,
+so the next pass tries again. A kind whose window is empty, as before its release list was first fetched,
+is left as it is, and so is everything with `follow = []`: turning follow mode off leaves the
+nodes it made running.
+
+## systemd
+
+[`dist/zeal-headless.service`](../dist/zeal-headless.service) runs it as the user `zeal`, with its
+data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the file's
+webhook URLs) and the URLs in `/etc/zeal/secrets.env`:
+
+```sh
+sudo install -m 755 zeal-headless /usr/local/bin/
+sudo install -m 644 zeal-headless.service /etc/systemd/system/
+sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
+sudo install -d -m 755 /etc/zeal
+sudo install -m 644 headless.toml /etc/zeal/
+printf 'ZEAL_WEBHOOK_URL=https://hooks.example.com/...\n' | sudo install -m 600 /dev/stdin /etc/zeal/secrets.env
+sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal zeal-headless check --config /etc/zeal/headless.toml
+sudo systemctl enable --now zeal-headless
+```
+
+- **Notify.** `Type=notify`: `READY=1` once the nodes were started, `WATCHDOG=1` at each tick
+  of the alerts (every 10 s) against `WatchdogSec=180`, and `STOPPING=1` when the stop begins,
+  each a datagram to `$NOTIFY_SOCKET` (a path, or an abstract name after `@`).
+- **Check.** Outside the unit `$STATE_DIRECTORY` is not set, so a `check` run by hand reads
+  the `launcher.json` of the file's `data_dir`, else of `~/.local/share/zeal-headless`: give it
+  the unit's folder, as above, unless the file sets `data_dir`.
+- **Reload.** `ExecReload` runs `check` first, so `systemctl reload` fails on a broken file,
+  then sends SIGHUP.
+- **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
+  `TimeoutStopSec` must cover their stop: `check` prints the least value (100 s with the
+  default grace); the unit has 130.
+- **Restarts.** `Restart=on-failure`, except after exit 2 and 3, which a restart cannot mend.
+  Each restart of Zeal restarts its nodes, which are its children.
+- `ProtectHome` is not set, as a picked binary often lives under `/home`.

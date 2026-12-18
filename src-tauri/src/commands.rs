@@ -32,6 +32,7 @@ use launcher_types::{
     history::{SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
+    status::StatusDoc,
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -479,6 +480,19 @@ pub async fn get_peer_history(
 #[tauri::command]
 pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
     state.herd.views()
+}
+
+/// The status document (docs/ALERTS.md), which the Alerts task builds every
+/// 10 s, as `GET /status` serves it: without its alert list unless `alerts`.
+#[tauri::command]
+pub fn get_status_doc(state: State<'_, AppState>, alerts: bool) -> StatusDoc {
+    // The Arc is cloned first, so the watch is not held while the document is.
+    let shared = state.status.borrow().clone();
+    let mut doc = StatusDoc::clone(&shared);
+    if !alerts {
+        doc.alerts.clear();
+    }
+    doc
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and

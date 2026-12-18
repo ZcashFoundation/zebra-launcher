@@ -104,12 +104,13 @@ pub struct Controls {
 }
 
 /// What the phase allows, and only Stop while a start waits for its release to download: the
-/// stop ends that start.
+/// stop ends that start. A failed node waiting for its revive offers Stop too, which cancels it.
 pub fn controls(status: &Status) -> Controls {
     let (start, stop, restart) = match &status.phase {
         Phase::Stopped | Phase::Failed { .. } if status.downloading.is_some() => {
             (false, true, false)
         }
+        Phase::Failed { .. } if status.revive_at.is_some() => (true, true, false),
         Phase::Stopped | Phase::Failed { .. } => (true, false, false),
         Phase::Starting => (false, true, false),
         Phase::Running => (false, true, true),
@@ -517,6 +518,19 @@ mod tests {
             restart: false,
         };
         assert_eq!(controls(&downloading), stop_only);
+        // D2: a failed node waiting for its revive offers Stop, which cancels the revive.
+        let reviving = Status {
+            phase: Phase::Failed {
+                class: ExitClass::Crash,
+            },
+            revive_at: Some(SystemTime::UNIX_EPOCH),
+            ..Status::default()
+        };
+        let start_or_stop = Controls {
+            start: true,
+            ..stop_only
+        };
+        assert_eq!(controls(&reviving), start_or_stop);
     }
 
     #[test]

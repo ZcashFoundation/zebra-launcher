@@ -19,6 +19,7 @@
 //! | `config-error` | prints zebrad's config error to stderr and exits 1 |
 //! | `eos-warn` | like `ok`, plus the end-of-support warning on every heartbeat |
 //! | `eos-halt` | aborts with the end-of-support panic after start-up |
+//! | `eos-halt-later` | like `ok`, then aborts with the end-of-support panic once `FAKE_ZEBRAD_EXIT_AFTER_MS` has passed, as zebrad's hourly check does on a tip past its end of support |
 //! | `port-in-use` | aborts with the metrics-port panic before `Starting zebrad` |
 //! | `db-locked` | aborts with the database-lock panic during start-up |
 //! | `hang-on-signal` | ignores shutdown requests, so the supervisor must kill it |
@@ -49,6 +50,8 @@
 //! prints anything or handles shutdown requests: zebrad handles signals only
 //! once its runtime runs, just after `Starting zebrad`, so a `SIGTERM` before
 //! that ends it with the signal's default action.
+//! `FAKE_ZEBRAD_STOP_DELAY_MS` makes a graceful shutdown take that long, its
+//! RPC, metrics and health ports still bound, as zebrad's does.
 //! `FAKE_ZEBRAD_LINGER_MS` makes the fake leave a grandchild behind when it
 //! exits (except by a panic) that inherits stdout and stderr and lives that
 //! long, the way a zebrad subprocess could keep the pipes open: the
@@ -83,9 +86,14 @@
 //! network upgrades, eight peers with user agents and ping times, and an end
 //! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
-//! (`fake/chain.rs`) and zebrad's `-8` above it, `getblock <hash> 2` with the
-//! scripted blocks of `fake/chain.rs` (a benign coinbase, a hostile one and
-//! one over 1 MiB, by the hash's first byte) and zebrad's `-5` for any other,
+//! (`fake/chain.rs`, and its chain below) and zebrad's `-8` above it,
+//! `getbestblockheightandhash` with its tip, the hash as zebrad 8.0.0 and Zakura 1.10.0 send it:
+//! 32 numbers, the bytes in internal order (the reverse of `getblockhash`'s hex),
+//! `getblock <hash> 1` with the `hash`, `height`,
+//! `size`, `nTx`, `previousblockhash` and `time` of a block up to 1,000 below its tip (`-8`
+//! for any other hash), `getblock <hash> 2` with the scripted blocks of `fake/chain.rs` (a
+//! benign coinbase, a hostile one and one over 1 MiB, by the hash's first byte) and zebrad's
+//! `-5` for any other,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
@@ -108,7 +116,9 @@
 //! wait that long before its answer (the connection is closed after 10 s),
 //! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
 //! the JSON-RPC error `-32000`; several methods are separated by commas. Such
-//! a call is counted as it arrives.
+//! a call is counted as it arrives. `FAKE_ZEBRAD_RPC_DELAY_MS=N` makes every
+//! counted call wait `N` ms before its answer, and `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N`
+//! makes `getblock` wait `N` ms more, for the perf prober's tests.
 //!
 //! `FAKE_ZEBRAD_PEERS=<file>` names a JSON object that the fake reads again at each request
 //! (`fake/peers.rs`), so a test can change its peers while it runs. Each key it has replaces
@@ -134,17 +144,46 @@
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
+//! `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H,epoch_ms=T,lag_ms=L,jitter_ms=J,skip=K,sizes=S/S"`
+//! scripts its chain (`fake/chain.rs`), for the alert tests: a tip that moves, and forks. Any
+//! key may be left out, and lines separate entries as commas do. `FAKE_ZEBRAD_CONTROL=<file>`
+//! names a file of the same entries that the fake reads again at each call that needs the
+//! chain, over the variable's, so a test can split, heal or stall a chain while it runs (write
+//! it whole and rename it in place). A control file over 4,096 bytes, one that cannot be read
+//! or a wrong entry fails each such call with `-32000`, and `/ready` with 500:
+//!
+//! | key | default | gives |
+//! |---|---|---|
+//! | `start` | 2,500,000 | the tip at `Starting zebrad` |
+//! | `rate` | 0 | blocks a second from then, a decimal up to 1,000, `/s` optional; the tip is counted from start-up, so a new `start` or `rate` moves it at once |
+//! | `headers_ahead` | 0 | `headers` and `estimatedheight` that far above the tip, and `verificationprogress` their ratio |
+//! | `stall_at` | none | the height the tip stops at (`none` clears it); one below the tip takes the tip back |
+//! | `fork_at` | 0 | the last block every seed shares |
+//! | `fork_seed` | 0 | the blocks above `fork_at`, the best block and `getblockhash`'s: 0 is the unscripted fake's chain, any other seed a fork of its own |
+//! | `ready_at` | 0 | the height from which `/ready` answers 200 |
+//! | `connections` | 8 | `getinfo`'s `connections` |
+//! | `epoch_ms` | start-up | the time in ms the tip moves from, so fakes given one share a schedule: on the monotonic clock on Unix (`chain::schedule_clock`), the Unix time elsewhere |
+//! | `lag_ms` | 0 | each block shows that much later on this fake, up to 10,000 |
+//! | `jitter_ms` | 0 | and up to that much more, a delay of its own for each height (seeded by `fork_seed`), up to 10,000; a block shows once the blocks below it show |
+//! | `skip` | 0 | every `skip`-th height shows only through its child: the tip shows its parent instead |
+//! | `sizes` | 1500 | `getblock`'s sizes in bytes, up to 16 `/`-separated, taken in turn by height; `nTx` is one per 2,500 B, plus one |
+//!
+//! Heights fit zebrad's `u32`. `getbestblockheightandhash` and `getblock` follow the chain
+//! with the variables or without. With either variable `getblockchaininfo` answers the chain's
+//! `blocks`, `headers`, `estimatedheight`, `verificationprogress` and `bestblockhash`, and
+//! `getinfo` its `blocks` and `connections`; without, the tip stays at 2,500,000.
+//!
 //! When the config sets `health.listen_addr`, the fake binds it as zebrad's
 //! health endpoint, the same way, and answers `GET /healthy` with 200 and
 //! `GET /ready` with 503 until `FAKE_ZEBRAD_READY_AT_MS` (default 0) have
-//! passed since `Starting zebrad`, then with 200.
+//! passed since `Starting zebrad` and the tip is at the chain's `ready_at`, then with 200.
 //!
 //! `fakegetcallcounts` answers an object with one count per key, since the
 //! start; its own calls are not counted:
 //!
 //! | key | counts |
 //! |---|---|
-//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses`, `getblock` | the calls of that method, answered or refused |
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses`, `getbestblockheightandhash`, `getblock` | the calls of that method, answered or refused |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
 //! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
@@ -636,14 +675,7 @@ async fn run(
             );
             return ExitCode::SUCCESS;
         }
-        "eos-halt" => panic_and_abort(
-            "zebrad/src/components/sync/end_of_support.rs:91:9",
-            &format!(
-                "{} refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
-                product(),
-                reported_version()
-            ),
-        ),
+        "eos-halt" => eos_halt(),
         // Zakura's panic hook prints the report of a panic it catches, as of a peer's task,
         // and the node runs on.
         "caught-panic" => {
@@ -678,6 +710,9 @@ async fn run(
             // `FAKE_ZEBRAD_EXIT_AFTER_MS`: done, once the burn is.
             if let Some(burn) = burn {
                 let _ = burn.join();
+            }
+            if mode == "eos-halt-later" {
+                eos_halt();
             }
             log(
                 "INFO",
@@ -854,7 +889,8 @@ type ShutdownFuture = std::pin::Pin<
 >;
 
 /// Sleeps for `duration` unless a shutdown request arrives first. On a request
-/// prints zebrad's shutdown lines and returns true, except in `hang-on-signal`
+/// prints zebrad's shutdown lines, waits `FAKE_ZEBRAD_STOP_DELAY_MS` with its listeners
+/// still bound, and returns true, except in `hang-on-signal`
 /// mode, which ignores requests and keeps sleeping.
 async fn sleep_unless_shutdown(
     duration: Duration,
@@ -872,6 +908,7 @@ async fn sleep_unless_shutdown(
                     continue;
                 }
                 log_shutdown(request.unwrap_or(Shutdown::StdinClosed));
+                tokio::time::sleep(env_millis("FAKE_ZEBRAD_STOP_DELAY_MS", 0)).await;
                 return true;
             }
             _ = &mut sleep => return false,
@@ -981,16 +1018,21 @@ fn metrics_page(path: &str) -> (&'static str, Cow<'static, str>) {
 }
 
 /// zebrad's health endpoint: `/healthy` always, and `/ready`, counted, once
-/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad`.
+/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad` and the tip is at the chain's
+/// `ready_at`; 500 while the control file cannot be read.
 fn health_page(path: &str) -> (&'static str, Cow<'static, str>) {
     let (status, body) = match path {
         "/healthy" => ("200 OK", "ok"),
         "/ready" => {
             READY_ASKS.fetch_add(1, Ordering::Relaxed);
             let ready_at = env_millis("FAKE_ZEBRAD_READY_AT_MS", 0);
-            match STARTED.get() {
-                Some(started) if started.elapsed() >= ready_at => ("200 OK", "ok"),
-                _ => ("503 Service Unavailable", "syncing"),
+            let timed = STARTED
+                .get()
+                .is_some_and(|started| started.elapsed() >= ready_at);
+            match chain_now() {
+                Err(_) => ("500 Internal Server Error", "control file"),
+                Ok(now) if timed && now.tip >= now.chain.ready_at => ("200 OK", "ok"),
+                Ok(_) => ("503 Service Unavailable", "syncing"),
             }
         }
         _ => ("404 Not Found", ""),
@@ -1167,7 +1209,7 @@ async fn serve_connection(
 }
 
 /// The methods the fake counts, in the order of [`CALL_COUNTS`].
-const METHODS: [&str; 8] = [
+const METHODS: [&str; 9] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
@@ -1175,11 +1217,12 @@ const METHODS: [&str; 8] = [
     "getdeprecationinfo",
     "getblockhash",
     "getnodeaddresses",
+    "getbestblockheightandhash",
     "getblock",
 ];
 
 /// How often each of [`METHODS`] was called.
-static CALL_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static CALL_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
 /// `GET /ready` requests on the health endpoint.
@@ -1218,6 +1261,12 @@ async fn handle_rpc(body: &[u8]) -> Value {
             if let Some(delay) = slow_method_delay(method) {
                 tokio::time::sleep(delay).await;
             }
+            let getblock = match method {
+                "getblock" => env_u64("FAKE_ZEBRAD_GETBLOCK_DELAY_MS", 0),
+                _ => 0,
+            };
+            let delay = env_u64("FAKE_ZEBRAD_RPC_DELAY_MS", 0).saturating_add(getblock);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
                 return json!({
                     "jsonrpc": "2.0",
@@ -1238,8 +1287,37 @@ async fn handle_rpc(body: &[u8]) -> Value {
                     "error": { "code": code, "message": "simulated failure" },
                 });
             }
-            if method == "getblockhash" {
-                return block_hash_answer(id, request.get("params"));
+            let now = match method {
+                "getblockchaininfo"
+                | "getinfo"
+                | "getblockhash"
+                | "getbestblockheightandhash"
+                | "getblock" => match chain_now() {
+                    Ok(now) => Some(now),
+                    Err(err) => {
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": err },
+                        });
+                    }
+                },
+                _ => None,
+            };
+            match (&now, method) {
+                (Some(now), "getblockhash") => {
+                    return block_hash_answer(id, request.get("params"), now);
+                }
+                (Some(now), "getbestblockheightandhash") => {
+                    let hash = internal_order(&now.chain.hash(now.tip));
+                    let best = json!({ "height": now.tip, "hash": hash });
+                    return json!({ "jsonrpc": "2.0", "id": id, "result": best });
+                }
+                // `getblock <hash> 2` is Origins', below.
+                (Some(now), "getblock") if !verbosity_2(request.get("params")) => {
+                    return block_answer(id, request.get("params"), now);
+                }
+                _ => {}
             }
             if method == "getblock" {
                 let hash = request.get("params").and_then(|params| params.get(0));
@@ -1268,7 +1346,11 @@ async fn handle_rpc(body: &[u8]) -> Value {
                 }
                 None => {}
             }
-            let result = match canned(method) {
+            let result = match now {
+                Some(now) => on_chain(method, canned(method), &now),
+                None => canned(method),
+            };
+            let result = match result {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
                 mut info
                     if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 =>
@@ -1307,15 +1389,70 @@ fn named_in(name: &str, method: &str) -> bool {
     std::env::var(name).is_ok_and(|list| list.split(',').any(|entry| entry.trim() == method))
 }
 
+/// The chain the answers follow now ([`chain::scripted`]), and its tip.
+struct Now {
+    chain: chain::Chain,
+    tip: u64,
+    /// Whether `FAKE_ZEBRAD_CHAIN` or `FAKE_ZEBRAD_CONTROL` is set: `getblockchaininfo` keeps its
+    /// canned heights and best block otherwise.
+    scripted: bool,
+}
+
+/// The chain now, its tip counted from `Starting zebrad`; the error's text when the control
+/// file cannot be read or an entry is wrong.
+fn chain_now() -> Result<Now, String> {
+    let scripted = chain::scripted()?;
+    let is_scripted = scripted.is_some();
+    let chain = scripted.unwrap_or_default();
+    let elapsed = match chain.epoch_ms {
+        Some(epoch) => chain::schedule_clock().saturating_sub(Duration::from_millis(epoch)),
+        None => STARTED.get().map_or(Duration::ZERO, Instant::elapsed),
+    };
+    Ok(Now {
+        tip: chain.tip(elapsed),
+        chain,
+        scripted: is_scripted,
+    })
+}
+
+/// `result`, the canned answer of `method`, on the chain `now`: `getinfo`'s `blocks` and
+/// `connections`, and a scripted chain's heights, progress and best block in
+/// `getblockchaininfo`.
+fn on_chain(method: &str, mut result: Value, now: &Now) -> Value {
+    let pairs = match method {
+        "getinfo" => vec![
+            ("blocks", json!(now.tip)),
+            ("connections", json!(now.chain.connections)),
+        ],
+        "getblockchaininfo" if now.scripted => {
+            let headers = now.tip.saturating_add(now.chain.headers_ahead);
+            // A ratio of two heights: `as` loses only digits a progress does not show.
+            let progress = now.tip as f64 / headers.max(1) as f64;
+            vec![
+                ("blocks", json!(now.tip)),
+                ("headers", json!(headers)),
+                ("estimatedheight", json!(headers)),
+                ("verificationprogress", json!(progress)),
+                ("bestblockhash", json!(now.chain.hash(now.tip))),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    for (key, value) in pairs {
+        result[key] = value;
+    }
+    result
+}
+
 /// `getblockhash [height]`: the hash of a block up to the tip, and zebrad's
 /// error above it or for a height that isn't one.
-fn block_hash_answer(id: Value, params: Option<&Value>) -> Value {
+fn block_hash_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
     let height = params
         .and_then(|params| params.get(0))
         .and_then(Value::as_i64);
     match height.and_then(|height| u64::try_from(height).ok()) {
-        Some(height) if height <= chain::TIP => {
-            json!({ "jsonrpc": "2.0", "id": id, "result": chain::block_hash(height) })
+        Some(height) if height <= now.tip => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": now.chain.hash(height) })
         }
         _ => json!({
             "jsonrpc": "2.0",
@@ -1323,6 +1460,60 @@ fn block_hash_answer(id: Value, params: Option<&Value>) -> Value {
             "error": { "code": -8, "message": "Provided index is greater than the current tip" },
         }),
     }
+}
+
+/// Whether `getblock`'s `params` ask for verbosity 2.
+fn verbosity_2(params: Option<&Value>) -> bool {
+    params
+        .and_then(|params| params.get(1))
+        .and_then(Value::as_u64)
+        == Some(2)
+}
+
+/// A hash in display order (64 hex digits) as zebrad's and Zakura's `getbestblockheightandhash`
+/// sends it: its 32 bytes in internal order, the reverse of the display's, as numbers.
+fn internal_order(hex: &str) -> Vec<u8> {
+    let byte = |at: usize| u8::from_str_radix(hex.get(at..at + 2).unwrap_or_default(), 16);
+    let mut bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| byte(at).expect("the fake's own hashes are 64 hex digits"))
+        .collect();
+    bytes.reverse();
+    bytes
+}
+
+/// `getblock <hash> 1`: the block of that hash up to 1,000 below the tip, in zebrad's fields
+/// that perf reads, and zebrad's error for any other.
+fn block_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
+    let hash = params
+        .and_then(|params| params.get(0))
+        .and_then(Value::as_str);
+    let height = (now.tip.saturating_sub(1_000)..=now.tip)
+        .rev()
+        .find(|&height| hash == Some(now.chain.hash(height).as_str()));
+    let Some(height) = height else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -8, "message": "block not found" },
+        });
+    };
+    let (size, transactions) = now.chain.size(height);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    let mut block = json!({
+        "hash": hash,
+        "height": height,
+        "confirmations": now.tip - height + 1,
+        "size": size,
+        "nTx": transactions,
+        "time": time,
+    });
+    if let Some(parent) = height.checked_sub(1) {
+        block["previousblockhash"] = json!(now.chain.hash(parent));
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "result": block })
 }
 
 /// `getinfo`'s `errors` and `errorstimestamp` (unix seconds): the warning in
@@ -1584,6 +1775,18 @@ fn log(level: &str, spans: Option<&str>, target: &str, message: &str) {
 /// Mimics a release-build panic: Rust's panic header on stderr, the message on
 /// the next line, then an abort (release zebrad uses `panic = "abort"`), or
 /// as Zakura, whose panics unwind, exit code 101.
+/// zebrad's end-of-support panic.
+fn eos_halt() -> ! {
+    panic_and_abort(
+        "zebrad/src/components/sync/end_of_support.rs:91:9",
+        &format!(
+            "{} refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
+            product(),
+            reported_version()
+        ),
+    )
+}
+
 fn panic_and_abort(location: &str, message: &str) -> ! {
     eprintln!(
         "\nthread 'main' ({}) panicked at {location}:",

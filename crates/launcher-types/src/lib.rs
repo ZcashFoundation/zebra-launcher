@@ -15,6 +15,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod alerts;
 mod health;
 pub mod herd;
 pub mod history;
@@ -22,7 +23,9 @@ pub mod map;
 pub mod metrics;
 mod nodes;
 pub mod peers;
+pub mod perf;
 mod resources;
+pub mod status;
 mod tick;
 mod zebrad;
 
@@ -382,7 +385,8 @@ pub enum Phase {
         /// How many crashes happened in the current window.
         crashes: u32,
     },
-    /// zebrad will not be restarted until the user intervenes.
+    /// zebrad gave up: it is not restarted until the user intervenes, or, in headless, a revive
+    /// comes ([`Status::revive_at`]).
     Failed {
         /// Why.
         class: ExitClass,
@@ -395,7 +399,8 @@ impl Phase {
     /// or crashed and is scheduled to restart ([`Phase::Backoff`]). Such a
     /// node is restarted by a configuration change and brought back after a
     /// launcher update; a [`Phase::Stopping`] node is left stopped, unless a
-    /// start follows its stop (a restart, a configuration change).
+    /// start follows its stop (a restart, a configuration change). A failed node waiting for a
+    /// revive is not active by its phase: [`Status::will_run`] counts it.
     pub fn is_active(&self) -> bool {
         matches!(
             self,
@@ -403,9 +408,10 @@ impl Phase {
         )
     }
 
-    /// No zebrad runs and none is scheduled: [`Phase::Stopped`], or
-    /// [`Phase::Failed`], which waits for the user. Only then may the node
-    /// data change. [`Phase::Stopping`] is neither active nor settled.
+    /// No zebrad runs and the phase schedules none: [`Phase::Stopped`], or [`Phase::Failed`],
+    /// which waits for the user or a revive ([`Status::revive_at`]). The node data may change
+    /// only once no revive is scheduled either ([`Status::is_settled`]). [`Phase::Stopping`] is
+    /// neither active nor settled.
     pub fn is_settled(&self) -> bool {
         matches!(self, Phase::Stopped | Phase::Failed { .. })
     }
@@ -476,11 +482,16 @@ pub struct Status {
     #[serde(default = "default_true")]
     pub stop_is_graceful: bool,
     /// Automatic restarts after a crash since the launcher started: every
-    /// scheduled restart that was carried out. Starts the user asked for and
+    /// scheduled restart or revive that was carried out. Starts the user asked for and
     /// configuration changes do not count. A status from a backend without
     /// the field reads as zero.
     #[serde(default)]
     pub restarts: u32,
+    /// When a node that gave up ([`Phase::Failed`]) is started again, if a revive is scheduled
+    /// (headless only); a stop cancels it. A status from a backend without the field reads as
+    /// none.
+    #[serde(default)]
+    pub revive_at: Option<SystemTime>,
     /// How the last requested stop went, once one has finished: how long
     /// zebrad took to exit and whether the launcher had to kill it. A stop
     /// requested after zebrad had already exited is not one.
@@ -540,7 +551,8 @@ fn default_true() -> bool {
 /// How a requested stop went ([`Status::last_stop`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopReport {
-    /// When the stop was requested.
+    /// When the stop was requested: [`Self::exited_at`] less the stop's length by the
+    /// monotonic clock, so a wall clock stepped meanwhile never puts it after the exit.
     pub requested_at: SystemTime,
     /// When zebrad's exit was recorded.
     pub exited_at: SystemTime,
@@ -548,6 +560,20 @@ pub struct StopReport {
     /// the grace period, or this platform cannot stop it gracefully
     /// ([`Status::stop_is_graceful`]).
     pub forced: bool,
+}
+
+impl Status {
+    /// zebrad runs or will without the user: its phase is active ([`Phase::is_active`]), or it
+    /// gave up and a revive is scheduled ([`Self::revive_at`]).
+    pub fn will_run(&self) -> bool {
+        self.phase.is_active() || self.revive_at.is_some()
+    }
+
+    /// No zebrad runs and none will without the user: its phase is settled
+    /// ([`Phase::is_settled`]) and no revive is scheduled. Only then may the node data change.
+    pub fn is_settled(&self) -> bool {
+        self.phase.is_settled() && self.revive_at.is_none()
+    }
 }
 
 impl Default for Status {
@@ -565,6 +591,7 @@ impl Default for Status {
             stale: None,
             stop_is_graceful: true,
             restarts: 0,
+            revive_at: None,
             last_stop: None,
             build: None,
             program: None,
@@ -674,10 +701,54 @@ pub struct Settings {
     /// The light or dark look, or following the operating system. Files
     /// without it follow the system.
     pub theme: Theme,
+    /// The webhook, the heartbeat and the digest (docs/ALERTS.md, "Webhook").
+    pub alerts: alerts::AlertSettings,
+    /// Where the desktop serves the status document over HTTP (docs/ALERTS.md, "Status
+    /// server"), read as Zeal starts. `None`, the default, serves nothing.
+    pub status_addr: Option<SocketAddr>,
+    /// Perf measuring (docs/PERF.md).
+    pub perf: PerfSettings,
     /// Network crawling: Zeal connects to other Zcash nodes to find the
     /// reachable ones and hear which announces each block first, and keeps
     /// what it finds in memory only (docs/MAP.md). Off unless turned on.
     pub crawl_network: bool,
+}
+
+/// Whether perf measures, and each network's baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerfSettings {
+    /// The networks with 2 synced nodes or more are measured: on by default.
+    pub enabled: bool,
+    pub baseline: Baselines,
+}
+
+impl Default for PerfSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            baseline: Baselines::default(),
+        }
+    }
+}
+
+/// The node each network's others are compared with; `None`, or a node not on the network,
+/// takes its first zebrad node with figures (docs/PERF.md, "Figures").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Baselines {
+    pub mainnet: Option<NodeId>,
+    pub testnet: Option<NodeId>,
+}
+
+impl Baselines {
+    /// `network`'s.
+    pub fn of(&self, network: Network) -> Option<&NodeId> {
+        match network {
+            Network::Mainnet => self.mainnet.as_ref(),
+            Network::Testnet => self.testnet.as_ref(),
+        }
+    }
 }
 
 impl Settings {
@@ -706,6 +777,9 @@ impl Default for Settings {
             grafana_url: None,
             first_run_done: false,
             theme: Theme::System,
+            alerts: alerts::AlertSettings::default(),
+            status_addr: None,
+            perf: PerfSettings::default(),
             crawl_network: false,
         }
     }
@@ -1515,6 +1589,25 @@ mod tests {
         }
         assert!(!Phase::Stopping.is_active());
         assert!(!Phase::Stopping.is_settled());
+    }
+
+    /// S10 review: a failed node waiting for a revive (headless) runs again without the user, so
+    /// it is not settled and will run.
+    #[test]
+    fn a_revive_to_come_makes_a_failed_node_one_that_will_run() {
+        let failed = Status {
+            phase: Phase::Failed {
+                class: ExitClass::Crash,
+            },
+            ..Status::default()
+        };
+        assert!(failed.is_settled() && !failed.will_run());
+        let reviving = Status {
+            revive_at: Some(SystemTime::UNIX_EPOCH),
+            ..failed
+        };
+        assert!(!reviving.is_settled() && reviving.will_run());
+        assert!(Status::default().is_settled() && !Status::default().will_run());
     }
 
     #[test]

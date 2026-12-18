@@ -15,6 +15,15 @@
 //! is 4 weeks or less (`end_of_support`); the peer list is no tier: PeerWatch polls it
 //! ([`crate::peers`]). A running node with a health address is asked its `/ready`
 //! ([`Tier::Ready`]), which is no RPC call: its failures are no RPC problem.
+//!
+//! While the plan of its network probes a running node ([`MonitorConfig::perf`]), a prober asks
+//! its tip every tick ([`crate::perf`]), and the monitor follows what it sees ([`ProbeTip`]):
+//! while the probes answer, each answer refreshes `updated_at` and ends the RPC problem, and the
+//! tip tier is asked once each new block's `getblock` ended, and at least every
+//! [`TIP_WHILE_PROBED`]. A failing probe, other than a missing method, changes nothing the
+//! monitor publishes: the tip tier goes back to its cadence until a probe answers again. An
+//! answer the monitor cannot read is logged once per run, and so are probes that keep failing,
+//! whatever the failure ([`perf::KEPT_FAILING`]).
 
 use std::{
     future::Future,
@@ -28,14 +37,16 @@ use std::{
 
 use launcher_herd::herd::spacing;
 use launcher_types::{
-    EosInfo, Network, NodeDetails, NodeStats, Phase, RpcProblem, RpcProblemKind, Status, ValuePool,
-    herd::BlockRef,
+    EosInfo, Network, NodeDetails, NodeId, NodeStats, Phase, RpcProblem, RpcProblemKind, Status,
+    ValuePool, herd::BlockRef,
 };
 use serde_json::json;
 use tokio::sync::watch;
 
 use crate::{
     log_span::LogSpan,
+    nodes::NodeSpec,
+    perf::{self, PerfLink, PerfPlan, ProbeTip, Prober, ProberConfig, tracker::index},
     rpc::{
         BlockchainInfo, DeprecationInfo, EndOfService, Info, MempoolInfo, RpcClient, RpcError,
         active_upgrade, zat_to_zec,
@@ -44,7 +55,7 @@ use crate::{
 };
 
 /// The JSON-RPC error code for an unknown method.
-const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 
 /// How many tiers there are.
 const TIERS: usize = 5;
@@ -52,6 +63,9 @@ const TIERS: usize = 5;
 const TIP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a call of any other tier may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest between two calls of the tip while a prober's probes answer.
+pub const TIP_WHILE_PROBED: Duration = Duration::from_secs(60);
+
 /// The most a node's tip may lag its estimated height, at Mainnet target spacing, for its end
 /// of support to be dated by that lag ([`eos_from`]). zebrad projects the estimate from its tip
 /// block's time at target spacing, and the chain has run about 0.5 % slower than that, so the
@@ -160,6 +174,7 @@ impl Cadence {
     pub fn interval(&self, tier: Tier, polled: &Polled, starting: bool) -> Duration {
         match tier {
             Tier::Tip if starting => self.starting,
+            Tier::Tip if polled.probing => TIP_WHILE_PROBED,
             Tier::Tip => self.tip,
             Tier::Info => self.info,
             Tier::Mempool => self.mempool,
@@ -192,6 +207,8 @@ pub struct Polled {
     started: [Option<Instant>; TIERS],
     /// The last end-of-support check failed in a way that may pass next time, or found no tip.
     eos_retry: bool,
+    /// A prober asks the tip and its probes answer ([`TIP_WHILE_PROBED`]).
+    probing: bool,
 }
 
 impl Polled {
@@ -223,6 +240,9 @@ pub struct MonitorConfig {
     /// The node's supervisor, whose starting runs the first answer of their tip marks ready
     /// ([`SupervisorHandle::mark_ready`]). A node's runtime gives it.
     pub supervisor: Option<SupervisorHandle>,
+    /// Perf probing: the link every node's monitor gets, and the node's spec, whose network
+    /// picks the plan and whose id the plan's probe set names. `None` never probes.
+    pub perf: Option<(PerfLink, watch::Receiver<NodeSpec>)>,
 }
 
 impl MonitorConfig {
@@ -235,6 +255,7 @@ impl MonitorConfig {
             requests: Arc::default(),
             span: LogSpan::Current,
             supervisor: None,
+            perf: None,
         }
     }
 }
@@ -256,6 +277,8 @@ pub struct MonitorOutput {
     /// The client of the current run, for the node's other callers: its
     /// clones share its cookie, its connections and its request counter.
     pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// What the node's probers saw, kept across its runs ([`crate::perf`]).
+    pub probe: watch::Receiver<ProbeTip>,
 }
 
 /// The sending halves of a [`MonitorOutput`].
@@ -264,6 +287,7 @@ struct Outputs {
     details: watch::Sender<Option<NodeDetails>>,
     rpc_error: watch::Sender<Option<RpcProblem>>,
     rpc: watch::Sender<Option<RpcClient>>,
+    probe: Arc<watch::Sender<ProbeTip>>,
 }
 
 impl Outputs {
@@ -291,7 +315,17 @@ impl Outputs {
     /// and give it their error.
     fn failed(&self, tier: Tier, err: &RpcError, problem: &mut Option<RpcProblem>) {
         tracing::debug!(%err, ?tier, "polling zebrad failed");
-        let (message, kind) = (err.to_string(), err.kind());
+        self.note_failure(err.to_string(), err.kind(), problem);
+    }
+
+    /// Notes a failure with `message` and `kind`: the first starts the problem, the others
+    /// count on it and give it theirs.
+    fn note_failure(
+        &self,
+        message: String,
+        kind: RpcProblemKind,
+        problem: &mut Option<RpcProblem>,
+    ) {
         match problem {
             Some(problem) => {
                 problem.failures = problem.failures.saturating_add(1);
@@ -318,11 +352,13 @@ pub fn spawn(status: watch::Receiver<Status>, mut config: MonitorConfig) -> Moni
     let (details_tx, details) = watch::channel(None);
     let (rpc_error_tx, rpc_error) = watch::channel(None);
     let (rpc_tx, rpc) = watch::channel(None);
+    let (probe_tx, probe) = watch::channel(ProbeTip::default());
     let outputs = Outputs {
         stats: stats_tx,
         details: details_tx,
         rpc_error: rpc_error_tx,
         rpc: rpc_tx,
+        probe: Arc::new(probe_tx),
     };
     let span = std::mem::take(&mut config.span).here();
     tokio::spawn(span.instrument(run(status, config, outputs)));
@@ -331,6 +367,7 @@ pub fn spawn(status: watch::Receiver<Status>, mut config: MonitorConfig) -> Moni
         details,
         rpc_error,
         rpc,
+        probe,
     }
 }
 
@@ -396,6 +433,19 @@ struct Run {
     health: Option<SocketAddr>,
     /// Whether `/ready` last answered 200.
     ready: Option<bool>,
+    /// The prober while the plan probes the run.
+    prober: Option<Prober>,
+    /// The prober's last probe answered, so the probes stand in for the tip's cadence
+    /// ([`Polled::probing`]): not until a new prober's first answer, nor while its probes fail.
+    probe_answers: bool,
+    /// The node answered that it has no `getbestblockheightandhash`: the run is not probed.
+    unsupported: bool,
+    /// The run logged an answer to a probe that it cannot read.
+    told_unreadable: bool,
+    /// The run logged that its probes kept failing ([`perf::KEPT_FAILING`]).
+    told_failing: bool,
+    /// The block whose `getblock` the tip tier last followed.
+    followed: Option<[u8; 32]>,
 }
 
 impl Run {
@@ -413,7 +463,100 @@ impl Run {
             eos: None,
             health: None,
             ready: None,
+            prober: None,
+            probe_answers: false,
+            unsupported: false,
+            told_unreadable: false,
+            told_failing: false,
+            followed: None,
         }
+    }
+
+    /// Starts a prober when `plan` probes the node and it has the method, and stops it when the
+    /// plan no longer does.
+    fn probe(
+        &mut self,
+        plan: Option<(PerfPlan, NodeId, &PerfLink)>,
+        tip: &Arc<watch::Sender<ProbeTip>>,
+    ) {
+        match plan.filter(|_| !self.unsupported) {
+            Some(_) if self.prober.is_some() => {}
+            Some((plan, node, link)) => {
+                self.prober = Some(perf::spawn(ProberConfig {
+                    rpc: self.client.clone(),
+                    node,
+                    run: self.id,
+                    tick: plan.tick,
+                    epoch: plan.epoch,
+                    link: link.clone(),
+                    tip: Arc::clone(tip),
+                }));
+                self.probe_answers = false;
+            }
+            None => self.prober = None,
+        }
+        self.polled.probing = self.prober.is_some() && self.probe_answers;
+    }
+
+    /// Follows what the prober saw. An answer refreshes the statistics' `updated_at`, ends the
+    /// RPC problem and lets the probes stand in for the tip's cadence; a block whose `getblock`
+    /// ended makes the tip due, so `getblockchaininfo` comes after the `getblock`, not beside it.
+    /// A failure changes nothing it publishes: the tip tier goes back to its cadence, and its
+    /// answers keep the statistics fresh and its failures are the RPC problem. The first answer of
+    /// the run that cannot be read is logged at `warn`, with what was wrong, and so are the run's
+    /// probes once they kept failing, whatever the failure ([`perf::KEPT_FAILING`] in a row): no
+    /// record or figure shows a node whose probes never answer.
+    fn follow(&mut self, tip: &ProbeTip, problem: &mut Option<RpcProblem>, out: &Outputs) {
+        if tip.unsupported {
+            tracing::info!("zebrad has no getbestblockheightandhash: it is left out of perf");
+            self.unsupported = true;
+            return;
+        }
+        // Only a run with a prober follows one.
+        self.probe_answers = tip.failing.is_none();
+        self.polled.probing = self.probe_answers;
+        match &tip.failing {
+            Some(failure) => {
+                let unreadable = matches!(
+                    failure.kind,
+                    RpcProblemKind::Invalid | RpcProblemKind::TooLarge
+                );
+                let kept_failing = failure.in_a_row >= perf::KEPT_FAILING;
+                if unreadable && !self.told_unreadable {
+                    self.told_unreadable = true;
+                    tracing::warn!(
+                        what = %failure.message,
+                        "zebrad's answer to getbestblockheightandhash cannot be read: perf has \
+                         none of its blocks while the probes back off, and its tip is polled as \
+                         usual"
+                    );
+                } else if kept_failing && !self.told_failing {
+                    self.told_failing = true;
+                    tracing::warn!(
+                        what = %failure.message,
+                        in_a_row = failure.in_a_row,
+                        "zebrad's getbestblockheightandhash keeps failing: perf has none of its \
+                         blocks while the probes back off, and its tip is polled as usual"
+                    );
+                } else {
+                    tracing::debug!(failure.message, "probing zebrad's tip failed");
+                }
+                return;
+            }
+            None => {
+                if problem.take().is_some() {
+                    out.rpc_error.send_replace(None);
+                }
+                if let Some((_, at)) = &mut self.tip {
+                    *at = SystemTime::now();
+                }
+                if tip.block_done && self.followed != Some(tip.hash) {
+                    self.followed = Some(tip.hash);
+                    self.polled.started[Tier::Tip.index()] = None;
+                }
+            }
+        }
+        self.publish(out);
     }
 
     /// The tiers this run polls: only the tip until it has answered, so no other call fails
@@ -547,6 +690,12 @@ impl Run {
             Answer::Info(Err(err)) => out.failed(Tier::Info, &err, problem),
             Answer::Mempool(Err(err)) => out.failed(Tier::Mempool, &err, problem),
         }
+        self.publish(out);
+    }
+
+    /// Publishes the statistics and details, once `getinfo` and `getmempoolinfo` have come
+    /// back.
+    fn publish(&self, out: &Outputs) {
         if !(self.heard[Tier::Info.index()] && self.heard[Tier::Mempool.index()]) {
             return;
         }
@@ -618,6 +767,17 @@ impl Run {
     }
 }
 
+/// Resolves once the plan of the node's network changes; never without perf probing.
+async fn plan_changed(perf: &mut Option<(PerfLink, watch::Receiver<NodeSpec>)>) {
+    if let Some((link, spec)) = perf {
+        let network = spec.borrow().network;
+        if link.plans[index(network)].changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// Puts `new` in `current` when they differ; whether it did.
 fn replace<T: PartialEq>(current: &mut T, new: T) -> bool {
     let changed = *current != new;
@@ -648,6 +808,8 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
     let cadence = config.cadence;
     let mut current: Option<Run> = None;
     let mut problem: Option<RpcProblem> = None;
+    let mut perf = config.perf.clone();
+    let mut probe = out.probe.subscribe();
     loop {
         let (rpc_addr, starting, run_id, health) = {
             let status = status.borrow_and_update();
@@ -679,6 +841,20 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
             }
         };
         run.health = health;
+        let plan = perf
+            .as_mut()
+            .filter(|_| !starting)
+            .and_then(|(link, spec)| {
+                let spec = spec.borrow();
+                let plan = link.plans[index(spec.network)].borrow_and_update().clone();
+                plan.probes(&spec.id)
+                    .then(|| (plan, spec.id.clone(), &*link))
+            });
+        if run.prober.is_none() {
+            // Written by an earlier prober, which no longer runs: no wake for the next one.
+            probe.mark_unchanged();
+        }
+        run.probe(plan, &out.probe);
 
         let now = Instant::now();
         // From when the monitor first sees the run starting: the tip is polled more often in
@@ -699,6 +875,11 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
                 }
             }
             () = tokio::time::sleep(wait) => {}
+            Ok(()) = probe.changed(), if run.prober.is_some() => {
+                let tip = probe.borrow_and_update().clone();
+                run.follow(&tip, &mut problem, &out);
+            }
+            () = plan_changed(&mut perf) => {}
             changed = status.changed() => if changed.is_err() { return },
             () = out.closed() => return,
         }
@@ -967,6 +1148,7 @@ mod tests {
             details: watch::channel(None).0,
             rpc_error: watch::channel(None).0,
             rpc: watch::channel(None).0,
+            probe: Arc::new(watch::channel(ProbeTip::default()).0),
         };
         (Run::new(client, 1), outputs, stats_rx)
     }
@@ -1112,6 +1294,281 @@ mod tests {
         );
     }
 
+    /// While probed and its probes answer, the tip is asked every minute, and once after each
+    /// new block's `getblock` ended, and each answer refreshes `updated_at` and ends the RPC
+    /// problem. A failing probe changes none of that (M6: zebrad 8.0.0's answer, which Zeal could
+    /// not read, cost every 1-minute row its `rd` and flapped `rpc_error` on healthy nodes): the
+    /// tip goes back to its 10 s cadence, whose answers and failures count as ever, until a probe
+    /// answers again. A node without the method is probed no more.
+    #[test]
+    fn a_probed_run_follows_its_prober() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, tip(), p, &out);
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, info(), p, &out);
+        come_back(&mut run, mempool(), p, &out);
+        // As `Run::probe` leaves it once a prober's probes answer.
+        run.polled.probing = true;
+        let answering = ProbeTip {
+            hash: [6; 32],
+            ..ProbeTip::default()
+        };
+        run.follow(&answering, p, &out);
+        assert!(!cadence.due(Tier::Tip, &run.polled, t0 + cadence.tip, false));
+        assert!(cadence.due(Tier::Tip, &run.polled, t0 + TIP_WHILE_PROBED, false));
+        let first = stats.borrow().clone().expect("published").updated_at;
+        // The tip tier last answered a minute ago: only the probes keep the statistics fresh.
+        let old = first - TIP_WHILE_PROBED;
+        run.tip.as_mut().expect("the tip answered").1 = old;
+        run.publish(&out);
+        let published = stats.borrow().clone();
+
+        let failing = |kind, in_a_row| ProbeTip {
+            failing: Some(crate::perf::ProbeFailure {
+                kind,
+                message: "unexpected RPC response: invalid type: sequence".into(),
+                in_a_row,
+            }),
+            ..answering.clone()
+        };
+        // The last has kept failing, which is logged once and changes nothing more.
+        for (kind, in_a_row) in [
+            (RpcProblemKind::Invalid, 1),
+            (RpcProblemKind::Timeout, 2),
+            (RpcProblemKind::Rpc(-32603), perf::KEPT_FAILING),
+        ] {
+            run.follow(&failing(kind, in_a_row), p, &out);
+            assert_eq!(*p, None, "a failing probe is no RPC problem: {kind:?}");
+            assert_eq!(*out.rpc_error.borrow(), None, "{kind:?}");
+            assert_eq!(
+                *stats.borrow(),
+                published,
+                "nor refreshes anything: {kind:?}"
+            );
+            assert!(
+                cadence.due(Tier::Tip, &run.polled, t0 + cadence.tip, false),
+                "the tip is polled on its cadence again: {kind:?}"
+            );
+        }
+        // The usual polls go on: their answers refresh the statistics and their failures are
+        // the problem, which a failing probe leaves as it is and the tip's next answer ends.
+        let t1 = t0 + cadence.info;
+        run.start_due(&cadence, t1, false);
+        come_back(&mut run, tip(), p, &out);
+        let polled = stats.borrow().clone().expect("published").updated_at;
+        assert!(polled >= first, "the tip's answer refreshes updated_at");
+        let refused = RpcError::Rpc {
+            code: -32000,
+            message: "busy".into(),
+        };
+        come_back(&mut run, Answer::Info(Err(refused)), p, &out);
+        let problem = p.clone();
+        assert_eq!(
+            problem.as_ref().map(|p| p.kind),
+            Some(RpcProblemKind::Rpc(-32000))
+        );
+        run.follow(&failing(RpcProblemKind::Invalid, 1), p, &out);
+        assert_eq!(*p, problem, "a failing probe leaves the problem as it is");
+        assert_eq!(*out.rpc_error.borrow(), problem);
+        come_back(&mut run, mempool(), p, &out);
+        run.start_due(&cadence, t1 + cadence.tip, false);
+        come_back(&mut run, tip(), p, &out);
+        assert_eq!(*p, None, "the tip's answer ends it");
+        run.tip.as_mut().expect("the tip answered").1 = old;
+
+        let again = ProbeTip {
+            hash: [7; 32],
+            ..ProbeTip::default()
+        };
+        run.follow(&again, p, &out);
+        let refreshed = stats.borrow().clone().expect("published").updated_at;
+        assert!(
+            refreshed >= first,
+            "the probe's answer refreshes updated_at"
+        );
+        assert!(
+            !cadence.due(Tier::Tip, &run.polled, t1 + cadence.tip * 2, false),
+            "the probes stand in for the tip's cadence again"
+        );
+        let done = ProbeTip {
+            block_done: true,
+            ..again
+        };
+        run.follow(&done, p, &out);
+        assert!(
+            cadence.due(Tier::Tip, &run.polled, t0, false),
+            "after the getblock"
+        );
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, tip(), p, &out);
+        run.follow(&done, p, &out);
+        assert!(
+            !cadence.due(Tier::Tip, &run.polled, t0, false),
+            "once per block"
+        );
+
+        let unsupported = ProbeTip {
+            unsupported: true,
+            ..ProbeTip::default()
+        };
+        run.follow(&unsupported, p, &out);
+        assert!(run.unsupported);
+    }
+
+    /// Sends each event of this thread as one line: its level, then its fields, `name=value`.
+    struct Lines(std::sync::mpsc::Sender<String>);
+
+    struct Line(String);
+
+    impl tracing::field::Visit for Line {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!(" {}={value:?}", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            let _ = self.0.send(line.0);
+        }
+    }
+
+    /// The lines logged while two [`Run`]s each follow `tips`, one list per try, the last list a
+    /// try with a warning in it, or the third.
+    fn follow_logs(tips: &[&ProbeTip]) -> Vec<Vec<String>> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
+        // As in peers.rs's log test: a second dispatcher, idle, has every callsite ask each one
+        // registered, and a run that misses a line, as another test's thread registered its
+        // callsite meanwhile, rebuilds the interest cache and runs again, up to 3 times.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let mut runs: Vec<Vec<String>> = Vec::new();
+        for _ in 0..3 {
+            tracing::callsite::rebuild_interest_cache();
+            for _ in 0..2 {
+                let (mut run, out, _stats) = run_and_outputs();
+                for tip in tips {
+                    run.follow(tip, &mut None, &out);
+                }
+            }
+            let lines: Vec<String> = rx.try_iter().collect();
+            let warned = lines.iter().any(|line| line.starts_with("WARN"));
+            runs.push(lines);
+            if warned {
+                break;
+            }
+        }
+        drop(guard);
+        runs
+    }
+
+    /// The warnings among `lines`.
+    fn warns(lines: &[String]) -> Vec<String> {
+        let warn = |line: &&String| line.starts_with("WARN");
+        lines.iter().filter(warn).cloned().collect()
+    }
+
+    /// A failed probe's [`ProbeTip`], the `in_a_row`th failure in a row.
+    fn failing(kind: RpcProblemKind, message: &str, in_a_row: u32) -> ProbeTip {
+        ProbeTip {
+            failing: Some(crate::perf::ProbeFailure {
+                kind,
+                message: message.into(),
+                in_a_row,
+            }),
+            ..ProbeTip::default()
+        }
+    }
+
+    /// An answer to a probe that the monitor cannot read is logged at `warn` once per run, with
+    /// what was wrong; the same again, and any other failure, at `debug` only, until the probes
+    /// have kept failing ([`perf::KEPT_FAILING`]). In M6 zebrad 8.0.0's answers failed 64 times
+    /// a minute with nothing logged at `info`.
+    #[test]
+    fn an_unreadable_probe_answer_is_logged_once_per_run() {
+        let wrong = "unexpected RPC response: invalid type: sequence, expected a borrowed string";
+        let unreadable = |in_a_row| failing(RpcProblemKind::Invalid, wrong, in_a_row);
+        let timeout = failing(RpcProblemKind::Timeout, "the probe timed out", 2);
+        let runs = follow_logs(&[&unreadable(1), &timeout, &unreadable(3), &unreadable(4)]);
+        let last = warns(runs.last().expect("a run"));
+        assert_eq!(last.len(), 2, "once per run: {runs:?}");
+        assert!(last.iter().all(|line| line.contains(wrong)), "{last:?}");
+        assert!(runs.iter().all(|lines| warns(lines).len() <= 2), "{runs:?}");
+    }
+
+    /// Probes that keep failing, whatever the failure, are logged at `warn` once per run, at the
+    /// [`perf::KEPT_FAILING`]th failure in a row, when they have backed off to about one a
+    /// minute; the ones before and after at `debug` only. Before, a node that answered every
+    /// probe with an error code other than `-32601` (say `-32603`, from a later zebrad or
+    /// Zakura), an HTTP status or an empty answer, or let every probe time out, logged nothing
+    /// at `info` or above, and perf had none of its blocks, as in M6.
+    #[test]
+    fn probes_that_keep_failing_are_logged_once_per_run() {
+        let message = "RPC error -32000: not ready";
+        let tips: Vec<ProbeTip> = (1..=perf::KEPT_FAILING + 2)
+            .map(|in_a_row| failing(RpcProblemKind::Rpc(-32000), message, in_a_row))
+            .collect();
+        let runs = follow_logs(&tips.iter().collect::<Vec<_>>());
+        let last = warns(runs.last().expect("a run"));
+        assert_eq!(last.len(), 2, "once per run: {runs:?}");
+        let at = format!("in_a_row={}", perf::KEPT_FAILING);
+        assert!(
+            last.iter()
+                .all(|line| line.contains(message) && line.contains(&at)),
+            "{last:?}"
+        );
+        assert!(runs.iter().all(|lines| warns(lines).len() <= 2), "{runs:?}");
+    }
+
+    /// A new run's prober forgets what its node's last prober saw: after a run without
+    /// `getbestblockheightandhash`, an upgraded node whose first probe fails is still probed.
+    /// The failure is no RPC problem, and the tip keeps its cadence.
+    #[tokio::test]
+    async fn a_new_prober_forgets_the_last_runs_missing_method() {
+        let (mut run, out, _stats) = run_and_outputs();
+        out.probe.send_replace(ProbeTip {
+            unsupported: true,
+            ..ProbeTip::default()
+        });
+        let mut probe = out.probe.subscribe();
+        let (link, _ends) = perf::link();
+        let node = NodeId::new("a").expect("a valid id");
+        let plan = PerfPlan {
+            measure: true,
+            probe: Arc::new([node.clone()].into()),
+            ..PerfPlan::off()
+        };
+        let probed = || Some((plan.clone(), node.clone(), &link));
+        run.probe(probed(), &out.probe);
+        // The made-up address has no cookie: the first probe fails.
+        let woke = tokio::time::timeout(Duration::from_secs(5), probe.changed()).await;
+        woke.expect("the first probe ends")
+            .expect("the monitor holds the sender");
+        let tip = probe.borrow_and_update().clone();
+        let p = &mut None;
+        run.follow(&tip, p, &out);
+        assert!(tip.failing.is_some(), "{tip:?}");
+        assert!(p.is_none(), "the failure is no problem: {tip:?}");
+        assert!(!run.unsupported, "{tip:?}");
+        run.probe(probed(), &out.probe);
+        assert!(run.prober.is_some(), "still probed");
+        let cadence = Cadence::default();
+        let now = Instant::now();
+        run.polled.start(Tier::Tip, now);
+        assert!(cadence.due(Tier::Tip, &run.polled, now + cadence.tip, false));
+    }
+
     /// A node far behind, as in a first sync, is not asked its end of support (bugs-sweep-4
     /// V13). zebrad projects its estimated height from the tip block's time at target spacing,
     /// and the chain has run slower than that: from a tip at NU5 (1,687,104) the estimate,
@@ -1152,6 +1609,7 @@ mod tests {
             details,
             rpc_error,
             rpc,
+            probe: _,
         } = spawn(
             status_rx,
             MonitorConfig::new(

@@ -3,6 +3,12 @@
 //! ([`Engine::answer`]) until it needs no more, then classifies the nodes and the herd
 //! ([`Engine::finish`]). It has no clock of its own: durations come from [`Now::mono`], and
 //! [`Now::wall`] only judges how old the statistics are and detects a wake.
+//!
+//! Once the round's own probes are answered, the same round runs the split check
+//! ([`HerdView::splits`]): every pair of chains its nodes are on, syncing nodes included,
+//! searched down to genesis. Its probes share the round's budget and come after the engine's,
+//! and its answers are kept apart, so the agreement is the same with it or without it. A split
+//! it can't check again in a round stays as the last round showed it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,21 +19,25 @@ use launcher_types::{
     ExitClass, Level, Network, NodeId, NodeKind, NodeStats, Phase, STALE_AFTER, SYNCED_PROGRESS,
     herd::{
         BlockRef, Branch, BuildTag, ExcludedWhy, Family, HerdState, HerdView, NodeInHerd, Relation,
-        Side,
+        Side, Split as ChainSplit,
     },
 };
 
 use super::{
     roles::family,
-    search::{Answers, Fork, Outcome, Placement, Probe, ProbeResult, fork_search, place},
+    search::{Answers, Fork, Outcome, Placed, Placement, Probe, ProbeResult, fork_search, place},
     spacing::{
         DEBOUNCE, MAX_REORG, PROBATION, SHORT_PROBATION, SpacingMeter, Thresholds, target_spacing,
     },
     verdict,
 };
 
-/// The most probes one round asks; the rest wait for the next round.
+/// The most probes one round asks, the split check's included; the rest wait for the next
+/// round.
 pub const MAX_PROBES: usize = 64;
+
+/// The most split-check hints kept, one for each pair of nodes on two sides of a split.
+const MAX_SPLIT_HINTS: usize = 256;
 
 /// A round this much later by the wall clock than by the monotonic one followed a sleep.
 const WAKE_SLACK: Duration = Duration::from_secs(30);
@@ -107,9 +117,23 @@ struct Memory {
     /// height then, and whether it was on it ([`CATCHING_CHECK_EVERY`]).
     checked: Option<(Duration, u32, bool)>,
     unknown_since: Option<Duration>,
+    /// While catching up: where the split check holds it.
+    split_tip: Option<SplitHold>,
     shown: Option<Relation>,
     /// A state waiting for the debounce: its kind, since when, and in how many rounds.
     pending: Option<(&'static str, Duration, u32)>,
+}
+
+/// Where the split check holds a catching-up node while its tip climbs, for
+/// [`CATCHING_CHECK_EVERY`]: at one tip, with the other nodes' hashes it read at the heights
+/// that place it and find its forks. Their new tips would drop those answers within
+/// [`MAX_REORG`] and ask them again in every round; held, they are the node's check for the
+/// hold, as the engine's own check of it is.
+#[derive(Clone, Debug)]
+struct SplitHold {
+    since: Duration,
+    tip: BlockRef,
+    read: BTreeMap<(NodeId, u32), String>,
 }
 
 impl Memory {
@@ -121,6 +145,7 @@ impl Memory {
         self.failed_rounds = 0;
         self.aside_until = None;
         self.checked = None;
+        self.split_tip = None;
         self.seen_at = None;
         self.near_since = None;
         self.through = false;
@@ -163,6 +188,12 @@ struct Round {
     now: Option<Now>,
     members: Vec<Member>,
     asked: BTreeSet<Probe>,
+    /// The split check's nodes and the tips it places them at.
+    split_tips: Vec<(NodeId, BlockRef)>,
+    /// The probes only the split check asked: their answers are its own.
+    split_asked: BTreeSet<Probe>,
+    /// How many of the nodes run: with fewer than two the herd is off.
+    running: usize,
 }
 
 /// What the answers so far say.
@@ -177,6 +208,14 @@ struct Analysis {
     /// The checks this round made, by node, with the height checked: not those it kept.
     checked: Vec<(NodeId, u32, bool)>,
     needs: Vec<Probe>,
+    /// The split check's splits and probes, once the engine needs none.
+    splits: Vec<ChainSplit>,
+    split_needs: Vec<Probe>,
+    /// Once the split check placed its nodes: the branch each is on.
+    split_branch: Option<BTreeMap<NodeId, usize>>,
+    /// The pairs of those branches it finished, with whether they split; a pair missing
+    /// waits for a probe that failed or that the next round asks.
+    split_pairs: BTreeMap<(usize, usize), bool>,
 }
 
 /// The engine of one network's herd.
@@ -188,6 +227,13 @@ pub struct Engine {
     memory: BTreeMap<NodeId, Memory>,
     /// The last fork found for each pair of branch tops, tried first next round.
     forks: BTreeMap<(NodeId, NodeId), u32>,
+    /// The split check's answers: the engine's, and those of its own probes, under the tips
+    /// it holds its catching-up nodes at.
+    split_answers: Answers,
+    /// The split check's last fork for each pair of nodes on two sides of a split.
+    split_forks: BTreeMap<(NodeId, NodeId), u32>,
+    /// The splits the last round showed, for those the next one can't check again.
+    last_splits: Vec<ChainSplit>,
     /// When each competing branch, by its fork height, was first seen.
     branch_since: BTreeMap<u32, Duration>,
     meter: SpacingMeter,
@@ -207,6 +253,9 @@ impl Engine {
             round: Round::default(),
             memory: BTreeMap::new(),
             forks: BTreeMap::new(),
+            split_answers: Answers::default(),
+            split_forks: BTreeMap::new(),
+            last_splits: Vec::new(),
             branch_since: BTreeMap::new(),
             meter: SpacingMeter::default(),
             top: None,
@@ -222,6 +271,10 @@ impl Engine {
     /// Starts a round with the nodes' `facts` at `now` and returns the first probes.
     pub fn begin(&mut self, facts: Vec<MemberFacts>, now: Now) -> Vec<Probe> {
         self.wake_check(now);
+        let running = facts
+            .iter()
+            .filter(|fact| fact.phase == Phase::Running)
+            .count();
         self.grace_from.get_or_insert(now.mono);
         let top_height = self.top.as_ref().map(|(top, ..)| top.height);
         let network = self.network;
@@ -330,19 +383,122 @@ impl Engine {
                 .as_ref()
                 .map(|tip| (member.id.clone(), tip.clone()))
         }));
+        let split_tips = self.split_tips(&members, now);
+        self.split_answers.begin(split_tips.iter().cloned());
         self.round = Round {
             now: Some(now),
             members,
             asked: BTreeSet::new(),
+            split_tips,
+            split_asked: BTreeSet::new(),
+            running,
         };
+        self.restore_held_reads();
         self.step()
+    }
+
+    /// The split check's nodes, with the tips it places them at: every node at the tip or
+    /// catching up, above height 3 (consmon's rule), but not one set aside or running another
+    /// network. A catching-up node is held at one tip while its tip climbs, for
+    /// [`CATCHING_CHECK_EVERY`], with the answers that place it ([`SplitHold`]), so neither its
+    /// new tips nor the top node's cost the top node a `getblockhash` in every round.
+    fn split_tips(&mut self, members: &[Member], now: Now) -> Vec<(NodeId, BlockRef)> {
+        let mut tips = Vec::new();
+        for member in members {
+            let memory = self
+                .memory
+                .get_mut(&member.id)
+                .expect("every member is remembered");
+            let (tip, catching) = match &member.lane {
+                Lane::Near(tip, _) if tip.height > 3 => (tip, false),
+                Lane::Catching(tip, _) if tip.height > 3 => (tip, true),
+                _ => {
+                    memory.split_tip = None;
+                    continue;
+                }
+            };
+            if !catching {
+                memory.split_tip = None;
+                tips.push((member.id.clone(), tip.clone()));
+                continue;
+            }
+            let held = memory.split_tip.take().filter(|hold| {
+                tip.height >= hold.tip.height
+                    && now.mono.saturating_sub(hold.since) < CATCHING_CHECK_EVERY
+            });
+            let hold = memory.split_tip.insert(held.unwrap_or_else(|| SplitHold {
+                since: now.mono,
+                tip: tip.clone(),
+                read: BTreeMap::new(),
+            }));
+            tips.push((member.id.clone(), hold.tip.clone()));
+        }
+        tips
+    }
+
+    /// Gives the split check back the answers its catching-up nodes hold
+    /// ([`SplitHold::read`]), after [`Answers::begin`] dropped them for the new tips. A node
+    /// out of this round, or now at or below a height, loses those it gave: its chain may have
+    /// changed.
+    fn restore_held_reads(&mut self) {
+        let tips: BTreeMap<&NodeId, u32> = self
+            .round
+            .split_tips
+            .iter()
+            .map(|(id, tip)| (id, tip.height))
+            .collect();
+        let holds = self.memory.values_mut();
+        for hold in holds.filter_map(|memory| memory.split_tip.as_mut()) {
+            hold.read
+                .retain(|(node, height), _| tips.get(node).is_some_and(|tip| tip > height));
+            for ((node, height), hash) in &hold.read {
+                let probe = Probe {
+                    node: node.clone(),
+                    height: *height,
+                };
+                self.split_answers
+                    .record(probe, ProbeResult::Hash(hash.clone()));
+            }
+        }
+    }
+
+    /// Keeps, in each catching-up node's hold, the other nodes' hashes this round read at its
+    /// held height, which places it, and at the heights of its forks' hints, which find them.
+    fn keep_held_reads(&mut self) {
+        let tips = &self.round.split_tips;
+        for (id, _) in tips {
+            let Some(hold) = self
+                .memory
+                .get_mut(id)
+                .and_then(|memory| memory.split_tip.as_mut())
+            else {
+                continue;
+            };
+            let mut heights = vec![hold.tip.height];
+            for ((x, y), at) in &self.split_forks {
+                if x == id || y == id {
+                    heights.push(*at);
+                    heights.extend(at.checked_sub(1));
+                }
+            }
+            for (node, tip) in tips.iter().filter(|(node, _)| node != id) {
+                for &height in heights.iter().filter(|&&height| height < tip.height) {
+                    if let Some(hash) = self.split_answers.hash(node, height) {
+                        hold.read.insert((node.clone(), height), hash.to_owned());
+                    }
+                }
+            }
+        }
     }
 
     /// Takes answers to this round's probes and returns the next ones; none when the round
     /// can finish. Answers to probes this round did not ask are ignored.
     pub fn answer(&mut self, answers: Vec<(Probe, ProbeResult)>) -> Vec<Probe> {
         for (probe, result) in answers {
-            if self.round.asked.contains(&probe) {
+            if self.round.split_asked.contains(&probe) {
+                self.split_answers.record(probe, result);
+            } else if self.round.asked.contains(&probe) {
+                self.split_answers.record(probe.clone(), result.clone());
                 self.answers.record(probe, result);
             }
         }
@@ -373,18 +529,170 @@ impl Engine {
     fn step(&mut self) -> Vec<Probe> {
         let analysis = self.analyse();
         let mut next = Vec::new();
-        for probe in analysis.needs {
-            if self.round.asked.len() >= MAX_PROBES {
+        // The split check's probes wait until the engine needs none.
+        let split = analysis.needs.is_empty();
+        let needs = if split {
+            analysis.split_needs
+        } else {
+            analysis.needs
+        };
+        let round = &mut self.round;
+        for probe in needs {
+            if round.asked.len() + round.split_asked.len() >= MAX_PROBES {
                 break;
             }
-            if self.round.asked.insert(probe.clone()) {
+            let new = if split {
+                !round.asked.contains(&probe) && round.split_asked.insert(probe.clone())
+            } else {
+                round.asked.insert(probe.clone())
+            };
+            if new {
                 next.push(probe);
             }
         }
         next
     }
 
+    /// The engine's analysis, then the split check's once the engine needs no probe.
     fn analyse(&self) -> Analysis {
+        let mut analysis = self.analyse_herd();
+        if analysis.needs.is_empty() {
+            self.check_splits(&mut analysis);
+        }
+        analysis
+    }
+
+    /// The split check (docs/HERD.md, Splits): its nodes placed on chains, and each pair of
+    /// chains searched down to genesis, a split when they differ more than 3 blocks below the
+    /// lower top.
+    fn check_splits(&self, analysis: &mut Analysis) {
+        let placement = place(&self.split_answers, &self.round.split_tips);
+        if !placement.needs.is_empty() {
+            analysis.split_needs = placement.needs;
+            return;
+        }
+        let branches = &placement.branches;
+        let branch_of = branches.iter().enumerate().flat_map(|(index, placed)| {
+            placed
+                .members
+                .iter()
+                .map(move |(id, _)| (id.clone(), index))
+        });
+        analysis.split_branch = Some(branch_of.collect());
+        for (i, a) in branches.iter().enumerate() {
+            for (j, b) in branches.iter().enumerate().skip(i + 1) {
+                let hi = a.top.height.min(b.top.height);
+                let hint = self
+                    .split_forks
+                    .get(&pair(&a.top_node, &b.top_node))
+                    .copied();
+                let search =
+                    fork_search(&self.split_answers, &a.top_node, &b.top_node, hi, hint, 0);
+                let found = match search {
+                    Outcome::Done(fork) if fork.at.saturating_add(3) <= hi => {
+                        let split = self.split(a, b, fork.at);
+                        let found = split.is_some();
+                        analysis.splits.extend(split);
+                        found.then_some(true)
+                    }
+                    // A race at the tips.
+                    Outcome::Done(_) => Some(false),
+                    Outcome::Need(probes) => {
+                        analysis.split_needs.extend(probes);
+                        None
+                    }
+                    Outcome::Failed => None,
+                };
+                if let Some(found) = found {
+                    analysis.split_pairs.insert((i, j), found);
+                }
+            }
+        }
+    }
+
+    /// This round's splits, and the last round's that it could not check again
+    /// (docs/HERD.md, Splits): one of its nodes was set aside, is restarting or not
+    /// answering, or a probe its pair needs failed or waits for the next round. A split goes
+    /// when a finished check finds its sides joined or racing, when one of its nodes left
+    /// (below), and when fewer than two nodes run, as the herd then shows none. Carried, it
+    /// takes the place of this round's splits of fewer of its nodes, so it keeps its name.
+    fn carry_splits(&self, analysis: &Analysis, mut splits: Vec<ChainSplit>) -> Vec<ChainSplit> {
+        if self.round.running < 2 {
+            return splits;
+        }
+        for old in &self.last_splits {
+            if old.a.iter().chain(&old.b).any(|id| self.left_splits(id)) {
+                continue;
+            }
+            let mut unknown = false;
+            let mut apart = true;
+            for x in &old.a {
+                for y in &old.b {
+                    match split_between(analysis, x, y) {
+                        Some(split) => apart &= split,
+                        None => unknown = true,
+                    }
+                }
+            }
+            if !unknown || !apart {
+                continue;
+            }
+            let side = |ids: &[NodeId]| ids.iter().cloned().collect::<BTreeSet<_>>();
+            let (a, b) = (side(&old.a), side(&old.b));
+            let within = |new: &ChainSplit| {
+                let (na, nb) = (side(&new.a), side(&new.b));
+                (na.is_subset(&a) && nb.is_subset(&b)) || (na.is_subset(&b) && nb.is_subset(&a))
+            };
+            splits.retain(|new| !within(new));
+            splits.push(old.clone());
+        }
+        splits
+    }
+
+    /// Whether node `id` left the split check this round: it is no longer one of the herd's
+    /// nodes, it stopped, halted or runs another network, or its chain starts again from
+    /// genesis (at or below height 3, as [`Engine::split_tips`] has it). One set aside,
+    /// restarting or not answering is only not checked.
+    fn left_splits(&self, id: &NodeId) -> bool {
+        let Some(member) = self.member(id) else {
+            return true;
+        };
+        match &member.lane {
+            Lane::Out(why) => !matches!(
+                why,
+                ExcludedWhy::NoStats | ExcludedWhy::Starting | ExcludedWhy::Restarting
+            ),
+            Lane::Near(tip, _) | Lane::Catching(tip, _) => tip.height <= 3,
+            Lane::Aside | Lane::Genesis => false,
+        }
+    }
+
+    /// The split of chains `a` and `b`, which first differ at `at`, from the hashes the search
+    /// read to find it: both at `at` and the common one below. Without them, as with a probe
+    /// that failed, the pair waits for the next round.
+    fn split(&self, a: &Placed, b: &Placed, at: u32) -> Option<ChainSplit> {
+        let hash =
+            |node: &NodeId, height: u32| self.split_answers.hash(node, height).map(str::to_owned);
+        let last_common = match at.checked_sub(1) {
+            Some(height) => Some(BlockRef {
+                height,
+                hash: hash(&a.top_node, height)?,
+            }),
+            None => None,
+        };
+        let nodes = |placed: &Placed| placed.members.iter().map(|(id, _)| id.clone()).collect();
+        Some(ChainSplit {
+            a: nodes(a),
+            b: nodes(b),
+            tip_a: a.top.clone(),
+            tip_b: b.top.clone(),
+            last_common,
+            first_divergent: (at, hash(&a.top_node, at)?, hash(&b.top_node, at)?),
+            past_rollback: a.top.height.min(b.top.height).saturating_sub(at) >= MAX_REORG,
+        })
+    }
+
+    fn analyse_herd(&self) -> Analysis {
         let near: Vec<(NodeId, BlockRef)> = self
             .round
             .members
@@ -413,7 +721,15 @@ impl Engine {
                 .forks
                 .get(&pair(&main.top_node, &branch.top_node))
                 .copied();
-            match fork_search(&self.answers, &main.top_node, &branch.top_node, hi, hint) {
+            let floor = hi.saturating_sub(MAX_REORG);
+            match fork_search(
+                &self.answers,
+                &main.top_node,
+                &branch.top_node,
+                hi,
+                hint,
+                floor,
+            ) {
                 Outcome::Done(fork) => analysis.forks.push(Some(fork)),
                 Outcome::Need(probes) => {
                     analysis.needs.extend(probes);
@@ -464,7 +780,23 @@ impl Engine {
         let Some(now) = self.round.now else {
             return HerdView::off(self.network, SystemTime::UNIX_EPOCH);
         };
-        let analysis = self.analyse();
+        let mut analysis = self.analyse();
+        let found = std::mem::take(&mut analysis.splits);
+        for split in &found {
+            for (a, b) in split
+                .a
+                .iter()
+                .flat_map(|a| split.b.iter().map(move |b| (a, b)))
+            {
+                self.split_forks.insert(pair(a, b), split.first_divergent.0);
+            }
+        }
+        if self.split_forks.len() > MAX_SPLIT_HINTS {
+            self.split_forks.clear();
+        }
+        self.keep_held_reads();
+        let chain_splits = self.carry_splits(&analysis, found);
+        self.last_splits.clone_from(&chain_splits);
         for (id, height, same) in &analysis.checked {
             if let Some(memory) = self.memory.get_mut(id) {
                 memory.checked = Some((now.mono, *height, *same));
@@ -847,6 +1179,7 @@ impl Engine {
             headline,
             branches: view_branches,
             nodes,
+            splits: chain_splits,
             updated_at: now.wall,
         };
         self.last = Some(now);
@@ -910,6 +1243,17 @@ pub(super) fn counts_in_n(node: &NodeInHerd) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether this round's split check found nodes `x` and `y` on chains that split; `None` when
+/// it can't tell: one was not placed, or a probe their pair needs failed or waits.
+fn split_between(analysis: &Analysis, x: &NodeId, y: &NodeId) -> Option<bool> {
+    let branch = analysis.split_branch.as_ref()?;
+    let (i, j) = (*branch.get(x)?, *branch.get(y)?);
+    if i == j {
+        return Some(false);
+    }
+    analysis.split_pairs.get(&(i.min(j), i.max(j))).copied()
 }
 
 fn pair(a: &NodeId, b: &NodeId) -> (NodeId, NodeId) {

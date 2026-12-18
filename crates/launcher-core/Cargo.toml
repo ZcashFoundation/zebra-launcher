@@ -30,13 +30,23 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
-# Downloads (src/fetch.rs): Zebra and Zakura releases on Linux, and DB-IP's GeoIP file anywhere.
-# All four are already in the tree through Tauri.
+# Downloads (src/fetch.rs): Zebra and Zakura releases on Linux, and DB-IP's GeoIP file anywhere;
+# and the alerts' webhook and heartbeat (src/alerts/notifier.rs). All four are already in the
+# tree through Tauri.
 reqwest-tls = { workspace = true }
 rustls = { workspace = true }
 flate2 = { workspace = true }
 # A release download's temporary folder, removed whatever fails; the tests' folders.
 tempfile = { workspace = true }
+# The status server (src/http.rs).
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+# The notes layer (src/logging.rs), and span lookups in tests that a node's actors log in its span.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# IPv6-only sockets: the QUIC port probe's (src/supervisor.rs), and a listener for the port probe's
+# test. Already in the tree through tokio.
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
@@ -75,10 +85,6 @@ windows-sys = { workspace = true, features = [
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
-# Span lookups, to check that a node's actors log in the node's span.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
-# An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
-socket2 = "0.6"
 # A GeoIP answer made within the runtime, for a test whose clock is paused. Already in the tree
 # through reqwest.
 http = "1"

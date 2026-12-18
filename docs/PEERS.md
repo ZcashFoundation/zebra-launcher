@@ -16,6 +16,13 @@ nodes, for a report and for the history once a minute.
   time, as stacked columns per node on one y scale.
 - **Churn.** Per node, an inbound and an outbound row of columns: the peers that joined stand
   above zero, those that left below it. The heading adds the node's connected peers in and out.
+  Under the inbound row, a node that has had no inbound peer in 6 h of Running gets a caption
+  ([Alerts](#alerts)): with UNREACHABLE open, "No inbound peers in 6 h, on this node or your
+  other nodes on this network: other nodes cannot connect to this machine (NAT, a firewall, or
+  a listen address on 127.0.0.1)…"; when another node of its network has had one, "Your other
+  node on this IP may hold the inbound slots …, or port N is not forwarded", N being its P2P
+  port. Nothing before 6 h, once it has had an inbound peer, or while no node of its network
+  has had one and UNREACHABLE waits for the others' 6 h.
 - **Overlap** (two nodes or more). An UpSet table: a column per node with its set's size and
   source, and a row per membership pattern (● in the set, ○ not) with its count of IPs. The 15
   largest patterns get a row and "other patterns (n)" holds the rest, so the rows add up to the
@@ -58,8 +65,8 @@ or is removed counts no departures.
 ## Address books
 
 Only the desktop reads address books, while it shows a book view, with `getnodeaddresses`,
-which Zebra PR #12847 adds (no release has it yet). The planned headless mode and website will
-not read one.
+which Zebra PR #12847 adds (no release has it yet). `zeal-headless`, which has no book view,
+never reads one, and the planned website will not either.
 
 - **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
   old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with
@@ -237,6 +244,31 @@ their connected peers or their book entries in the state row's state.
   machine rarely share a connected Zebra-family peer: compare their books instead.
 - **Versions.** The Dashboard's peer version is the negotiated one for zebrad, and the one the
   peer advertised for Zakura.
+
+## Alerts
+
+Zeal's alert rules read PeerWatch's samples ([ALERTS.md](ALERTS.md#peer-sets)): NO OUTBOUND
+when a Running node has had no outbound peer for 10 minutes, CONCENTRATED when half or more of
+a Mainnet node's 8 or more outbound peers have been in one group for 30 minutes, and
+UNREACHABLE when a node and every other Running node on its network have had no inbound peer
+in 6 hours, counted from the last inbound peer of any of them, one that has stopped or
+restarted since too. For the second, each sample counts the outbound peers in their largest
+group, as Diversity groups them (an IPv4-mapped address as IPv4); like the rest of the sample,
+that count stays in memory. A sample from a run that ended, a stale one or one over 5 minutes
+old is not read as 0 peers, and a Zakura with P2P v2 connections is left out, since its list
+does not show them.
+
+Each sample also carries its list's ping times, for perf's records ([PERF.md](PERF.md#records)):
+`rtt_ms`, the median and 90th percentile of the peers' `pingtime` in ms (a peer without one, or
+with a negative one, is skipped; a time past 65,535 ms counts as that), and `ping_stalled`, the
+peers whose `pingwait` is over 10 s, since a ping nobody answers never enters the times.
+
+The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
+`peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
+the last 24 h, and whether it is reachable) and `book` (its address book's gauges by state).
+Never an address, a user agent or a book. The Peers page asks for the document without its
+alerts (`get_status_doc`) with the history, once a minute while it is shown, for Churn's
+caption.
 
 ## What `verbose` exposes
 

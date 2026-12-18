@@ -64,11 +64,11 @@ impl NodeGates {
     }
 
     /// Held while the node data changes. Fails unless zebrad is stopped or
-    /// failed ([`launcher_types::Phase::is_settled`]) and no start or other
-    /// data change is running.
+    /// failed without a revive to come ([`Status::is_settled`]), and no start
+    /// or other data change is running.
     pub fn data_change_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         let permit = self.block_starts()?;
-        if !self.status.borrow().phase.is_settled() {
+        if !self.status.borrow().is_settled() {
             return Err("stop zebrad first".to_string());
         }
         Ok(permit)

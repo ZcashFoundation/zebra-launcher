@@ -1,4 +1,5 @@
-//! The supervisor actor task. See the module docs of [`super`].
+//! The supervisor actor task. See the module docs of [`super`]. Its deadlines are on tokio's
+//! clock ([`Instant`]), so a test that pauses time moves them on.
 
 use std::{
     collections::VecDeque,
@@ -6,7 +7,7 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::{
@@ -20,6 +21,7 @@ use tokio::{
     runtime::Handle,
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
+    time::Instant,
 };
 
 use super::{
@@ -31,7 +33,7 @@ use crate::{
     logfile::LogFileWriter,
     logs::{Detector, classify_event, classify_exit, parse_line},
     pidfile::{self, StaleProcess},
-    policy::{Decision, RestartTracker},
+    policy::{self, Decision, REVIVE_RESET, RestartTracker},
     process::{ChildHandle, SpawnedChild, Spawner, StopMethod, TreeProbe},
     resources::FinalReadings,
 };
@@ -137,8 +139,9 @@ struct ExitOutcome {
 }
 
 struct StopState {
-    /// When the stop was requested, for [`Status::last_stop`].
-    requested_at: SystemTime,
+    /// When the stop was requested, by the monotonic clock: [`Status::last_stop`] counts the
+    /// stop's length on it, back from the exit, as a wall clock stepped meanwhile would not.
+    requested: Instant,
     deadline: Instant,
     escalated: bool,
     forced: bool,
@@ -256,6 +259,8 @@ struct Run {
     /// [`SupervisorConfig::start_reply_wait`] from its spawn.
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     started_at: Instant,
+    /// When its RPC answered, which made it Running.
+    running_since: Option<Instant>,
     tasks: Vec<JoinHandle<()>>,
     /// Expected sha256 when running a verified release, cross-checked against `/proc/<pid>/exe`.
     expected_sha256: Option<String>,
@@ -352,6 +357,14 @@ pub(super) struct Actor {
     spawner: Spawner,
     log_file: Option<LogFileWriter>,
     restarts: RestartTracker,
+    /// The give-ups since the node last ran an hour, if it is revived
+    /// ([`SupervisorConfig::revive`]).
+    revives: Option<RestartTracker>,
+    /// The revive to come, if one is scheduled or due; a stop or a start ends it.
+    revive: Option<Revive>,
+    /// Bumped as each revive comes due, for the node to start it
+    /// ([`super::SupervisorHandle::revives_due`]).
+    revives_due: watch::Sender<u64>,
     child_tx: mpsc::Sender<ChildEvent>,
     child_rx: mpsc::Receiver<ChildEvent>,
     run: Option<Run>,
@@ -376,6 +389,16 @@ pub(super) struct Actor {
     stops: watch::Receiver<u64>,
 }
 
+/// A revive of a node that gave up ([`SupervisorConfig::revive`]). Until it spawns, the status
+/// shows when it comes ([`Status::revive_at`]), so no caller reads the node as settled meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Revive {
+    /// Scheduled: due once either clock says so, as [`Status::revive_at`] shows it.
+    At(clock::Due),
+    /// Due: the node prepares its start ([`super::SupervisorHandle::revive`]).
+    Due,
+}
+
 impl Actor {
     pub(super) fn new(
         mut config: SupervisorConfig,
@@ -384,6 +407,7 @@ impl Actor {
         probe: watch::Sender<Option<TreeProbe>>,
         log_counts_tx: watch::Sender<LogCounts>,
         stops: watch::Receiver<u64>,
+        revives_due: watch::Sender<u64>,
     ) -> io::Result<Self> {
         // The caller's thread, or one of the supervisor's own; held by the field alone.
         let spawner = match config.spawner.take() {
@@ -412,6 +436,9 @@ impl Actor {
         let (child_tx, child_rx) = mpsc::channel(1024);
         let mut actor = Self {
             restarts: RestartTracker::new(config.restart.clone()),
+            revives: config.revive.as_ref().map(|revive| revive.tracker()),
+            revive: None,
+            revives_due,
             history: VecDeque::with_capacity(config.history_capacity.min(10_000)),
             config,
             cmd_rx,
@@ -510,7 +537,18 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let mut deadline = self.backoff_until;
+        let revive = match self.revive {
+            Some(Revive::At(due)) => {
+                let (now, wall) = (Instant::now(), (self.config.wall_clock)());
+                // Nothing tells the actor the computer woke: it reads the wall clock again.
+                let look = now.checked_add(clock::WALL_CLOCK_LOOK);
+                Some(look.map_or(due.instant(now, wall), |look| {
+                    due.instant(now, wall).min(look)
+                }))
+            }
+            _ => None,
+        };
+        let mut deadline = self.backoff_until.or(revive);
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
                 RunState::Starting if !run.start_replies.is_empty() => {
@@ -564,6 +602,7 @@ impl Actor {
             },
             Cmd::Downloading(tag) => self.status.send_modify(|s| s.downloading = tag),
             Cmd::Ready { run } => self.on_ready(run),
+            Cmd::Revive { prepared, reply } => self.on_revive(prepared, reply).await,
         }
     }
 
@@ -625,7 +664,13 @@ impl Actor {
                 }
             });
         }
+        if self.revive.take().is_some() {
+            self.status.send_modify(|s| s.revive_at = None);
+        }
         self.restarts.reset();
+        if let Some(revives) = self.revives.as_mut() {
+            revives.reset();
+        }
         self.spawn_run(options, vec![reply]).await;
     }
 
@@ -910,9 +955,11 @@ impl Actor {
             requested: false,
             spawned: false,
         };
+        let revive_at = self.schedule_revive(class, info.at);
         self.status.send_modify(|s| {
             s.phase = Phase::Failed { class };
             s.last_exit = Some(info);
+            s.revive_at = revive_at;
         });
         for reply in start_replies {
             let _ = reply.send(Err(refused()));
@@ -943,7 +990,7 @@ impl Actor {
         // One reading of each clock, so the status, the run and the probe agree on the spawn.
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
-        let probe = handle.probe(id, spawned_at, spawned);
+        let probe = handle.probe(id, spawned_at, spawned.into_std());
         let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
         let (rpc_addr, metrics_addr, health_addr) = (
             addr(PortRole::Rpc),
@@ -1009,6 +1056,7 @@ impl Actor {
             late_stop: None,
             start_replies,
             started_at: spawned,
+            running_since: None,
             tasks,
             expected_sha256,
             _program_lease: self.program_lease.clone(),
@@ -1018,6 +1066,7 @@ impl Actor {
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
+            s.revive_at = None;
             s.run = id;
             s.pid = Some(pid);
             s.started_at = Some(spawned_at);
@@ -1087,9 +1136,10 @@ impl Actor {
                             format!("could not ask zebrad to stop ({err}); killed it")
                         }
                     };
+                    let requested = Instant::now();
                     run.state = RunState::Stopping(StopState {
-                        requested_at: SystemTime::now(),
-                        deadline: Instant::now() + self.config.stop_grace,
+                        requested,
+                        deadline: requested + self.config.stop_grace,
                         escalated: false,
                         forced,
                         sigterm,
@@ -1126,6 +1176,13 @@ impl Actor {
         if self.backoff_until.take().is_some() {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
             self.note("scheduled restart cancelled".to_string());
+        }
+        if self.revive.take().is_some() {
+            self.status.send_modify(|s| {
+                s.phase = Phase::Stopped;
+                s.revive_at = None;
+            });
+            self.note("scheduled revive cancelled".to_string());
         }
         for reply in replies {
             let _ = reply.send(());
@@ -1188,6 +1245,55 @@ impl Actor {
             self.status
                 .send_modify(|s| s.restarts = s.restarts.saturating_add(1));
             self.spawn_run(StartOptions::default(), Vec::new()).await;
+        }
+        if let Some(Revive::At(due)) = self.revive
+            && now >= due.instant(now, (self.config.wall_clock)())
+        {
+            // The node starts it as it does a start, which resolves the program again
+            // (`Self::on_revive`); the status shows it until then.
+            self.revive = Some(Revive::Due);
+            self.revives_due
+                .send_modify(|due| *due = due.wrapping_add(1));
+        }
+    }
+
+    /// Starts the revive that came due with the options its node `prepared`, or schedules the
+    /// next when the node could not prepare it, or when a zebrad left behind by an earlier run
+    /// holds the node ([`Self::report_stale`]): it may be gone by then. A stop or a start since
+    /// it came due ended it.
+    async fn on_revive(
+        &mut self,
+        prepared: Result<StartOptions, String>,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    ) {
+        if self.revive != Some(Revive::Due) {
+            let _ = reply.send(Err(SupervisorError::Cancelled));
+            return;
+        }
+        // Nothing runs while a revive is scheduled or due, so this spawns no second run.
+        self.revive = None;
+        let program = self.program();
+        match prepared {
+            Ok(options) => {
+                self.status
+                    .send_modify(|s| s.restarts = s.restarts.saturating_add(1));
+                // A start of its own: the crashes before the give-up no longer count.
+                self.restarts.reset();
+                self.note(format!("reviving {program}"));
+                self.spawn_run(options, vec![reply]).await;
+            }
+            Err(why) => {
+                self.note(format!("not reviving {program}: {why}"));
+                let _ = reply.send(Err(SupervisorError::Spawn(io::Error::other(why))));
+            }
+        }
+        if self.run.is_none() && self.revive.is_none() {
+            let class = match self.status.borrow().phase {
+                Phase::Failed { class } => class,
+                _ => ExitClass::Crash,
+            };
+            let revive_at = self.schedule_revive(class, SystemTime::now());
+            self.status.send_modify(|s| s.revive_at = revive_at);
         }
     }
 
@@ -1325,20 +1431,27 @@ impl Actor {
                     .map(|signal| format!("killed by signal {signal}"))
             }
         });
+        let (at, now) = (SystemTime::now(), Instant::now());
         let info = ExitInfo {
             code: exit.code,
             class,
             detail,
-            at: SystemTime::now(),
+            at,
             requested,
             spawned: true,
         };
+        let exited_at = info.at;
         // A stop issued before the exit is reported; one issued after it did
-        // not end the run, so there is nothing to time.
-        let last_stop = stop.as_ref().map(|stop| StopReport {
-            requested_at: stop.requested_at,
-            exited_at: info.at,
-            forced: stop.forced,
+        // not end the run, so there is nothing to time. Its length is the monotonic clock's,
+        // counted back from the exit: a wall clock stepped back while zebrad stopped, as a
+        // WSL host's time sync does, would put the request after the exit.
+        let last_stop = stop.as_ref().map(|stop| {
+            let took = now.saturating_duration_since(stop.requested);
+            StopReport {
+                requested_at: at.checked_sub(took).unwrap_or(at),
+                exited_at: at,
+                forced: stop.forced,
+            }
         });
 
         // How the run ended is published before its probe is withdrawn: a reader of both (the
@@ -1414,15 +1527,25 @@ impl Actor {
         if run.started_at.elapsed() >= self.config.restart.window {
             self.restarts.reset();
         }
-        match self.restarts.on_exit(class, now) {
+        if let Some(revives) = self.revives.as_mut()
+            && run
+                .running_since
+                .is_some_and(|at| at.elapsed() >= REVIVE_RESET)
+        {
+            revives.reset();
+        }
+        match self.restarts.on_exit(class, now.into_std()) {
             Decision::GiveUp => {
-                self.status
-                    .send_modify(|s| s.phase = Phase::Failed { class });
                 let program = self.program();
                 self.note(format!("not restarting {program} ({class:?})"));
+                let revive_at = self.schedule_revive(class, exited_at);
+                self.status.send_modify(|s| {
+                    s.phase = Phase::Failed { class };
+                    s.revive_at = revive_at;
+                });
             }
             Decision::RestartAfter(delay) => {
-                let crashes = self.restarts.recent_crashes(now);
+                let crashes = self.restarts.recent_crashes(now.into_std());
                 self.backoff_until = Some(now + delay);
                 self.status.send_modify(|s| {
                     s.phase = Phase::Backoff {
@@ -1435,6 +1558,22 @@ impl Actor {
             }
         }
         replies.send();
+    }
+
+    /// Schedules the revive of a node that gave up as `class` at `at`, if its policy revives it
+    /// ([`SupervisorConfig::revive`]), and gives when it is due. Every give-up counts as one,
+    /// whatever its class.
+    fn schedule_revive(&mut self, class: ExitClass, at: SystemTime) -> Option<SystemTime> {
+        let revives = self.revives.as_mut().filter(|_| policy::revivable(class))?;
+        let now = Instant::now();
+        let Decision::RestartAfter(wait) = revives.on_exit(ExitClass::Crash, now.into_std()) else {
+            return None;
+        };
+        // Due when the status says, `wait` after `at` by the wall clock, which counts a sleep.
+        self.revive = Some(Revive::At(clock::Due::after(wait, at)));
+        let program = self.program();
+        self.note(format!("reviving {program} in {wait:?}"));
+        at.checked_add(wait)
     }
 
     /// Records a line of zebrad output: on disk, in the history, to live
@@ -1531,6 +1670,7 @@ impl Actor {
         match run.state {
             RunState::Starting => {
                 run.state = RunState::Running;
+                run.running_since = Some(Instant::now());
                 self.status.send_modify(|s| s.phase = Phase::Running);
                 for reply in run.start_replies.drain(..) {
                     let _ = reply.send(Ok(()));
@@ -1589,7 +1729,7 @@ async fn first_taken(
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }
@@ -1892,6 +2032,7 @@ mod tests {
             late_stop: None,
             start_replies: Vec::new(),
             started_at: start,
+            running_since: None,
             tasks: Vec::new(),
             expected_sha256: None,
             _program_lease: None,

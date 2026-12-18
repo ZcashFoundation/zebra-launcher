@@ -6,12 +6,16 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::RefCell,
+    ffi::OsStr,
     future::Future,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
+    ops::Range,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -20,10 +24,16 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
     process::ZebradCommand,
+    registry::port_refusal,
+    rpc::RpcClient,
     supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
 };
 use launcher_types::{LogLine, PortRole, Status};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::mpsc,
+    time::timeout,
+};
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
@@ -47,33 +57,108 @@ pub async fn within<F: Future>(future: F) -> F::Output {
     within_limit(LIMIT, "the operation", future).await
 }
 
-/// The ports [`free_ports`] has handed out in this test binary, a bit each: a
-/// port one test freed again is never another test's, as the system may hand
-/// it out again.
-static HANDED_OUT: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
-
-/// Claims `port` for a test; false when it was handed out before.
-fn claim(port: u16) -> bool {
-    let bit = 1u64 << (port % 64);
-    HANDED_OUT[usize::from(port / 64)].fetch_or(bit, Ordering::SeqCst) & bit == 0
+/// Ends the test binary, naming the test, if the calling thread, the test's own, still runs
+/// once `limit` has passed. [`within_limit`] cannot end a test whose runtime is wedged: with
+/// every worker blocked no timer fires, and the test would run until CI cancels the job hours
+/// later. The watch ends with the thread, once the test's runtime is dropped, whether the test
+/// passed or failed.
+pub fn end_if_hung(limit: Duration) {
+    thread_local! {
+        /// The watches armed on this thread: each sees its channel close when the thread ends.
+        static ARMED: RefCell<Vec<std::sync::mpsc::Sender<()>>> = const { RefCell::new(Vec::new()) };
+    }
+    let (armed, ended) = std::sync::mpsc::channel();
+    ARMED.with_borrow_mut(|watches| watches.push(armed));
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Not through libtest's capture of the test's output, which ends with the binary.
+            let line = format!("{test} did not end within {limit:?}: ending the test binary\n");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            std::process::exit(101);
+        }
+    });
 }
 
-/// `n` ports that were free a moment ago and that no other test of this
-/// binary got.
-pub fn free_ports(n: usize) -> Vec<u16> {
-    // Every port bound here stays bound until the end, so the system hands
-    // out a new one each time.
-    let mut held = Vec::new();
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
-        let port = listener.local_addr().expect("address").port();
-        if claim(port) {
-            ports.push(port);
+/// The ports [`free_ports`] hands out: below every system's ephemeral range (Linux
+/// 32768-60999, macOS and Windows 49152-65535). The system gives a port of that range to each
+/// socket bound to port 0 and to each outgoing connection, of this binary or of any other
+/// program, so it could give one a test had been handed and had freed again before its node
+/// probed it, and the node's add or start found the port in use. It holds none of the ports a
+/// node gets by default (the kinds' defaults moved by 10,000: 28232, 28233, 29999...) and none
+/// that zebra-network refuses to dial (26125).
+const TEST_PORTS: Range<u16> = 20_000..26_000;
+
+/// A test binary hands out the ports of a block of this many that it reserved
+/// ([`reserve_block`]), and reserves another once they are all handed out.
+const BLOCK: u16 = 100;
+
+/// The first port of the block this binary hands ports out of and how many of its ports it
+/// handed out, as `first << 16 | handed_out`; [`NO_BLOCK`] before its first block.
+static HANDING_OUT: AtomicU32 = AtomicU32::new(NO_BLOCK);
+const NO_BLOCK: u32 = u32::MAX;
+
+/// A block of [`TEST_PORTS`] for this binary: its first port, which no test is handed, and a
+/// listener on that port. While the listener is open, another test binary that runs meanwhile
+/// finds the port held and takes another block. The first block tried depends on the process id,
+/// so binaries that run at once seldom try the same ones. `None` when every block is held.
+fn reserve_block() -> Option<(u16, std::net::TcpListener)> {
+    let blocks = (TEST_PORTS.end - TEST_PORTS.start) / BLOCK;
+    let start = u16::try_from(std::process::id() % u32::from(blocks)).expect("below `blocks`");
+    (0..blocks)
+        .map(|i| TEST_PORTS.start + (start + i) % blocks * BLOCK)
+        .find_map(|first| {
+            let lock = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, first));
+            lock.ok().map(|lock| (first, lock))
+        })
+}
+
+/// The next port of this binary's block, which no other test got, of this binary or of
+/// another that runs meanwhile. No thread waits on another: a thread that finds the block used
+/// up reserves the next one, and keeps it only if no other thread moved to a block first.
+fn next_port() -> u16 {
+    loop {
+        let state = HANDING_OUT.load(Ordering::SeqCst);
+        let first = u16::try_from(state >> 16).expect("16 bits");
+        let handed_out = u16::try_from(state & 0xFFFF).expect("16 bits");
+        if state != NO_BLOCK && handed_out < BLOCK - 1 {
+            let taken =
+                HANDING_OUT.compare_exchange(state, state + 1, Ordering::SeqCst, Ordering::SeqCst);
+            if taken.is_ok() {
+                return first + 1 + handed_out;
+            }
+            continue;
         }
-        held.push(listener);
+        let (first, lock) =
+            reserve_block().expect("a block of test ports no other test binary holds");
+        let moved = HANDING_OUT.compare_exchange(
+            state,
+            (u32::from(first) << 16) | 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        if moved.is_ok() {
+            // Held for as long as the binary runs.
+            std::mem::forget(lock);
+            return first + 1;
+        }
+        // Another thread moved to a block first: this one is freed, and the port comes from
+        // that thread's block.
+        drop(lock);
     }
-    ports
+}
+
+/// `n` ports that were free a moment ago and that no other test got, of this binary or of
+/// another that runs meanwhile. A port is free when it binds over TCP on every address, as the
+/// probe of a node's P2P port binds it ([`port_refusal`]): a bind that never listens, so the copy
+/// that a process spawned meanwhile on another thread keeps until it runs its program holds the
+/// port from no probe and no listener after it. A listener's copy would, and so would a UDP
+/// socket's, so the port is not probed over UDP.
+pub fn free_ports(n: usize) -> Vec<u16> {
+    std::iter::repeat_with(next_port)
+        .filter(|&port| port_refusal(PortRole::P2p, port).is_none())
+        .take(n)
+        .collect()
 }
 
 /// The `[rpc]` table of a test zebrad's `zebrad.toml`, with its endpoint on a loopback port
@@ -145,6 +230,116 @@ pub fn fake_zebrad_command(mode: &str, config: &Path) -> ZebradCommand {
     command
 }
 
+/// A fake-zebrad started on its own by [`spawn_fake`], killed when dropped.
+pub struct RunningFake {
+    pub child: tokio::process::Child,
+    /// A client of its RPC endpoint, with its cookie.
+    pub client: RpcClient,
+    /// Its health endpoint, if it was asked for one.
+    pub health: Option<SocketAddr>,
+    /// Its folder: its `zebrad.toml` and its cookie folder `rpc`.
+    pub dir: tempfile::TempDir,
+}
+
+/// Starts `fake-zebrad -c zebrad.toml start` in a folder of its own, with `env`, its RPC
+/// endpoint on a port it picks, and, with `health`, zebrad's health endpoint on a port free a
+/// moment ago. Returns once they are open.
+pub async fn spawn_fake(env: &[(&str, &OsStr)], health: bool) -> RunningFake {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let cookie_dir = dir.path().join("rpc");
+    let cookie_dir_toml = toml_edit::Value::from(cookie_dir.to_str().expect("a UTF-8 tempdir"));
+    let health = health.then(|| SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0])));
+    let health_toml = health.map_or_else(String::new, |addr| {
+        format!("[health]\nlisten_addr = \"{addr}\"\n")
+    });
+    let config = dir.path().join("zebrad.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[rpc]\nlisten_addr = \"127.0.0.1:0\"\ncookie_dir = {cookie_dir_toml}\n{health_toml}"
+        ),
+    )
+    .expect("write the config");
+    let mut child = tokio::process::Command::new(fake_zebrad())
+        .arg("-c")
+        .arg(&config)
+        .arg("start")
+        .env("FAKE_ZEBRAD_HEARTBEAT_MS", "60000")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake-zebrad spawns");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    // The health endpoint opens after the RPC endpoint.
+    let rpc = within(async {
+        let mut rpc = None;
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("stdout is readable")
+                .expect("fake-zebrad opened its endpoints before exiting");
+            assert!(
+                !line.contains("could not bind the health endpoint"),
+                "{line}"
+            );
+            if let Some((_, addr)) = line.split_once("Opened RPC endpoint at ") {
+                rpc = Some(addr.trim().parse::<SocketAddr>().expect("a socket address"));
+            }
+            let open = health.is_none() || line.contains("opened health endpoint at");
+            if let Some(rpc) = rpc.filter(|_| open) {
+                return rpc;
+            }
+        }
+    })
+    .await;
+    // Keep draining stdout so the fake never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    RunningFake {
+        child,
+        client: RpcClient::new(rpc, cookie_dir.join(".cookie")),
+        health,
+        dir,
+    }
+}
+
+/// Replaces fake-zebrad's control file (`FAKE_ZEBRAD_CONTROL`) at `path` with `text` in one
+/// step, so the fake never reads half of it.
+pub fn write_control(path: &Path, text: &str) {
+    let next = path.with_extension("next");
+    std::fs::write(&next, text).expect("write the next control file");
+    std::fs::rename(&next, path).expect("replace the control file");
+}
+
+/// The status code of `GET path` on the HTTP server at `addr`, such as fake-zebrad's health
+/// endpoint.
+pub async fn http_status(addr: SocketAddr, path: &str) -> u16 {
+    within(async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connects");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("sends the request");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .await
+            .expect("reads the answer");
+        answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("an HTTP status line: {answer:?}"))
+    })
+    .await
+}
+
 /// A supervisor configuration for fast tests: a 3 s stop grace, a 500 ms
 /// exit drain, and restarts that back off 50 to 200 ms and give up after
 /// three crashes within a minute. No pid file and no log file.
@@ -210,7 +405,7 @@ pub struct Line {
 }
 
 /// Sends each event at `level` from a target under `target`, with its node found the way the
-/// app's log routing (`src-tauri/src/logging.rs`) finds the node a line is about.
+/// app's log routing (`launcher_core::logging`) finds the node a line is about.
 pub struct Lines {
     pub target: &'static str,
     pub level: Level,

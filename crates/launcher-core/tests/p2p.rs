@@ -1024,7 +1024,7 @@ mod crawler {
         drop(within(ready).await.expect("Geo runs"));
         let (history, history_rx) = recorder::channel();
         let registry = listing_node(&paths, outside.path(), history.clone()).await;
-        let peers = peers::spawn(&registry, ms(500), geo.view.clone());
+        let peers = peers::spawn(&registry, ms(500), geo.view.clone(), Arc::default());
 
         // Hostile nodes to crawl, placed by Geo's table (which places no loopback IP), with
         // Origins asking the node for the blocks the one listened to announces.

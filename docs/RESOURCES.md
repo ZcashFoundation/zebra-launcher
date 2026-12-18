@@ -245,7 +245,9 @@ members are found in three ways.
 3. **Read** each member's `status`, `io` and `fd` directory.
 
 The scan reads each `/proc` file as bytes, so a comm with any bytes (a name cut
-mid-character at 15 bytes, a tab, a newline) never fails a read. A member's name comes from
+mid-character at 15 bytes, a tab, a newline) never fails a read. A process its parent is
+reaping reads state `X` with a group of -1: the scan leaves it out, and a member read in that
+state is gone, as one whose pid is freed. A member's name comes from
 `status`'s `Name:`, with invalid UTF-8 replaced by U+FFFD and control characters replaced,
 so a name is always one line of plain text. macOS and Windows names get the same treatment.
 
@@ -686,9 +688,10 @@ impl MachineSampler {
   node's newest run that ended (`NodeTick::ended`, see "The run's last sample" under
   [The ResourceHub](#the-resourcehub)). The snapshot commands are gone too: the full tick
   the UI asks for as it starts, and for each new node, brings every value. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
-- **App state.** `AppState` holds the `machine` receiver and Zeal's row (`zeal`, from the
-  hub); each node's receiver is in the registry, with its other handles.
-- **Wiring in `start`** (`src-tauri/src/lib.rs`): the registry tracks every node on its hub
+- **App state.** `AppState` holds the `Zeal` handles, with the `machine` receiver; the bridge
+  takes Zeal's row from the hub, and each node's receiver is in the registry, with its other
+  handles.
+- **Wiring in `start`** (`crates/launcher-core/src/zeal.rs`): the registry tracks every node on its hub
   ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
   registry's data folders:
 
@@ -742,8 +745,7 @@ no node request, and the Dashboard asks for it once a minute (every 15 s before 
 On top of that, only while the desktop shows a book view, PeerWatch asks each
 node with `getnodeaddresses` at most once per 5 minutes (up to 0.2 a minute, and never again
 in the run of a node without the method), one fetch at a time across the nodes, and buffers
-its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); the planned headless mode will
-not ask it. The footprint test checks these budgets on fake nodes
+its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); `zeal-headless` never asks it. The footprint test checks these budgets on fake nodes
 ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)): ≤12 requests a minute to each, 0.2 more while a
 book view is shown; `getpeerinfo` once a minute, which the Dashboard's asks do not add to;
 `getnodeaddresses` at most once per 5 minutes of a shown book view, and once at most after
@@ -797,9 +799,9 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc` and `ab` | 2 days |
-| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows | 31 days |
-| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc`, `ab` and `rd` | 2 days |
+| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows, and `rd` is set when every row of the minute had it | 31 days |
+| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` and `rd` likewise | 2 years |
 
 - **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
   no height, peers or data size, the computer's no network, and Zeal's none before its first
@@ -814,6 +816,12 @@ rows.
   about 50 to 60 B a row: about 79 KB a day of minute rows and 8 KB of 10-minute rows per
   node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
   measured).
+- **Ready.** A node's row in memory has `rd` when its run is live and the node is ready:
+  `/ready` answers 200, or without a health port its tip is at its estimate, by statistics that
+  answered within 45 s of the row (a hung node keeps its last ones). A coarse row keeps
+  it only when every row of its minute or 10 minutes had it, so it means the node was ready at
+  every 10 s row since its tier's row before; it is written only when set (about 15 KB a day
+  per series), and rows stored without it read as not ready.
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and
@@ -828,7 +836,8 @@ rows.
   10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
   270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
   day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
-  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
+  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, less
+  what the perf records keep ([PERF.md](PERF.md#storage)), `prune`
   deletes the oldest files first, by the day their period starts and a coarser tier first on
   the same day, but never the newest file of a tier, which rows go to. Only file names of a
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
@@ -875,13 +884,13 @@ rows.
 `recorder.rs` runs one OS thread, `zeal-recorder`, that owns every series' files and
 publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 
-- **Wiring** (`start` in `src-tauri/src/lib.rs`, and the footprint test): `recorder::channel()`
+- **Wiring** (`start` in `crates/launcher-core/src/zeal.rs`, and the footprint test): `recorder::channel()`
   makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
   registry's hub can hold it. After the registry, the machine sampler and PeerWatch,
   `recorder::spawn` starts the thread on the receiver with
   `Sources::of(&registry, machine, peers.samples, counters)`: the node list (a `NodeFeed` per
   node, made from its handle every tick), the hub's row of Zeal, the computer's samples,
-  PeerWatch's, and the crawler's `P2pCounters`. `AppState::recorder` keeps the `RecorderHandle`.
+  PeerWatch's, and the crawler's `P2pCounters`. `Zeal::recorder` keeps the `RecorderHandle`.
 - **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
   (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
 - **Each tick:**
@@ -912,8 +921,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      A row whose sample has no CPU figure (a node's under Rosetta, the computer's on Windows
      with more than one processor group) is marked `cu`, and a node's row whose sample has no
      I/O counters (the OS refused them) `iu`. The counter stood still there, so the CPU rate,
-     or the read and write rates, to and from that row are gaps, not 0. Both marks are left
-     out when false.
+     or the read and write rates, to and from that row are gaps, not 0: in a chart, and in
+     the rates the status document, the digest and perf's busy cores take from `Recent`
+     (`Recent::cpu_cores`, `Recent::io_rate`), which also take none to or from a row that is
+     not up. Both marks are left out when false.
      A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
@@ -923,12 +934,25 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      the tier files past their retention or
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
-     day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
-     writes, for an alert. The rows from before are picked by their times, and only among
+     day before (`Recent`), each node's ready window (`ready`, below), and `failing_since`,
+     the start of the oldest streak of failed writes, for an alert. The rows from before are picked by their times, and only among
      those taken since the clock last stepped back: after a step back the older rows'
      times no longer tell their age, so each is empty until the rows since reach that far.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
-     it counts the jump.
+     it counts the jump. `Recent::chain_since` says when a node's chain starts (`node.json`'s
+     `network`): a reader of its heights, as the status document's blocks a minute, takes no
+     row from before its network last changed, whose heights are another chain's.
+- **Ready window.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the thread
+  reads each node's 1-minute rows of the last day, those not written yet included (about
+  250 KB), but none from before its network last changed, and keeps `history::ready_window`
+  over them: the sums, over each pair of rows at most
+  2 minutes apart that both have `rd`, of the CPU-seconds, seconds, bytes written, blocks (the
+  heights it rose), peers times seconds and network bytes, with the highest `mx`. A counter
+  that fell adds nothing. A pair with a row marked `cu` makes the CPU-seconds unknown
+  (`null`), and one with a row marked `iu` the bytes written. The status document's `day`
+  and `efficiency.tip_24h` come from it
+  ([ALERTS.md](ALERTS.md#status-document)), so a restart and its catch-up stay out of the
+  figures at the tip.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
   thread starts a walk of each node's state folder, each on a thread of its own
   (`zeal-sizer`), and goes on ticking. A folder that hangs, on
@@ -1061,7 +1085,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   and wait at most 10 s (`FORGET_WAIT`) for the answer. The thread handles it as it comes,
   between ticks or within one: the node's series starts again from nothing, with no write
   (its rings, base, failures and size go; the run open then, its late `RunClosed` and the
-  requests Zeal sent so far are not counted again), a tick that borrowed the node before
+  requests Zeal sent so far are not counted again), its rows leave `Latest` at once (the
+  Alerts task would take their counters as the start of the node's next run), a tick that borrowed the node before
   the forget takes no row of it, and `store::forget` deletes `node.json`, `runs.jsonl` and
   the history folder. A node still listed opens new files at the next tick and counts from
   0; between ticks, a node removed has left the list already, which the next tick follows.
@@ -1085,7 +1110,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   of it; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
-  then it counts from 0, while one forgotten between ticks gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
+  then it counts from 0, while one forgotten between ticks leaves `Latest` at once and gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
   restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before

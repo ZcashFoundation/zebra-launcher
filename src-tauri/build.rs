@@ -40,6 +40,7 @@ const COMMANDS: &[&str] = &[
     "get_series",
     "get_peer_history",
     "get_herd",
+    "get_status_doc",
     "set_ui_visible",
     "open_path",
     "get_first_run_info",

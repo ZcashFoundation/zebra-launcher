@@ -23,7 +23,7 @@ use launcher_core::{
     paths::Paths,
     peers::Samples,
     pidfile,
-    policy::RestartPolicy,
+    policy::{RestartPolicy, RevivePolicy},
     process::TreeProbe,
     recorder::{
         self, Latest, RecorderConfig, Sources,
@@ -774,6 +774,53 @@ async fn an_add_whose_list_cannot_be_saved_leaves_the_list_as_it_was() {
         .await
         .expect("add");
     assert_eq!(added.id.as_str(), "zebrad-testnet");
+    within(fx.registry.shutdown()).await;
+}
+
+/// `zeal-headless`'s add on SIGHUP: a config file's node whose folder holds the chain it kept
+/// keeps it, also when the add fails; the ports it lacks are given, and its id is not given twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_nodes_add_keeps_its_folder_and_gives_the_ports_it_lacks() {
+    let fx = fixture().await;
+    let kept = id("kept");
+    let p2p = NodePort {
+        role: PortRole::P2p,
+        port: free_ports(1)[0],
+    };
+    let spec = NodeSpec {
+        id: kept.clone(),
+        name: "kept".into(),
+        ports: vec![p2p],
+        layout: NodeLayout::Folder,
+        from_file: true,
+        ..NodeSpec::first(Network::Testnet)
+    };
+    let chain = fx.paths.node_folder(&kept).data_dir().join("state/chain");
+    fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+    fs::write(&chain, "blocks").expect("a chain");
+
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+    let err = within(fx.registry.add_spec(spec.clone()))
+        .await
+        .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert!(chain.exists(), "a failed add leaves the kept chain");
+    fs::remove_dir_all(&settings_file).expect("out of the way");
+
+    within(fx.registry.add_spec(spec.clone()))
+        .await
+        .expect("added");
+    assert!(chain.exists());
+    let saved = fx.settings.nodes();
+    let saved = saved.iter().find(|node| node.id == kept).expect("saved");
+    assert!(saved.from_file && saved.ports.contains(&p2p), "{saved:?}");
+    assert_eq!(saved.ports.len(), 4, "{saved:?}");
+    let err = within(fx.registry.add_spec(spec))
+        .await
+        .expect_err("the id is taken");
+    assert!(err.to_string().contains("kept"), "{err}");
     within(fx.registry.shutdown()).await;
 }
 
@@ -1614,6 +1661,73 @@ async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
         Some("release not downloaded: Zebra and Zakura publish Linux binaries only")
     );
     within(registry.shutdown()).await;
+}
+
+/// S10 review: a revive (headless) spawned the program its supervisor had, so a program that
+/// did not resolve at the give-up failed every revive, and while it spawned the status read
+/// failed with no revive to come, so the node data could change underneath it. A revive now
+/// starts through the node, as a start does: it resolves the program again, and holds a start
+/// permit while it spawns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revive_resolves_the_program_again_and_holds_the_node_while_it_spawns() {
+    let resolves = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(true));
+    let (spawning, mut spawns) = mpsc::unbounded_channel();
+    let fx = fixture_from(true, |paths| {
+        let (resolves, held) = (resolves.clone(), held.clone());
+        let config = RegistryConfig::with_resolver(paths.clone(), move |_| {
+            match resolves.load(Ordering::SeqCst) {
+                true => Ok(fake_zebrad()),
+                false => Err(std::io::Error::other("not there yet")),
+            }
+        });
+        let mut config = configure_fake(config, nothing_in_use, |_| "ok");
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            let step = supervisor.before_spawn.take().expect("the node's step");
+            let (held, spawning) = (held.clone(), spawning.clone());
+            supervisor.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
+                let _ = spawning.send(());
+                while held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                (step.0)(options)
+            })));
+        }));
+        let second = Duration::from_secs(1);
+        config.revive = Some(RevivePolicy {
+            first: second,
+            max: second,
+        });
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    let refused = within(node.start(&done(), StartOptions::default())).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let failed = node.supervisor.status();
+    let class = ExitClass::SpawnFailed;
+    assert_eq!(failed.phase, Phase::Failed { class });
+    assert!(failed.revive_at.is_some(), "{failed:?}");
+    // It runs again without the user: an update stops it and brings it back.
+    assert_eq!(fx.registry.running_nodes(), std::slice::from_ref(&node.id));
+
+    resolves.store(true, Ordering::SeqCst);
+    within(spawns.recv()).await.expect("the revive spawns");
+    let spawning = node.supervisor.status();
+    assert!(spawning.revive_at.is_some(), "{spawning:?}");
+    let refused = node.gates.data_change_permit();
+    assert!(refused.is_err(), "the data changed under a revive");
+    assert_eq!(fx.registry.running_nodes(), std::slice::from_ref(&node.id));
+
+    held.store(false, Ordering::SeqCst);
+    let running = wait_for(&fx.registry, &node.id, "revived", |s| {
+        s.phase == Phase::Running
+    })
+    .await;
+    assert_eq!((running.restarts, running.revive_at), (1, None));
+    within(fx.registry.shutdown()).await;
 }
 
 /// fake-zebrad under the file name `name`, linked into a folder of its own next to it: named

@@ -105,6 +105,67 @@ pub struct Row {
     /// page. The 10 s tier does not store it.
     #[serde(rename = "ab", default, skip_serializing_if = "Option::is_none")]
     pub book: Option<[u16; 5]>,
+    /// The node was ready at every 10 s row since its tier's row before. Only the 1-minute and
+    /// 10-minute tiers store it, and rows stored without it read as not ready.
+    #[serde(rename = "rd", default, skip_serializing_if = "std::ops::Not::not")]
+    pub rd: bool,
+}
+
+/// What a node used in its ready time ([`ready_window`]), summed over pairs of rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadyWindow {
+    /// `None` when a row of a pair summed had no CPU figure ([`Row::cpu_unknown`]): its
+    /// CPU-seconds stood still there, which is not 0 cores. `None` without ready time.
+    pub cpu_secs: Option<f64>,
+    pub secs: u64,
+    /// The most memory of the rows (`mx`).
+    pub rss_peak: u64,
+    /// `None` when a row of a pair summed had no I/O counters ([`Row::io_unknown`]), and
+    /// without ready time.
+    pub written: Option<u64>,
+    /// The heights it rose, never falling.
+    pub blocks: u64,
+    /// Peers times seconds, the peers of each pair's later row.
+    pub peer_secs: u64,
+    /// Bytes received and sent to peers.
+    pub net_bytes: u64,
+}
+
+/// The ready time of a node's 1-minute `rows`, in the order stored, over the `span` seconds up to
+/// the newest: the sums over each pair of rows at most 2 minutes apart that both have `rd`. A
+/// counter that fell adds nothing. A pair with a row whose sample had no CPU figure makes the
+/// CPU-seconds unknown, and one with a row that had no I/O counters the bytes written, as
+/// for a chart ([`cpu`], [`io`]): the counter stood still there.
+pub fn ready_window(rows: &[Row], span: u64) -> ReadyWindow {
+    let from = rows.last().map_or(0, |row| row.t.saturating_sub(span));
+    let net = |r: &Row| r.net_in.unwrap_or(0).saturating_add(r.net_out.unwrap_or(0));
+    let mut w = ReadyWindow::default();
+    let (mut cpu_secs, mut written) = (Some(0.0), Some(0_u64));
+    for pair in rows.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let secs = b.t.checked_sub(a.t).filter(|secs| (1..=120).contains(secs));
+        let Some(secs) = secs.filter(|_| a.rd && b.rd && a.t >= from) else {
+            continue;
+        };
+        w.secs = w.secs.saturating_add(secs);
+        cpu_secs = (cpu_secs.filter(|_| !a.cpu_unknown && !b.cpu_unknown))
+            .map(|sum| sum + (b.cpu_secs - a.cpu_secs).max(0.0));
+        w.rss_peak = w.rss_peak.max(a.rss_max).max(b.rss_max);
+        written = (written.filter(|_| !a.io_unknown && !b.io_unknown))
+            .map(|sum| sum.saturating_add(b.written.saturating_sub(a.written)));
+        let rose = b
+            .height
+            .zip(a.height)
+            .map_or(0, |(b, a)| b.saturating_sub(a));
+        w.blocks = w.blocks.saturating_add(rose.into());
+        let peers = u64::from(b.peers.unwrap_or(0)).saturating_mul(secs);
+        w.peer_secs = w.peer_secs.saturating_add(peers);
+        w.net_bytes = w.net_bytes.saturating_add(net(b).saturating_sub(net(a)));
+    }
+    if w.secs > 0 {
+        (w.cpu_secs, w.written) = (cpu_secs, written);
+    }
+    w
 }
 
 /// Writes CPU-seconds to the hundredth of a second, which is finer than any rate a chart draws
@@ -413,18 +474,19 @@ impl SeriesKind {
 
 /// A row that measured something: a node's taken while the node was not running, or the
 /// computer's taken with no sample of it, measured nothing, and the computer's first of a
-/// session of Zeal counted no CPU-seconds.
-fn live(row: &Row) -> Option<&Row> {
+/// session of Zeal counted no CPU-seconds. A rate to or from a row that did not is a gap, in
+/// a chart as in the backend's figures.
+pub fn live(row: &Row) -> Option<&Row> {
     row.up.then_some(row)
 }
 
-/// A row that measured its CPU.
-fn cpu(row: &Row) -> Option<&Row> {
+/// A row that measured its CPU: live, and its sample had a CPU figure ([`Row::cpu_unknown`]).
+pub fn cpu(row: &Row) -> Option<&Row> {
     live(row).filter(|row| !row.cpu_unknown)
 }
 
-/// A row that measured its I/O counters.
-fn io(row: &Row) -> Option<&Row> {
+/// A row that measured its I/O counters: live, and its sample had them ([`Row::io_unknown`]).
+pub fn io(row: &Row) -> Option<&Row> {
     live(row).filter(|row| !row.io_unknown)
 }
 

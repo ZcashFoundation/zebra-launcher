@@ -14,13 +14,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings, is_loopback_http_url};
+use launcher_types::{
+    DEFAULT_STOP_GRACE_SECS, Network, PortRole, Settings,
+    alerts::{AlertSettings, is_webhook_url},
+    is_loopback_http_url,
+    status::Mode,
+};
 pub use launcher_types::{MAX_STOP_GRACE_SECS, MIN_STOP_GRACE_SECS, STOP_GRACE_SECS};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     config, fsutil, herd,
+    http::DEFAULT_ADDR,
     nodes::{self, NodeListError, NodeSpec, PeerCache},
     paths::Paths,
 };
@@ -31,6 +37,9 @@ pub enum SettingsError {
     /// The Grafana URL is not `http://127.0.0.1` or `http://localhost`.
     #[error("the Grafana URL {0:?} must start with http://127.0.0.1 or http://localhost")]
     InvalidGrafanaUrl(String),
+    /// A webhook or heartbeat URL is not one Zeal sends to; the URL, a secret, is not named.
+    #[error("the webhook and heartbeat URLs must be http:// or https:// URLs of at most 2 KiB")]
+    InvalidWebhookUrl,
     /// The settings file could not be read or written.
     #[error("settings file I/O failed: {0}")]
     Io(#[from] io::Error),
@@ -54,8 +63,8 @@ pub enum SettingsError {
     Closed,
 }
 
-/// Checks settings before they are saved: a loopback Grafana URL. (A node's
-/// stop grace period is checked with the node list, see
+/// Checks settings before they are saved: a loopback Grafana URL, and webhook and heartbeat
+/// URLs Zeal can send to. (A node's stop grace period is checked with the node list, see
 /// [`nodes::check_list`].)
 pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
     if let Some(url) = &settings.grafana_url
@@ -63,7 +72,19 @@ pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
     {
         return Err(SettingsError::InvalidGrafanaUrl(url.clone()));
     }
+    let alerts = &settings.alerts;
+    let mut urls = [&alerts.webhook_url, &alerts.heartbeat_url]
+        .into_iter()
+        .flatten();
+    if !urls.all(|url| sendable(url)) {
+        return Err(SettingsError::InvalidWebhookUrl);
+    }
     Ok(())
+}
+
+/// Whether Zeal can send to `url`, a webhook or heartbeat URL.
+pub fn sendable(url: &str) -> bool {
+    is_webhook_url(url) && reqwest::Url::parse(url).is_ok_and(|url| url.has_host())
 }
 
 /// Replaces `current` with settings sent by the UI (`set_settings`), keeping
@@ -155,9 +176,29 @@ impl LegacyNode {
 }
 
 /// What a fresh install starts with: the default settings and the first node
-/// on Mainnet, which the first run may move to Testnet.
-fn fresh() -> (Settings, Vec<NodeSpec>) {
-    (Settings::default(), vec![NodeSpec::first(Network::Mainnet)])
+/// on Mainnet, which the first run may move to Testnet. Headless has no first
+/// node and no first run, and serves its status document at [`DEFAULT_ADDR`].
+fn fresh(mode: Mode) -> (Settings, Vec<NodeSpec>) {
+    match mode {
+        Mode::Desktop => (Settings::default(), vec![NodeSpec::first(Network::Mainnet)]),
+        Mode::Headless => {
+            let settings = Settings {
+                first_run_done: true,
+                alerts: AlertSettings::for_mode(mode),
+                status_addr: Some(DEFAULT_ADDR),
+                ..Settings::default()
+            };
+            (settings, Vec::new())
+        }
+    }
+}
+
+/// [`nodes::check_list`], which takes an empty list in headless.
+pub(crate) fn check(nodes: &[NodeSpec], mode: Mode) -> Result<(), NodeListError> {
+    if nodes.is_empty() && mode == Mode::Headless {
+        return Ok(());
+    }
+    nodes::check_list(nodes)
 }
 
 /// Starts the settings actor.
@@ -167,9 +208,10 @@ impl SettingsStore {
     /// Loads `launcher.json` and starts the actor task. Must be called inside a
     /// Tokio runtime.
     ///
-    /// A missing file gives the defaults and the first node, on Mainnet. A
-    /// leading UTF-8 byte order mark, which some Windows editors save, is
-    /// skipped. A file from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
+    /// A missing file gives the defaults and the first node, on Mainnet (none in
+    /// headless, see [`Self::open_in`]). A leading UTF-8 byte order mark, which
+    /// some Windows editors save, is skipped. A file
+    /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
     /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
     /// (one that does not parse, or whose node list breaks the rules of
     /// [`nodes::check_list`] once a port given twice is dropped for the registry
@@ -188,26 +230,32 @@ impl SettingsStore {
     /// older schema version is first kept as it was, as `launcher.json.v<version>`,
     /// for going back to the Zeal that wrote it.
     ///
+    /// The file holds the webhook and heartbeat URLs, so on Unix it, its temporary
+    /// file and these copies are owner-only ([`fsutil::write_private`]): a save of
+    /// a `launcher.json` that gives others access makes it 0600, and says so once.
+    ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
-    /// ([`herd::peers::adopt`]); [`Self::open_with`] also copies zebrad's
+    /// ([`herd::peers::adopt`]); [`Self::open_in`] also copies zebrad's
     /// shared peer file into the node's own folder.
     pub fn open(paths: &Paths) -> Result<SettingsHandle, SettingsError> {
-        Self::open_with(paths, None)
+        Self::open_in(paths, None, Mode::Desktop)
     }
 
-    /// Like [`Self::open`], with zebrad's default cache folder
-    /// (`firstrun::LegacyLocations::zebra_cache_dir`), whose shared peer
-    /// file a node moving to a peer cache of its own starts from.
-    pub fn open_with(
+    /// Like [`Self::open`], in `mode`, with zebrad's default cache folder
+    /// (`firstrun::LegacyLocations::zebra_cache_dir`), whose shared peer file a node moving to a
+    /// peer cache of its own starts from. In headless a missing file gives no node, a list may be
+    /// empty, and the first run counts as done ([`fresh`]).
+    pub fn open_in(
         paths: &Paths,
         zebra_cache_dir: Option<&Path>,
+        mode: Mode,
     ) -> Result<SettingsHandle, SettingsError> {
         let path = paths.settings_file();
-        let (settings, nodes, migrated) = load(paths, zebra_cache_dir)?;
+        let (settings, nodes, migrated) = load(paths, zebra_cache_dir, mode)?;
         if migrated {
             match encode(&settings, &nodes) {
-                Ok(json) => match fsutil::write_atomic(&path, &json) {
+                Ok(json) => match fsutil::write_private(&path, &json) {
                     Ok(()) => tracing::info!(
                         schema_version = settings.schema_version,
                         "migrated launcher.json"
@@ -222,7 +270,7 @@ impl SettingsStore {
         let (watch_tx, watch_rx) = watch::channel(settings);
         let (nodes_tx, nodes_rx) = watch::channel(nodes);
         let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(run(path, rx, watch_tx, nodes_tx));
+        tokio::spawn(run(path, rx, watch_tx, nodes_tx, mode));
         Ok(SettingsHandle {
             tx,
             watch: watch_rx,
@@ -293,6 +341,7 @@ async fn run(
     mut rx: mpsc::Receiver<Msg>,
     watch: watch::Sender<Settings>,
     nodes_watch: watch::Sender<Vec<NodeSpec>>,
+    mode: Mode,
 ) {
     while let Some(msg) = rx.recv().await {
         // The caller may have given up waiting; a change is saved regardless.
@@ -309,7 +358,7 @@ async fn run(
             }
             Msg::SaveNodes { nodes, reply } => {
                 let settings = watch.borrow().clone();
-                let result = match nodes::check_list(&nodes) {
+                let result = match check(&nodes, mode) {
                     Ok(()) => save(&path, &settings, &nodes).await.map(|()| {
                         nodes_watch.send_replace(nodes);
                     }),
@@ -340,11 +389,17 @@ async fn save(
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fsutil::write_atomic(&path, &json)
+        fsutil::write_private(&path, &json)
     })
     .await
     .map_err(io::Error::other)??;
     Ok(())
+}
+
+/// `bytes` without a leading UTF-8 byte order mark, which serde_json does not skip: a file
+/// hand-edited on Windows may start with one.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
 /// The schema version a `launcher.json` was written with; files from before
@@ -364,6 +419,7 @@ fn parse(
     bytes: &[u8],
     paths: &Paths,
     zebra_cache_dir: Option<&Path>,
+    mode: Mode,
 ) -> Result<(Settings, Vec<NodeSpec>, bool), Box<dyn std::error::Error>> {
     let stored_version = stored_schema_version(bytes);
     let FileIn {
@@ -378,6 +434,8 @@ fn parse(
         settings.first_run_done = true;
         migrated = true;
     }
+    // Headless has no first run.
+    settings.first_run_done |= mode == Mode::Headless;
     if stored_version < 3 {
         // Up to version 2 the launcher ran one node, whose settings were the
         // launcher's.
@@ -388,14 +446,14 @@ fn parse(
         for node in &mut nodes {
             sanitize_node(node);
         }
-        if nodes.is_empty() {
+        if nodes.is_empty() && mode == Mode::Desktop {
             tracing::warn!("launcher.json lists no nodes; adding the first one");
-            nodes = fresh().1;
+            nodes = fresh(mode).1;
             migrated = true;
         }
     }
     drop_bad_ports(&mut nodes);
-    nodes::check_list(&nodes)?;
+    check(&nodes, mode)?;
     for node in &mut nodes {
         let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
         if decided != node.peer_cache {
@@ -409,28 +467,46 @@ fn parse(
     Ok((settings, nodes, migrated))
 }
 
+/// The settings and nodes [`SettingsStore::open_in`] starts from, read without writing,
+/// migrating or moving anything aside: a missing or corrupt `launcher.json` gives the defaults,
+/// as a start does, and a newer Zeal's is refused.
+pub fn peek(paths: &Paths, mode: Mode) -> Result<(Settings, Vec<NodeSpec>), SettingsError> {
+    let path = paths.settings_file();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(fresh(mode)),
+        Err(err) => return Err(err.into()),
+    };
+    let json = without_bom(&bytes);
+    let found = stored_schema_version(json);
+    if found > u64::from(Settings::SCHEMA_VERSION) {
+        return Err(SettingsError::Newer { path, found });
+    }
+    let parsed = parse(json, paths, None, mode).ok();
+    Ok(parsed.map_or_else(|| fresh(mode), |(settings, nodes, _)| (settings, nodes)))
+}
+
 /// The settings and nodes in `launcher.json` and whether they were migrated.
 fn load(
     paths: &Paths,
     zebra_cache_dir: Option<&Path>,
+    mode: Mode,
 ) -> Result<(Settings, Vec<NodeSpec>, bool), SettingsError> {
     let path = paths.settings_file();
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let (settings, nodes) = fresh();
+            let (settings, nodes) = fresh(mode);
             return Ok((settings, nodes, false));
         }
         Err(err) => return Err(err.into()),
     };
-    // A file hand-edited on Windows may start with a UTF-8 byte order mark, which serde_json
-    // does not skip.
-    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let json = without_bom(&bytes);
     let found = stored_schema_version(json);
     if found > u64::from(Settings::SCHEMA_VERSION) {
         return Err(SettingsError::Newer { path, found });
     }
-    match parse(json, paths, zebra_cache_dir) {
+    match parse(json, paths, zebra_cache_dir, mode) {
         Ok(loaded) => {
             if found < u64::from(Settings::SCHEMA_VERSION) {
                 keep_older(&path, found, &bytes);
@@ -447,17 +523,25 @@ fn load(
             // A backup from an earlier corruption is replaced; renaming over
             // an existing file fails on Windows. If the file cannot be moved
             // aside, the defaults are still used and the next update
-            // overwrites it.
-            if let Err(err) =
-                fsutil::remove_if_exists(&backup).and_then(|()| fs::rename(&path, &backup))
-            {
-                tracing::warn!(
+            // overwrites it. The backup may still hold a webhook URL: it is
+            // made owner-only, as a save makes `launcher.json`.
+            match fsutil::remove_if_exists(&backup).and_then(|()| fs::rename(&path, &backup)) {
+                Ok(()) => {
+                    if let Err(err) = fsutil::make_private(&backup) {
+                        tracing::warn!(
+                            %err,
+                            backup = %backup.display(),
+                            "could not make the corrupt launcher.json owner-only"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(
                     %err,
                     backup = %backup.display(),
                     "could not move the corrupt launcher.json aside"
-                );
+                ),
             }
-            let (settings, nodes) = fresh();
+            let (settings, nodes) = fresh(mode);
             Ok((settings, nodes, false))
         }
     }
@@ -525,6 +609,15 @@ fn sanitize(settings: &mut Settings) {
         );
         settings.grafana_url = None;
     }
+    let alerts = &mut settings.alerts;
+    for url in [&mut alerts.webhook_url, &mut alerts.heartbeat_url] {
+        if url.as_deref().is_some_and(|url| !sendable(url)) {
+            tracing::warn!(
+                "launcher.json has a webhook or heartbeat URL Zeal cannot send to; ignoring it"
+            );
+            *url = None;
+        }
+    }
 }
 
 fn corrupt_path(path: &std::path::Path) -> PathBuf {
@@ -542,7 +635,7 @@ fn keep_older(path: &Path, found: u64, bytes: &[u8]) {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".v{found}"));
     let copy = PathBuf::from(name);
-    match fsutil::write_atomic(&copy, bytes) {
+    match fsutil::write_private(&copy, bytes) {
         Ok(()) => tracing::info!(copy = %copy.display(), "kept the older launcher.json"),
         Err(err) => tracing::warn!(
             %err,
@@ -606,6 +699,30 @@ mod tests {
         let store = SettingsStore::open(&paths).expect("open");
         assert_eq!(store.current(), Settings::default());
         assert!(!paths.settings_file().exists());
+    }
+
+    #[tokio::test]
+    async fn headless_has_no_first_node_and_no_first_run() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open_in(&paths, None, Mode::Headless).expect("open");
+        assert!(store.nodes().is_empty(), "no first node");
+        let current = store.current();
+        assert!(current.first_run_done);
+        assert_eq!(current.status_addr, Some(crate::http::DEFAULT_ADDR));
+        assert!(current.alerts.unreachable);
+        timeout(T, store.save_nodes(Vec::new()))
+            .await
+            .expect("in time")
+            .expect("an empty list is saved in headless");
+        timeout(T, store.update(|s| s.first_run_done = false))
+            .await
+            .expect("in time")
+            .expect("save a setting");
+        drop(store);
+        // A file without nodes keeps none, and the first run counts as done whatever it says.
+        let reopened = SettingsStore::open_in(&paths, None, Mode::Headless).expect("reopen");
+        assert!(reopened.nodes().is_empty());
+        assert!(reopened.current().first_run_done);
     }
 
     #[tokio::test]
@@ -885,7 +1002,7 @@ mod tests {
             r#"{ "schema_version": 2, "first_run_done": true }"#,
             Some(off),
         );
-        let store = SettingsStore::open_with(&paths, Some(&shared)).expect("open");
+        let store = SettingsStore::open_in(&paths, Some(&shared), Mode::Desktop).expect("open");
         let [node] = store.nodes().try_into().expect("one node");
         assert_eq!(node.peer_cache, PeerCache::Kept);
         assert_eq!(node.managed_keys(&paths).peer_cache_dir, None);
@@ -916,7 +1033,7 @@ mod tests {
         listed.as_object_mut().expect("object").remove("peer_cache");
         json["nodes"].as_array_mut().expect("nodes").push(listed);
         fs::write(paths.settings_file(), json.to_string()).expect("write");
-        let store = SettingsStore::open_with(&paths, Some(&shared)).expect("reopen");
+        let store = SettingsStore::open_in(&paths, Some(&shared), Mode::Desktop).expect("reopen");
         let nodes = store.nodes();
         assert_eq!(nodes[0].peer_cache, PeerCache::Kept);
         assert_eq!(nodes[1].peer_cache, PeerCache::Own);
@@ -1180,6 +1297,38 @@ mod tests {
         );
     }
 
+    /// `zeal-headless check` and `notify-test` read `launcher.json` with `peek`, which did not
+    /// skip the mark: such a file read as the defaults, with no node and no webhook, and a
+    /// newer one was not refused. They read it as a start does.
+    #[test]
+    fn peek_reads_a_launcher_json_with_a_byte_order_mark() {
+        let (_dir, paths) = paths();
+        let nodes = vec![NodeSpec::first(Network::Testnet)];
+        let settings = Settings {
+            first_run_done: true,
+            alerts: launcher_types::alerts::AlertSettings {
+                webhook_url: Some("https://hooks.example/T0/x".into()),
+                ..launcher_types::alerts::AlertSettings::for_mode(Mode::Headless)
+            },
+            ..Settings::default()
+        };
+        let mut edited = "\u{feff}".as_bytes().to_vec();
+        edited.extend(encode(&settings, &nodes).expect("json"));
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        fs::write(paths.settings_file(), &edited).expect("write");
+        let (read, read_nodes) = peek(&paths, Mode::Headless).expect("read");
+        assert_eq!(read_nodes, nodes);
+        assert_eq!(read.alerts, settings.alerts);
+
+        let newer = format!(
+            "\u{feff}{}",
+            serde_json::json!({ "schema_version": Settings::SCHEMA_VERSION + 1 })
+        );
+        fs::write(paths.settings_file(), newer).expect("write");
+        let err = peek(&paths, Mode::Headless).expect_err("a newer file");
+        assert!(matches!(err, SettingsError::Newer { .. }), "{err:?}");
+    }
+
     #[tokio::test]
     async fn repeated_corruption_replaces_the_backup() {
         let (_dir, paths) = paths();
@@ -1283,7 +1432,8 @@ mod tests {
         let (_dir, paths) = paths();
         let edited = br#"{ "schema_version": 2, "grafana_url": "http://admin:s3cret@127.0.0.1:3000/d/zebra" }"#;
         let mut parsed = None;
-        let lines = logged(|| parsed = Some(parse(edited, &paths, None).expect("parse")));
+        let lines =
+            logged(|| parsed = Some(parse(edited, &paths, None, Mode::Desktop).expect("parse")));
         let (settings, _, _) = parsed.expect("parsed");
         assert_eq!(settings.grafana_url, None);
         assert!(
@@ -1293,6 +1443,50 @@ mod tests {
         assert!(
             !lines.iter().any(|line| line.contains("s3cret")),
             "the password is not: {lines:?}"
+        );
+    }
+
+    /// A webhook or heartbeat URL that is not http or https, or is over 2 KiB, is refused
+    /// without being named; one in a hand-edited file is dropped without being logged.
+    #[tokio::test]
+    async fn a_webhook_url_zeal_cannot_send_to_is_refused_without_naming_it() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let long = format!("https://hooks.example/{}", "s3cret".repeat(400));
+        for url in ["ftp://hooks.example/s3cret", "https://s3cret here", &long] {
+            let (webhook, heartbeat) = (Some(url.to_owned()), Some(url.to_owned()));
+            for edit in [(webhook, None), (None, heartbeat)] {
+                let err = timeout(
+                    T,
+                    store.update(move |s| {
+                        (s.alerts.webhook_url, s.alerts.heartbeat_url) = edit;
+                    }),
+                )
+                .await
+                .expect("in time")
+                .expect_err("not sendable");
+                assert!(matches!(err, SettingsError::InvalidWebhookUrl), "{err:?}");
+                assert!(!err.to_string().contains("s3cret"), "{err}");
+            }
+        }
+        let url = "https://hooks.example/T0/s3cret";
+        let saved = timeout(T, store.update(|s| s.alerts.webhook_url = Some(url.into())));
+        let saved = saved.await.expect("in time").expect("an https URL");
+        assert_eq!(saved.alerts.webhook_url.as_deref(), Some(url));
+
+        let edited = br#"{ "schema_version": 5, "alerts": { "webhook_url": "gopher://s3cret" } }"#;
+        let mut parsed = None;
+        let lines =
+            logged(|| parsed = Some(parse(edited, &paths, None, Mode::Desktop).expect("parse")));
+        let (settings, _, _) = parsed.expect("parsed");
+        assert_eq!(settings.alerts.webhook_url, None);
+        assert!(
+            lines.iter().any(|line| line.contains("webhook")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("s3cret")),
+            "{lines:?}"
         );
     }
 
@@ -1337,5 +1531,112 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("launcher.json")]);
+    }
+
+    /// The mode bits of the file at `path`.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).expect("stat").permissions().mode() & 0o7777
+    }
+
+    /// Sets the mode bits of the file at `path`.
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// `launcher.json` holds the webhook and heartbeat URLs, which often carry a token: a new
+    /// one is owner-only, whatever the umask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_launcher_json_is_owner_only() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let url = "https://hooks.example/T0/s3cret";
+        timeout(T, store.update(|s| s.alerts.webhook_url = Some(url.into())))
+            .await
+            .expect("in time")
+            .expect("saved");
+        assert_eq!(mode(&paths.settings_file()), 0o600);
+    }
+
+    /// A `launcher.json` that others can read, as Zeal created it before, is made owner-only by
+    /// the next save; a mode that gives others nothing, such as the user's read-only 0400, is
+    /// kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_makes_launcher_json_owner_only_and_keeps_a_stricter_mode() {
+        let (_dir, paths) = paths();
+        let store = SettingsStore::open(&paths).expect("open");
+        let file = paths.settings_file();
+        let save = || async {
+            timeout(T, store.update(|s| s.close_to_tray = !s.close_to_tray))
+                .await
+                .expect("in time")
+                .expect("saved");
+        };
+        save().await;
+        let cases = [
+            (0o644, 0o600),
+            (0o664, 0o600),
+            (0o640, 0o600),
+            (0o604, 0o600),
+            (0o600, 0o600),
+            (0o400, 0o400),
+        ];
+        for (was, now) in cases {
+            chmod(&file, was);
+            save().await;
+            assert_eq!(mode(&file), now, "{was:o}");
+        }
+    }
+
+    /// The first save of an older `launcher.json` that others can read, the migration's, makes it
+    /// owner-only and says so once, naming the file and not the URL it holds; the copy kept for
+    /// the older Zeal is owner-only too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_migration_makes_a_launcher_json_others_can_read_owner_only() {
+        let (_dir, paths) = paths();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let file = paths.settings_file();
+        let url = "https://hooks.example/T0/s3cret";
+        let old = serde_json::json!({
+            "schema_version": 1,
+            "network": "testnet",
+            "alerts": { "webhook_url": url },
+        });
+        fs::write(&file, old.to_string()).expect("write");
+        chmod(&file, 0o644);
+        let mut store = None;
+        let lines = logged(|| store = Some(SettingsStore::open(&paths).expect("open")));
+        let store = store.expect("opened");
+        assert_eq!(store.current().alerts.webhook_url.as_deref(), Some(url));
+        assert_eq!(mode(&file), 0o600, "the migration's save");
+        let copy = PathBuf::from(format!("{}.v1", file.display()));
+        assert_eq!(mode(&copy), 0o600, "the copy for the older Zeal");
+        let said: Vec<_> = lines.iter().filter(|l| l.contains("owner-only")).collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(said[0].contains("launcher.json"), "{said:?}");
+        assert!(!lines.iter().any(|l| l.contains("s3cret")), "{lines:?}");
+    }
+
+    /// A corrupt `launcher.json` that others can read, which may still hold a URL, is moved
+    /// aside owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_corrupt_launcher_json_is_moved_aside_owner_only() {
+        let (_dir, paths) = paths();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let file = paths.settings_file();
+        let corrupt = br#"{ "alerts": { "webhook_url": "https://hooks.example/T0/s3cret" "#;
+        fs::write(&file, corrupt).expect("write");
+        chmod(&file, 0o644);
+        let _store = SettingsStore::open(&paths).expect("open");
+        let backup = corrupt_path(&file);
+        assert_eq!(fs::read(&backup).expect("moved aside"), corrupt);
+        assert_eq!(mode(&backup), 0o600);
     }
 }

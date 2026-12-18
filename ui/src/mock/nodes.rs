@@ -20,10 +20,17 @@ use std::{
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass,
-    ExitInfo, LogCounts, LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft,
-    NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats,
-    NodeTick, NodeUpdate, PeerInfo, Phase, ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status,
-    Tick, node_ports,
+    ExitInfo, LogCounts, LogLine, MAX_NODES, MachineResources, Network, NodeDataDirChoice,
+    NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources,
+    NodeStats, NodeTick, NodeUpdate, PeerInfo, Phase, ReleaseInfo, ReleaseState, STOP_GRACE_SECS,
+    Status, Tick,
+    alerts::{Alert, AlertKind},
+    herd::HerdState,
+    node_ports,
+    status::{
+        LogStatus, Mode, NetworkStatus, NodeStatus, PeerSetStatus, ProgramStatus, StatusDoc,
+        ZealStatus,
+    },
 };
 use leptos::prelude::*;
 
@@ -357,6 +364,137 @@ pub async fn get_node_peers(node: &NodeId) -> Result<Option<Vec<PeerInfo>>, Stri
     herd::status(node)
         .map(|_| None)
         .ok_or_else(|| not_found(node))
+}
+
+/// The status document `get_status_doc` gives: [`status_doc`] of every node now.
+pub async fn get_status_doc(alerts: bool) -> StatusDoc {
+    sleep(50).await;
+    let mut doc = status_doc(&list(), clock::now());
+    if !alerts {
+        doc.alerts.clear();
+    }
+    doc
+}
+
+/// The status document of `nodes` at `now`, with what the UI reads of it: each node's peer set,
+/// each network's UNREACHABLE and the alerts. As `?herd` runs them, Zakura · Mainnet has inbound
+/// peers and the main zebrad has had none in 6 h (a sibling may hold the slots), and no Testnet
+/// node has had one, so Testnet is UNREACHABLE; any other node is not known yet. The alerts are
+/// a STALLED and RECOVERED of the first node, and the UNREACHABLE of each node it holds for.
+pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let reachable = |info: &NodeInfo| match info.id.as_str() {
+        "zakura-mainnet" => Some(true),
+        "zebrad-mainnet" | "zebrad-testnet" | "zakura-testnet" => Some(false),
+        _ => None,
+    };
+    let unreachable = |network| {
+        let mut ours = nodes
+            .iter()
+            .filter(|info| info.network == network)
+            .peekable();
+        ours.peek().is_some() && ours.all(|info| reachable(info) == Some(false))
+    };
+    let alert = |ago: u64, kind, info: &NodeInfo, text: String| Alert {
+        at: now.saturating_sub(ago),
+        kind,
+        network: Some(info.network),
+        node: Some(info.id.clone()),
+        text,
+        detail: None,
+    };
+    let mut alerts = Vec::new();
+    if let Some(first) = nodes.first() {
+        let id = &first.id;
+        let stalled = format!(
+            "STALLED {id}: no progress for 30m (running, block 3,160,000, 0 automatic restarts)"
+        );
+        alerts.push(alert(7_200, AlertKind::Stalled, first, stalled));
+        let recovered = format!("RECOVERED {id} (block 3,160,000)");
+        alerts.push(alert(6_000, AlertKind::Recovered, first, recovered));
+    }
+    for info in nodes.iter().filter(|info| unreachable(info.network)) {
+        let network = info.network;
+        let text = format!(
+            "UNREACHABLE {}: Zeal's Running nodes on {network} had no inbound peer in 6h",
+            info.id
+        );
+        alerts.push(alert(3_600, AlertKind::Unreachable, info, text));
+    }
+    let node = |info: &NodeInfo| NodeStatus {
+        id: info.id.clone(),
+        name: info.name.clone(),
+        kind: info.kind,
+        program: ProgramStatus {
+            program: info.program.clone(),
+            verified: None,
+            commit: None,
+            sha256: None,
+        },
+        version: None,
+        network: info.network,
+        state: "running".into(),
+        pruned: false,
+        restarts: 0,
+        uptime_secs: None,
+        height: None,
+        headers: None,
+        behind: None,
+        peers: None,
+        ready: None,
+        rpc_error: None,
+        stalled: false,
+        logs: LogStatus { warn: 0, error: 0 },
+        now: None,
+        lifetime: None,
+        data_bytes: None,
+        sync: None,
+        efficiency: None,
+        eos: None,
+        zeal_requests_per_min: None,
+        peer_set: Some(PeerSetStatus {
+            inbound: u16::from(reachable(info) == Some(true)) * 3,
+            outbound: 8,
+            joined_24h: None,
+            left_24h: None,
+            out_top_group: 2,
+            reachable: reachable(info),
+        }),
+        book: None,
+        day: None,
+    };
+    let networks = [Network::Mainnet, Network::Testnet];
+    let has = |network: &Network| nodes.iter().any(|info| info.network == *network);
+    let network = |network| NetworkStatus {
+        network,
+        top: None,
+        herd: HerdState::Off,
+        chain_stalled: false,
+        splits: Vec::new(),
+        unreachable: unreachable(network),
+        perf: None,
+    };
+    StatusDoc {
+        zeal: ZealStatus {
+            version: env!("CARGO_PKG_VERSION").into(),
+            mode: Mode::Desktop,
+            name: String::new(),
+            started_at: now,
+            cpu_cores: None,
+            rss: None,
+            written_bps: None,
+            requests_per_min: None,
+            webhook: None,
+            p2p: None,
+        },
+        updated_at: now,
+        volumes: Vec::new(),
+        networks: networks.into_iter().filter(has).map(network).collect(),
+        nodes: nodes.iter().map(node).collect(),
+        alerts,
+    }
 }
 
 /// The ring of `node`.
@@ -999,7 +1137,7 @@ mod tests {
 
     #[test]
     fn names_keep_the_backends_rules() {
-        let first = first_node(DEFAULT_DATA_DIR, launcher_types::Network::Mainnet);
+        let first = first_node(DEFAULT_DATA_DIR, Network::Mainnet);
         assert!(check_name("  ", &[]).is_err());
         assert!(check_name("zebra · mainnet", std::slice::from_ref(&first)).is_err());
         assert_eq!(

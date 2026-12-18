@@ -7,7 +7,7 @@
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
 //! every node's process tree), the computer's sampler, GeoIP, PeerWatch, the
-//! crawler and Origins ([`p2p::start`]) and the history
+//! crawler and Origins ([`launcher_core::p2p::start`]) and the history
 //! recorder, forward their state to the UI (each change of the node list and
 //! of a node's status at once, the other values in a tick every 5 s; see
 //! [`bridge`]), and start the nodes that start at launch. Quitting stops
@@ -26,21 +26,14 @@ pub mod updater;
 
 use std::{sync::Arc, time::Duration};
 
-#[cfg(target_os = "linux")]
-use launcher_core::releases::ReleasesConfig;
 use launcher_core::{
-    firstrun::{self, LegacyLocations, SizeCache},
-    herd::HerdConfig,
+    firstrun::{self, LegacyLocations},
     instance::{self, ClaimError},
-    p2p::{self, P2pCounters},
     pidfile::StaleProcess,
-    recorder::{self, RecorderConfig, Sources},
-    registry::{self, NodeHandle, RegistryConfig, StartError},
-    resources::MachineSampler,
-    runtime,
-    settings::{SettingsHandle, SettingsStore},
+    registry::{self, NodeHandle, StartError},
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
+    zeal::ZealConfig,
 };
 use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
@@ -60,12 +53,8 @@ enum StartupError {
     Paths(#[from] paths::PathsError),
     #[error(transparent)]
     AlreadyRunning(ClaimError),
-    #[error("could not load the launcher settings: {0}")]
-    Settings(#[from] launcher_core::settings::SettingsError),
-    #[error("could not start the nodes' supervisors: {0}")]
-    Supervisor(#[from] std::io::Error),
-    #[error("could not start the history recorder: {0}")]
-    Recorder(std::io::Error),
+    #[error(transparent)]
+    Zeal(#[from] launcher_core::zeal::StartupError),
 }
 
 impl StartupError {
@@ -122,6 +111,7 @@ pub fn run() {
             commands::get_series,
             commands::get_peer_history,
             commands::get_herd,
+            commands::get_status_doc,
             commands::set_ui_visible,
             commands::open_path,
             commands::get_first_run_info,
@@ -283,9 +273,9 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         });
 }
 
-/// The startup sequence up to a running registry. Runs inside the Tokio
-/// runtime, which the registry, its nodes' actors and the settings actor
-/// need.
+/// The startup sequence up to a running registry, whose actors
+/// [`launcher_core::zeal::start`] starts. Runs inside the Tokio runtime, which
+/// the registry, its nodes' actors and the settings actor need.
 async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let paths = paths::resolve(app)?;
     // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
@@ -318,83 +308,23 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         }
     };
 
-    // Before the settings are read: migrating a single-node launcher's
-    // settings reads the P2P port from the first node's zebrad.toml. The
-    // registry checks every node again.
-    let recovered = runtime::recover_launcher_node(&paths);
-
-    // A node saved before Zeal gave each node its own peer cache starts from
-    // a copy of zebrad's shared one.
-    let settings = SettingsStore::open_with(
-        &paths,
-        LegacyLocations::current().zebra_cache_dir.as_deref(),
-    );
-    // Logged about the node in those files, which the list names, so the
-    // line reaches that node's log; logged even when the list is unreadable.
-    let nodes = settings.as_ref().map(SettingsHandle::nodes);
-    recovered.log(nodes.as_deref().unwrap_or_default());
-    let settings = settings?;
-
-    let sizes = Arc::new(SizeCache::default());
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
-    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
-        registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
-    });
-    config.customize = Some(Arc::new(move |_node, supervisor| {
-        supervisor.command.shutdown_on_stdin_close = stdin_close;
-    }));
-    config.sizes = sizes.clone();
-    // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
-    #[cfg(target_os = "linux")]
-    let releases = {
-        let releases = launcher_core::releases::spawn(ReleasesConfig::new(&paths));
-        config.releases = Some(releases.clone());
-        releases
-    };
-    // Made first, so the registry's hub can tell the recorder of each run's end.
-    let (recorder_tx, recorder_rx) = recorder::channel();
-    config.recorder = Some(recorder_tx.clone());
-    let registry = registry::spawn(config, settings.clone())?;
-    // From here on the launcher's own events show in the Logs tab too.
-    if let Some(notes) = notes {
-        logging::forward_notes(notes, registry.clone());
-    }
-    // The registry's ResourceHub samples every node's process tree and Zeal's
-    // own in one pass; the MachineSampler samples the computer and the volumes
-    // of the nodes' data folders.
-    let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
-    let counters = Arc::new(P2pCounters::default());
-    // GeoIP, idle until the map asks for its download; each Running node's peers, asked once a
-    // minute through its own RPC and placed with GeoIP's table; and while Network crawling is
-    // on, the crawler, and Origins, which confirms its first sightings.
-    let (geo, peers, map) = p2p::start(&paths, settings.watch(), &registry, Arc::clone(&counters));
-    // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
-    // peer counts from PeerWatch and Zeal's P2P bytes.
-    let recorder = recorder::spawn(
-        RecorderConfig::new(paths.clone()),
-        (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
-    )
-    .map_err(StartupError::Recorder)?;
-    // Each network's herd compares its nodes' chains through their own RPC.
-    let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
-    Ok(AppState::new(
-        paths,
-        registry,
-        settings,
-        sizes,
-        machine,
-        herd,
-        peers,
-        geo,
-        map,
-        recorder,
-        instance,
-        #[cfg(target_os = "linux")]
-        releases,
-    ))
+    let started = launcher_core::zeal::start(ZealConfig {
+        paths: paths.clone(),
+        resolver: Arc::new(move |spec| {
+            registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
+        }),
+        customize: Some(Arc::new(move |_node, supervisor| {
+            supervisor.command.shutdown_on_stdin_close = stdin_close;
+        })),
+        zebra_cache_dir: LegacyLocations::current().zebra_cache_dir,
+        notes,
+        // The desktop waits for the user after a node gave up.
+        headless: None,
+    })
+    .await?;
+    Ok(AppState::new(paths, started, instance))
 }
 
 /// Who starts which node at launch. Decided once, from one snapshot of the
@@ -499,7 +429,9 @@ mod tests {
             source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         });
         assert!(!paths.after_the_log_opened());
-        let supervisor = StartupError::Supervisor(std::io::Error::other("no"));
+        let supervisor = StartupError::Zeal(launcher_core::zeal::StartupError::Supervisor(
+            std::io::Error::other("no"),
+        ));
         assert!(supervisor.after_the_log_opened());
     }
 

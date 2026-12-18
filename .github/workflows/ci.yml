@@ -43,7 +43,8 @@ jobs:
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      # --no-fail-fast: one failing test binary must not hide the others.
+      # --no-fail-fast: one failing test binary must not hide the others. zeal-headless's tests
+      # (Linux only) run launcher-core's fake-zebrad, which --workspace builds beside them.
       - run: cargo test --workspace --locked --no-fail-fast
       # The UI as it ships: compiled for wasm32 (rust-toolchain.toml installs the
       # target), then built by trunk with the pinned wasm-bindgen and wasm-opt.
@@ -105,10 +106,12 @@ jobs:
   # The contract tests against the real, pinned zebrad
   # (crates/launcher-core/tests/real_zebrad.rs), which pass silently without
   # ZEBRAD_BIN. They run on pushes to main and on pull requests that change
-  # ZEBRAD_VERSION or ZEBRAD_COMMIT (every zebrad-watch bump), so pull-request
-  # CI stays fast and a bump cannot break stop detection or exit
-  # classification with every job green. Linux only: that is where a verified
-  # release binary exists (scripts/fetch-zebrad-linux.sh).
+  # ZEBRAD_VERSION or ZEBRAD_COMMIT (every zebrad-watch bump), the tests, or
+  # the code that reads the answers perf checks there (rpc.rs, perf.rs), so
+  # pull-request CI stays fast and neither a bump nor a reader change can break
+  # stop detection, exit classification or what perf reads with every job
+  # green. Linux only: that is where a verified release binary exists
+  # (scripts/fetch-zebrad-linux.sh).
   real-zebrad:
     name: Real-zebrad contract tests (Linux)
     runs-on: ubuntu-24.04
@@ -130,7 +133,9 @@ jobs:
             run=true
           else
             changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
-            if grep -qxE 'ZEBRAD_VERSION|ZEBRAD_COMMIT' <<< "${changed}"; then
+            contract='ZEBRAD_VERSION|ZEBRAD_COMMIT|crates/launcher-core/tests/real_zebrad\.rs'
+            readers='crates/launcher-core/src/(rpc|perf)\.rs'
+            if grep -qxE "${contract}|${readers}" <<< "${changed}"; then
               run=true
             fi
           fi

@@ -18,15 +18,20 @@
 //! runs apart by their start time (`Status::started_at`), so a node that stopped or restarted
 //! with no round to see it still goes through its probation again. Probes run concurrently,
 //! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
-//! arrive, so a slow node does not hold up the others. A round whose tips moved while it ran
+//! arrive, so a slow node does not hold up the others. Each round ends with the engine's split
+//! check (docs/HERD.md, Splits), whose probes, syncing nodes' included, go through the same
+//! permits and timeout, and its `HerdView::splits`. A round whose tips moved while it ran
 //! runs once more before it is published. No locks: the actor owns the engine and the
 //! sources. A task beside each actor holds the view's sender and starts a new actor, with a
-//! fresh engine, when one panics.
+//! fresh engine, when one panics, and adds to Zeal's restart counter ([`HerdConfig::restarts`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::ControlFlow,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -52,7 +57,7 @@ use crate::{
 pub const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 
 /// How the actors run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct HerdConfig {
     /// A round at least this often while the herd compares, for the timers: the monitor's
     /// tip poll.
@@ -63,6 +68,9 @@ pub struct HerdConfig {
     pub probe_timeout: Duration,
     /// Probes in flight per node, so they never queue behind the monitor's poll.
     pub per_node: usize,
+    /// The restarts of Zeal's tasks after a panic, which a restarted actor adds to and the
+    /// Alerts task raises ZEAL ERROR for.
+    pub restarts: Arc<AtomicU64>,
 }
 
 impl Default for HerdConfig {
@@ -72,6 +80,7 @@ impl Default for HerdConfig {
             coalesce: Duration::from_millis(250),
             probe_timeout: Duration::from_secs(3),
             per_node: 2,
+            restarts: Arc::default(),
         }
     }
 }
@@ -145,8 +154,8 @@ impl MemberInput {
 }
 
 /// The herds' views. Cheap to clone; the actors stop when every handle and every receiver is
-/// gone.
-#[derive(Clone, Debug)]
+/// gone. The default has no network, for a reader of [`HerdHandle::views`] with no herd.
+#[derive(Clone, Debug, Default)]
 pub struct HerdHandle {
     views: Vec<(Network, watch::Receiver<HerdView>)>,
 }
@@ -258,6 +267,7 @@ async fn supervise<S, F>(
         };
         match tokio::spawn(actor.run()).await {
             Err(err) if err.is_panic() => {
+                config.restarts.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(network = network.as_str(), %err, "herd checks restarted");
             }
             _ => return,

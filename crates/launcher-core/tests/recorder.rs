@@ -37,9 +37,11 @@ use launcher_types::{
     BuildId, ExitClass, ExitInfo, MachineResources, MetricFamily, MetricKind, MetricSample,
     MetricsSnapshot, Network, NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform,
     Status,
+    herd::BuildTag,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
     peers::PeerGauges,
+    perf::{Flag, Obs, Outcome, PerfBlock, Rtt},
 };
 use tokio::sync::{oneshot, watch};
 use tracing::Level;
@@ -224,9 +226,12 @@ impl FakeNode {
             at: SystemTime::now(),
             inbound: 0,
             outbound: 0,
+            out_top_group: 0,
             churn,
             stale: false,
             counts: Default::default(),
+            rtt_ms: None,
+            ping_stalled: 0,
         };
         self.peer_samples
             .send_replace(Arc::new([(id, sample)].into()));
@@ -710,6 +715,202 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     node.peers(SERIAL, 1, [5, 0, 0, 1]);
     recorder.tick_at(at(spawned + 10));
     assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
+}
+
+/// A node ready at every sample of a minute has `rd` on that minute's row, and the 10 s rows
+/// never store it. Every 10 minutes, the first tick included, `Latest` gets the node's ready
+/// window over the 1-minute rows, written or not: the pairs of rows that both have `rd`, with
+/// the peak of their `mx`.
+#[test]
+fn minute_rows_say_whether_the_node_was_ready_and_latest_has_its_ready_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut rows = Vec::new();
+    for k in 1..=SIZE_TICKS + 1 {
+        let t = T0 + 10 * k;
+        // Not ready at one sample of the minute from T0 + 180, which also has the highest
+        // memory; the next highest is in a ready minute.
+        let memory = match k {
+            20 => 9 * GIB,
+            40 => 5 * GIB,
+            _ => GIB,
+        };
+        let cpu = 2.0 * f64::from(u32::try_from(k).expect("a few ticks"));
+        node.sample(sample(1, T0, t - 5, cpu, k, memory));
+        let height = 3_000_000 + k;
+        node.stats.send_replace(Some(NodeStats {
+            ready: Some(k != 20),
+            ..stats(height, 8)
+        }));
+        let row = tick(&mut recorder, &mut rows);
+        assert_eq!(row.rd, k != 20, "the 10 s row of tick {k}");
+        if k == 1 {
+            let window = recorder.latest().borrow().ready.get(NODE).copied();
+            assert_eq!(window.map(|w| w.secs), Some(0), "the first tick's window");
+        }
+    }
+    let window = *recorder
+        .latest()
+        .borrow()
+        .ready
+        .get(NODE)
+        .expect("taken at tick 61");
+    // Ready pairs of minute rows (last rows at +50, +110, …, +590, and the open one at
+    // +610): +50 to +170, then +290 to +590, then +590 to +610.
+    assert_eq!(window.secs, 2 * 60 + 5 * 60 + 20);
+    assert_eq!(window.rss_peak, 5 * GIB);
+    assert_eq!(window.blocks, 6 * (2 + 5) + 2);
+    assert_eq!(window.peer_secs, 8 * window.secs);
+    assert_eq!(window.cpu_secs, Some(2.0 * f64::from(6 * (2 + 5) + 2)));
+    let stored = |tier| -> Vec<Row> {
+        let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
+        let read = files
+            .iter()
+            .map(|f| store::read_rows(f).expect("the rows read"));
+        read.flatten().collect()
+    };
+    assert!(stored(Tier::TenSeconds).iter().all(|row| !row.rd));
+    let minutes: Vec<(u64, bool)> = stored(Tier::Minute)
+        .iter()
+        .map(|r| (r.t - T0, r.rd))
+        .collect();
+    let ready: Vec<(u64, bool)> = (0..10).map(|m| (60 * m + 50, m != 3)).collect();
+    assert_eq!(minutes, ready);
+}
+
+/// A node whose statistics stop coming, as when it hangs, is not ready from 45 s after their
+/// last answer (`STALE_AFTER`), though the last still says ready: its hang and the catch-up
+/// after it stay out of its ready window.
+#[test]
+fn a_node_whose_statistics_went_stale_is_not_ready() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut rows = Vec::new();
+    for k in 1..=12 {
+        let t = T0 + 10 * k;
+        let cpu = f64::from(u32::try_from(k).expect("a few ticks"));
+        node.sample(sample(1, T0, t - 5, cpu, k, GIB));
+        // The statistics answer up to T0 + 30, then never again.
+        if k <= 3 {
+            node.stats.send_replace(Some(NodeStats {
+                ready: Some(true),
+                updated_at: at(t),
+                ..stats(3_000_000, 8)
+            }));
+        }
+        let row = tick(&mut recorder, &mut rows);
+        assert_eq!(row.rd, t <= T0 + 30 + 45, "the row at T0 + {}", 10 * k);
+    }
+}
+
+/// Rows stored before `rd` read as not ready, and give no ready time; a row with it reads back.
+#[test]
+fn rows_stored_without_rd_still_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join(Tier::Minute.file_name(T0));
+    let old = |t: u64| {
+        format!(
+            "{{\"t\":{t},\"up\":true,\"c\":1.5,\"m\":9,\"mx\":9,\"r\":0,\"w\":0,\"us\":60,\"rq\":0}}\n"
+        )
+    };
+    let new = serde_json::to_string(&Row {
+        rd: true,
+        ..live_row(T0 + 120, 3.0)
+    })
+    .expect("a row serializes");
+    fs::write(&file, format!("{}{}{new}\n", old(T0), old(T0 + 60))).expect("the old rows");
+    let rows = store::read_rows(&file).expect("the rows read");
+    assert_eq!(
+        rows.iter().map(|r| r.rd).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(rows[0].cpu_secs, 1.5);
+    assert_eq!(
+        history::ready_window(&rows, 86_400),
+        history::ReadyWindow::default()
+    );
+}
+
+/// The ready window sums only the pairs whose rows both have `rd`, at most 2 minutes apart and
+/// inside its span, and takes their highest `mx`; a counter that fell adds nothing.
+#[test]
+fn the_ready_window_skips_pairs_without_rd_and_takes_the_peak_from_mx() {
+    let row = |t: u64, rd: bool, mx: u64, cpu: f64, height: u32| Row {
+        rd,
+        rss_max: mx,
+        height: Some(height),
+        written: t,
+        ..live_row(t, cpu)
+    };
+    let rows = [
+        row(T0 - 600, true, 99 * GIB, 0.0, 10),
+        row(T0, true, 2 * GIB, 10.0, 20),
+        row(T0 + 60, true, 3 * GIB, 16.0, 26),
+        row(T0 + 120, false, 50 * GIB, 22.0, 32),
+        row(T0 + 180, true, 4 * GIB, 28.0, 38),
+        row(T0 + 400, true, 70 * GIB, 30.0, 40),
+        row(T0 + 460, true, GIB, 29.0, 39),
+    ];
+    let window = history::ready_window(&rows, 1_000);
+    // T0 to T0 + 60, and T0 + 400 to T0 + 460, where the CPU and the height fell.
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.blocks, window.written),
+        (120, Some(6.0), 6, Some(120))
+    );
+    assert_eq!(window.rss_peak, 70 * GIB);
+    // A span that starts after T0: only the last pair.
+    assert_eq!(history::ready_window(&rows, 100).secs, 60);
+}
+
+/// A row whose sample had no CPU figure (a node under Rosetta) or no I/O counters (the OS
+/// refused them) left those counters standing still, so the ready window summed 0 CPU-seconds
+/// or 0 B written over them, and the status document showed a node busy at the tip as using
+/// 0 % of a core (sweep V15, 48a6af2f, which the charts already read). The sum a pair with such
+/// a row is in is unknown now; the window's other sums stay.
+#[test]
+fn the_ready_window_does_not_know_the_cpu_or_bytes_a_row_did_not_measure() {
+    let row = |t: u64, cpu: f64| Row {
+        rd: true,
+        height: Some(u32::try_from(t - T0).expect("a few minutes")),
+        written: 1_000 * t,
+        ..live_row(t, cpu)
+    };
+    let rows: Vec<Row> = (0..=3_u32)
+        .map(|m| row(T0 + 60 * u64::from(m), 0.5 * f64::from(m)))
+        .collect();
+    let known = history::ready_window(&rows, 1_000);
+    assert_eq!(
+        (known.secs, known.cpu_secs, known.written, known.blocks),
+        (180, Some(1.5), Some(180_000), 180)
+    );
+    // Rosetta's rows: the CPU-seconds never moved.
+    let rosetta: Vec<Row> = rows
+        .iter()
+        .map(|r| Row {
+            cpu_secs: 0.0,
+            cpu_unknown: true,
+            ..*r
+        })
+        .collect();
+    let window = history::ready_window(&rosetta, 1_000);
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.written, window.blocks),
+        (180, None, Some(180_000), 180)
+    );
+    // One row of the I/O counters refused is enough: the bytes around it are not known.
+    let mut refused = rows.clone();
+    refused[2].io_unknown = true;
+    let window = history::ready_window(&refused, 1_000);
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.written),
+        (180, Some(1.5), None)
+    );
 }
 
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
@@ -2080,6 +2281,80 @@ fn a_network_change_starts_the_chains_series_again() {
     }
 }
 
+/// Settings > Network moved a ready Mainnet node to Testnet, whose state was synced, and it ran
+/// again within 10 minutes. `Latest` still gave Mainnet's 10-minute row, from whose height the
+/// status document counted blocks a minute (hundreds of thousands of them), and the ready
+/// window summed both chains' blocks and costs at the tip. `Recent` now says when the node's
+/// chain starts, which a reader of its heights holds the rows before to, and the ready window
+/// holds only the rows since (bugs-sweep-2 T4). The CPU still reaches back.
+#[test]
+fn latest_says_when_the_nodes_chain_starts_after_a_network_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    let ready = |height, t| NodeStats {
+        ready: Some(true),
+        updated_at: at(t),
+        ..stats(height, 8)
+    };
+
+    // 10 minutes of a ready Mainnet run at the tip, a block a minute.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(ready(3_150_000 + u64::from(i / 6), t)));
+        recorder.tick_at(at(t));
+    }
+    assert_eq!(node_row(&recorder).chain_since, 0, "no change seen");
+    // Stopped for a minute, moved to Testnet meanwhile, and started on its synced state.
+    node.stop();
+    node.stats.send_replace(None);
+    network.send_replace(Network::Testnet);
+    for _ in 0..6 {
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // The ready window taken at tick 61, the first of the stop.
+    let window = |recorder: &Recorder| recorder.latest().borrow().ready[NODE];
+    let mainnet = window(&recorder);
+    assert!(mainnet.secs >= 480 && mainnet.blocks >= 8, "{mainnet:?}");
+    let spawned = t;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(ready(2_900_000 + u64::from(i / 6), t)));
+        recorder.tick_at(at(t));
+        let recent = node_row(&recorder);
+        assert_eq!(recent.chain_since, spawned + 10, "tick {i}");
+        // The row 10 minutes before is of Mainnet, or of the stop, all through the 10 minutes.
+        let min10 = recent.min10.expect("a row 10 minutes before");
+        assert!(min10.t < recent.chain_since, "tick {i}");
+        assert_eq!(recent.of_chain(recent.min10), None, "tick {i}");
+        assert_eq!(recent.of_chain(recent.min1).is_some(), i > 6, "tick {i}");
+        if i == 1 {
+            assert_eq!(min10.height, Some(3_150_001), "Mainnet's");
+            assert!(
+                recent.cpu_cores(recent.min10).is_some(),
+                "its CPU reaches back"
+            );
+        }
+    }
+    // The ready window taken at tick 121, 54 ticks into the Testnet run, has its ready time
+    // alone, at most those 540 s: Mainnet's minutes and blocks are not its.
+    let testnet = window(&recorder);
+    assert!(
+        (1..=540).contains(&testnet.secs) && testnet.blocks <= 9,
+        "{testnet:?} after {mainnet:?}"
+    );
+}
+
 /// The node's series of a chain's `kind` that `recorder` serves over `span` still has a point
 /// of the run that ended at `first_until` with heights below `next_height`, and a `since`
 /// from that run's end gets only the newer points.
@@ -2744,8 +3019,9 @@ fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
 }
 
 /// A node's history forgotten between ticks (Delete node data while the thread waits for the
-/// next tick) is gone before the next tick borrows the node, so that tick takes its row,
-/// counted from 0, and opens its new files.
+/// next tick) is gone before the next tick borrows the node, and so is its last row from
+/// `Latest`, whose counters a start before that tick would take as its run's first. That tick
+/// takes its row, counted from 0, and opens its new files.
 #[test]
 fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2774,6 +3050,10 @@ fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
     assert!(
         fs::symlink_metadata(&node.files.dir).is_err(),
         "the history is gone"
+    );
+    assert!(
+        recorder.latest().borrow().get(NODE).is_none(),
+        "no row of the history forgotten"
     );
 
     recorder.tick_at(at(T0 + 10));
@@ -2952,4 +3232,137 @@ impl Reader for FakeReader {
             job: None,
         })
     }
+}
+
+/// A perf record of `height` at `at_ms`, with one node that showed it and one that missed it.
+fn perf_block(height: u32, at_ms: u64) -> PerfBlock {
+    let seen = Obs {
+        outcome: Outcome::Seen,
+        lag_ms: Some(240),
+        getblock: Some(Rtt::Ms(1.6)),
+        peers: Some(8),
+        rtt_p50: Some(40),
+        build: Some(BuildTag(0x3f2a_1b9c_4d5e_6f70)),
+    };
+    let missed = Obs {
+        outcome: Outcome::Missing,
+        lag_ms: None,
+        getblock: Some(Rtt::Timeout),
+        peers: None,
+        rtt_p50: None,
+        build: None,
+    };
+    PerfBlock {
+        height,
+        hash: "0a".repeat(32),
+        at_ms,
+        size: Some(1_500),
+        tx_count: Some(2),
+        tick_ms: 1_000,
+        busy_cores: Some(1.5),
+        flag: Some(Flag::Stale),
+        nodes: [("node-a".into(), seen), ("node-b".into(), missed)].into(),
+    }
+}
+
+/// Perf records go to a file per network and UTC day and read back as they were; a torn last
+/// line is skipped and the next write starts a new line; past 31 days a day's file goes, and
+/// the files kept are counted.
+#[test]
+fn perf_records_round_trip_and_a_torn_line_is_skipped() {
+    const DAY_MS: u64 = 86_400_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let perf = Paths::under(dir.path()).perf_dir();
+    let t = T0 * 1_000;
+    let (a, b, c) = (
+        perf_block(1, t),
+        perf_block(2, t + DAY_MS),
+        perf_block(3, t),
+    );
+    let blocks = [
+        (Network::Mainnet, a.clone()),
+        (Network::Mainnet, b.clone()),
+        (Network::Testnet, c.clone()),
+    ];
+    store::append_perf(&perf, &blocks).expect("written");
+    let second = store::perf_file(&perf, Network::Mainnet, t + DAY_MS);
+    assert!(second.ends_with(format!("mainnet-{}.jsonl", day(T0 + 86_400))));
+    let mut torn = fs::OpenOptions::new()
+        .append(true)
+        .open(&second)
+        .expect("there");
+    io::Write::write_all(&mut torn, br#"{"h":4,"id":"#).expect("written");
+    let read = |network, since| store::read_perf(&perf, network, since).expect("read");
+    assert_eq!(read(Network::Mainnet, 0), [a.clone(), b.clone()]);
+    assert_eq!(read(Network::Mainnet, t + 1), std::slice::from_ref(&b));
+    assert_eq!(read(Network::Testnet, 0), [c]);
+    let d = perf_block(5, t + DAY_MS + 1);
+    store::append_perf(&perf, &[(Network::Mainnet, d.clone())]).expect("written");
+    assert_eq!(read(Network::Mainnet, 0), [a, b.clone(), d.clone()]);
+
+    let mut pruned = store::Pruned::default();
+    let kept = store::prune_perf(&perf, T0 + 32 * 86_400, &mut pruned);
+    assert_eq!(pruned.removed.len(), 2, "{pruned:?}");
+    assert_eq!(read(Network::Mainnet, 0), [b, d]);
+    let len = fs::metadata(&second).expect("kept").len();
+    assert_eq!(kept, len);
+}
+
+/// The UTC day of `t` (Unix seconds), as a tier file of 10 s rows names it.
+fn day(t: u64) -> String {
+    let name = Tier::TenSeconds.file_name(t);
+    name["10s-".len()..name.len() - ".jsonl".len()].to_owned()
+}
+
+/// The Recorder appends the perf records it is sent with its flush, and answers a query with
+/// the stored ones and those not written yet, each once.
+#[test]
+fn the_recorder_stores_and_serves_perf_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 2);
+    let t = T0 * 1_000;
+    let ask = |recorder: &mut Recorder, since| {
+        let (reply, mut answer) = oneshot::channel();
+        let query = RecMsg::PerfBlocks(Network::Mainnet, since, reply);
+        tx.send(query).expect("the recorder listens");
+        recorder.receive_between_ticks();
+        answer.try_recv().expect("answered at once")
+    };
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(1, t)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0));
+    assert!(!paths.perf_dir().exists(), "written with the flush");
+    assert_eq!(ask(&mut recorder, 0), [perf_block(1, t)]);
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(2, t + 1)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    let stored = store::read_perf(&paths.perf_dir(), Network::Mainnet, 0).expect("read");
+    assert_eq!(stored, [perf_block(1, t), perf_block(2, t + 1)]);
+    assert_eq!(ask(&mut recorder, t + 1), [perf_block(2, t + 1)]);
+}
+
+/// A perf record that cannot be written is a failing Recorder write: ZEAL ERROR `recorder`
+/// reads `failing_since`, which a later write that works clears.
+#[test]
+fn a_perf_write_that_fails_is_a_failing_recorder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let failing = |recorder: &Recorder| recorder.latest().borrow().failing_since;
+    // A file where the perf folder goes.
+    fs::create_dir_all(paths.perf_dir().parent().expect("a parent")).expect("a folder");
+    fs::write(paths.perf_dir(), "not a folder").expect("a file in its place");
+    let t = T0 * 1_000;
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(1, t)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0));
+    assert_eq!(failing(&recorder), Some(T0));
+    fs::remove_file(paths.perf_dir()).expect("the file goes");
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(2, t + 10_000)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(failing(&recorder), None);
 }

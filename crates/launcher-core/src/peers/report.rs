@@ -173,6 +173,15 @@ pub(super) fn tally(list: &[(SocketAddr, PeerInfo)], network: Network) -> Tally 
     count(&set, network)
 }
 
+/// The outbound peers of a connected list in its largest group, as [`count`] tallies them.
+pub(super) fn out_top_group(list: &[(SocketAddr, PeerInfo)], network: Network) -> u16 {
+    let outbound = list.iter().filter(|(_, peer)| !peer.inbound);
+    let set: Vec<Seen> = outbound.map(|peer| Seen::of(peer, None)).collect();
+    let tally = count(&set, network).0;
+    let top = tally.groups.top.first().copied().unwrap_or(0);
+    u16::try_from(top).unwrap_or(u16::MAX)
+}
+
 /// A set's [`Tally`]. The set is sorted by address, so an IP's entries are adjacent: its
 /// implementation and agent count once, from its newest entry that has one.
 fn count(set: &[Seen], network: Network) -> Tally {
@@ -243,9 +252,10 @@ fn rank(agent: &str) -> (usize, Reverse<Option<AgentVersion>>) {
     (implementation(agent), Reverse(version))
 }
 
-/// The group of `ip`: the first address of its /16 for IPv4, of its /32 for IPv6.
+/// The group of `ip`: the first address of its /16 for IPv4, of its /32 for IPv6. An
+/// IPv4-mapped IPv6 address is the IPv4 one.
 pub(crate) fn group(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from_bits(v4.to_bits() & 0xFFFF_0000)),
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !(u128::MAX >> 32))),
     }
@@ -422,6 +432,46 @@ mod tests {
             ["198.51.0.0/16", "2001:db8::/32", "10.0.0.0/16"]
         );
         assert_eq!(tally(list, Network::Testnet).0.canonical_port, 2);
+    }
+
+    /// A sample's outbound top group: IPv4 by /16, IPv6 by /32, an IPv4-mapped address as the
+    /// IPv4 one, and inbound peers left out.
+    #[test]
+    fn the_outbound_top_group_counts_outbound_peers_by_16_and_32() {
+        let top = |peers: &[(&str, bool)]| {
+            let peers = peers
+                .iter()
+                .map(|&(addr, inbound)| peer(addr, inbound, None, 0));
+            run(peers).sample().expect("a good list").out_top_group
+        };
+        let v4 = [
+            ("198.51.1.1:8233", false),
+            ("198.51.200.2:8233", false),
+            ("198.52.1.1:8233", false),
+        ];
+        assert_eq!(top(&v4), 2);
+        let v6 = [
+            ("[2001:db8:1::1]:8233", false),
+            ("[2001:db8:ffff::2]:8233", false),
+            ("[2001:db9::1]:8233", false),
+        ];
+        assert_eq!(top(&v6), 2);
+        // Left IPv6, the three mapped addresses would share ::/32.
+        let mapped = [
+            ("[::ffff:198.51.1.1]:8233", false),
+            ("198.51.2.2:8233", false),
+            ("[::ffff:203.0.113.1]:8233", false),
+            ("[::ffff:192.0.2.1]:8233", false),
+        ];
+        assert_eq!(top(&mapped), 2);
+        let inbound = [
+            ("198.51.1.1:8233", true),
+            ("198.51.1.2:8233", true),
+            ("198.51.1.3:8233", true),
+            ("203.0.113.1:8233", false),
+        ];
+        assert_eq!(top(&inbound), 1);
+        assert_eq!(top(&inbound[..1]), 0);
     }
 
     #[test]

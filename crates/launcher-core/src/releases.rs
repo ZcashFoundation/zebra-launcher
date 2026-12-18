@@ -38,6 +38,7 @@ use tokio::{
 };
 
 use crate::{
+    clock::{Due, WALL_CLOCK_LOOK},
     fetch::{self, FetchError},
     fsutil,
     impls::{self, NoVersion},
@@ -63,9 +64,6 @@ const ZEAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// After a release's first, second and later failed download in a row, or failed refresh of the
 /// lists, the next try waits this many seconds.
 const RETRY_AFTER: [u64; 3] = [5 * 60, 30 * 60, 2 * 60 * 60];
-/// The task reads the wall clock at least this often, so a refresh or a retry that came due
-/// while the computer slept runs soon after it wakes ([`Due`]).
-const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// The largest release list read: Zebra's 100 newest, notes included, are a few MB.
 const MAX_LIST: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -205,7 +203,7 @@ fn version(tag: &str) -> Option<[u64; 3]> {
 
 /// Whether `tag` can name a folder: up to 64 ASCII letters, digits, `.`, `_`, `+` and `-`,
 /// starting with a letter or a digit.
-pub(crate) fn is_tag(tag: &str) -> bool {
+pub fn is_tag(tag: &str) -> bool {
     tag.len() <= 64
         && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
         && (tag.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
@@ -363,6 +361,8 @@ pub struct ReleasesConfig {
     pub download_stall: Duration,
     /// The wall clock, which counts the time the computer sleeps; tests move it.
     pub wall_clock: fn() -> SystemTime,
+    /// How many of each kind's newest stable releases are offered: [`KEEP`].
+    pub keep: usize,
 }
 
 impl ReleasesConfig {
@@ -379,6 +379,7 @@ impl ReleasesConfig {
             max_download: MAX_DOWNLOAD,
             download_stall: DOWNLOAD_STALL,
             wall_clock: SystemTime::now,
+            keep: KEEP,
         }
     }
 }
@@ -399,33 +400,6 @@ enum Cmd {
         reply: oneshot::Sender<Result<(), ReleaseError>>,
     },
     Retire(Key),
-}
-
-/// When a refresh or a retry is due: once either the monotonic clock, which stops while the
-/// computer sleeps on Linux, or the wall clock, which goes on, says so.
-#[derive(Clone, Copy, Debug)]
-struct Due {
-    at: Instant,
-    /// `None` past the wall clock's range.
-    wall: Option<SystemTime>,
-}
-
-impl Due {
-    /// `wait` from now, while the wall clock reads `wall`.
-    fn after(wait: Duration, wall: SystemTime) -> Self {
-        Due {
-            at: Instant::now() + wait,
-            wall: wall.checked_add(wait),
-        }
-    }
-
-    /// When it is due by the monotonic clock, read as `now` while the wall clock reads `wall`:
-    /// at once if the wall clock is past it.
-    fn instant(&self, now: Instant, wall: SystemTime) -> Instant {
-        let by_wall = (self.wall)
-            .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
-        by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
-    }
 }
 
 /// Keeps a release's folder from being removed by [`Task::clean_up`] while a start, a supervisor
@@ -1068,7 +1042,13 @@ impl Task {
             .filter(|key| key.0 == kind)
             .map(|(_, tag)| tag.clone())
             .collect();
-        window(&list.releases, unix_now(), KEEP, MAX_AGE_DAYS, &retired)
+        window(
+            &list.releases,
+            unix_now(),
+            self.config.keep,
+            MAX_AGE_DAYS,
+            &retired,
+        )
     }
 
     /// The releases of `repo`, with their ETag, or `None` when they did not change since

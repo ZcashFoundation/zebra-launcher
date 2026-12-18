@@ -11,7 +11,8 @@
 //! hash of its id, and each later one `every` after the last; at most one call per node is in
 //! flight. Peer addresses and agents stay in this task's memory and never reach a log: errors are
 //! logged by kind, and the task runs under [`panics::catch_expected`], so no panic message is
-//! logged either. After a panic a new actor starts, `every` later, as the herd's does.
+//! logged either. After a panic a new actor starts, `every` later, as the herd's does, and the
+//! restart is added to Zeal's restart counter, which raises ZEAL ERROR.
 //!
 //! A book report fetches each of its network's address books that is [`BOOK_EVERY`] old, one
 //! at a time, and answers at once ([`book`]). Books stay in this task's memory, never in a
@@ -26,7 +27,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     panic::AssertUnwindSafe,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -66,6 +70,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 const STALE_AFTER: u32 = 3;
 /// The longest user agent kept, in bytes: zebrad's own limit.
 const MAX_AGENT: usize = 256;
+/// A peer whose last ping has waited longer than this, in seconds, counts as stalled. zebrad's
+/// heartbeat waits up to 59 s for the pong.
+pub const PING_STALLED_SECS: f64 = 10.0;
 /// The connection states Zeal knows: zebrad's four, and two of its states' own names.
 const STATES: [&str; 6] = [
     "connected",
@@ -89,6 +96,9 @@ pub struct PeerSample {
     pub inbound: u16,
     /// The list's outbound peers.
     pub outbound: u16,
+    /// The list's outbound peers in their largest group, an IPv4 /16 or an IPv6 /32, for the
+    /// CONCENTRATED alert (docs/ALERTS.md).
+    pub out_top_group: u16,
     /// This run's peers that joined, in a list and not in the one before, and that left, in a
     /// list and not in the next: `[joined in, joined out, left in, left out]`, as
     /// [`launcher_types::history::Row::churn`] stores them. The run's first list, and the first
@@ -98,6 +108,10 @@ pub struct PeerSample {
     pub stale: bool,
     /// The last good list in numbers, which the website may serve.
     pub counts: PeerCounts,
+    /// The p50 and p90 of the last good list's ping times, in ms; `None` when no peer has one.
+    pub rtt_ms: Option<[u16; 2]>,
+    /// The last good list's peers whose ping has waited over [`PING_STALLED_SECS`].
+    pub ping_stalled: u16,
 }
 
 /// Every Running node's sample.
@@ -166,17 +180,20 @@ impl PeerWatchHandle {
 }
 
 /// Starts PeerWatch, inside a Tokio runtime, over the registry's nodes: it asks each Running node
-/// every `every` (`PEERS_EVERY` in the app) and places their peers with `geo`'s table.
+/// every `every` (`PEERS_EVERY` in the app) and places their peers with `geo`'s table. Each
+/// restart after a panic is added to `restarts`, Zeal's count.
 pub fn spawn(
     registry: &RegistryHandle,
     every: Duration,
     geo: watch::Receiver<GeoView>,
+    restarts: Arc<AtomicU64>,
 ) -> PeerWatchHandle {
     let (out, samples) = watch::channel(Samples::default());
     let (own_out, own) = watch::channel(Arc::default());
     let (cmds, rx) = mpsc::channel(16);
     let (members, phases) = (members_of(registry), registry.watch_summaries());
-    tokio::spawn(supervise(members, phases, geo, every, out, own_out, rx));
+    let outs = (out, own_out);
+    tokio::spawn(supervise(members, phases, geo, every, outs, rx, restarts));
     PeerWatchHandle { samples, own, cmds }
 }
 
@@ -186,9 +203,9 @@ async fn supervise(
     phases: watch::Receiver<Vec<NodeSummary>>,
     geo: watch::Receiver<GeoView>,
     every: Duration,
-    out: watch::Sender<Samples>,
-    own: watch::Sender<Arc<OwnNet>>,
+    (out, own): (watch::Sender<Samples>, watch::Sender<Arc<OwnNet>>),
     mut cmds: mpsc::Receiver<PeersCmd>,
+    restarts: Arc<AtomicU64>,
 ) {
     loop {
         let actor = Actor {
@@ -209,6 +226,7 @@ async fn supervise(
         if expected(actor.run()).await.is_some() {
             return;
         }
+        restarts.fetch_add(1, Ordering::Relaxed);
         tracing::error!("the peer watch panicked; it starts again");
         tokio::select! {
             () = tokio::time::sleep(every) => {}
@@ -352,6 +370,7 @@ impl Actor<'_> {
         }
         let read = match answer {
             Some(Ok(list)) => panics::catch_expected(AssertUnwindSafe(|| {
+                peers.pings = pings(&list.items);
                 let (items, dropped) = validate(list.items);
                 peers.good(items, SystemTime::now());
                 (peers.dropped, peers.truncated) = (dropped, list.truncated);
@@ -627,6 +646,8 @@ struct RunPeers {
     failures: u32,
     /// When the last good list came, with its inbound and outbound sizes.
     last: Option<(SystemTime, u16, u16)>,
+    /// [`PeerSample::out_top_group`].
+    out_top_group: u16,
     churn: [u32; 4],
     /// The last good list's entries left out for an unusable address, and whether the node
     /// listed more than the 1,000 kept.
@@ -637,6 +658,8 @@ struct RunPeers {
     problem: Option<RpcProblemKind>,
     /// [`PeerSample::counts`].
     counts: PeerCounts,
+    /// [`PeerSample::rtt_ms`] and [`PeerSample::ping_stalled`].
+    pings: (Option<[u16; 2]>, u16),
     /// The latest book; when a book view last asked, and when the last fetch started; and its
     /// failure, `None` once one succeeds.
     book: Option<Book>,
@@ -681,6 +704,7 @@ impl RunPeers {
         let size = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         self.last = Some((at, size(inbound), size(outbound)));
         self.counts = report::tally(&list, self.network).0;
+        self.out_top_group = report::out_top_group(&list, self.network);
         (self.list, self.places[0]) = (Some(list), Placed::default());
         self.failures = 0;
         self.problem = None;
@@ -775,11 +799,39 @@ impl RunPeers {
             at,
             inbound,
             outbound,
+            out_top_group: self.out_top_group,
             churn: self.churn,
             stale: self.failures >= STALE_AFTER,
             counts: self.counts.clone(),
+            rtt_ms: self.pings.0,
+            ping_stalled: self.pings.1,
         })
     }
+}
+
+/// The p50 and p90 (nearest rank) of `peers`' ping times in ms, each saturating to `u16`, with a
+/// time that is missing, negative or not a number skipped; and how many peers' last ping has
+/// waited over [`PING_STALLED_SECS`].
+fn pings(peers: &[Peer]) -> (Option<[u16; 2]>, u16) {
+    let ms = |secs: f64| {
+        let ms = (secs * 1_000.0).round();
+        // Rounded and below u16::MAX, so the cast is exact.
+        if ms < f64::from(u16::MAX) {
+            ms as u16
+        } else {
+            u16::MAX
+        }
+    };
+    let mut rtts: Vec<u16> = (peers.iter())
+        .filter_map(|peer| peer.pingtime.filter(|secs| *secs >= 0.0).map(ms))
+        .collect();
+    rtts.sort_unstable();
+    let rank = |percent: usize| rtts[(rtts.len() * percent).div_ceil(100).saturating_sub(1)];
+    let rtt = (!rtts.is_empty()).then(|| [rank(50), rank(90)]);
+    let stalled = peers
+        .iter()
+        .filter(|peer| (peer.pingwait).is_some_and(|secs| secs > PING_STALLED_SECS));
+    (rtt, u16::try_from(stalled.count()).unwrap_or(u16::MAX))
 }
 
 /// The peers of `from` that `within` lacks, `[inbound, outbound]`.
@@ -892,6 +944,38 @@ mod tests {
     fn peer(addr: &str, inbound: bool, agent: &str) -> Peer {
         serde_json::from_value(json!({ "addr": addr, "inbound": inbound, "subver": agent }))
             .expect("a getpeerinfo entry")
+    }
+
+    /// The ping times' p50 and p90 skip a missing, negative or NaN time and saturate a huge one;
+    /// a ping that waited 10.0 s is not stalled, 10.1 s is.
+    #[test]
+    fn ping_times_and_stalled_pings() {
+        let ping = |time: Option<f64>, wait: Option<f64>| Peer {
+            pingtime: time,
+            pingwait: wait,
+            ..peer("192.0.2.1:8233", false, "")
+        };
+        assert_eq!(pings(&[]), (None, 0));
+        let none = [ping(None, None), ping(Some(f64::NAN), Some(f64::NAN))];
+        assert_eq!(pings(&none), (None, 0));
+        let times = [
+            0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.0104,
+        ];
+        let mut list: Vec<Peer> = times.iter().map(|t| ping(Some(*t), None)).collect();
+        assert_eq!(pings(&list), (Some([5, 9]), 0));
+        list.extend([ping(Some(-1.0), Some(10.0)), ping(None, Some(10.1))]);
+        assert_eq!(pings(&list), (Some([5, 9]), 1));
+        let huge = [
+            ping(Some(1e300), Some(1e300)),
+            ping(Some(f64::INFINITY), None),
+        ];
+        assert_eq!(pings(&huge), (Some([u16::MAX, u16::MAX]), 1));
+        // From JSON, as a node answers.
+        let answer: Peer = serde_json::from_value(
+            json!({ "addr": "192.0.2.1:8233", "pingtime": 0.25, "pingwait": 12.5 }),
+        )
+        .expect("a getpeerinfo entry");
+        assert_eq!(pings(&[answer]), (Some([250, 250]), 1));
     }
 
     /// The samples and the own nodes an actor publishes.
@@ -1137,100 +1221,119 @@ mod tests {
         // reaches this test's book line on a thread without a subscriber, which would leave it
         // out. With a second dispatcher, idle, it asks every one registered.
         let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        // Two still leave a window: a callsite that another test's thread registers while these
+        // two register can keep the interest that thread's default alone gave it, and this
+        // test's line from it is lost. So, as the resource hub's log test does, a run that misses
+        // a line has the interest cache rebuilt and runs again, up to 3 times: a line the actor
+        // does not log is missing from all 3, and a line that quotes an address fails any.
         // Another test can register a callsite of these lines while this subscriber is being
         // set, which leaves it cached as unwanted; asking again before each call hears it.
         let listen = tracing::callsite::rebuild_interest_cache;
-        let outs = outs();
-        let (_cmds, mut cmds) = mpsc::channel(1);
-        let node = NodeId::new("a").expect("a valid id");
-        let mut actor = actor(&outs, &mut cmds, &node);
-        let polled = |answer| Polled {
-            node: node.clone(),
-            run: (1, 1),
-            answer,
-        };
-        let agent = "/Zebra:198.51.100.9/";
-        let items = vec![
-            peer("198.51.100.9:8233", true, agent),
-            peer("198.51.100.10:0", false, agent),
-        ];
-        listen();
-        actor.take(polled(Some(Ok(Bounded {
-            items,
-            truncated: true,
-        }))));
-        listen();
-        actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
-        let kept = |actor: &Actor| {
-            let peers = &actor.nodes[&node].2;
-            (peers.dropped, peers.truncated, peers.problem)
-        };
-        assert_eq!(kept(&actor), (1, true, Some(RpcProblemKind::Timeout)));
-        let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
-        let answer = expected(decode).await;
-        assert!(answer.is_none(), "the panic is caught");
-        listen();
-        actor.take(polled(answer));
-        assert_eq!(kept(&actor).2, Some(RpcProblemKind::Invalid));
-
-        // A book; then the actor fetches a body whose decode error quotes an address and an
-        // agent; then a book read that panics.
-        let entry = json!({"address": "198.51.100.9", "port": 8233, "inbound": true,
-                           "connection_state": "failed", "subver": agent});
-        let fetched = |answer| Polled {
-            node: node.clone(),
-            run: (1, 1),
-            answer,
-        };
-        actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
-        assert!(actor.nodes[&node].2.book.is_some(), "the book is kept");
-        let body = format!(
-            r#"[{{"address":"198.51.100.9","port":"198.51.100.9:8233","subver":"{agent}"}}]"#
-        );
-        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{body}}}"#).into_bytes();
-        let (addr, _requests) = crate::rpc::tests::answering_server(body, true).await;
-        let (client, _dir) = crate::rpc::tests::client_of(addr);
-        let quoted = client.get_node_addresses(true).await;
-        assert!(
-            format!("{quoted:?}").contains("198.51.100.9"),
-            "serde quotes it"
-        );
-        let (current, _, peers) = actor.nodes.get_mut(&node).expect("watched");
-        (*current, peers.book_asked) = (client, Some(Instant::now()));
-        actor.fetch_book();
-        let fetch = actor.books.join_next().await.expect("a fetch started");
-        listen();
-        actor.take_book(fetch.expect("it does not panic"));
-        assert_eq!(
-            actor.nodes[&node].2.book_problem,
-            Some(RpcProblemKind::Invalid)
-        );
-        // The book read itself panics, in the actor, after a good book.
-        actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
-        let panics = json!({"address": PANICS_AT, "port": 8233, "connection_state": "failed",
-                            "subver": agent});
-        listen();
-        actor.take_book(fetched(Some(book_answer(&[entry, panics]))));
-        let peers = &actor.nodes[&node].2;
-        assert_eq!(peers.book_problem, Some(RpcProblemKind::Invalid));
-        assert_eq!(peers.book.as_ref().map(|book| book.entries.len()), Some(1));
-        drop(guard);
-
-        let lines: Vec<String> = rx.try_iter().collect();
-        for text in [
+        let texts = [
             "left out peers with no usable address",
             "asking a node for its peers failed",
             "reading a node's peers panicked",
             "asking a node for its address book failed",
             "reading a node's address book panicked",
-        ] {
+        ];
+        let mut runs: Vec<Vec<String>> = Vec::new();
+        for _ in 0..3 {
+            tracing::callsite::rebuild_interest_cache();
+            let outs = outs();
+            let (_cmds, mut cmds) = mpsc::channel(1);
+            let node = NodeId::new("a").expect("a valid id");
+            let mut actor = actor(&outs, &mut cmds, &node);
+            let polled = |answer| Polled {
+                node: node.clone(),
+                run: (1, 1),
+                answer,
+            };
+            let agent = "/Zebra:198.51.100.9/";
+            let items = vec![
+                peer("198.51.100.9:8233", true, agent),
+                peer("198.51.100.10:0", false, agent),
+            ];
+            listen();
+            actor.take(polled(Some(Ok(Bounded {
+                items,
+                truncated: true,
+            }))));
+            // The sample, which the alert rules read, holds counts only.
+            let sample = actor.nodes[&node].2.sample().expect("a good list");
+            assert!(!format!("{sample:?}").contains("198.51."), "{sample:?}");
+            listen();
+            actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
+            let kept = |actor: &Actor| {
+                let peers = &actor.nodes[&node].2;
+                (peers.dropped, peers.truncated, peers.problem)
+            };
+            assert_eq!(kept(&actor), (1, true, Some(RpcProblemKind::Timeout)));
+            let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
+            let answer = expected(decode).await;
+            assert!(answer.is_none(), "the panic is caught");
+            listen();
+            actor.take(polled(answer));
+            assert_eq!(kept(&actor).2, Some(RpcProblemKind::Invalid));
+
+            // A book; then the actor fetches a body whose decode error quotes an address and an
+            // agent; then a book read that panics.
+            let entry = json!({"address": "198.51.100.9", "port": 8233, "inbound": true,
+                               "connection_state": "failed", "subver": agent});
+            let fetched = |answer| Polled {
+                node: node.clone(),
+                run: (1, 1),
+                answer,
+            };
+            actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
+            assert!(actor.nodes[&node].2.book.is_some(), "the book is kept");
+            let body = format!(
+                r#"[{{"address":"198.51.100.9","port":"198.51.100.9:8233","subver":"{agent}"}}]"#
+            );
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{body}}}"#).into_bytes();
+            let (addr, _requests) = crate::rpc::tests::answering_server(body, true).await;
+            let (client, _dir) = crate::rpc::tests::client_of(addr);
+            let quoted = client.get_node_addresses(true).await;
+            assert!(
+                format!("{quoted:?}").contains("198.51.100.9"),
+                "serde quotes it"
+            );
+            let (current, _, peers) = actor.nodes.get_mut(&node).expect("watched");
+            (*current, peers.book_asked) = (client, Some(Instant::now()));
+            actor.fetch_book();
+            let fetch = actor.books.join_next().await.expect("a fetch started");
+            listen();
+            actor.take_book(fetch.expect("it does not panic"));
+            assert_eq!(
+                actor.nodes[&node].2.book_problem,
+                Some(RpcProblemKind::Invalid)
+            );
+            // The book read itself panics, in the actor, after a good book.
+            actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
+            let panics = json!({"address": PANICS_AT, "port": 8233, "connection_state": "failed",
+                                "subver": agent});
+            listen();
+            actor.take_book(fetched(Some(book_answer(&[entry, panics]))));
+            let peers = &actor.nodes[&node].2;
+            assert_eq!(peers.book_problem, Some(RpcProblemKind::Invalid));
+            assert_eq!(peers.book.as_ref().map(|book| book.entries.len()), Some(1));
+            let lines: Vec<String> = rx.try_iter().collect();
+            let all = (texts.iter()).all(|text| lines.iter().any(|line| line.contains(text)));
+            runs.push(lines);
+            if all {
+                break;
+            }
+        }
+        drop(guard);
+
+        let lines = runs.last().expect("a run");
+        for text in texts {
             assert!(
                 lines.iter().any(|line| line.contains(text)),
-                "{text}: {lines:?}"
+                "{text}: {runs:?}"
             );
         }
         let quoted = |line: &&String| line.contains("198.51.") || line.contains("Zebra");
-        assert_eq!(lines.iter().find(quoted), None, "{lines:?}");
+        assert_eq!(runs.iter().flatten().find(quoted), None, "{runs:?}");
     }
 
     /// A report compares the Running nodes of its network, and a map book view asks for their

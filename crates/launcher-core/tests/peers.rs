@@ -215,7 +215,7 @@ async fn running(nodes: &[(&str, NodeKind, Option<Value>)]) -> Fixture {
         state: GeoState::Absent,
         table: None,
     });
-    let peers = peers::spawn(&registry, EVERY, view);
+    let peers = peers::spawn(&registry, EVERY, view, Arc::default());
     let fx = Fixture {
         nodes: registry.nodes().to_vec(),
         dir,
@@ -254,7 +254,9 @@ async fn a_node_is_polled_once_an_interval_and_asks_add_no_poll() {
     let node = &fx.nodes[0];
     let (start, first) = (Instant::now(), polls(node).await);
     let sample = fx.peers.samples.borrow()[&node.id].clone();
-    assert_eq!((sample.inbound, sample.outbound), (3, 5));
+    // The 5 outbound peers are all in 192.0.0.0/16.
+    let sizes = (sample.inbound, sample.outbound, sample.out_top_group);
+    assert_eq!(sizes, (3, 5, 5));
     assert_eq!(sample.run, node.supervisor.status().run);
     let mut asks = 0;
     while start.elapsed() < 4 * EVERY {

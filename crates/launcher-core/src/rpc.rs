@@ -277,6 +277,11 @@ pub struct Peer {
     /// The round-trip ping time in seconds.
     #[serde(default)]
     pub pingtime: Option<f64>,
+    /// How long the node has waited for the peer's answer to its last ping, in seconds; read
+    /// only by [`crate::peers`]'s count of stalled pings, which skips a value that is not a
+    /// number.
+    #[serde(default)]
+    pub pingwait: Option<f64>,
 }
 
 impl fmt::Debug for Peer {
@@ -389,6 +394,101 @@ pub struct EndOfService {
     pub block_height: u64,
     /// The estimated time of the halt, in seconds since the Unix epoch.
     pub estimated_time: i64,
+}
+
+/// The largest block Zcash allows, in bytes: no `getblock` size or transaction count is over it.
+pub const MAX_BLOCK_BYTES: u32 = 2_000_000;
+
+/// `getbestblockheightandhash`, which Zebra and Zakura answer from a `watch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct BestBlock {
+    pub height: u32,
+    /// In display order, as [`parse_hash`] reads `getblock`'s hashes, whichever form the node
+    /// sends ([`best_hash`]).
+    #[serde(deserialize_with = "best_hash")]
+    pub hash: [u8; 32],
+}
+
+/// The parts of `getblock <hash> 1` perf keeps, each checked: a count over
+/// [`MAX_BLOCK_BYTES`] or a hash that is not 64 hex digits fails the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct BlockSummary {
+    /// The block's size in bytes.
+    #[serde(default, deserialize_with = "in_a_block")]
+    pub size: Option<u32>,
+    /// Its transactions.
+    #[serde(default, rename = "nTx", deserialize_with = "in_a_block")]
+    pub tx: Option<u32>,
+    /// Its parent; the genesis block has none.
+    #[serde(default, rename = "previousblockhash", deserialize_with = "some_hash")]
+    pub prev: Option<[u8; 32]>,
+}
+
+/// A block hash, 64 hex digits in zebrad's display order, as its 32 bytes in that order.
+pub fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    let digits = hex.as_bytes();
+    let mut hash = [0; 32];
+    if digits.len() != 64 {
+        return None;
+    }
+    for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) {
+        let digit = |c: u8| char::from(c).to_digit(16);
+        *byte = u8::try_from((digit(pair[0])? << 4) | digit(pair[1])?).ok()?;
+    }
+    Some(hash)
+}
+
+/// `hash` as [`parse_hash`] reads it.
+pub fn hash_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hash<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+    let hex = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+    parse_hash(&hex).ok_or_else(|| serde::de::Error::custom("a block hash is 64 hex digits"))
+}
+
+fn some_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+    hash(d).map(Some)
+}
+
+/// `getbestblockheightandhash`'s hash, in display order. zebrad (7.0.0 to 8.0.0 at least) and
+/// Zakura 1.10.0 send it as 32 numbers, its bytes in internal (serialized) order, the reverse of
+/// the display's: their answer's `hash` is a `block::Hash(pub [u8; 32])`, which serde writes as
+/// an array. 64 hex digits in display order, as `getblock` and `getblockhash` send hashes, are
+/// read too. Anything else fails: a number over 255, fewer than 32, or a 33rd, at which reading
+/// stops.
+fn best_hash<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+    struct BestHash;
+    impl<'de> Visitor<'de> for BestHash {
+        type Value = [u8; 32];
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a block hash: 32 numbers from 0 to 255, or 64 hex digits")
+        }
+        fn visit_str<E: serde::de::Error>(self, hex: &str) -> Result<Self::Value, E> {
+            parse_hash(hex).ok_or_else(|| E::custom("a block hash is 64 hex digits"))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut hash = [0; 32];
+            // The first number is the last byte in display order.
+            for (read, byte) in hash.iter_mut().rev().enumerate() {
+                *byte = (seq.next_element()?)
+                    .ok_or_else(|| serde::de::Error::invalid_length(read, &self))?;
+            }
+            match seq.next_element::<IgnoredAny>()? {
+                Some(_) => Err(serde::de::Error::invalid_length(33, &self)),
+                None => Ok(hash),
+            }
+        }
+    }
+    deserializer.deserialize_any(BestHash)
+}
+
+fn in_a_block<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match u32::deserialize(d)? {
+        count if count > MAX_BLOCK_BYTES => Err(serde::de::Error::custom("over a block's size")),
+        count => Ok(Some(count)),
+    }
 }
 
 /// `getblock <hash> 2` as Origins reads it: the height, the confirmations (−1 off the best chain)
@@ -1120,6 +1220,145 @@ pub(crate) mod tests {
         (addr, received)
     }
 
+    /// `getblock <hash> 1` asks by the hash in display order and keeps the size, the transaction
+    /// count and a checked parent hash; a count over a block's size, a parent that is not 64 hex
+    /// digits, or an answer over 1 MiB fails the call.
+    #[tokio::test]
+    async fn a_block_summary_keeps_bounded_checked_fields() {
+        use crate::perf::Probe;
+        let (prev, hash) = ("0a".repeat(32), [0xab; 32]);
+        let block = |size: &str, prev: &str| {
+            let txids = format!(
+                "[{}]",
+                vec![format!("\"{}\"", "cd".repeat(32)); 3].join(",")
+            );
+            let body = format!(
+                r#"{{"size":{size},"nTx":3,"tx":{txids},"solution":"{}","previousblockhash":"{prev}"}}"#,
+                "ef".repeat(1344)
+            );
+            answer(&body, 0)
+        };
+        let (addr, mut requests) = answering_server(block("1717", &prev), true).await;
+        let (client, _dir) = client_of(addr);
+        let summary = client
+            .block(hash, Duration::from_secs(5))
+            .await
+            .expect("a block");
+        assert_eq!(
+            summary,
+            BlockSummary {
+                size: Some(1717),
+                tx: Some(3),
+                prev: parse_hash(&prev),
+            }
+        );
+        assert_eq!(summary.prev, Some([0x0a; 32]));
+        let asked = requests.recv().await.expect("a request");
+        assert_eq!(asked["params"], json!([hash_hex(&hash), 1]));
+        assert_eq!(hash_hex(&hash), "ab".repeat(32));
+
+        let wrong = [
+            block("2000001", &prev),
+            block("1717", &"0g".repeat(32)),
+            block("1717", &"0a".repeat(31)),
+            block("1717", &format!("{}é", "0a".repeat(31))),
+            answer(r#"{"size":1717,"nTx":4294967296}"#, 0),
+            answer(r#"{"size":1717}"#, BODY_CAP + 1),
+        ];
+        for body in wrong {
+            let (addr, _requests) = answering_server(body.clone(), true).await;
+            let (client, _dir) = client_of(addr);
+            let err = client
+                .block(hash, Duration::from_secs(5))
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(err, RpcError::InvalidResponse(_) | RpcError::TooLarge),
+                "{err:?}: {}",
+                String::from_utf8_lossy(&body[..body.len().min(120)])
+            );
+        }
+        // Fields left out are none: the genesis block has no parent.
+        let genesis: BlockSummary = decode(&answer("{}", 0)).expect("no fields");
+        assert_eq!((genesis.size, genesis.tx, genesis.prev), (None, None, None));
+    }
+
+    /// `getbestblockheightandhash` reads the height and a checked hash, in hex or as zebrad's
+    /// 32 numbers, both in the display order of `getblock`'s hashes.
+    #[test]
+    fn the_best_block_has_a_checked_hash() {
+        let best = |hash: &str| {
+            decode::<BestBlock>(&answer(&format!(r#"{{"height":7,"hash":{hash}}}"#), 0))
+        };
+        let hex = "00".repeat(31) + "7f";
+        let read = best(&format!(r#""{hex}""#)).expect("a best block");
+        assert_eq!(read.height, 7);
+        assert_eq!(hash_hex(&read.hash), hex);
+
+        // zebrad's numbers are the bytes in internal order: the first is the last in display.
+        let numbers = (0..32).map(|byte| byte.to_string()).collect::<Vec<_>>();
+        let read = best(&format!("[{}]", numbers.join(","))).expect("zebrad's form");
+        let display: String = (0..32).rev().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hash_hex(&read.hash), display);
+        assert_eq!(best(&format!(r#""{display}""#)).expect("hex"), read);
+
+        let mut wrong = vec![
+            r#""7f""#.to_string(),
+            format!(r#""{}""#, "zz".repeat(32)),
+            format!(r#""{}""#, "00".repeat(33)),
+            format!("[{}]", vec!["1"; 31].join(",")),
+            format!("[{}]", vec!["1"; 33].join(",")),
+            format!("[{},256]", vec!["1"; 31].join(",")),
+            format!("[{},-1]", vec!["1"; 31].join(",")),
+            format!("[{},1.5]", vec!["1"; 31].join(",")),
+            format!(r#"[{},"1"]"#, vec!["1"; 31].join(",")),
+            "[]".to_string(),
+            "{}".to_string(),
+            "7".to_string(),
+            "null".to_string(),
+        ];
+        // An array far too long fails at its 33rd number, not after reading them all.
+        wrong.push(format!("[{}]", vec!["1"; 100_000].join(",")));
+        for hash in wrong {
+            assert!(
+                matches!(best(&hash), Err(RpcError::InvalidResponse(_))),
+                "{}",
+                &hash[..hash.len().min(80)]
+            );
+        }
+    }
+
+    /// The answers of a real zebrad 8.0.0 on Regtest after `generate 5`
+    /// (tests/fixtures/README.md): `getbestblockheightandhash` sends its hash as 32 numbers,
+    /// which read as the same hash as `getblockhash` and `getblock` send in hex for its height,
+    /// so perf matches a probe's block with its `getblock` and its parent.
+    #[test]
+    fn zebrads_best_block_matches_its_getblock() {
+        let fixture = |name| {
+            let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}"))
+        };
+        let raw: Value =
+            serde_json::from_slice(&fixture("zebrad-8.0.0-getbestblockheightandhash.json"))
+                .expect("JSON");
+        assert!(raw["result"]["hash"].is_array(), "zebrad's form: {raw}");
+        let best: BestBlock = decode(&fixture("zebrad-8.0.0-getbestblockheightandhash.json"))
+            .expect("zebrad's answer");
+        let by_height: String = decode(&fixture("zebrad-8.0.0-getblockhash.json")).expect("hex");
+        let block: Value = decode(&fixture("zebrad-8.0.0-getblock-1.json")).expect("getblock");
+        assert_eq!(best.height, 5);
+        assert_eq!(hash_hex(&best.hash), by_height);
+        assert_eq!(block["hash"], json!(hash_hex(&best.hash)));
+        assert_eq!(block["height"], json!(best.height));
+        let summary: BlockSummary =
+            decode(&fixture("zebrad-8.0.0-getblock-1.json")).expect("perf's parts");
+        assert_eq!((summary.size, summary.tx), (Some(1_630), Some(1)));
+        assert_eq!(
+            summary.prev.map(|prev| hash_hex(&prev)),
+            block["previousblockhash"].as_str().map(str::to_string)
+        );
+    }
+
     /// An answer of 1 MiB is read, and one a byte longer is refused, whether the node says its
     /// length first or streams it.
     #[tokio::test]
@@ -1301,6 +1540,7 @@ pub(crate) mod tests {
             lastrecv: 1_800_000_000,
             lastsend: 1_800_000_000,
             pingtime: Some(0.012),
+            pingwait: None,
         };
         let book = NodeAddress {
             address: "198.51.100.9".into(),

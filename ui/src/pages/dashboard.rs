@@ -41,6 +41,7 @@ use crate::{
     },
     metrics_history::MetricsHistory,
     node_state::NodeState,
+    pages::overview::AlertList,
     series::{self, DashSeries, Line, Of, SERIES_INTERVAL, span_of},
     stats_history::{Sample, StatsHistory},
 };
@@ -857,6 +858,8 @@ pub fn Dashboard() -> impl IntoView {
             <ResourcesCard dash />
             <ActivityRow dash />
             <Details dash />
+            // One node has no Overview: its alerts are here.
+            {move || (!state.herd()).then(|| view! { <AlertList /> })}
             <p class="dash-grafana muted">
                 <span>
                     {move || {

@@ -33,8 +33,12 @@ use std::{
 use launcher_types::{
     MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
     Status,
-    history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
+    history::{
+        self, GAP_STEPS, ReadyWindow, Row, SeriesKind, SeriesReply, Span, ready_window,
+        series_from_rows,
+    },
     peers::{COLUMNS, PeerHistory, peer_columns},
+    perf::PerfBlock,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -84,6 +88,9 @@ pub const FORGET_WAIT: Duration = Duration::from_secs(10);
 
 /// How long [`RecorderHandle::series`] waits for the Recorder.
 pub const SERIES_WAIT: Duration = Duration::from_secs(10);
+
+/// A day, which a ready window spans.
+const DAY_SECS: u64 = 86_400;
 
 /// What a chart's legend calls Zeal's series.
 const ZEAL_LABEL: &str = "Zeal";
@@ -147,6 +154,11 @@ pub enum RecMsg {
     Series(SeriesQuery),
     /// Peer history asked for ([`RecorderHandle::peer_history`]), answered as soon as it comes.
     PeerHistory(PeerQuery),
+    /// A perf record, from the Alerts task, appended with the rows (docs/PERF.md).
+    Perf(Network, PerfBlock),
+    /// A network's perf records from a Unix ms on ([`RecorderHandle::perf_blocks`]), answered
+    /// as soon as it comes.
+    PerfBlocks(Network, u64, oneshot::Sender<Vec<PerfBlock>>),
 }
 
 /// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
@@ -329,6 +341,10 @@ impl RecorderConfig {
 /// far back: a minute for `min1`, 10 minutes for `min10`, a day for `day`. A step forward is
 /// not seen, since it looks like a gap (Zeal closed, or the computer asleep): a rate across
 /// it counts the seconds the clock jumped.
+///
+/// A node's rows from before its network last changed are kept, as its CPU, memory and disk
+/// are its own whichever chain it ran, but their heights are another chain's: a reader of the
+/// heights takes a row from before through [`Recent::of_chain`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recent {
     /// The row of the last tick.
@@ -340,6 +356,46 @@ pub struct Recent {
     /// The newest 10-minute row taken at least a day before it: the last row of its 10
     /// minutes, so within 10 minutes of that.
     pub day: Option<Row>,
+    /// When the rows of the node's chain start, in Unix seconds: the first row with a height
+    /// taken after its network last changed (`store::OnNetwork::since`). 0 for Zeal's and the
+    /// computer's series, and for a node whose network has not changed.
+    pub chain_since: u64,
+}
+
+impl Recent {
+    /// `row` when it is of the node's chain now: taken at or after [`Self::chain_since`], as
+    /// [`Recorder::series`] takes the rows of a chart of the heights.
+    pub fn of_chain(&self, row: Option<Row>) -> Option<Row> {
+        row.filter(|row| row.t >= self.chain_since)
+    }
+
+    /// How fast `value` rose per second from `before` to the newest row; `None` without a row
+    /// before, when either row measured nothing ([`history::live`]: a node's taken while it
+    /// was not running, the computer's with no sample), or when it fell.
+    pub fn rate(&self, before: Option<Row>, value: impl Fn(&Row) -> Option<f64>) -> Option<f64> {
+        let before = before?;
+        let secs = self.now.t.checked_sub(before.t).filter(|&secs| secs > 0)?;
+        let value = |row: &Row| value(history::live(row)?);
+        let rose = value(&self.now)? - value(&before)?;
+        // Seconds between two rows, far below 2^52, so the cast is exact.
+        (rose >= 0.0).then(|| rose / secs as f64)
+    }
+
+    /// The cores in use from `before` to the newest row, as [`Self::rate`]; also `None` when
+    /// either row's sample had no CPU figure ([`history::cpu`]: a node's under Rosetta, the
+    /// computer's on Windows with more than one processor group), whose CPU-seconds stood
+    /// still, which is not 0 cores.
+    pub fn cpu_cores(&self, before: Option<Row>) -> Option<f64> {
+        self.rate(before, |row| Some(history::cpu(row)?.cpu_secs))
+    }
+
+    /// The bytes a second of the disk counter `bytes` (`read` or `written`) from `before` to
+    /// the newest row, as [`Self::rate`]; also `None` when either row's sample had no I/O
+    /// counters ([`history::io`]), which then stood still.
+    pub fn io_rate(&self, before: Option<Row>, bytes: fn(&Row) -> u64) -> Option<f64> {
+        // A count of bytes, exact below 2^53, and a rate past that loses nothing shown.
+        self.rate(before, |row| Some(bytes(history::io(row)?) as f64))
+    }
 }
 
 /// What the Recorder publishes every tick.
@@ -353,6 +409,9 @@ pub struct Latest {
     /// Since when, in Unix seconds, the oldest streak of failed writes among the series has
     /// lasted; `None` while every write succeeds. Zeal's alerts raise an error past a while.
     pub failing_since: Option<u64>,
+    /// Each node's ready window over the last 24 h of its 1-minute rows, by its id, taken every
+    /// 10 minutes ([`ready_window`]): of the rows since its network last changed only.
+    pub ready: BTreeMap<String, ReadyWindow>,
 }
 
 impl Latest {
@@ -443,6 +502,21 @@ impl RecorderHandle {
         self.tx.send(RecMsg::PeerHistory(query)).ok()?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
+
+    /// Stores a perf record of `network` with the next flush of the rows.
+    pub fn perf(&self, network: Network, block: PerfBlock) {
+        // A Recorder that ended stores nothing more.
+        let _ = self.tx.send(RecMsg::Perf(network, block));
+    }
+
+    /// `network`'s perf records from `since_ms` (Unix ms) on, the ones not written yet
+    /// included, answered as [`series`](Self::series) are.
+    pub async fn perf_blocks(&self, network: Network, since_ms: u64) -> Option<Vec<PerfBlock>> {
+        let (reply, answer) = oneshot::channel();
+        let query = RecMsg::PerfBlocks(network, since_ms, reply);
+        self.tx.send(query).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
+    }
 }
 
 /// Starts the Recorder's thread, `zeal-recorder`, on `channel` from [`channel`], whose sender
@@ -495,6 +569,10 @@ pub struct Recorder {
     prune_failing: bool,
     /// The sizings of the nodes' chain states that run, one per node at most.
     sizings: Vec<Sizing>,
+    /// The perf records not written yet.
+    perf: Vec<(Network, PerfBlock)>,
+    /// Since when their writes have failed, as a series' `failing_since`.
+    perf_failing_since: Option<u64>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -529,6 +607,8 @@ impl Recorder {
             ticks: 0,
             prune_failing: false,
             sizings: Vec::new(),
+            perf: Vec::new(),
+            perf_failing_since: None,
         }
     }
 
@@ -634,6 +714,10 @@ impl Recorder {
                 }
                 RecMsg::Series(query) => self.answer(query),
                 RecMsg::PeerHistory(query) => self.answer_peers(query),
+                RecMsg::Perf(network, block) => self.perf.push((network, block)),
+                RecMsg::PerfBlocks(network, since, reply) => {
+                    self.answer_perf(network, since, reply)
+                }
             }
         }
 
@@ -665,12 +749,25 @@ impl Recorder {
         let flush_every = u64::from(self.config.flush_ticks.max(1));
         if self.ticks.is_multiple_of(flush_every) {
             self.for_each_series(|series| series.flush(t));
+            self.flush_perf(t);
         }
         if self.ticks % PRUNE_TICKS == 1 {
             self.prune(t);
         }
         if self.ticks % SIZE_TICKS == 1 {
             self.size_states();
+            for node in &mut self.nodes {
+                let mut rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
+                // Its time at the tip of the chain it is on: another chain's blocks are not.
+                let since = node.series.chain_since();
+                rows.retain(|row| row.t >= since);
+                node.window = Some(ready_window(&rows, DAY_SECS));
+            }
+        }
+        for node in &self.nodes {
+            if let Some(window) = node.window {
+                latest.ready.insert(node.series.name.clone(), window);
+            }
         }
 
         // 5. What the tick found.
@@ -688,6 +785,7 @@ impl Recorder {
             node.finish_at_exit(t);
         }
         self.for_each_series(|series| series.flush_and_sync(t));
+        self.flush_perf(t);
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
         }
@@ -704,6 +802,7 @@ impl Recorder {
         }
         self.zeal.finish(t);
         self.for_each_series(|series| series.close(t));
+        self.flush_perf(t);
         self.flushed.store(true, Ordering::Release);
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
@@ -813,6 +912,7 @@ impl Recorder {
             }
             RecMsg::Series(query) => self.answer(query),
             RecMsg::PeerHistory(query) => self.answer_peers(query),
+            RecMsg::PerfBlocks(network, since, reply) => self.answer_perf(network, since, reply),
             message => self.pending.push(message),
         }
     }
@@ -847,8 +947,7 @@ impl Recorder {
             (self.nodes.iter())
                 .filter(|_| reads_the_chain(kind))
                 .find(|node| node.feed.id.as_str() == name)
-                .and_then(|node| node.series.store.as_ref()?.network())
-                .map_or(0, |network| network.since)
+                .map_or(0, |node| node.series.chain_since())
         };
         let since = SeriesReply::follows(since, at)
             .filter(|since| names.iter().all(|name| start(name) <= *since));
@@ -956,8 +1055,45 @@ impl Recorder {
         }
     }
 
+    /// Answers a request for perf records from the files and the records not written yet,
+    /// unless its asker stopped waiting.
+    fn answer_perf(&self, network: Network, since: u64, reply: oneshot::Sender<Vec<PerfBlock>>) {
+        if reply.is_closed() {
+            return;
+        }
+        let mut blocks = store::read_perf(&self.config.paths.perf_dir(), network, since)
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not read the perf records");
+                Vec::new()
+            });
+        let buffered = self
+            .perf
+            .iter()
+            .filter(|(of, b)| *of == network && b.at_ms >= since);
+        blocks.extend(buffered.map(|(_, block)| block.clone()));
+        // The asker may stop waiting meanwhile.
+        let _ = reply.send(blocks);
+    }
+
+    /// Appends the perf records taken since the last flush; on a failure they are dropped,
+    /// so a retry never writes one twice.
+    fn flush_perf(&mut self, now: u64) {
+        if self.perf.is_empty() {
+            return;
+        }
+        let perf = std::mem::take(&mut self.perf);
+        match store::append_perf(&self.config.paths.perf_dir(), &perf) {
+            Ok(()) => self.perf_failing_since = None,
+            Err(err) => {
+                tracing::warn!(%err, records = perf.len(), "could not write the perf records");
+                self.perf_failing_since.get_or_insert(now);
+            }
+        }
+    }
+
     /// Forgets a node's history: its series, if the Recorder has it, starts again from
-    /// nothing with no write ([`NodeSeries::forget`]), and its files go. A tick that
+    /// nothing with no write ([`NodeSeries::forget`]), its rows leave [`Latest`] at once, so
+    /// no reader takes their counters for the node's next run, and its files go. A tick that
     /// `borrowed` the node before takes no row of it, since the node may be gone, and its
     /// folder with it. Between ticks none is needed: a node removed has left the list
     /// already, which the next tick follows, and a node still listed gets its row.
@@ -971,6 +1107,9 @@ impl Recorder {
             forgotten_id = Some(node.feed.id.clone());
             node.forget();
             node.forgotten |= borrowed;
+            let name = node.series.name.as_str();
+            self.latest
+                .send_if_modified(|latest| Arc::make_mut(latest).series.remove(name).is_some());
         }
         if let Some(id) = &forgotten_id {
             self.pending.retain_mut(|msg| match msg {
@@ -1032,6 +1171,7 @@ impl Recorder {
             .map(|node| &node.series)
             .chain([&self.zeal.series, &self.machine.series])
             .filter_map(|series| series.failing_since)
+            .chain(self.perf_failing_since)
             .min()
     }
 
@@ -1039,7 +1179,11 @@ impl Recorder {
     fn prune(&mut self, now: u64) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         self.for_each_series(|series| dirs.push(series.files.dir.clone()));
-        let pruned = store::prune(&dirs, now, store::CAP_BYTES);
+        let mut perf = store::Pruned::default();
+        let kept = store::prune_perf(&self.config.paths.perf_dir(), now, &mut perf);
+        let mut pruned = store::prune(&dirs, now, store::CAP_BYTES.saturating_sub(kept));
+        pruned.removed.extend(perf.removed);
+        pruned.failed.extend(perf.failed);
         if !pruned.removed.is_empty() {
             tracing::debug!(files = pruned.removed.len(), "deleted old history files");
         }

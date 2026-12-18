@@ -36,9 +36,9 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
-    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, Phase, PortRole, RpcProblem,
-    Settings, ZebradChannel,
+    ConfigDocument, LogCounts, MAX_NODES, MetricsSnapshot, NodeDetails, NodeDraft, NodeId,
+    NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, Phase,
+    PortRole, RpcProblem, Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -47,6 +47,7 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::{
+    alerts::Forget,
     config,
     firstrun::{self, SizeCache},
     gates::NodeGates,
@@ -54,7 +55,9 @@ use crate::{
     monitor::Cadence,
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
+    perf::PerfLink,
     pidfile,
+    policy::RevivePolicy,
     process::Spawner,
     recorder::{self, RecorderSender, store::SeriesFiles},
     resources::{self, HubHandle, Reader},
@@ -100,6 +103,10 @@ pub struct RegistryConfig {
     resolver: ProgramResolver,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
+    /// When a node that gave up is started again ([`SupervisorConfig::revive`]): headless only.
+    pub revive: Option<RevivePolicy>,
+    /// The last node cannot be removed: true but in headless, whose list may be empty.
+    pub keep_one: bool,
     /// How often each node's RPC monitor polls each of its tiers.
     pub monitor_cadence: Cadence,
     /// How often each node's metrics page is read.
@@ -112,6 +119,13 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
+    /// The Alerts task's sender ([`crate::alerts::channel`]), told of each node removed, whose
+    /// data is deleted or whose network changes, so its next start is a first start for the
+    /// alerts.
+    pub alerts: Option<mpsc::Sender<Forget>>,
+    /// The perf plans and Alerts' queue of sightings, for each node's monitor
+    /// ([`crate::perf`]); `None` probes no node.
+    pub perf: Option<PerfLink>,
     /// Whether another program holds a port, or the system refuses it, for the ports a node is
     /// given or changed to.
     pub port_in_use: PortProbe,
@@ -150,11 +164,15 @@ impl RegistryConfig {
             paths,
             resolver: Arc::new(resolver),
             customize: None,
+            revive: None,
+            keep_one: true,
             monitor_cadence: Cadence::default(),
             metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
             recorder: None,
+            alerts: None,
+            perf: None,
             port_in_use: Arc::new(port_refusal),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
@@ -317,6 +335,8 @@ pub struct NodeHandle {
     /// while it is not running. Its clones share its cookie, its connections
     /// and [`NodeHandle::requests`].
     pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// What the node's probers saw ([`crate::perf::ProbeTip`]).
+    pub probe: watch::Receiver<crate::perf::ProbeTip>,
     /// Every request Zeal sent to the node, over RPC and to its metrics page,
     /// since the node's runtime started: kept across its runs.
     pub requests: Arc<AtomicU64>,
@@ -610,14 +630,36 @@ impl NodeHandle {
         set
     }
 
-    /// zebrad runs or will without the user: its phase is active
-    /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
+    /// Starts the revive its supervisor announced ([`supervisor::SupervisorHandle::revives_due`])
+    /// as [`Self::start`] does a start: holding a start permit until zebrad's RPC answered, after
+    /// [`Self::prepare`], which resolves the program again (a release downloaded first), so a
+    /// program that did not resolve at the give-up may now. One that cannot be prepared leaves
+    /// the node failed until the next revive; a stop sent meanwhile ends it.
+    async fn revive(&self) {
+        let seen = *self.supervisor.stops().borrow();
+        let prepared = async {
+            let permit = self.gates.start_permit().map_err(StartError::Refused)?;
+            Ok::<_, StartError>(self.prepare(seen, false).await?.then_some(permit))
+        };
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..StartOptions::default()
+        };
+        // The supervisor notes in the node's log how the revive went.
+        let _ = match prepared.await {
+            Ok(None) => return,
+            Ok(Some(_permit)) => self.supervisor.revive(Ok(options)).await,
+            Err(err) => self.supervisor.revive(Err(err.to_string())).await,
+        };
+    }
+
+    /// zebrad runs or will without the user: its phase is active or a revive is scheduled
+    /// ([`launcher_types::Status::will_run`]), or it is stopping on the way to a start, which
     /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a
     /// config apply, or a start sent while it stops. A node the user stops
     /// is left stopped.
     pub fn will_run(&self) -> bool {
-        let phase = self.supervisor.status().phase;
-        phase.is_active() || self.gates.start_in_flight()
+        self.supervisor.status().will_run() || self.gates.start_in_flight()
     }
 
     /// Stops the node, then starts it again, under the same rules as
@@ -637,6 +679,21 @@ impl NodeHandle {
         };
         unless_cancelled(self.supervisor.restart_with(options).await)
     }
+
+    /// Starts the node, or restarts it, in a task, logging a failure: a start waits for the
+    /// node's RPC.
+    pub fn start_detached(self, settings: Settings, restart: bool) {
+        tokio::spawn(async move {
+            let started = match restart {
+                true => self.restart(&settings).await,
+                false => self.start(&settings, StartOptions::default()).await,
+            };
+            if let Err(err) = started {
+                let what = if restart { "restart" } else { "start" };
+                tracing::warn!(node = %self.id, %err, "the node did not {what}");
+            }
+        });
+    }
 }
 
 /// A start that a later stop cancelled ([`SupervisorError::Cancelled`]) did not fail: the stop
@@ -653,6 +710,10 @@ type Reply<T> = oneshot::Sender<Result<T, NodeError>>;
 enum Cmd {
     Add {
         draft: NodeDraft,
+        reply: Reply<NodeInfo>,
+    },
+    AddSpec {
+        spec: NodeSpec,
         reply: Reply<NodeInfo>,
     },
     Update {
@@ -739,6 +800,8 @@ pub struct RegistryHandle {
     sizes: Arc<SizeCache>,
     /// The history Recorder's sender ([`RegistryConfig::recorder`]).
     recorder: Option<RecorderSender>,
+    /// The Alerts task's sender ([`RegistryConfig::alerts`]).
+    alerts: Option<mpsc::Sender<Forget>>,
     /// Bumped by every log subscription, to any node, and when the window shows no node's
     /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
     /// of it at once ([`LogTurn::replaced`]).
@@ -915,6 +978,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         spawner: actor.spawner.clone(),
         sizes: actor.config.sizes.clone(),
         recorder: actor.config.recorder.clone(),
+        alerts: actor.config.alerts.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run(added));
@@ -922,7 +986,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
 }
 
 impl RegistryHandle {
-    /// The nodes, in the list's order. Never empty while the registry runs.
+    /// The nodes, in the list's order. Never empty while the registry runs, except in headless.
     pub fn nodes(&self) -> Arc<Vec<NodeHandle>> {
         self.nodes.borrow().clone()
     }
@@ -1091,11 +1155,20 @@ impl RegistryHandle {
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
+    /// Adds `spec`, a node `zeal-headless`'s config names, stopped, as a start of the registry
+    /// takes the list's nodes: the ports it lacks are given, and its folder may hold what it
+    /// kept when the config dropped it ([`runtime::prepare_files`]), which nothing deletes.
+    /// Refused when the list would break [`nodes::check_list`] or hold more than [`MAX_NODES`].
+    pub async fn add_spec(&self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+        self.ask(|reply| Cmd::AddSpec { spec, reply }).await
+    }
+
     /// Changes a node ([`nodes::plan_update`], probed with
     /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
     /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
     /// rewrites the managed keys of its `zebrad.toml` right away, only while
-    /// the node is stopped or failed and nothing starts it; new ports rewrite them
+    /// the node is stopped or failed and nothing starts it, and has the Alerts task forget
+    /// the node's sync record ([`Forget::Data`]); new ports rewrite them
     /// right away then too, and otherwise at the node's next spawn, a crash restart's
     /// included, which checks and records the ports it writes. Both take effect on
     /// the node's next start, a new stop grace period on the next launch. A new
@@ -1212,16 +1285,18 @@ impl RegistryHandle {
     }
 
     /// Removes a node: it is stopped (killed after its grace period) and
-    /// leaves the node list, which is saved; then its runtime is shut down
+    /// leaves the node list, which is saved, and the Alerts task forgets it
+    /// ([`forget_alerts`]); then its runtime is shut down
     /// and, when `delete_data` is set, its chain state deleted with
     /// [`firstrun::delete_node_data`]'s rules (with the rest of its folder,
     /// for a node in a folder of its own). Kept data stays where it is; the
     /// id is held back from a new node only while `<data>/nodes/<id>` exists
     /// ([`nodes::plan_new_node`]), so the first node's, whose files are the
     /// launcher's own, is free again once it is removed. Refused for
-    /// the last node, while the node is starting or its data or config is
-    /// being changed, and while a zebrad from an earlier launcher run holds
-    /// it. Returns the bytes freed as far as they are known (0 for unknown or
+    /// the last node (but in headless, [`RegistryConfig::keep_one`]), while
+    /// the node is starting or its data or config is being changed, while
+    /// a zebrad from an earlier launcher run holds it, and with `delete_data` for a node the
+    /// config file names ([`NodeSpec::from_file`]). Returns the bytes freed as far as they are known (0 for unknown or
     /// kept); [`NodeError::LeftBehind`] names what could not be deleted once
     /// the node had left the list.
     pub async fn remove(&self, id: &NodeId, delete_data: bool) -> Result<u64, NodeError> {
@@ -1235,15 +1310,16 @@ impl RegistryHandle {
     }
 
     /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
-    /// rules (its config, logs and RPC cookie stay), then has the history
-    /// Recorder forget the node's history ([`forget_history`]), and returns
+    /// rules (its config, logs and RPC cookie stay), then has the Alerts task
+    /// forget the node's sync ([`Forget::Data`]) and the history Recorder its
+    /// history ([`forget_history`]), and returns
     /// the bytes freed. Only while the node is stopped, and refused while a
     /// zebrad from an earlier launcher run is running for the node (its pid
     /// file names it), which has the chain open: on macOS one outlives a
     /// force-quit launcher. A history that cannot
     /// be deleted fails the call, after the chain state went. A deletion that
     /// fails once it moved the state aside (the rest of it waits in the
-    /// trash) forgets the history all the same, then fails
+    /// trash) forgets the node and its history all the same, then fails
     /// ([`forget_if_moved_aside`]). A node whose data folder is missing (its
     /// disk unplugged) fails it with nothing deleted, its history included.
     ///
@@ -1300,10 +1376,13 @@ impl RegistryHandle {
         let freed = match deleted {
             Ok(freed) => freed,
             Err(err) => {
-                forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await;
+                if forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await {
+                    forget_alerts(self.alerts.as_ref(), Forget::Data(id.clone()));
+                }
                 return Err(NodeError::Failed(err.to_string()));
             }
         };
+        forget_alerts(self.alerts.as_ref(), Forget::Data(id.clone()));
         forget_history(self.recorder.as_ref(), &handle.paths)
             .await
             .map_err(|(path, err)| {
@@ -1502,11 +1581,12 @@ impl RegistryHandle {
     }
 }
 
-/// Stops each node that is not settled or has an in-flight start, side by side.
+/// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to come
+/// counts) or has an in-flight start, side by side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
     let mut stops = JoinSet::new();
     for node in nodes {
-        if !node.supervisor.status().phase.is_settled() || node.gates.start_in_flight() {
+        if !node.supervisor.status().is_settled() || node.gates.start_in_flight() {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }
@@ -1573,7 +1653,8 @@ impl Actor {
     }
 
     /// The runtime for `spec`: its spec watch, its supervisor (on the shared
-    /// spawner), monitor and poller, its track on the hub, and its gates.
+    /// spawner), monitor and poller, its track on the hub, its gates, and in headless the task
+    /// that starts its revives ([`NodeHandle::revive`]).
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
         // Made first: the hub names the node from it, so a rename reaches its lines.
@@ -1586,6 +1667,7 @@ impl Actor {
             details,
             rpc_error,
             rpc,
+            probe,
             requests,
             metrics,
             resources,
@@ -1635,7 +1717,7 @@ impl Actor {
         });
         let serial = self.next_serial;
         self.next_serial += 1;
-        Ok(Runtime {
+        let runtime = Runtime {
             handle: NodeHandle {
                 id: spec.id,
                 serial,
@@ -1652,6 +1734,7 @@ impl Actor {
                 details,
                 rpc_error,
                 rpc,
+                probe,
                 requests,
                 metrics,
                 resources,
@@ -1660,7 +1743,19 @@ impl Actor {
             spec: spec_tx,
             launched,
             removing: false,
-        })
+        };
+        // Each revive that comes due (headless) starts through the node, as a start does. The task
+        // ends with the supervisor.
+        if self.config.revive.is_some() {
+            let node = runtime.handle.clone();
+            tokio::spawn(async move {
+                let mut due = node.supervisor.revives_due();
+                while due.changed().await.is_ok() {
+                    node.revive().await;
+                }
+            });
+        }
+        Ok(runtime)
     }
 
     fn specs(&self) -> Vec<NodeSpec> {
@@ -1774,6 +1869,9 @@ impl Actor {
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Add { draft, reply } => self.begin_add(draft, reply).await,
+            Cmd::AddSpec { spec, reply } => {
+                let _ = reply.send(self.add_spec(spec).await);
+            }
             Cmd::Update {
                 id,
                 update,
@@ -1836,7 +1934,7 @@ impl Actor {
             Event::Checked { id, result, reply } => {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
-                    Ok(spec) => self.add(spec).await,
+                    Ok(spec) => self.add(spec, false).await,
                     Err(err) => {
                         self.publish_summaries();
                         Err(err)
@@ -1874,7 +1972,7 @@ impl Actor {
             }
         };
         let Some(dir) = spec.data_dir.clone() else {
-            let result = self.add(spec).await;
+            let result = self.add(spec, false).await;
             let _ = reply.send(result);
             return;
         };
@@ -1917,13 +2015,32 @@ impl Actor {
         );
     }
 
-    /// Adds the planned node `spec`, whose data folder was checked.
-    async fn add(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+    /// [`RegistryHandle::add_spec`].
+    async fn add_spec(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
+        let mut specs = self.planned();
+        if specs.len() >= MAX_NODES {
+            return Err(NodeError::TooMany);
+        }
+        specs.push(spec);
+        let in_use = self.config.port_in_use.clone();
+        nodes::add_missing_ports(&mut specs, &|role, port| in_use(role, port).is_some());
+        nodes::check_list(&specs).map_err(|err| NodeError::Failed(err.to_string()))?;
+        let spec = specs.pop().expect("the node was pushed above");
+        self.check_not_deleting(&spec)?;
+        self.add(spec, true).await
+    }
+
+    /// Adds the planned node `spec`, whose data folder was checked. `kept`: its folder may hold
+    /// a chain, so it is prepared as at a start and never removed, unless follow mode makes the
+    /// node, which it does only where no folder is ([`crate::follow::plan`]).
+    async fn add(&mut self, spec: NodeSpec, kept: bool) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
+        // A folder left by a failed add would keep follow mode from ever making the node.
+        let made = !kept || spec.followed;
         let specs = self.specs();
-        // The folder is new: a removed node's folder keeps its id from being
+        // The folder is new unless `kept`: a removed node's folder keeps its id from being
         // planned. Created, and the node's runtime with it, before the list
         // is saved; both go again if either of the next steps fails, so the
         // list on disk never has a node the registry does not run. A folder
@@ -1931,14 +2048,19 @@ impl Actor {
         let files = spec.paths(&self.config.paths);
         let keys = spec.managed_keys(&self.config.paths);
         let created = files.clone();
+        let (paths, prepared) = (self.config.paths.clone(), spec.clone());
         blocking(move || {
+            if kept {
+                runtime::prepare_files(&paths, &prepared);
+                return Ok(());
+            }
             let made = created
                 .ensure_dirs()
                 .and_then(|()| config::ensure(&created, &keys).map_err(io::Error::other));
             if made.is_err() {
                 let _ = std::fs::remove_dir_all(created.data_dir());
             }
-            made
+            made.map(drop)
         })
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
@@ -1946,7 +2068,9 @@ impl Actor {
         let runtime = match self.new_runtime(spec.clone()) {
             Ok(runtime) => runtime,
             Err(err) => {
-                let _ = remove_folder(folder).await;
+                if made {
+                    let _ = remove_folder(folder).await;
+                }
                 return Err(NodeError::Failed(format!(
                     "could not start the node's supervisor: {err}"
                 )));
@@ -1960,7 +2084,9 @@ impl Actor {
             // files) keeps a folder with an open file: `remove_folder` retries
             // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
-            let _ = remove_folder(folder).await;
+            if made {
+                let _ = remove_folder(folder).await;
+            }
             return Err(err);
         }
         let info = runtime.handle.info();
@@ -2067,6 +2193,14 @@ impl Actor {
         }
         let runtime = &mut self.nodes[index];
         runtime.spec.send_replace(next.clone());
+        if next.network != current.network {
+            // Another chain: its sync is timed from its own first start, as after a deletion of
+            // the node's data. The record is under the id the Alerts task saw.
+            forget_alerts(
+                self.config.alerts.as_ref(),
+                Forget::Data(current.id.clone()),
+            );
+        }
         if next.id != current.id {
             // The first run gave the node its network's id: a new handle.
             runtime.handle.id = next.id.clone();
@@ -2102,6 +2236,9 @@ impl Actor {
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");
+        if (next.from_file, next.followed) != (current.from_file, current.followed) {
+            tracing::info!(node = %info.id, "the config file names the node: follow mode no longer touches it");
+        }
         self.publish();
         Ok(info)
     }
@@ -2215,13 +2352,19 @@ impl Actor {
             let _ = reply.send(Err(NodeError::Failed("the node is being removed".into())));
             return;
         }
+        // A follow pass may ask after a reload gave its node to the file.
+        if delete_data && self.nodes[index].spec.borrow().from_file {
+            let why = "the config file names the node: its data stays".into();
+            let _ = reply.send(Err(NodeError::Failed(why)));
+            return;
+        }
         // A node must stay: another one that is not being removed as well.
         let others_stay = self
             .nodes
             .iter()
             .enumerate()
             .any(|(other, runtime)| other != index && !runtime.removing);
-        if !others_stay {
+        if !others_stay && self.config.keep_one {
             let name = self.nodes[index].spec.borrow().name.clone();
             let _ = reply.send(Err(NodeError::LastNode(name)));
             return;
@@ -2303,6 +2446,7 @@ impl Actor {
         }
         let runtime = self.nodes.remove(index);
         tracing::info!(node = %spec.id, delete_data, "removed a node");
+        forget_alerts(self.config.alerts.as_ref(), Forget::Node(spec.id.clone()));
         if delete_data {
             self.deleting.push((serial, spec.clone()));
         }
@@ -2506,6 +2650,16 @@ async fn forget_if_moved_aside(
         );
     }
     moved
+}
+
+/// Has the Alerts task on `alerts` forget what `forget` names: the node's next start is a
+/// first start.
+fn forget_alerts(alerts: Option<&mpsc::Sender<Forget>>, forget: Forget) {
+    if let Some(Err(err)) = alerts.map(|alerts| alerts.try_send(forget)) {
+        let why = err.to_string();
+        let forget = err.into_inner();
+        tracing::warn!(%why, ?forget, "the alerts task did not take a node to forget");
+    }
 }
 
 /// Has the history Recorder on `recorder` forget a node's history: it deletes

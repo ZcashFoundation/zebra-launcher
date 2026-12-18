@@ -8,7 +8,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -17,6 +20,7 @@ use launcher_core::{
     logfile::RotatingLogConfig,
     logs::Detector,
     pidfile,
+    policy::RevivePolicy,
     process::ZebradCommand,
     supervisor::{
         self, BeforeSpawn, Listener, Note, StartOptions, SupervisorConfig, SupervisorError,
@@ -24,7 +28,7 @@ use launcher_core::{
     },
 };
 use launcher_types::{
-    ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole,
+    ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole, Status,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
@@ -124,7 +128,9 @@ async fn starts_streams_logs_and_stops_cleanly() {
         assert_eq!(pair[1].seq, pair[0].seq + 1, "gap in {:?}", messages(&seen));
     }
 
+    let t0 = std::time::Instant::now();
     within(handle.stop()).await.expect("stop");
+    let took = t0.elapsed();
     let status = handle.status();
     assert_eq!(status.phase, Phase::Stopped);
     assert_eq!(status.pid, None);
@@ -149,7 +155,14 @@ async fn starts_streams_logs_and_stops_cleanly() {
     let report = status.last_stop.expect("the stop is reported");
     // Graceful on Unix (SIGTERM); a job termination, so forced, on Windows without stdin-close.
     assert_eq!(report.forced, !status.stop_is_graceful, "{report:?}");
-    assert!(report.exited_at >= report.requested_at, "{report:?}");
+    // The stop was requested and zebrad exited while `stop` ran, by the monotonic clock, which
+    // no step of the wall clock moves; zebrad took some time to exit.
+    let stopping = report
+        .exited_at
+        .duration_since(report.requested_at)
+        .expect("not after the exit");
+    assert!(stopping <= took, "{report:?} in a stop of {took:?}");
+    assert!(stopping > Duration::ZERO, "{report:?}");
     assert_eq!(report.exited_at, exit.at);
 
     let history = within(handle.history_since(0)).await.expect("history");
@@ -209,7 +222,8 @@ async fn a_run_publishes_the_build_it_executed() {
     let fx = fixture("ok");
     let handle = fx.spawn();
     within(handle.start()).await.expect("start");
-    let status = wait_status(&handle, LIMIT, "the build", |s| s.build.is_some()).await;
+    // The sha256 of the 170 MB debug fake takes 5 s alone, and more on a busy machine.
+    let status = wait_status(&handle, LIMIT * 3, "the build", |s| s.build.is_some()).await;
     let binary = std::fs::read(support::fake_zebrad()).expect("the fake reads");
     let sha256: String = Sha256::digest(&binary)
         .iter()
@@ -745,6 +759,253 @@ async fn crashes_restart_with_backoff_then_give_up() {
         .filter(|l| l.message.starts_with("zebrad exited"))
         .count();
     assert_eq!(exits, 3);
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3_600);
+
+/// Moves tokio's clock on by `by` at once. The clock is paused only meanwhile, so the
+/// fake-zebrads a revive spawns run on the real clock.
+async fn jump(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+/// The status once the node gave up after the exit `last` shows: failed, with another exit and
+/// a revive scheduled. The exit is told apart, not ordered by its wall time, which a step of the
+/// system clock (WSL2 steps it back) can put before the last one's. A give-up takes three
+/// spawns of fake-zebrad and their exits, which a machine busy with other builds can each hold
+/// up for seconds: 3 times [`LIMIT`].
+async fn gave_up_after(handle: &SupervisorHandle, last: &Status) -> Status {
+    wait_status(handle, LIMIT * 3, "the next give-up", |s| {
+        matches!(s.phase, Phase::Failed { .. })
+            && s.revive_at.is_some()
+            && s.last_exit != last.last_exit
+    })
+    .await
+}
+
+/// Starts each revive of `handle` as it comes due, with the program the supervisor has, as a
+/// node's runtime does after resolving it again (`NodeHandle::revive`).
+fn revive_when_due(handle: &SupervisorHandle) {
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        let mut due = handle.revives_due();
+        while due.changed().await.is_ok() {
+            let _ = handle.revive(Ok(StartOptions::default())).await;
+        }
+    });
+}
+
+/// How long after its give-up the node is revived.
+fn revive_delay(status: &Status) -> Duration {
+    let exit = status.last_exit.as_ref().expect("the give-up is recorded");
+    let at = status.revive_at.expect("a revive is scheduled");
+    at.duration_since(exit.at)
+        .expect("the revive follows the give-up")
+}
+
+/// D2, on in headless: a node that gave up starts again an hour later, then after 2 h, 4 h and
+/// so on up to a day. Each revive is a run of its own and counts as a restart; one that cannot
+/// start anything doubles the wait too.
+#[tokio::test]
+async fn a_node_that_gave_up_is_revived_with_backoff() {
+    let mut fx = fixture("crash");
+    fx.config.revive = Some(RevivePolicy::default());
+    let handle = fx.spawn();
+    revive_when_due(&handle);
+    start_a_crashing_fake(&handle).await;
+    let mut status = gave_up_after(&handle, &Status::default()).await;
+    let crash = Phase::Failed {
+        class: ExitClass::Crash,
+    };
+    assert_eq!((&status.phase, status.run, status.restarts), (&crash, 3, 2));
+    for hours in [1, 2, 4] {
+        assert_eq!(revive_delay(&status), HOUR * hours, "{status:?}");
+        jump(HOUR * hours - MINUTE).await;
+        assert_eq!(handle.status().run, status.run, "revived early");
+        jump(MINUTE).await;
+        let run = status.run;
+        status = gave_up_after(&handle, &status).await;
+        // The revive and the two crash restarts after it.
+        assert_eq!((&status.phase, status.run), (&crash, run + 3));
+    }
+    assert_eq!(status.restarts, 2 + 3 * 3);
+    within(handle.set_command(Err("the program is gone".into())))
+        .await
+        .expect("the supervisor runs");
+    for hours in [8, 16, 24, 24] {
+        assert_eq!(revive_delay(&status), HOUR * hours, "{status:?}");
+        jump(HOUR * hours).await;
+        status = gave_up_after(&handle, &status).await;
+        let class = ExitClass::SpawnFailed;
+        assert_eq!(status.phase, Phase::Failed { class });
+    }
+    assert_eq!(revive_delay(&status), HOUR * 24);
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert!(
+        contains(&history, "reviving zebrad in 3600s"),
+        "{:#?}",
+        messages(&history)
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// How far the sleep test's computer has slept: its wall clock is that far ahead of this one's.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The wall clock of the sleep test's computer.
+fn slept_wall() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(SLEPT.load(Ordering::SeqCst))
+}
+
+/// A revive was timed on the monotonic clock alone, which stops while a Linux computer sleeps,
+/// while the status shows its time by the wall clock: a node due at 02:46 that slept from 02:00
+/// to 08:00 read "revive at 02:46" until 08:46. It now comes due by either clock, which the
+/// supervisor reads at least each minute: here the minute after a 2 h sleep revives a node due
+/// an hour after its give-up.
+#[tokio::test]
+async fn a_revive_due_while_the_computer_slept_comes_once_it_wakes() {
+    let mut fx = fixture("crash");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.wall_clock = slept_wall;
+    let handle = fx.spawn();
+    revive_when_due(&handle);
+    start_a_crashing_fake(&handle).await;
+    let status = gave_up_after(&handle, &Status::default()).await;
+    assert_eq!(revive_delay(&status), HOUR, "{status:?}");
+    SLEPT.fetch_add(2 * 3_600, Ordering::SeqCst);
+    jump(MINUTE).await;
+    let revived = gave_up_after(&handle, &status).await;
+    // The revive and the two crash restarts after it.
+    assert_eq!(revived.run, status.run + 3);
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A configuration error or an end-of-support halt cannot change by itself: never revived.
+#[tokio::test]
+async fn config_errors_and_end_of_support_halts_are_never_revived() {
+    for (mode, class) in [
+        ("config-error", ExitClass::ConfigError),
+        ("eos-halt", ExitClass::EosHalt),
+    ] {
+        let mut fx = fixture(mode);
+        fx.config.revive = Some(RevivePolicy::default());
+        let handle = fx.spawn();
+        let _ = within(handle.start()).await;
+        let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
+        assert_eq!(status.phase, Phase::Failed { class });
+        assert_eq!(status.revive_at, None, "{mode}");
+        jump(HOUR * 48).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let now = handle.status();
+        let seen = |s: Status| (s.phase, s.run, s.restarts, s.last_exit, s.revive_at);
+        assert_eq!(seen(now), seen(status), "{mode} must not be revived");
+        within(handle.shutdown()).await.expect("shutdown");
+    }
+}
+
+/// A user's Stop ends the wait for a revive: the node is stopped and stays so.
+#[tokio::test]
+async fn a_stop_cancels_a_pending_revive() {
+    let mut fx = fixture("ok");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.unresolved = Some("the program is gone".into());
+    let handle = fx.spawn();
+    within(handle.start()).await.expect_err("nothing to start");
+    let failed = gave_up_after(&handle, &Status::default()).await;
+    assert_eq!(revive_delay(&failed), HOUR);
+    within(handle.stop()).await.expect("stop");
+    let status = handle.status();
+    assert_eq!((&status.phase, status.revive_at), (&Phase::Stopped, None));
+    jump(HOUR * 2).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(handle.status(), status, "a stopped node is not revived");
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert!(contains(&history, "scheduled revive cancelled"));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// S10 review: a revive that came due is the node's to start, and the status shows it until it
+/// spawns, so nothing reads the node as settled meanwhile. One the node could not prepare waits
+/// for the next, and one a stop ended starts nothing.
+#[tokio::test]
+async fn a_due_revive_shows_until_its_node_starts_it() {
+    let mut fx = fixture("ok");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.unresolved = Some("not there yet".into());
+    let handle = fx.spawn();
+    let mut due = handle.revives_due();
+    within(handle.start()).await.expect_err("nothing to start");
+    let failed = gave_up_after(&handle, &Status::default()).await;
+    jump(HOUR).await;
+    within(due.changed()).await.expect("the revive came due");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handle.status(), failed, "the revive shows until it spawns");
+
+    let refused = within(handle.revive(Err("a data change runs".into()))).await;
+    assert!(
+        matches!(refused, Err(SupervisorError::Spawn(_))),
+        "{refused:?}"
+    );
+    let later = handle.status();
+    assert_eq!((&later.phase, later.restarts), (&failed.phase, 0));
+    let next = later.revive_at.expect("the next revive");
+    let wait = next.duration_since(SystemTime::now()).expect("ahead");
+    assert!(wait > HOUR * 2 - MINUTE && wait <= HOUR * 2, "{wait:?}");
+
+    jump(HOUR * 2).await;
+    within(due.changed()).await.expect("due again");
+    within(handle.stop()).await.expect("stop");
+    let cancelled = within(handle.revive(Ok(StartOptions::default()))).await;
+    assert!(
+        matches!(cancelled, Err(SupervisorError::Cancelled)),
+        "{cancelled:?}"
+    );
+    let stopped = handle.status();
+    assert_eq!((stopped.phase, stopped.revive_at), (Phase::Stopped, None));
+    assert_eq!((stopped.run, stopped.restarts), (0, 0));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A run that is Running for an hour starts the revives over: the next give-up is revived an
+/// hour later, not four.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_hour_of_running_starts_the_revives_over() {
+    let mut fx = fixture("ok");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.unresolved = Some("not there yet".into());
+    let binary = fx.config.command.binary.clone();
+    let handle = fx.spawn();
+    revive_when_due(&handle);
+    within(handle.start())
+        .await
+        .expect_err("nothing to start yet");
+    let first = gave_up_after(&handle, &Status::default()).await;
+    jump(HOUR).await;
+    let second = gave_up_after(&handle, &first).await;
+    assert_eq!(revive_delay(&second), HOUR * 2);
+    // The next revive finds the program, and it runs for an hour.
+    let path = binary.to_str().expect("a UTF-8 path").to_owned();
+    let program = Ok((binary, launcher_types::NodeProgram::File { path }));
+    within(handle.set_command(program)).await.expect("set");
+    jump(HOUR * 2).await;
+    let running = wait_phase(&handle, |p| *p == Phase::Running).await;
+    jump(HOUR).await;
+    // Then it is killed, and its crash restart cannot start.
+    within(handle.set_command(Err("the program is gone".into())))
+        .await
+        .expect("set");
+    let pid = running.pid.expect("zebrad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
+    let third = gave_up_after(&handle, &second).await;
+    let class = ExitClass::SpawnFailed;
+    assert_eq!(third.phase, Phase::Failed { class });
+    assert_eq!(revive_delay(&third), HOUR, "{third:?}");
     within(handle.shutdown()).await.expect("shutdown");
 }
 
@@ -1497,11 +1758,22 @@ fn an_unreadable_process_of_the_same_user_is_not_stale() {
     let sleep = dir.path().join("sleep");
     std::fs::copy("/bin/sleep", &sleep).expect("copy sleep");
     std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o111)).expect("chmod");
-    let mut live = Command::new(&sleep)
-        .arg("30")
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("an execute-only sleep spawns");
+    // A test on another thread that forked while the copy was open for writing holds it open
+    // in its child until that child's exec, and the exec of the copy is refused meanwhile
+    // ("Text file busy"): tried again for up to 5 s. A link would not do: the binary must be
+    // execute-only.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut live = loop {
+        match Command::new(&sleep).arg("30").stdin(Stdio::null()).spawn() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            spawned => break spawned.expect("an execute-only sleep spawns"),
+        }
+    };
     let pid = live.id();
     // Until the exec, the child still shows the test binary.
     let readable = || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok();

@@ -1,4 +1,4 @@
-//! When to restart zebrad after an unexpected exit.
+//! When to restart zebrad after an unexpected exit, and when to revive a node that gave up.
 
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,55 @@ impl RestartTracker {
     }
 }
 
+/// When to start a node again after it gave up ([`crate::supervisor::SupervisorConfig::revive`]):
+/// `first` after its first give-up, doubling at each further one up to `max`. A run that is
+/// Running for [`REVIVE_RESET`] starts the doubling over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevivePolicy {
+    /// The wait after the first give-up.
+    pub first: Duration,
+    /// Cap on the doubling wait.
+    pub max: Duration,
+}
+
+impl Default for RevivePolicy {
+    /// An hour, doubling to a day.
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(3_600),
+            max: Duration::from_secs(24 * 3_600),
+        }
+    }
+}
+
+/// How long a run must be Running before its node's revives count from the first again.
+pub const REVIVE_RESET: Duration = Duration::from_secs(3_600);
+
+impl RevivePolicy {
+    /// A tracker of the give-ups since the last reset: each one doubles the wait up to the cap,
+    /// none is forgotten and none ends the revives. It keeps an instant per give-up, so at most
+    /// one more a day at the default cap.
+    pub fn tracker(&self) -> RestartTracker {
+        RestartTracker::new(RestartPolicy {
+            initial_backoff: self.first,
+            max_backoff: self.max,
+            window: Duration::MAX,
+            max_crashes: u32::MAX,
+        })
+    }
+}
+
+/// Whether a node that gave up as `class` is revived: not after a clean exit, and not for a
+/// configuration error or an end-of-support halt, which waiting cannot change. A port or a
+/// database another program holds may be free again, and Zakura reports a held database as
+/// `DbOpenFailed`.
+pub fn revivable(class: ExitClass) -> bool {
+    !matches!(
+        class,
+        ExitClass::Clean | ExitClass::ConfigError | ExitClass::EosHalt
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +219,38 @@ mod tests {
             tracker.on_exit(ExitClass::Crash, now),
             Decision::RestartAfter(Duration::from_secs(1))
         );
+    }
+
+    #[test]
+    fn revives_double_from_an_hour_to_a_day_and_go_on() {
+        let mut tracker = RevivePolicy::default().tracker();
+        let start = Instant::now();
+        let hours: Vec<_> = (0..8)
+            .map(|day| {
+                let at = start + Duration::from_secs(day * 86_400);
+                match tracker.on_exit(ExitClass::Crash, at) {
+                    Decision::RestartAfter(wait) => wait.as_secs() / 3_600,
+                    Decision::GiveUp => panic!("revives never give up"),
+                }
+            })
+            .collect();
+        assert_eq!(hours, [1, 2, 4, 8, 16, 24, 24, 24]);
+    }
+
+    #[test]
+    fn only_what_waiting_cannot_change_is_never_revived() {
+        let never = [ExitClass::Clean, ExitClass::ConfigError, ExitClass::EosHalt];
+        for class in [
+            ExitClass::Crash,
+            ExitClass::PortInUse,
+            ExitClass::DbLocked,
+            ExitClass::DbOpenFailed,
+            ExitClass::SpawnFailed,
+        ] {
+            assert!(revivable(class), "{class:?}");
+        }
+        for class in never {
+            assert!(!revivable(class), "{class:?}");
+        }
     }
 }

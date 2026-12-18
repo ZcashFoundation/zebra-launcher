@@ -84,6 +84,14 @@ pub struct NodeSpec {
     /// when the node is added, for good.
     #[serde(default)]
     pub prune: bool,
+    /// Named by `zeal-headless`'s config file, which owns it: the file's reconcile changes or
+    /// removes only such nodes (docs/HEADLESS.md).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_file: bool,
+    /// Made by `zeal-headless`'s follow mode ([`crate::follow`]), which removes it with its data
+    /// once its release leaves the window. Follow mode never touches a node without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub followed: bool,
 }
 
 fn autostart_default() -> bool {
@@ -113,6 +121,8 @@ impl NodeSpec {
             layout: NodeLayout::Launcher,
             peer_cache: PeerCache::Own,
             prune: false,
+            from_file: false,
+            followed: false,
         }
     }
 
@@ -650,6 +660,8 @@ pub fn plan_new_node(
         layout: NodeLayout::Folder,
         peer_cache: PeerCache::Own,
         prune: draft.prune,
+        from_file: false,
+        followed: false,
     };
     check_data_dir(&node, nodes, paths)?;
     Ok(node)
@@ -825,6 +837,9 @@ pub fn plan_update_holding(
     if let Some(ports) = &update.ports {
         check_ports(node.kind, next.network, ports, others, &in_use)?;
         next.ports = ports.clone();
+    }
+    if update.from_file {
+        (next.from_file, next.followed) = (true, false);
     }
     Ok(next)
 }

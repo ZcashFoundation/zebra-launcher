@@ -42,8 +42,9 @@ kept as the historical design record; where the two differ, this file describes 
 | Path | Role |
 | --- | --- |
 | `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points), and the world map's payloads, which hold 1° cells and countries but never an IP, with the cell of a point and its Equal Earth position (`map`). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, paths, end-of-support and install kind. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, GeoIP, the crawler and Origins (`geo`, `p2p`, `origins`), the alerts and the status document (`alerts`), the status server (`http`), paths, end-of-support and install kind; the startup sequence that starts them (`zeal`) and the layer that copies the launcher's events into the nodes' logs (`logging`). |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
+| `crates/zeal-headless` | `zeal-headless`, Zeal without a window for a Linux server: its config file (`headless.toml`, applied to `launcher.json` at each start), `zeal::start` in headless mode, systemd's notify protocol (`sd_notify`) and the stop on SIGTERM ([HEADLESS.md](HEADLESS.md)). Linux only. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
 | `ui` | Leptos CSR crate built by trunk into `ui/dist`. Talks to Tauri through about 100 lines of hand-written `wasm_bindgen` externs to `window.__TAURI__`. |
@@ -61,21 +62,24 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 
 | Actor | Runs as | Owns (single writer of) | Publishes | Read by |
 | --- | --- | --- | --- | --- |
-| Registry, one | a task | the node list and each node's runtime | `watch<Arc<Vec<NodeHandle>>>`, `watch<Vec<NodeSummary>>` | commands, the bridge, the herd, the Recorder, the machine sampler |
-| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, commands; the crawler and Origins (`crawl_network`) |
-| Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the bridge |
+| Registry, one | a task | the node list and each node's runtime | `watch<Arc<Vec<NodeHandle>>>`, `watch<Vec<NodeSummary>>` | commands, the bridge, the herd, the Recorder, the machine sampler, the Alerts task |
+| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, the Notifier, commands; the crawler and Origins (`crawl_network`) |
+| Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the Alerts task, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
 | Spawner, one | a task, and the thread `zebrad-spawner`: one more each time a request waits while every thread has spent `SPAWN_STALL` (2 s) on one spawn | every node's spawn; on Linux `PDEATHSIG` follows the thread that spawned it, and each thread lives as long as the registry | — | the supervisors |
-| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the bridge's tick |
-| Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the bridge's tick |
-| ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
-| Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
-| Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
-| PeerWatch, one | a task, which starts its actor again after a panic; a placing job at a time on `spawn_blocking` | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book; with a GeoIP table, a 2-byte place per entry of each ([PEERS.md](PEERS.md#the-map)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; `watch<Arc<OwnNet>>`, Mainnet's own nodes for the crawler, which print counts only; lists and reports over its command channel | the Recorder (each tick); `get_node_peers` and `get_peers` ask it |
+| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers; the perf prober while the node is probed | `stats`, `details`, `rpc_error`, `rpc` (the client) and `probe` (`ProbeTip`); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the Alerts task, the bridge's tick |
+| Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the Alerts task, the bridge's tick |
+| ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the Alerts task, the bridge's tick |
+| Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the Alerts task, the bridge's tick |
+| Herd, one per network | a task, started again by the task beside it after a panic, which counts the restart for ZEAL ERROR | its agreement engine | `watch<HerdView>` | the bridge, `get_herd`, the Alerts task |
+| PeerWatch, one | a task, which starts its actor again after a panic and counts the restart for ZEAL ERROR; a placing job at a time on `spawn_blocking` | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book; with a GeoIP table, a 2-byte place per entry of each ([PEERS.md](PEERS.md#the-map)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; `watch<Arc<OwnNet>>`, Mainnet's own nodes for the crawler, which print counts only; lists and reports over its command channel | the Recorder and the Alerts task (each tick); `get_node_peers` and `get_peers` ask it |
 | Geo, one | a task; the table's build on `spawn_blocking` | the GeoIP table in `geoip/` and its download, only when asked ([MAP.md](MAP.md#geoip)) | `watch<GeoView>`: the job's state and the table, whose lookups take `&self` | PeerWatch, the crawler; `geoip` sends it Fetch or Cancel |
 | Crawler, one | a task that follows the Network crawling setting and, while it is on, runs the crawl on the thread `zeal-p2p` (a current-thread runtime, whose one blocking thread `zeal-p2p-dns` resolves the seeders); each change of the setting ends that crawl, so off and on again, however quickly, starts a fresh one, and after a panic it waits for the setting to turn off ([MAP.md](MAP.md#network-crawling)) | in that thread's memory only: the crawl table, the probes and listener connections, the first sightings, and the limits and budgets, all dropped when crawling turns off | `watch<Arc<CrawlView>>`: cells and counts, no IP; each block's first sighting over `mpsc<Heard>` (32), with no IP; `Arc<P2pCounters>`, atomics that outlive the crawl | Origins (the sightings); `get_peers` (the view, on Mainnet's map); the Recorder (the counters' bytes, as Zeal's `ni` and `no`) |
 | Origins, one | a task; not started again after a panic | while crawling is on, Mainnet's blocks (≤ 1,000) with their counts, the `getblock` bucket and the blocks due to be asked again, cleared at each change of the setting: off, or off and on again ([MAP.md](MAP.md#block-origins)) | `watch<Arc<OriginsView>>`: places, countries, tags and counts, no IP; `OriginsView::origins` answers from it with no round trip | `get_origins` |
-| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series and peer-history answers | `get_series`, `get_peer_history` |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history and perf-record answers | `get_series`, `get_peer_history`, the Alerts task |
+| Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder | the app's state (`Zeal::status`), the Notifier, the status server |
+| Notifier, one | a task, which starts its actor again from `outbox.json` after a panic and counts the restart for ZEAL ERROR; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
+| Status server, one when on | an accept task that gives each connection one of 16 slots and closes one past them, a task per connection, and a task that turns each status document into JSON once ([ALERTS.md](ALERTS.md#status-server)) | its listener | `GET /status` and `/healthz` | HTTP clients |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
 
@@ -160,6 +164,9 @@ files are brought up to date and its actors started in
   Change… picks another folder. The
   node's folder and minimal `zebrad.toml` are written, and its runtime created, before the
   list is saved; both go again if the runtime cannot be created or the save fails.
+  `RegistryHandle::add_spec`, `zeal-headless`'s on SIGHUP, takes a config file's node as a
+  start takes the list's: its missing ports are assigned, its folder may hold a chain kept
+  when the file dropped it, and nothing deletes that folder.
 - **Changing** (`plan_update`): a name, start at launch, stop grace (next launch), or
   network. A new network moves the ports to that network's defaults around the other
   nodes', renames a default name ("Zebra · Testnet"), and rewrites the managed keys at
@@ -168,13 +175,14 @@ files are brought up to date and its actors started in
   run is not done: then the first node takes its network's id (`zebrad-testnet`), as
   nothing ran or depends on it yet, and the registry publishes it as a new handle.
 - **Removing**: refused for the last node, and for the last one not already being
-  removed, so two removals at once cannot empty the list. The removal takes all of the
+  removed, so two removals at once cannot empty the list; in headless, whose list may be
+  empty, the last node goes too (`RegistryConfig::keep_one`). The removal takes all of the
   node's start permits and its config permit (no start or apply can begin), stops it,
   and checks the pid file: the supervisor removes it when its own run ends, so a live
   zebrad there is one an earlier launcher run left, and the removal fails naming its
   program (zakurad for a Zakura node) and pid
   (the user stops it, or starts the node and lets Zeal stop it). Then the node leaves the
-  list, which is saved, and only then, in a task, its supervisor ends and its chain state
+  list, which is saved, and the Alerts task forgets it, and only then, in a task, its supervisor ends and its chain state
   is deleted with `delete_node_data`'s rules when asked, then its stored history, which the
   history recorder forgets first so it writes none of it back (`RecMsg::Forget`; also when
   the state was renamed to `state.deleting` but the rest of it could not be deleted), then the
@@ -200,7 +208,7 @@ files are brought up to date and its actors started in
   every node saved without the field (`herd::peers::adopt`): no key or `true` becomes the
   node's own folder, starting from a copy of the shared file in zebrad's default cache
   folder (made once, never over an existing file; the app passes that folder to
-  `SettingsStore::open_with`), and the decision is written back. A node with an
+  `SettingsStore::open_in`), and the decision is written back. A node with an
   interrupted apply waits for the next launch, since its file is the abandoned one until
   the runtime restores the backup. `reset_config` gives a `kept` node its own folder: the
   new file has no value of the user's, and the spec is saved as `own`.
@@ -281,7 +289,7 @@ stored in an `Arc`, which resolves a node's program at every start (below);
 Tauri installs `registry::resolve_program` with `sidecar::resolve(&paths,
 channel)`, selecting `zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly`
 for the host target; a picked file resolves to itself. A release does not go through the
-resolver: on Linux `RegistryConfig::releases` (the `releases` task, which Tauri's `start()`
+resolver: on Linux `RegistryConfig::releases` (the `releases` task, which `launcher_core::zeal::start`
 spawns and `AppState` holds) gives it, and without one (tests, other systems) it fails with
 "release not downloaded: Zebra and Zakura publish Linux binaries only".
 
@@ -420,7 +428,9 @@ stored history, in at most 60 columns of the answer's `width` (`PeerHistory`; se
 history" in [The Recorder thread](RESOURCES.md#the-recorder-thread)).
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
-herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
+herd](#the-herd). `get_status_doc {alerts}` returns the Alerts task's newest status document,
+without its alert list unless `alerts` ([ALERTS.md](ALERTS.md#status-document)).
+`set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
 Zeal (`zeal`) or of the computer (`machine`) from the stored history
 (`history::SeriesReply`: `series`, at most 720 points each, and `at`, the time of the last
@@ -538,7 +548,7 @@ stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
 `Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
-stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
+stale process handled, its post-update check), which the layer in `crates/launcher-core/src/logging.rs` forwards
 through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
 node (an update check, startup) is left out by `RegistryHandle::note`: the launcher log
 has it, and a copy in every node's ring and file would only crowd out the nodes' own
@@ -602,6 +612,9 @@ panics until it outlives them). `ExitClass` has these variants:
 | `SpawnFailed` | the process could not be started, for example because the sidecar is missing (`spawned: false`) | `Failed`, not retried |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, a kill by the launcher after the grace period (`detail: "killed by the launcher"`), or a stop's `SIGTERM` that ended zebrad before it handles signals (it does from just after `Starting zebrad`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
+
+In headless a `Failed` node is revived an hour later, doubling to a day, unless it failed for
+its configuration or its end of support ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)).
 
 `ExitInfo.spawned` is false for the two starts refused before anything ran, so the UI
 reads them as "did not start": the class and the missing code alone would read like
@@ -799,7 +812,11 @@ earlier upgrade from that version), for going back to a Zeal that cannot read th
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
 of a development build's file still loads and is dropped by the next save. A leading UTF-8 byte order mark, which
 Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and the next save leaves it out. A
-`launcher.json` that is a symbolic link stays one: saves write the file it leads to. `set_settings` saves everything the UI sends except
+`launcher.json` that is a symbolic link stays one: saves write the file it leads to. As it holds the
+webhook and heartbeat URLs, on Unix it, its temporary file and its `.v<version>` and `.corrupt`
+copies are owner-only (`fsutil::write_private`, `make_private`): a save makes a file that gives its
+group or others any access 0600, logged once without the URL (or, on a file system that does not keep modes, where the
+mode read back still gives them access, a warning that says so once per process), and keeps a stricter mode. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep
@@ -831,7 +848,7 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | `node_ids_with_files` | `Vec<NodeId>` | read-only: the ids whose folder is in `<app data>/nodes` (`nodes::ids_with_files`), which `add_node` gives no new node, so a removed node's kept folder holds its id back; the add-node dialog reads them each time it opens and shows the id and folder `add_node` gives, not a kept one; nothing when the folder cannot be read |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
 | `delete_legacy_state` | `u64` (bytes freed) | removes `dirs::cache_dir()/zebra/state` only (the peer cache stays), with the rules of `delete_node_data` and the zebra cache dir as the only root; refuses when a node's own state dir is inside that cache dir |
-| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: refused, with nothing deleted, while the node's pid file names a live zebrad from an earlier launcher run (on macOS one outlives a force quit), which has the chain open, so the deletion would free none of its space (the error names the node's program, zakurad for a Zakura node, and its pid); otherwise removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; a chain on a disk of its own, mounted at the state (or where a `state` link leads) or at zebrad's database folder `state/state`, is emptied where it is instead (but for the `lost+found` at the top of the disk, which belongs to the filesystem and only root can delete) and stays mounted, as a mount point cannot be renamed and one below the state would move into `state.deleting` with it, leaving zebrad's next start to make its chain on another disk; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the history all the same, then fails. A node whose data folder is missing (its disk unplugged, or the mount or share it is in not mounted) fails it with nothing deleted, its history included, rather than freeing 0 bytes: the chain on that disk stays. A data folder that is itself a mount point is an empty folder while unmounted, so it is not caught: the call frees 0 bytes and forgets the history |
+| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: refused, with nothing deleted, while the node's pid file names a live zebrad from an earlier launcher run (on macOS one outlives a force quit), which has the chain open, so the deletion would free none of its space (the error names the node's program, zakurad for a Zakura node, and its pid); otherwise removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; a chain on a disk of its own, mounted at the state (or where a `state` link leads) or at zebrad's database folder `state/state`, is emptied where it is instead (but for the `lost+found` at the top of the disk, which belongs to the filesystem and only root can delete) and stays mounted, as a mount point cannot be renamed and one below the state would move into `state.deleting` with it, leaving zebrad's next start to make its chain on another disk; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the Alerts task forgets the node's sync record, so its next start is a first start (what it raised stays raised), and the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the node and its history all the same, then fails. A node whose data folder is missing (its disk unplugged, or the mount or share it is in not mounted) fails it with nothing deleted, its history included, rather than freeing 0 bytes: the chain on that disk stays. A data folder that is itself a mount point is an empty folder while unmounted, so it is not caught: the call frees 0 bytes and forgets the history |
 | `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log (the values of credential keys redacted in both), then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
 | `complete_first_run` | `()` | sets `first_run_done`; from then on the nodes that start at launch do |
 
@@ -975,6 +992,13 @@ call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the n
 text and kind, since when, and how many calls failed), which the next answer of the tip
 clears. The status strip, the verdict's RPC rules, the summary and the diagnostics read the
 problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
+While its network's perf plan probes a `Running` node, the monitor runs a prober
+(`perf.rs`, [PERF.md](PERF.md)) that asks `getbestblockheightandhash` on a grid every node
+shares and `getblock` once per new block, and publishes `watch<ProbeTip>`. While the probes
+answer, the monitor asks the tip once per block (after its `getblock`) and at least every
+minute, and refreshes `updated_at` from them. A failing probe changes nothing it publishes: the
+tip goes back to its usual cadence until a probe answers again, and the prober backs off
+([PERF.md](PERF.md#the-monitor-while-a-node-is-probed)).
 The peer list is no tier: PeerWatch (`peers.rs`, [PEERS.md](PEERS.md)) asks every `Running`
 node for it (`getpeerinfo`) once a minute through the run's client, so the call counts on
 `NodeHandle.requests`. It keeps each node's latest list, its addresses canonical and its user
@@ -1078,7 +1102,7 @@ Recorder thread") is one OS thread, `zeal-recorder`, that every 10 s borrows eve
 watches (`recorder::NodeFeed`), Zeal's row and the computer's, and stores one row of each,
 with lifetime counters, in tier files in the node's data folder (`<data>/zeal/history` and
 `<data>/zeal/machine` for Zeal and the computer), with `node.json` and `runs.jsonl` per
-series. `start` makes its std `mpsc` channel before the registry, whose hub
+series. `start` (`crates/launcher-core/src/zeal.rs`) makes its std `mpsc` channel before the registry, whose hub
 (`RegistryConfig::recorder`) sends it each run's close (`RecMsg::RunClosed`, once per run,
 `exact` after the run's final reading, and before any sample of the next run) and the memory
 of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'
@@ -1092,7 +1116,7 @@ Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hou
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
 `history::series_from_rows`, for the `get_series` command. Peer history comes the same way
 (`RecorderHandle::peer_history` sends `RecMsg::PeerHistory`): each node's `ab` and `pc` in at
-most 60 columns, for the `get_peer_history` command. `AppState::recorder` keeps its
+most 60 columns, for the `get_peer_history` command. `Zeal::recorder` keeps its
 handle. The Dashboard's charts and sparklines read it (below).
 
 **Dashboard.** The Dashboard's charts and sparklines draw the stored history.
@@ -1464,7 +1488,8 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   a new one), at most two in flight per node, each within 3 s, and reach the engine
   as they arrive. The view is published on a `watch` when more than its time changed. A task
   beside each actor holds that `watch`'s sender and starts a new actor, with a fresh engine,
-  when one panics, logging "herd checks restarted".
+  when one panics, logging "herd checks restarted" and adding to Zeal's restart count
+  (`HerdConfig::restarts`), which raises ZEAL ERROR.
 - **The app** starts the actors over the registry (`herd::spawn`), forwards each network's
   watch as the `herd` event and answers `get_herd` (`src-tauri/src/bridge.rs`,
   `commands.rs`).

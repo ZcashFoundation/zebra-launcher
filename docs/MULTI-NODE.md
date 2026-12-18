@@ -178,6 +178,36 @@ so each kind's messages map to the classes (`ConfigError`, `DbLocked`, `PortInUs
 `EosHalt`). Each node keeps its own log ring, log file,
 pidfile and restart policy under `<app data>/nodes/<id>/`.
 
+### Revive after a give-up
+
+The supervisor restarts a crashed node after 1 s, doubling to 60 s, and gives up after 5
+crashes in 10 min; it gives up at once on a port or a database another program holds, or a
+program that cannot be started. On the desktop the node then waits for the user. In headless
+(decision D2, `Headless::revive`, `SupervisorConfig::revive`) it is revived: a start is
+scheduled an hour after the give-up, then 2 h, 4 h and so on up to 24 h after each further one
+(`policy::RevivePolicy`, which reuses `RestartTracker`'s doubling). The wait counts the time
+the computer sleeps: a revive due during a sleep comes within a minute of the wake.
+
+- Every class but a configuration error, an end-of-support halt and a clean exit is revived
+  (`policy::revivable`), Zakura's `DbOpenFailed` included, since Zakura reports a database
+  another program holds that way. A node the user stopped is never revived.
+- A user's Stop cancels the revive and leaves the node Stopped; a user's Start replaces it and
+  starts the count over. A run that is Running for an hour starts the count over too.
+- The revive starts through the node, as a user's Start does: when it comes due, the
+  supervisor announces it (`SupervisorHandle::revives_due`), and the node takes a start permit,
+  resolves its program again (a release downloaded and verified first) and hands the start
+  back (`SupervisorHandle::revive`). So a release that could not be downloaded at the give-up
+  (GitHub down, the network not up yet) runs once it can be. A node that cannot take the permit
+  (a data change or a config apply under way) waits for the next revive.
+- The phase stays `Failed` until the revive spawns; `Status.revive_at` says when it comes, and
+  stays set while the node prepares it. The status strip shows it, offers Stop, and the GAVE UP
+  alert names it ([ALERTS.md](ALERTS.md)). A data change waits for the node to be stopped, as it
+  does while the node runs.
+- Each revive counts in `Status.restarts`, and the run it spawns is a run of its own in
+  `runs.jsonl`, so the comparisons show it. A revive that cannot start anything fails at once
+  and doubles the wait as a failed run does, and so does one that finds a zebrad an earlier
+  Zeal left running on the node.
+
 ### Picked programs
 
 A node of either kind may run a file the user picked (`NodeProgram::File`). Picked files are
@@ -598,7 +628,7 @@ Where phase 2a's code differs from the design above:
   upgraded node's `zebrad.toml` stays as it is.
 - **The port check names the port, not its owner.** A port held by another program fails
   the start as `PortInUse` with the address; the owning process is not looked up.
-- **Removing.** The last node cannot be removed. The node leaves the list before anything is
+- **Removing.** The last node cannot be removed, but in `zeal-headless`. The node leaves the list before anything is
   deleted, so a quit during a long deletion leaves no listed node with part of its state
   gone; what cannot be deleted is named in the error. Deleting a node's data removes its
   chain state with `delete_node_data`'s rules and then the rest of its own folder; for the

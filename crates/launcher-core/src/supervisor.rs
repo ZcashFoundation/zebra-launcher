@@ -48,13 +48,14 @@ use std::{
 };
 
 use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, NodeProgram, PortRole, Status};
+use socket2::{Domain, Socket, Type};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
     log_span::LogSpan,
     logfile::RotatingLogConfig,
     pidfile::StaleProcess,
-    policy::RestartPolicy,
+    policy::{RestartPolicy, RevivePolicy},
     process::{Spawner, TreeProbe, ZebradCommand},
     resources::FinalReadings,
 };
@@ -143,6 +144,12 @@ pub struct SupervisorConfig {
     pub broadcast_capacity: usize,
     /// When to restart after a crash.
     pub restart: RestartPolicy,
+    /// When to start zebrad again after it gave up ([`Phase::Failed`](launcher_types::Phase)),
+    /// unless a stop was asked for or the failure cannot change by itself
+    /// ([`crate::policy::revivable`]). `None` (the desktop) waits for the user. A revive that
+    /// comes due is announced ([`SupervisorHandle::revives_due`]) and its node starts it
+    /// ([`SupervisorHandle::revive`]), as it does a start: with its program resolved again.
+    pub revive: Option<RevivePolicy>,
     /// Where to record the running zebrad's pid, if anywhere.
     pub pidfile: Option<PathBuf>,
     /// Where to copy zebrad's output on disk, if anywhere.
@@ -164,6 +171,9 @@ pub struct SupervisorConfig {
     /// lives as long as the registry. Without it the supervisor starts a thread of its own,
     /// which lives as long as the supervisor.
     pub spawner: Option<Spawner>,
+    /// The wall clock, which counts the time the computer sleeps, by which a revive also comes
+    /// due; tests move it.
+    pub wall_clock: fn() -> SystemTime,
 }
 
 /// An address zebrad will listen on ([`BeforeSpawn`]).
@@ -218,8 +228,20 @@ fn refused<T>(bound: io::Result<T>) -> Option<Refusal> {
     }
 }
 
+/// Why binding a UDP socket to `addr`, an IPv6 address, for IPv6 alone is [`refused`], as it is
+/// while a program holds the port there, for IPv6 alone or for both. IPv6 alone, as the IPv4
+/// probe before it has IPv4: a process spawned meanwhile on another thread (another node's
+/// zebrad) keeps a copy of that probe's socket until it runs its program, and a bind for both
+/// would find the port in use by it. A host without IPv6 fails the bind, which does not count.
+fn udp_v6_refusal(addr: SocketAddr) -> Option<Refusal> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).ok()?;
+    socket.set_only_v6(true).ok()?;
+    refused(socket.bind(&addr.into()))
+}
+
 /// Why a node cannot listen on `listener`'s address, if it cannot: [`tcp_refusal`] for a TCP
-/// listener, a UDP bind for Zakura's QUIC one (IPv4 and `[::]`). A P2P port is probed on `[::]`
+/// listener, a UDP bind for Zakura's QUIC one (IPv4, and `[::]` for IPv6 alone:
+/// [`udp_v6_refusal`]). A P2P port is probed on `[::]`
 /// too when unspecified, where zebrad listens: a program that listens there for IPv6 only
 /// holds it as well. On macOS and Windows, `SO_REUSEADDR` / non-exclusive binds allow wildcard
 /// and loopback listeners to coexist on `bind`, so wildcard listeners are also checked against
@@ -230,8 +252,7 @@ pub fn refusal(listener: &Listener) -> Option<Refusal> {
     match listener.role {
         PortRole::Quic => {
             let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-            refused(std::net::UdpSocket::bind(listener.addr))
-                .or_else(|| refused(std::net::UdpSocket::bind(v6)))
+            refused(std::net::UdpSocket::bind(listener.addr)).or_else(|| udp_v6_refusal(v6))
         }
         PortRole::P2p => {
             let primary = if listener.addr.ip().is_unspecified() {
@@ -274,9 +295,9 @@ fn tcp_in_use(addr: SocketAddr) -> Option<Refusal> {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), [`PANIC_EXIT_WITHIN`], [`START_REPLY_WAIT`], 2,000
-    /// lines of history, the default restart policy, no pid file, no log file, nothing before
-    /// a spawn and so no address to check, logs in the span current at [`spawn`], no final
-    /// readings and a spawner thread of its own.
+    /// lines of history, the default restart policy, no revive, no pid file, no log file,
+    /// nothing before a spawn and so no address to check, logs in the span current at
+    /// [`spawn`], no final readings, a spawner thread of its own and the system's wall clock.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -289,11 +310,13 @@ impl SupervisorConfig {
             history_capacity: 2_000,
             broadcast_capacity: 1024,
             restart: RestartPolicy::default(),
+            revive: None,
             pidfile: None,
             log_file: None,
             log_span: LogSpan::Current,
             final_readings: None,
             spawner: None,
+            wall_clock: SystemTime::now,
         }
     }
 }
@@ -430,6 +453,11 @@ enum Cmd {
     Ready {
         run: u64,
     },
+    /// The revive that came due, prepared or not: see [`SupervisorHandle::revive`].
+    Revive {
+        prepared: Result<StartOptions, String>,
+        reply: oneshot::Sender<Result<(), SupervisorError>>,
+    },
 }
 
 /// A cloneable handle to the supervisor actor.
@@ -442,6 +470,8 @@ pub struct SupervisorHandle {
     stop_grace: Duration,
     /// Every stop sent, counted as it is sent ([`SupervisorHandle::stops`]).
     stops: Arc<watch::Sender<u64>>,
+    /// Every revive that came due ([`SupervisorHandle::revives_due`]).
+    revives_due: watch::Receiver<u64>,
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
@@ -459,10 +489,19 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     let (probe_tx, probe_rx) = watch::channel(None);
     let (log_counts_tx, log_counts_rx) = watch::channel(LogCounts::default());
     let (stops, stops_rx) = watch::channel(0);
+    let (revives_due_tx, revives_due) = watch::channel(0);
     let stop_grace = config.stop_grace;
     let mut span = config.log_span.clone().here();
     let actor = span.get().in_scope(|| {
-        actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx, stops_rx)
+        actor::Actor::new(
+            config,
+            cmd_rx,
+            status_tx,
+            probe_tx,
+            log_counts_tx,
+            stops_rx,
+            revives_due_tx,
+        )
     })?;
     tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
@@ -472,6 +511,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
         log_counts: log_counts_rx,
         stop_grace,
         stops: Arc::new(stops),
+        revives_due,
     })
 }
 
@@ -520,6 +560,27 @@ impl SupervisorHandle {
     /// a stop comes ([`StartOptions::stops_seen`]). A restart's own stop is not counted.
     pub fn stops(&self) -> watch::Receiver<u64> {
         self.stops.subscribe()
+    }
+
+    /// Counts the revives that came due ([`SupervisorConfig::revive`]): the node's runtime
+    /// starts each ([`Self::revive`]). The sender closes when the actor ends.
+    pub fn revives_due(&self) -> watch::Receiver<u64> {
+        self.revives_due.clone()
+    }
+
+    /// Starts the revive that came due ([`Self::revives_due`]) with `prepared`'s options, once
+    /// its node holds a start permit and resolved the program again, as for a start. It counts
+    /// in [`Status::restarts`]; one that cannot start anything schedules the next. `Err(why)`
+    /// says the node could not prepare it: the node stays failed until the next revive. A stop
+    /// or a start since it came due ended it: then this starts nothing and answers
+    /// [`SupervisorError::Cancelled`]. Answered as [`Self::start`] is.
+    pub async fn revive(
+        &self,
+        prepared: Result<StartOptions, String>,
+    ) -> Result<(), SupervisorError> {
+        let (reply, response) = oneshot::channel();
+        self.send(Cmd::Revive { prepared, reply }).await?;
+        response.await.map_err(|_| SupervisorError::Closed)?
     }
 
     /// The current stop count, for a restart-like operation such as config apply.
@@ -759,5 +820,36 @@ mod tests {
         assert_eq!(gap.seq, 599);
         assert_eq!(resumed.history.get(1).map(|l| l.seq), Some(600));
         handle.shutdown().await.expect("the actor shuts down");
+    }
+
+    /// A Zakura node's start was refused, its QUIC port "in use by another program", while a
+    /// test spawned another zebrad: the probe's UDP socket on 0.0.0.0, closed, was still open in
+    /// the process being spawned, and the probe's next bind, on `[::]` for IPv4 and IPv6, met it.
+    /// That bind is for IPv6 alone now, and still meets a socket on `[::]`, for IPv6 alone or
+    /// for both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_quic_probe_s_ipv6_bind_meets_ipv6_sockets_alone() {
+        let any = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        // The IPv4 probe's socket, still open in a process being spawned.
+        let v4 = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("bound");
+        let port = v4.local_addr().expect("its address").port();
+        assert_eq!(udp_v6_refusal(any(port)), None);
+
+        for only_v6 in [true, false] {
+            let held = Socket::new(Domain::IPV6, Type::DGRAM, None).and_then(|socket| {
+                socket.set_only_v6(only_v6)?;
+                socket.bind(&any(0).into())?;
+                Ok(socket)
+            });
+            let Ok(held) = held else {
+                eprintln!("skipped: this host has no IPv6");
+                return;
+            };
+            let addr = held.local_addr().expect("its address");
+            let port = addr.as_socket().expect("an IP address").port();
+            let refusal = udp_v6_refusal(any(port));
+            assert_eq!(refusal, Some(Refusal::InUse), "IPv6 alone: {only_v6}");
+        }
     }
 }

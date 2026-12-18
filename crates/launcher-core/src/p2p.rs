@@ -133,20 +133,22 @@ type Out = (
 /// alike: GeoIP, idle until the map asks for its download; PeerWatch, which asks each Running
 /// node for its peers every [`PEERS_EVERY`] and places them with Geo's table; and the crawler
 /// and Origins, which follow the Network crawling setting in `settings`, PeerWatch's own nodes
-/// and Geo's table. `counters` outlive the crawl. Gives Geo, PeerWatch, and the crawl's view and
-/// Origins'. Must run inside a runtime.
+/// and Geo's table. `counters` outlive the crawl; PeerWatch adds each of its restarts after a
+/// panic to `restarts`, Zeal's count. Gives Geo, PeerWatch, and the crawl's view and Origins'.
+/// Must run inside a runtime.
 pub fn start(
     paths: &Paths,
     settings: watch::Receiver<Settings>,
     registry: &RegistryHandle,
     counters: Arc<P2pCounters>,
+    restarts: Arc<AtomicU64>,
 ) -> (
     GeoHandle,
     PeerWatchHandle,
     (watch::Receiver<Arc<CrawlView>>, OriginsHandle),
 ) {
     let geo = geo::spawn(GeoConfig::new(paths));
-    let peers = peers::spawn(registry, PEERS_EVERY, geo.view.clone());
+    let peers = peers::spawn(registry, PEERS_EVERY, geo.view.clone(), restarts);
     let (on_tx, on) = watch::channel(false);
     tokio::spawn(follow(settings, on_tx));
     let inputs = P2pInputs {

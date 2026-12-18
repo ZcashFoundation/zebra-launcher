@@ -91,7 +91,7 @@ pub fn forward_ticks<R: Runtime>(app: AppHandle<R>, state: &AppState, visibility
     let builder = TickBuilder::new(
         state.registry.watch_nodes(),
         state.machine.clone(),
-        state.zeal.clone(),
+        state.registry.hub().zeal(),
     );
     tauri::async_runtime::spawn(emit_every(
         builder,

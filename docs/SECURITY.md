@@ -40,6 +40,32 @@ What the launcher protects:
   book (`getnodeaddresses` with `verbose`), which lists past inbound peers and the addresses
   the node dialled, is read only while the desktop shows a book view, and is dropped 10
   minutes after the view last asked for it ([PEERS.md](PEERS.md#address-books)).
+- **Webhook and heartbeat URLs.** They often carry a token, so Zeal treats them as secrets:
+  they are never logged (a request's error is logged without its URL), the status document
+  and the diagnostics report show only the first 8 hex digits of their sha256, and only the
+  desktop's own settings return them. They must be `http://` or `https://` and at most 2 KiB;
+  no redirect is followed, and an answer's body is never read. Alerts' texts are built from
+  typed values only, and no peer address enters them ([ALERTS.md](ALERTS.md#webhook)). On
+  Linux and macOS `launcher.json`, which keeps them, is owner-only (mode 0600), and so are
+  its temporary file and the copies Zeal keeps of it (`launcher.json.v<version>`,
+  `launcher.json.corrupt`). A save of a `launcher.json` that gives other users any access
+  (0644, as Zeal created it before) makes it 0600 and logs that once, with the file's path,
+  never the URL; a stricter mode the user set (0400) is kept. A file system that does not keep
+  file modes (FAT, exFAT, NTFS through ntfs-3g, SMB without Unix extensions), where
+  `headless.toml` may put `data_dir`, leaves the file as readable as it was: Zeal reads the
+  mode back after the change and then logs, once per start, that the file cannot be made
+  owner-only. On Windows the file takes the access rules of the user's profile folder.
+  `headless.toml` is the user's own file: Zeal never changes its mode.
+- **The status server.** It serves the status document over plain HTTP with no
+  authentication ([ALERTS.md](ALERTS.md#status-server)): on `127.0.0.1:9900` in
+  `zeal-headless`, and on the desktop only at an address its settings give. An address beyond
+  loopback is never a default: one set explicitly is served, with a warning in Zeal's log. On
+  loopback it answers only a `Host` of `localhost` or a loopback IP (421 otherwise), so a web
+  page that turns its name to 127.0.0.1 (DNS rebinding) cannot read it. It answers only `GET`
+  of the document, which holds counts, node names and local paths, never a peer address, a URL
+  or a token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
+  (16 at once, an 8 KiB head within 5 s, dropped once its client takes nothing for 30 s), and
+  no client address is logged.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

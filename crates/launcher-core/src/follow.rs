@@ -1,0 +1,340 @@
+//! Follow mode (docs/HEADLESS.md, "Follow mode"): every [`EVERY`] the pure [`plan`] compares the
+//! nodes it made ([`NodeSpec::followed`]) with each kind's window, and [`apply`] carries it out.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use launcher_types::{
+    Network, NodeId, NodeKind, NodeProgram, ReleaseInfo, ReleaseState, Settings,
+    alerts::{Alert, AlertKind},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+
+use crate::{
+    alerts::{Forget, rules::network_alert, store},
+    firstrun, impls,
+    nodes::{NodeLayout, NodeSpec},
+    paths::Paths,
+    recorder::Latest,
+    registry::{NodeHandle, RegistryHandle},
+    settings::SettingsHandle,
+};
+
+/// How often follow mode compares the nodes with the window.
+pub const EVERY: Duration = Duration::from_secs(60);
+/// A release whose download or verification has failed this long, in seconds, is unavailable.
+pub const UNAVAILABLE_AFTER: u64 = 2 * 86_400;
+/// A gigabyte, as `follow_min_free_gb` counts it.
+const GB: u64 = 1_000_000_000;
+/// The most bytes of `follow.json` read: it names a few releases.
+const MAX_STATE: u64 = 1 << 20;
+
+/// `headless.toml`'s `[releases] follow*` keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowConfig {
+    /// The kinds whose window runs as nodes; none, the default, turns follow mode off.
+    pub kinds: Vec<NodeKind>,
+    /// The network of the nodes it makes.
+    pub network: Network,
+    /// The Zakura nodes it makes are pruned; a zebrad never is.
+    pub prune: bool,
+    /// The free space a new node of each kind needs before it starts, in GB.
+    pub min_free_gb: BTreeMap<NodeKind, u64>,
+}
+
+/// What follow mode remembers between passes, of releases named `<kind> <tag>`, kept in
+/// `<data>/zeal/follow.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowState {
+    /// The window's releases whose download or verification fails: since when follow mode saw it
+    /// fail (Unix seconds), and whether VERSIONS told it unavailable.
+    #[serde(default)]
+    pub failing: BTreeMap<String, (u64, bool)>,
+    /// The releases told "not started" (low disk, or a folder in the way), told again only once
+    /// one started.
+    #[serde(default)]
+    pub not_started: BTreeSet<String>,
+}
+
+/// What a pass reads of `<data>/nodes`, where follow mode makes its nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Disk {
+    /// The bytes free on its volume.
+    pub free: u64,
+    /// The bytes each followed node's chain state takes, as the Recorder last sized it; one left
+    /// out takes none.
+    pub sizes: BTreeMap<NodeId, u64>,
+    /// The names of the folders in it, where follow mode never makes a node: a node the config
+    /// file dropped keeps its chain in its folder.
+    pub folders: BTreeSet<String>,
+}
+
+impl Disk {
+    /// Reads `nodes_dir`, missing before the first node, and its volume, with no size.
+    pub fn read(nodes_dir: &Path) -> io::Result<Self> {
+        let folders = match fs::read_dir(nodes_dir) {
+            Ok(entries) => (entries
+                .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned())))
+            .collect::<io::Result<_>>()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(err) => return Err(err),
+        };
+        Ok(Self {
+            free: firstrun::free_space(nodes_dir)?,
+            sizes: BTreeMap::new(),
+            folders,
+        })
+    }
+}
+
+/// The bytes each followed node of `nodes` takes, as `latest` last sized it. Sized every 10
+/// minutes: a chain grows, so between sizes one is low and holds back more, and a node made
+/// since takes none.
+pub fn followed_sizes(nodes: &[NodeSpec], latest: &Latest) -> BTreeMap<NodeId, u64> {
+    let size = |n: &NodeSpec| Some((n.id.clone(), latest.get(n.id.as_str())?.now.data?));
+    (nodes.iter().filter(|n| n.followed))
+        .filter_map(size)
+        .collect()
+}
+
+/// What a pass changes.
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    /// The nodes of releases new in the window, to add and start.
+    pub add: Vec<NodeSpec>,
+    /// Followed nodes whose release left the window or is unavailable, to remove with their data.
+    pub remove: Vec<NodeSpec>,
+    /// The VERSIONS alerts that change no node: unavailable, not started.
+    pub alerts: Vec<Alert>,
+}
+
+/// The pass of `config` over `releases` (each kind's window and states), `nodes` and the `disk`
+/// where a new node goes, at `now` (Unix seconds), which updates `state`. A kind whose window is
+/// empty, as before its list was ever fetched, changes nothing.
+pub fn plan(
+    config: &FollowConfig,
+    state: &mut FollowState,
+    releases: &[ReleaseInfo],
+    nodes: &[NodeSpec],
+    disk: &Disk,
+    now: u64,
+) -> Plan {
+    let (mut plan, network, mut free) = (Plan::default(), config.network, disk.free);
+    let net = network.as_str().to_ascii_lowercase();
+    for &kind in &config.kinds {
+        let mut window: Vec<&ReleaseInfo> = (releases.iter())
+            .filter(|r| r.kind == kind && r.in_window)
+            .collect();
+        if window.is_empty() {
+            continue;
+        }
+        // Newest first, by semver, as `window` gives them: the list is by publication time. A
+        // window tag is `vX.Y.Z`. Not `releases::version`: that module is Linux only.
+        let numbers = |r: &&ReleaseInfo| -> Vec<u64> {
+            (r.tag.trim_start_matches('v').split('.'))
+                .map(|n| n.parse().unwrap_or(0))
+                .collect()
+        };
+        window.sort_by_key(|r| std::cmp::Reverse(numbers(r)));
+        let (slug, mut wanted) = (kind.slug(), Vec::new());
+        let kept = |key: &String| {
+            let in_window = |tag| window.iter().any(|r| r.tag == tag);
+            key.split_once(' ')
+                .is_some_and(|(k, tag)| k != slug || in_window(tag))
+        };
+        state.failing.retain(|key, _| kept(key));
+        state.not_started.retain(kept);
+        for release in window {
+            let (tag, key) = (release.tag.as_str(), format!("{slug} {}", release.tag));
+            match &release.state {
+                ReleaseState::Verified { .. } => drop(state.failing.remove(&key)),
+                ReleaseState::Failed { .. }
+                | ReleaseState::Rejected { .. }
+                | ReleaseState::Unsupported { .. } => {
+                    state.failing.entry(key.clone()).or_insert((now, false));
+                }
+                _ => {}
+            }
+            match state.failing.get_mut(&key) {
+                Some((since, told)) if now.saturating_sub(*since) >= UNAVAILABLE_AFTER => {
+                    if !std::mem::replace(told, true) {
+                        let text = format!(
+                            "{slug} {tag} on {net} unavailable: its download or verification \
+                             failed for 2 days"
+                        );
+                        plan.alerts.push(versions(now, network, None, text));
+                    }
+                }
+                _ => wanted.push(tag),
+            }
+        }
+        let need = (config.min_free_gb.get(&kind).copied().unwrap_or(0)).saturating_mul(GB);
+        // A followed node that stays holds back the space it has yet to take: one made a minute
+        // ago nearly all of it.
+        let followed = |n: &&NodeSpec| n.followed && n.kind == kind && n.network == network;
+        for node in nodes.iter().filter(followed) {
+            match tag_of(node).filter(|tag| wanted.contains(tag)) {
+                Some(_) => {
+                    let size = disk.sizes.get(&node.id).copied().unwrap_or(0);
+                    free = free.saturating_sub(need.saturating_sub(size));
+                }
+                None => plan.remove.push(node.clone()),
+            }
+        }
+        for tag in wanted {
+            let id = format!("{slug}-{}-{net}", tag.replace('.', "-"));
+            // Made already, or another node's id, which it never takes.
+            let Some(id) = NodeId::new(id).filter(|id| nodes.iter().all(|n| n.id != *id)) else {
+                continue;
+            };
+            let key = format!("{slug} {tag}");
+            if disk.folders.contains(id.as_str()) {
+                if state.not_started.insert(key) {
+                    let text = format!(
+                        "{slug} {tag} on {net} not started: nodes/{id} holds a folder follow mode \
+                         did not make"
+                    );
+                    plan.alerts.push(versions(now, network, None, text));
+                }
+                continue;
+            }
+            match free.checked_sub(need) {
+                Some(left) => {
+                    free = left;
+                    state.not_started.remove(&key);
+                    // In a folder of its own, started at launch.
+                    plan.add.push(NodeSpec {
+                        name: id.to_string(),
+                        id,
+                        kind,
+                        program: NodeProgram::Release { tag: tag.into() },
+                        ports: Vec::new(),
+                        layout: NodeLayout::Folder,
+                        prune: config.prune && impls::of(kind).prunable,
+                        followed: true,
+                        ..NodeSpec::first(network)
+                    });
+                }
+                None if state.not_started.insert(key) => {
+                    let (free, need) = (free / GB, need / GB);
+                    let text = format!(
+                        "{slug} {tag} on {net} not started: low disk, {free} GB free, {need} GB \
+                         needed"
+                    );
+                    plan.alerts.push(versions(now, network, None, text));
+                }
+                None => {}
+            }
+        }
+    }
+    plan
+}
+
+fn tag_of(node: &NodeSpec) -> Option<&str> {
+    match &node.program {
+        NodeProgram::Release { tag } => Some(tag),
+        _ => None,
+    }
+}
+
+/// A VERSIONS alert; `text` holds only kinds, tags, ids, the network and numbers.
+fn versions(at: u64, network: Network, node: Option<&NodeId>, text: String) -> Alert {
+    let node = node.cloned();
+    Alert {
+        node,
+        ..network_alert(at, AlertKind::Versions, network, text)
+    }
+}
+
+/// Carries out `plan` through `registry` and returns its VERSIONS alerts at `now`: the plan's
+/// own, then one per change made. The removals go first, so a new node may take their ports;
+/// each new node is then added and started with `settings`. A change refused (a node still
+/// starting cannot be removed) is logged, and the next pass plans it again.
+pub async fn apply(
+    registry: &RegistryHandle,
+    settings: &Settings,
+    plan: Plan,
+    now: u64,
+) -> Vec<Alert> {
+    let mut alerts = plan.alerts;
+    for node in plan.remove {
+        let (id, tag) = (&node.id, tag_of(&node).unwrap_or("its program"));
+        match registry.remove(id, true).await {
+            Ok(_) => {
+                let kind = node.kind.slug();
+                let text =
+                    format!("{id} removed with its data: {kind} {tag} is no longer followed");
+                alerts.push(versions(now, node.network, Some(id), text));
+            }
+            Err(err) => tracing::warn!(node = %id, %err, "follow mode could not remove the node"),
+        }
+    }
+    for spec in plan.add {
+        let (id, kind, network) = (spec.id.clone(), spec.kind.slug(), spec.network);
+        let text = format!(
+            "{id} added and started: {kind} {} is new in the window",
+            tag_of(&spec).unwrap_or_default()
+        );
+        let added = registry.add_spec(spec).await;
+        match added.and_then(|_| registry.node(&id)) {
+            Ok(node) => {
+                node.start_detached(settings.clone(), false);
+                alerts.push(versions(now, network, Some(&id), text));
+            }
+            Err(err) => tracing::warn!(node = %id, %err, "follow mode could not add the node"),
+        }
+    }
+    alerts
+}
+
+/// Runs follow mode every [`EVERY`], from one after the start (the nodes set to start at launch
+/// have been started, and the release lists fetched), while the releases task runs: its alerts
+/// go to the Alerts task on `alerts`, and what it remembers to `<data>/zeal/follow.json`. The
+/// followed nodes' sizes are the Recorder's (`latest`).
+pub fn spawn(
+    config: FollowConfig,
+    paths: &Paths,
+    registry: &RegistryHandle,
+    settings: &SettingsHandle,
+    releases: watch::Receiver<Arc<Vec<ReleaseInfo>>>,
+    latest: watch::Receiver<Arc<Latest>>,
+    alerts: mpsc::Sender<Forget>,
+) {
+    let file = paths.releases_file().with_file_name("follow.json");
+    let (dir, registry, settings) = (paths.nodes_dir(), registry.clone(), settings.clone());
+    tokio::spawn(async move {
+        // Only Zeal writes it: one that does not read starts the two days again.
+        let mut state: FollowState = store::load(&file, MAX_STATE).unwrap_or_default();
+        let json = |state: &FollowState| serde_json::to_vec(state).expect("plain data serializes");
+        let mut saved = json(&state);
+        let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
+        // A pass that waits for a node's stop delays the next one.
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while releases.has_changed().is_ok() {
+            every.tick().await;
+            let nodes: Vec<NodeSpec> = registry.nodes().iter().map(NodeHandle::spec).collect();
+            let dir = dir.clone();
+            let disk = tokio::task::spawn_blocking(move || Disk::read(&dir)).await;
+            // Without its folders, a pass might take one: it waits for the next minute.
+            let Ok(mut disk) = (disk.map_err(io::Error::other).flatten())
+                .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read <data>/nodes"))
+            else {
+                continue;
+            };
+            disk.sizes = followed_sizes(&nodes, &latest.borrow());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |since| since.as_secs());
+            let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
+            store::save_changed(&file, json(&state), &mut saved).await;
+            for alert in apply(&registry, &settings.current(), plan, now).await {
+                let _ = alerts.send(Forget::Raise(alert)).await;
+            }
+        }
+    });
+}
