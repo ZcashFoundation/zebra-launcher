@@ -451,6 +451,28 @@ impl NodeView {
             ),
             None => (None, None, None),
         };
+        let (net, book) = match feed.metrics.borrow().as_ref() {
+            Some(metrics) => (
+                Some(Net {
+                    at: metrics.at,
+                    net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
+                    net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
+                }),
+                metrics.peers.map(|peers| peers.book),
+            ),
+            None => (None, None),
+        };
+        let headers = (feed.details.borrow().as_ref())
+            .and_then(|details| details.headers)
+            .map(small);
+        // The samples are borrowed before the probe, and the probe before the status: the hub
+        // samples a run only once its probe names it, and the supervisor publishes a run's
+        // exit before it withdraws the run's probe. So a view that holds a newer run's sample,
+        // or whose probe moved on from a run, holds that run's exit too. And the hub publishes
+        // a run's last sample on `ended` before it replaces it on `resources`.
+        let resources = feed.resources.borrow().clone();
+        let ended = feed.ended.borrow().clone();
+        let probe = (feed.probe.borrow().as_ref()).map(|probe| (probe.run, probe.spawned_at));
         let (exit, build) = {
             let status = feed.status.borrow();
             // The status holds one exit, with no run number. The supervisor numbers its runs
@@ -476,23 +498,6 @@ impl NodeView {
             );
             (exit, build)
         };
-        let (net, book) = match feed.metrics.borrow().as_ref() {
-            Some(metrics) => (
-                Some(Net {
-                    at: metrics.at,
-                    net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
-                    net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
-                }),
-                metrics.peers.map(|peers| peers.book),
-            ),
-            None => (None, None),
-        };
-        let probe = (feed.probe.borrow().as_ref()).map(|probe| (probe.run, probe.spawned_at));
-        let headers = (feed.details.borrow().as_ref())
-            .and_then(|details| details.headers)
-            .map(small);
-        let resources = feed.resources.borrow().clone();
-        let ended = feed.ended.borrow().clone();
         // Another node of the same id, removed and added again, has another serial.
         let sample = sample.filter(|sample| sample.serial == feed.serial);
         Self {
@@ -766,9 +771,9 @@ impl NodeSeries {
 
         // The open run ends once its probe moved on: at once when a newer run's sample shows,
         // or when its close came and the status tells how it ended, else after CLOSE_AFTER
-        // ticks. The supervisor publishes the exit before it withdraws the probe, and the
-        // probe is borrowed first, so the exit shows by then; a run closed without it would
-        // keep no class or code in `runs.jsonl`.
+        // ticks. The supervisor publishes the exit before it withdraws the probe, and the view
+        // borrows the samples, then the probe, then the status ([`NodeView::of`]), so the exit
+        // shows by then; a run closed without it would keep no class or code in `runs.jsonl`.
         if let Some(live) = &mut self.live {
             let newer = view
                 .resources
@@ -1172,18 +1177,19 @@ mod tests {
     use std::{
         sync::{Arc, atomic::AtomicU64, mpsc},
         thread,
-        time::{Duration, SystemTime},
+        time::{Duration, Instant, SystemTime},
     };
 
     use launcher_types::{
-        MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network, NodeId, NodeStats,
-        Status, metrics::names,
+        ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
+        NodeId, NodeResources, NodeStats, Platform, Status, metrics::names,
     };
     use tokio::sync::watch;
 
     use super::NodeView;
     use crate::{
         paths::Paths,
+        process::TreeProbe,
         recorder::{NodeFeed, store::SeriesFiles},
     };
 
@@ -1261,5 +1267,122 @@ mod tests {
             panic!("200 views did not finish within {LIMIT:?}: a view waits for a watch it holds")
         });
         writer.join().expect("the writer does not panic");
+    }
+
+    /// The supervisor publishes a run's exit before it withdraws the run's probe, and the hub
+    /// samples a run only once its probe names it. So a view that borrows the samples, then
+    /// the probe, then the status, one watch at a time, shows the exit of every run it shows
+    /// ended. The Recorder closes such a run at once (at a newer run's sample, or in
+    /// [`super::NodeSeries::finish_at_exit`]), and a run closed without its exit keeps no class
+    /// or code in `runs.jsonl`, for good.
+    #[test]
+    fn a_view_that_shows_a_run_ended_shows_its_exit() {
+        const VIEWS: u32 = 100_000;
+        let id = NodeId::new("zebrad-mainnet").expect("a valid id");
+        let folder = Paths::under(std::env::temp_dir()).node_folder(&id);
+        let probe_tx = watch::Sender::new(None);
+        let status_tx = watch::Sender::new(Status::default());
+        let resources_tx = watch::Sender::new(None);
+        let feed = NodeFeed {
+            id,
+            serial: 1,
+            name: "Zebra · Mainnet".into(),
+            network: Network::Mainnet,
+            files: SeriesFiles::node(&folder),
+            state: folder.default_state_dir(),
+            probe: probe_tx.subscribe(),
+            status: status_tx.subscribe(),
+            stats: watch::channel(None).1,
+            details: watch::channel(None).1,
+            resources: resources_tx.subscribe(),
+            ended: watch::channel(None).1,
+            metrics: watch::channel(None).1,
+            requests: Arc::new(AtomicU64::new(0)),
+        };
+        // The supervisor spawns runs 1, 2, … and finalizes each, publishing as `install_run`
+        // and `finalize` do, and the hub samples each while its probe names it, until the
+        // view's feed, the only receiver, is dropped.
+        let (first_tx, first) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            for run in 1.. {
+                let spawned_at = SystemTime::now();
+                let probe = TreeProbe {
+                    run,
+                    pid: 1,
+                    spawned_at,
+                    spawned: Instant::now(),
+                    #[cfg(windows)]
+                    job: std::sync::Weak::new(),
+                };
+                if probe_tx.send(Some(probe)).is_err() {
+                    break;
+                }
+                status_tx.send_modify(|status| {
+                    status.run = run;
+                    status.started_at = Some(spawned_at);
+                });
+                resources_tx.send_replace(Some(NodeResources {
+                    run,
+                    at: spawned_at,
+                    spawned_at,
+                    run_secs: 0.0,
+                    platform: Platform::Linux,
+                    cpu_secs: 0.0,
+                    cpu_cores: None,
+                    memory_bytes: 0,
+                    peak_memory_bytes: 0,
+                    committed_bytes: None,
+                    read_bytes: None,
+                    written_bytes: None,
+                    processes: 1,
+                    threads: None,
+                    descriptors: None,
+                    members: Vec::new(),
+                }));
+                status_tx.send_modify(|status| {
+                    status.started_at = None;
+                    status.last_exit = Some(ExitInfo {
+                        code: Some(0),
+                        class: ExitClass::Clean,
+                        detail: None,
+                        at: SystemTime::now(),
+                        requested: false,
+                        spawned: true,
+                    });
+                });
+                probe_tx.send_replace(None);
+                if run == 1 {
+                    let _ = first_tx.send(());
+                }
+            }
+        });
+        // Every view then shows a run that ended.
+        first
+            .recv_timeout(LIMIT)
+            .expect("the supervisor finalizes its first run in time");
+        // The newest run a view showed, as the Recorder follows it from tick to tick.
+        let mut shown = 0;
+        let mut without_exit = 0;
+        for _ in 0..VIEWS {
+            let view = NodeView::of(&feed, None);
+            let probed = view.probe.map(|(run, _)| run);
+            let sampled = view.resources.as_ref().map(|sample| sample.run);
+            shown = shown.max(probed.unwrap_or(0)).max(sampled.unwrap_or(0));
+            // Every run before it ended, and it too unless its probe still names it.
+            let ended = if probed == Some(shown) {
+                shown - 1
+            } else {
+                shown
+            };
+            if view.exit.map_or(0, |(run, ..)| run) < ended {
+                without_exit += 1;
+            }
+        }
+        drop(feed);
+        writer.join().expect("the writer does not panic");
+        assert_eq!(
+            without_exit, 0,
+            "{without_exit} of {VIEWS} views showed a run ended without its exit"
+        );
     }
 }
