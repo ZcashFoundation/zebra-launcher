@@ -693,10 +693,10 @@ fn apply_node_ticks(loaded: bool, nodes: &[NodeState], ticks: Vec<NodeTick>) {
     }
 }
 
-/// For each node of the backend's list (`new`, its ids in order), the index in `current` of
-/// the state it keeps: the one with its id, or, for a node whose id the first run changed, the
-/// one in its place whose id left the list (on the first list, the placeholder in the first
-/// place). `None`: a fresh state.
+/// For each node of the backend's list (`new`, its ids in order), the index in `current` of the
+/// state it keeps: the one with its id, or, for a node whose id the first run changed (not on the
+/// website, whose poll may bring a removal and an addition), the one in its place whose id left
+/// the list (on the first list, the placeholder in the first place). `None`: a fresh state.
 pub fn reuse_plan(current: &[NodeId], new: &[NodeId], first_load: bool) -> Vec<Option<usize>> {
     let mut used = vec![false; current.len()];
     new.iter()
@@ -704,7 +704,8 @@ pub fn reuse_plan(current: &[NodeId], new: &[NodeId], first_load: bool) -> Vec<O
         .map(|(index, id)| {
             let by_id = current.iter().position(|known| known == id);
             let by_place = (index < current.len()
-                && ((first_load && index == 0) || !new.contains(&current[index])))
+                && ((first_load && index == 0)
+                    || (!backend::is_web() && !new.contains(&current[index]))))
             .then_some(index);
             let pick = by_id.or(by_place).filter(|&pick| !used[pick]);
             if let Some(pick) = pick {
