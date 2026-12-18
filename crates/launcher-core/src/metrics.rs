@@ -16,10 +16,13 @@
 //! sample is a name, optional labels and a value, optionally followed by a
 //! timestamp in milliseconds, which is dropped. zebrad registers dotted names
 //! (`zcash.net.peers`) and its exporter writes them with underscores; the
-//! names are kept as they appear on the page. That exporter writes `# TYPE`
-//! lines only, renders histograms as summaries, and writes `NaN` for a gauge
-//! that was never set. The fixture `tests/fixtures/zebrad-7.0.0-metrics.txt`
-//! pins a real page.
+//! names are kept as they appear on the page. zebrad 7.0.0's exporter writes
+//! `# TYPE` lines only and renders histograms as summaries; from 7.3.0 it also
+//! writes `# HELP` lines, renders most histograms as histograms, and adds the
+//! `process_*` families. Both write `NaN` for a gauge that was never set. The
+//! fixtures `tests/fixtures/zebrad-7.0.0-metrics.txt` and
+//! `tests/fixtures/zebrad-8.0.0-metrics.txt` (the bundled zebrad) pin a real page
+//! of each.
 
 use std::{collections::HashMap, time::SystemTime};
 
@@ -316,6 +319,8 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/zebrad-7.0.0-metrics.txt");
+    /// The bundled zebrad's page.
+    const BUNDLED: &str = include_str!("../tests/fixtures/zebrad-8.0.0-metrics.txt");
 
     fn parse_ok(text: &str) -> MetricsSnapshot {
         parse(text, UNIX_EPOCH).expect("parses")
@@ -441,6 +446,54 @@ mod tests {
         assert_eq!(snapshot.family("nope"), None);
         assert_eq!(snapshot.gauge("nope"), None);
         assert_eq!(snapshot.total("nope"), None);
+    }
+
+    #[test]
+    fn parses_the_bundled_zebrad_page() {
+        let snapshot = parse_ok(BUNDLED);
+        assert_eq!(snapshot.families.len(), 75);
+        // Every family has its TYPE and HELP lines on this page.
+        for family in &snapshot.families {
+            assert_ne!(family.kind, MetricKind::Untyped, "{}", family.name);
+            assert!(family.help.is_some(), "{}", family.name);
+        }
+        let build = snapshot.family("zebrad_build_info").expect("build info");
+        assert_eq!(
+            labels(&build.samples[0]),
+            vec![("version", "8.0.0"), ("commit", "55fd7f7")]
+        );
+
+        // A histogram: its buckets, sum and count in one family.
+        let expiry = snapshot
+            .family("mempool_expiry_duration_seconds")
+            .expect("histogram");
+        assert_eq!(expiry.kind, MetricKind::Histogram);
+        assert!(
+            expiry
+                .samples
+                .iter()
+                .any(|s| s.name == "mempool_expiry_duration_seconds_bucket")
+        );
+        assert!(
+            expiry
+                .samples
+                .iter()
+                .any(|s| s.name == "mempool_expiry_duration_seconds_count")
+        );
+        assert!(snapshot.gauge("process_resident_memory_bytes").is_some());
+        // NU8's lockbox, empty on a new Regtest chain.
+        assert_eq!(
+            snapshot.gauge("state_finalized_value_pool_fdldf"),
+            Some(0.0)
+        );
+
+        // Every family Zeal keeps that the 7.0.0 page has, the bundled page has too.
+        let older = parse_ok(FIXTURE);
+        for name in launcher_types::metrics::KEPT_FAMILIES {
+            if older.family(name).is_some() {
+                assert!(snapshot.family(name).is_some(), "{name}");
+            }
+        }
     }
 
     #[test]

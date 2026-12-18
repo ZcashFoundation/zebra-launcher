@@ -552,7 +552,8 @@ fn default_true() -> bool {
 /// How a requested stop went ([`Status::last_stop`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopReport {
-    /// When the stop was requested.
+    /// When the stop was requested: [`Self::exited_at`] less the stop's length by the
+    /// monotonic clock, so a wall clock stepped meanwhile never puts it after the exit.
     pub requested_at: SystemTime,
     /// When zebrad's exit was recorded.
     pub exited_at: SystemTime,

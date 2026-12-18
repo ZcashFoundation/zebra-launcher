@@ -5,8 +5,9 @@
 #   2. ZEBRAD_COMMIT is a full 40-character lowercase hex commit SHA.
 #   3. ZEBRAD_DATE and all beta/nightly pins use their channel grammars;
 #      commits are full lowercase SHAs and dates are real ISO calendar dates.
-#   4. ZEBRAD_BETA_VERSION newer than ZEBRAD_VERSION makes Beta available;
-#      an equal-or-older beta is unavailable, not invalid.
+#   4. ZEBRAD_BETA_VERSION or ZEBRAD_NIGHTLY_VERSION newer than ZEBRAD_VERSION
+#      makes that channel available; an equal-or-older pin makes it
+#      unavailable, not invalid.
 #   5. The tauri-cli pin, `TAURI_CLI_VERSION=` in .github/tool-versions.env,
 #      has the MAJOR.MINOR of the `tauri` crate in Cargo.lock: the CLI that
 #      bundles the app must match the runtime it was built against. Skipped if
@@ -118,23 +119,25 @@ for channel in beta nightly; do
         fail "${prefix}_DATE is '${channel_date}', expected a real ISO calendar date (YYYY-MM-DD)"
     fi
 
+    # A prerelease from the same release as stable is older, not newer: a stable
+    # version takes precedence over every pre-release with the same
+    # MAJOR.MINOR.PATCH. Equal-or-older pins are valid but make the channel
+    # unavailable.
     if [ "${channel}" = beta ]; then
-        beta_version="${channel_version}"
+        label=Beta valid=is_prerelease_version
+    else
+        label=Nightly valid=is_zebrad_version
+    fi
+    if is_stable_version "${version}" && "${valid}" "${channel_version}"; then
+        if semver_newer "${channel_version}" "${version}"; then
+            ok "${prefix}_VERSION ${channel_version} is semver-newer than stable ${version}"
+        else
+            ok "${label} is unavailable: ${prefix}_VERSION ${channel_version} is equal to or older than ZEBRAD_VERSION ${version}"
+        fi
+    else
+        skip "${channel}/stable ordering (a version pin is invalid)"
     fi
 done
-
-# A beta from the same release as stable is older, not newer: a stable version
-# takes precedence over every pre-release with the same MAJOR.MINOR.PATCH.
-# Equal-or-older beta pins are valid but make Beta unavailable.
-if is_stable_version "${version}" && is_prerelease_version "${beta_version}"; then
-    if semver_newer "${beta_version}" "${version}"; then
-        ok "ZEBRAD_BETA_VERSION ${beta_version} is semver-newer than stable ${version}"
-    else
-        ok "Beta is unavailable: ZEBRAD_BETA_VERSION ${beta_version} is equal to or older than ZEBRAD_VERSION ${version}"
-    fi
-else
-    skip "beta/stable ordering (a version pin is invalid)"
-fi
 
 # 5. tauri-cli pin vs. the tauri crate
 cli_pin_line="$(grep -nE '^TAURI_CLI_VERSION=' "${root}/.github/tool-versions.env" 2>/dev/null || true)"

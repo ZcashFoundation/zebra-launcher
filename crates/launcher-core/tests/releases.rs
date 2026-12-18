@@ -632,14 +632,16 @@ async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
 /// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
 #[tokio::test(start_paused = true)]
 async fn a_failed_download_due_while_the_computer_slept_is_tried_again_soon_after_it_wakes() {
-    // A port nothing listens on any more, so each try fails at once.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port");
+    // A scheme the client refuses, so each try fails at once with no connection. A try that
+    // waited on a real connection, even for a millisecond, let the paused clock jump past the
+    // try's 60 s limits and on to this test's deadline.
+    let nowhere = "zeal-test://nowhere".to_owned();
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(ReleasesConfig {
         wall_clock: wall::<1>,
-        ..config(root.path(), addr)
+        api: nowhere.clone(),
+        downloads: nowhere,
+        ..config(root.path(), ([127, 0, 0, 1], 0).into())
     });
     let retry_at = |state: &ReleaseState| match state {
         ReleaseState::Failed { retry_at, .. } => *retry_at,
@@ -1298,11 +1300,10 @@ async fn a_config_apply_names_the_release_it_downloads_while_the_node_runs() {
     let prepared = within(apply).await.expect("the apply's task");
     let why = prepared.expect_err("the download stalls").to_string();
     assert!(why.contains("release not downloaded"), "{why}");
-    let status = node.supervisor.status();
-    assert_eq!(
-        (status.phase, status.pid, status.downloading),
-        (Phase::Running, pid, None)
-    );
+    // The supervisor takes the apply's last word from its queue: the status says so soon after.
+    let ended = |s: &Status| s.downloading.is_none();
+    let status = wait_status(&node.supervisor, LIMIT, "no download", ended).await;
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     within(registry.shutdown()).await;
 }
 

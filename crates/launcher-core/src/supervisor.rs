@@ -48,6 +48,7 @@ use std::{
 };
 
 use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, NodeProgram, PortRole, Status};
+use socket2::{Domain, Socket, Type};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
@@ -227,8 +228,20 @@ fn refused<T>(bound: io::Result<T>) -> Option<Refusal> {
     }
 }
 
+/// Why binding a UDP socket to `addr`, an IPv6 address, for IPv6 alone is [`refused`], as it is
+/// while a program holds the port there, for IPv6 alone or for both. IPv6 alone, as the IPv4
+/// probe before it has IPv4: a process spawned meanwhile on another thread (another node's
+/// zebrad) keeps a copy of that probe's socket until it runs its program, and a bind for both
+/// would find the port in use by it. A host without IPv6 fails the bind, which does not count.
+fn udp_v6_refusal(addr: SocketAddr) -> Option<Refusal> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).ok()?;
+    socket.set_only_v6(true).ok()?;
+    refused(socket.bind(&addr.into()))
+}
+
 /// Why a node cannot listen on `listener`'s address, if it cannot: [`tcp_refusal`] for a TCP
-/// listener, a UDP bind for Zakura's QUIC one (IPv4 and `[::]`). A P2P port is probed on `[::]`
+/// listener, a UDP bind for Zakura's QUIC one (IPv4, and `[::]` for IPv6 alone:
+/// [`udp_v6_refusal`]). A P2P port is probed on `[::]`
 /// too when unspecified, where zebrad listens: a program that listens there for IPv6 only
 /// holds it as well. On macOS and Windows, `SO_REUSEADDR` / non-exclusive binds allow wildcard
 /// and loopback listeners to coexist on `bind`, so wildcard listeners are also checked against
@@ -239,8 +252,7 @@ pub fn refusal(listener: &Listener) -> Option<Refusal> {
     match listener.role {
         PortRole::Quic => {
             let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-            refused(std::net::UdpSocket::bind(listener.addr))
-                .or_else(|| refused(std::net::UdpSocket::bind(v6)))
+            refused(std::net::UdpSocket::bind(listener.addr)).or_else(|| udp_v6_refusal(v6))
         }
         PortRole::P2p => {
             let primary = if listener.addr.ip().is_unspecified() {
@@ -806,5 +818,36 @@ mod tests {
         assert_eq!(gap.seq, 599);
         assert_eq!(resumed.history.get(1).map(|l| l.seq), Some(600));
         handle.shutdown().await.expect("the actor shuts down");
+    }
+
+    /// A Zakura node's start was refused, its QUIC port "in use by another program", while a
+    /// test spawned another zebrad: the probe's UDP socket on 0.0.0.0, closed, was still open in
+    /// the process being spawned, and the probe's next bind, on `[::]` for IPv4 and IPv6, met it.
+    /// That bind is for IPv6 alone now, and still meets a socket on `[::]`, for IPv6 alone or
+    /// for both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_quic_probe_s_ipv6_bind_meets_ipv6_sockets_alone() {
+        let any = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        // The IPv4 probe's socket, still open in a process being spawned.
+        let v4 = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("bound");
+        let port = v4.local_addr().expect("its address").port();
+        assert_eq!(udp_v6_refusal(any(port)), None);
+
+        for only_v6 in [true, false] {
+            let held = Socket::new(Domain::IPV6, Type::DGRAM, None).and_then(|socket| {
+                socket.set_only_v6(only_v6)?;
+                socket.bind(&any(0).into())?;
+                Ok(socket)
+            });
+            let Ok(held) = held else {
+                eprintln!("skipped: this host has no IPv6");
+                return;
+            };
+            let addr = held.local_addr().expect("its address");
+            let port = addr.as_socket().expect("an IP address").port();
+            let refusal = udp_v6_refusal(any(port));
+            assert_eq!(refusal, Some(Refusal::InUse), "IPv6 alone: {only_v6}");
+        }
     }
 }

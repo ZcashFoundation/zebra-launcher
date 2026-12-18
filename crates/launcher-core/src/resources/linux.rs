@@ -202,7 +202,8 @@ impl LinuxReader {
             Err(err) => return Err(err),
         }
         let stat = procfs::parse_stat(buf).ok_or_else(|| malformed(dir, "stat"))?;
-        if stat.starttime != id.start {
+        // Reaped since the scan, or its pid names another process now.
+        if stat.reaped() || stat.starttime != id.start {
             return Ok(None);
         }
         let (name, memory, peak) = match read_into(&dir.join("status"), buf) {
@@ -299,10 +300,11 @@ fn refused(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
 }
 
-/// Whether `dir` still holds the process `id`: its `stat` reads, with the same start time.
+/// Whether `dir` still holds the process `id`: its `stat` reads, with the same start time, and
+/// its parent is not reaping it.
 fn still_there(dir: &Path, id: Identity, buf: &mut Vec<u8>) -> bool {
     read_into(&dir.join("stat"), buf).is_ok()
-        && procfs::parse_stat(buf).is_some_and(|stat| stat.starttime == id.start)
+        && procfs::parse_stat(buf).is_some_and(|stat| !stat.reaped() && stat.starttime == id.start)
 }
 
 /// Whether the process in `dir` has lost its memory map: it is exiting, or a zombie. Its
@@ -358,8 +360,8 @@ fn read_once(now: &mut Option<u64>, buf: &mut Vec<u8>) -> io::Result<u64> {
     Ok(btime)
 }
 
-/// Every process's pid, parent, group and start time. A process that exits during the scan,
-/// or whose `stat` does not parse, is left out.
+/// Every process's pid, parent, group and start time. A process that exits during the scan, is
+/// being reaped, or whose `stat` does not parse, is left out.
 fn scan(buf: &mut Vec<u8>) -> io::Result<Vec<ProcEntry>> {
     let mut entries = Vec::new();
     for dirent in fs::read_dir("/proc")? {
@@ -373,7 +375,7 @@ fn scan(buf: &mut Vec<u8>) -> io::Result<Vec<ProcEntry>> {
         if !is_pid || read_into(&dirent.path().join("stat"), buf).is_err() {
             continue;
         }
-        if let Some(stat) = procfs::parse_stat(buf) {
+        if let Some(stat) = procfs::parse_stat(buf).filter(|stat| !stat.reaped()) {
             entries.push(ProcEntry {
                 pid: stat.pid,
                 ppid: stat.ppid,
@@ -559,6 +561,36 @@ mod tests {
             )
             .expect("a reading");
         assert_eq!(gone, None);
+    }
+
+    #[test]
+    fn a_member_being_reaped_is_gone() {
+        // Another test's child, reaped between the scan and the read of its `stat`, reads `X`
+        // with a group of -1: that `stat` failed to parse, and the whole tree's reading failed
+        // with it. The member is gone, as it is once its pid is freed.
+        let tmp = tempfile::tempdir().expect("temp folder");
+        let me = me();
+        let dir = tmp.path().join(me.pid.to_string());
+        fs::create_dir_all(dir.join("fd")).expect("fd folder");
+        let status = fs::read(Path::new("/proc/self/status")).expect("our own status");
+        fs::write(dir.join("status"), status).expect("copy");
+        fs::write(dir.join("io"), b"read_bytes: 7\nwrite_bytes: 8\n").expect("io");
+        let reaped = format!(
+            "{} (true) X 0 -1 -1 0 -1 4227084 85 0 0 0 0 0 0 0 20 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            me.pid, me.start
+        );
+        fs::write(dir.join("stat"), reaped).expect("stat");
+        let reader = LinuxReader::new();
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let member = reader.read_member(
+            &dir,
+            me,
+            btime,
+            true,
+            &mut Vec::new(),
+            &mut Denied::default(),
+        );
+        assert_eq!(member.expect("a reading"), None);
     }
 
     #[test]

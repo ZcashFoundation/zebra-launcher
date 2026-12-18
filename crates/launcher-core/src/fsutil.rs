@@ -32,6 +32,122 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     replace(path, contents, permissions)
 }
 
+/// The mode of a file that holds a secret on Unix: owner-only.
+#[cfg(unix)]
+const PRIVATE_MODE: u32 = 0o600;
+
+/// [`write_atomic`] for a file that holds a secret, `launcher.json` and its copies with the
+/// webhook and heartbeat URLs. On Unix a new file is owner-only (0600) whatever the umask, and
+/// so is the temporary file from its creation; a file that gives its group or others any access
+/// (0644, as Zeal created `launcher.json` before) becomes 0600, logged once with its path and
+/// mode; a mode that gives them nothing, such as the user's read-only 0400, is kept. On a file
+/// system that does not keep modes the file stays as it was, said once per process
+/// ([`said_private`]). Outside Unix it is [`write_atomic`]: the file takes its folder's access
+/// rules (the user's profile).
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = &follow_links(path)?;
+    let (permissions, loose) = private_permissions(path)?;
+    replace(path, contents, permissions)?;
+    if let Some(mode) = loose {
+        said_private(path, mode);
+    }
+    Ok(())
+}
+
+/// Makes the file at `path` owner-only (0600) on Unix when it gives its group or others any
+/// access, logged as [`write_private`] logs it: for a copy of a secret Zeal makes some other
+/// way, as by a rename. Outside Unix it does nothing.
+pub(crate) fn make_private(path: &Path) -> io::Result<()> {
+    let (permissions, loose) = private_permissions(path)?;
+    if let (Some(permissions), Some(mode)) = (permissions, loose) {
+        fs::set_permissions(path, permissions)?;
+        said_private(path, mode);
+    }
+    Ok(())
+}
+
+/// The permissions [`write_private`] gives the file at `path`, with the file's mode when that
+/// gave its group or others access.
+#[cfg(unix)]
+fn private_permissions(path: &Path) -> io::Result<(Option<fs::Permissions>, Option<u32>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o7777,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PRIVATE_MODE,
+        Err(err) => return Err(err),
+    };
+    let loose = (mode & 0o077 != 0).then_some(mode);
+    let mode = if loose.is_some() { PRIVATE_MODE } else { mode };
+    Ok((Some(fs::Permissions::from_mode(mode)), loose))
+}
+
+/// Outside Unix a file's access is its folder's (Windows ACLs), which [`write_private`] keeps.
+#[cfg(not(unix))]
+fn private_permissions(_path: &Path) -> io::Result<(Option<fs::Permissions>, Option<u32>)> {
+    Ok((None, None))
+}
+
+/// Logs what came of making the file at `path`, of mode `was`, owner-only, with its path and
+/// modes, never what it holds: that it is owner-only now, or, once per process, that its file
+/// system kept the old mode. FAT, exFAT, NTFS through ntfs-3g and SMB mounts without Unix
+/// extensions accept the change without an error and keep reporting the old mode, so every
+/// save finds the file loose again.
+#[cfg(unix)]
+fn said_private(path: &Path, was: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    static SAID_MODES_NOT_KEPT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let now = match fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o7777,
+        // The file is written; its mode is unknown, so neither claim is made.
+        Err(_) => return,
+    };
+    match what_to_say(now, &SAID_MODES_NOT_KEPT) {
+        Some(Said::OwnerOnly) => tracing::warn!(
+            path = %path.display(),
+            was = format!("{was:o}"),
+            "this file, which may hold a secret (a webhook or heartbeat URL), gave other users \
+             of this computer access; it is now owner-only (600)"
+        ),
+        Some(Said::ModesNotKept) => tracing::warn!(
+            path = %path.display(),
+            mode = format!("{now:o}"),
+            "this file, which may hold a secret (a webhook or heartbeat URL), gives other users \
+             of this computer access, and its file system does not keep file modes (as FAT, \
+             exFAT and some NTFS and SMB mounts do not), so it cannot be made owner-only"
+        ),
+        None => {}
+    }
+}
+
+/// Outside Unix [`private_permissions`] never finds a file other users can read.
+#[cfg(not(unix))]
+fn said_private(_path: &Path, _was: u32) {}
+
+/// What [`said_private`] logs.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    /// The file is owner-only now.
+    OwnerOnly,
+    /// The file system kept the old mode.
+    ModesNotKept,
+}
+
+/// What to log about a file Zeal made owner-only that has mode `now` after it: that it is, when
+/// its group and others have no access left, or else that its file system does not keep modes,
+/// unless `said` shows that was logged already (and sets it).
+#[cfg(unix)]
+fn what_to_say(now: u32, said: &std::sync::atomic::AtomicBool) -> Option<Said> {
+    if now & 0o077 == 0 {
+        Some(Said::OwnerOnly)
+    } else if said.swap(true, Ordering::Relaxed) {
+        None
+    } else {
+        Some(Said::ModesNotKept)
+    }
+}
+
 /// [`write_atomic`] for `contents` read from the file at `source`: on Unix the copy gets
 /// `source`'s mode, whatever an earlier copy at `path` had, so the backup of an owner-only
 /// file is owner-only too.
@@ -239,6 +355,50 @@ mod tests {
         copy_atomic(&from, &to).expect("a copy over an older one");
         assert_eq!(mode(&to), 0o600);
         assert_eq!(fs::read(&to).expect("read"), b"secret");
+    }
+
+    /// A file that holds a secret is created owner-only, whatever the umask; one that gives its
+    /// group or others any access becomes so; a stricter mode is kept. The same holds for a
+    /// file made some other way, through [`make_private`].
+    #[cfg(unix)]
+    #[test]
+    fn write_private_makes_the_file_owner_only_and_keeps_a_stricter_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("launcher.json");
+        write_private(&path, b"one").expect("a new file");
+        assert_eq!(mode(&path), 0o600);
+        let made = dir.path().join("launcher.json.corrupt");
+        fs::write(&made, b"x").expect("write");
+        let cases = [
+            (0o644, 0o600),
+            (0o620, 0o600),
+            (0o400, 0o400),
+            (0o700, 0o700),
+        ];
+        for (was, now) in cases {
+            fs::set_permissions(&path, fs::Permissions::from_mode(was)).expect("chmod");
+            write_private(&path, b"two").expect("rewrite");
+            assert_eq!(mode(&path), now, "{was:o}");
+            fs::set_permissions(&made, fs::Permissions::from_mode(was)).expect("chmod");
+            make_private(&made).expect("make private");
+            assert_eq!(mode(&made), now, "{was:o}");
+        }
+        assert_eq!(fs::read(&path).expect("read"), b"two");
+    }
+
+    /// The log says a file is owner-only only when its mode shows it, and that its file system
+    /// does not keep modes (which FAT and the like report as 0644 or 0777 after the change)
+    /// once.
+    #[cfg(unix)]
+    #[test]
+    fn says_owner_only_only_when_the_mode_shows_it() {
+        let said = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(what_to_say(0o600, &said), Some(Said::OwnerOnly));
+        assert_eq!(what_to_say(0o644, &said), Some(Said::ModesNotKept));
+        assert_eq!(what_to_say(0o777, &said), None);
+        assert_eq!(what_to_say(0o644, &said), None);
+        assert_eq!(what_to_say(0o400, &said), Some(Said::OwnerOnly));
     }
 
     /// Links that lead back to themselves fail the write, rather than looping, and leave

@@ -21,9 +21,10 @@ each node's process tree:
 - **Unix:** zebrad leads its own process group (`process/unix.rs:16`,
   `cmd.process_group(0)`).
 
-Nothing reads the OS's counters for that tree today. zebrad 7.0.0 exports no process
-metrics, which is why the Grafana overview's CPU, memory and file-descriptor panels are
-empty ([observability/README.md](observability/README.md)).
+Nothing reads the OS's counters for that tree today. zebrad 8.0.0 exports `process_*`
+metrics for its own process (not its children, and none on Windows), which the Grafana
+overview's CPU, memory and file-descriptor panels show
+([observability/README.md](observability/README.md)); 7.0.0 exported none.
 
 This design measures each tree with small per-OS readers in `launcher-core`. One hub reads
 every node's tree every 5 s, from the spawn until the supervisor finalizes the run, and a
@@ -244,7 +245,9 @@ members are found in three ways.
 3. **Read** each member's `status`, `io` and `fd` directory.
 
 The scan reads each `/proc` file as bytes, so a comm with any bytes (a name cut
-mid-character at 15 bytes, a tab, a newline) never fails a read. A member's name comes from
+mid-character at 15 bytes, a tab, a newline) never fails a read. A process its parent is
+reaping reads state `X` with a group of -1: the scan leaves it out, and a member read in that
+state is gone, as one whose pid is freed. A member's name comes from
 `status`'s `Name:`, with invalid UTF-8 replaced by U+FFFD and control characters replaced,
 so a name is always one line of plain text. macOS and Windows names get the same treatment.
 
@@ -352,7 +355,7 @@ Windows needs none of this: the job keeps the totals.
 
 | Kind | Tree |
 | --- | --- |
-| zebrad (bundled) | One process, unless `[notify] block_notify_command` is set, which Configure offers and `validate` allows. zebrad 7.0.0 then runs the command through `/bin/sh -c` (`cmd /C` on Windows) at each best-tip change once it is near the tip, and reaps it (`zebrad/src/components/notify.rs`). On Unix each run has a process group of its own. A run alive at a sample is found by its parent link on Unix and by the job on Windows. A shorter run is never listed; its CPU still counts, through zebrad's rollup on Unix and in the job's totals on Windows. Zeal forces `[zcashd_compat]` off (`config.rs`), so zebrad starts no zcashd. |
+| zebrad (bundled) | One process, unless `[notify] block_notify_command` is set, which Configure offers and `validate` allows. zebrad 8.0.0, as 7.0.0 before it, then runs the command through `/bin/sh -c` (`cmd /C` on Windows) at each best-tip change once it is near the tip, and reaps it (`zebrad/src/components/notify.rs`). On Unix each run has a process group of its own. A run alive at a sample is found by its parent link on Unix and by the job on Windows. A shorter run is never listed; its CPU still counts, through zebrad's rollup on Unix and in the job's totals on Windows. Zeal forces `[zcashd_compat]` off (`config.rs`), so zebrad starts no zcashd. |
 | Zebend (MULTI-NODE phase 4) | `python3 -u node/ops/supervise.py run …` → one Python process per enabled service (`sync`, `rpc`, `mempool` and `follow` in Zebend's own `zebend.json`; `live` is disabled), each started as `{python} -u <script>.py` in a new session, so the OS names each after the interpreter. They are found by their parent link and then kept as sticky members. The services run helper programs: `follow` runs Bend binaries from `node/follow/bin` (among them `zebend-p2p`, and `nfb` through `tools/heavy.sh`) from a thread pool, and `rpc` runs `blockdelta`. The supervisor runs `ps`, `lsof`, `osascript` and, on macOS, `memory_pressure -Q`. A helper alive at a sample is listed by its parent link; the CPU of the others is counted through the rollup when they are reaped. |
 | Zakura, Zaino, Zallet, zcashd build | Expected to be one process each (unconfirmed). The same rules apply. |
 | Generic | Whatever the program starts. The same rules apply. |

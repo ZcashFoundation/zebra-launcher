@@ -139,8 +139,9 @@ struct ExitOutcome {
 }
 
 struct StopState {
-    /// When the stop was requested, for [`Status::last_stop`].
-    requested_at: SystemTime,
+    /// When the stop was requested, by the monotonic clock: [`Status::last_stop`] counts the
+    /// stop's length on it, back from the exit, as a wall clock stepped meanwhile would not.
+    requested: Instant,
     deadline: Instant,
     escalated: bool,
     forced: bool,
@@ -1135,9 +1136,10 @@ impl Actor {
                             format!("could not ask zebrad to stop ({err}); killed it")
                         }
                     };
+                    let requested = Instant::now();
                     run.state = RunState::Stopping(StopState {
-                        requested_at: SystemTime::now(),
-                        deadline: Instant::now() + self.config.stop_grace,
+                        requested,
+                        deadline: requested + self.config.stop_grace,
                         escalated: false,
                         forced,
                         sigterm,
@@ -1429,21 +1431,27 @@ impl Actor {
                     .map(|signal| format!("killed by signal {signal}"))
             }
         });
+        let (at, now) = (SystemTime::now(), Instant::now());
         let info = ExitInfo {
             code: exit.code,
             class,
             detail,
-            at: SystemTime::now(),
+            at,
             requested,
             spawned: true,
         };
         let exited_at = info.at;
         // A stop issued before the exit is reported; one issued after it did
-        // not end the run, so there is nothing to time.
-        let last_stop = stop.as_ref().map(|stop| StopReport {
-            requested_at: stop.requested_at,
-            exited_at: info.at,
-            forced: stop.forced,
+        // not end the run, so there is nothing to time. Its length is the monotonic clock's,
+        // counted back from the exit: a wall clock stepped back while zebrad stopped, as a
+        // WSL host's time sync does, would put the request after the exit.
+        let last_stop = stop.as_ref().map(|stop| {
+            let took = now.saturating_duration_since(stop.requested);
+            StopReport {
+                requested_at: at.checked_sub(took).unwrap_or(at),
+                exited_at: at,
+                forced: stop.forced,
+            }
         });
 
         // How the run ended is published before its probe is withdrawn: a reader of both (the

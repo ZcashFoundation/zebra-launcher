@@ -150,8 +150,8 @@ hidden.
   Testnet node has had one (UNREACHABLE), so the Peers page's Churn card shows both captions. The dialog adds Zebra or Zakura on
   either network. Zebra's program is a bundled Stable, Beta or Nightly channel, a release or a
   file; Zakura's a release (picked first) or a file. Stable is recommended; Beta and Nightly show
-  their version, short commit, pin date and warning. When Beta is not semver-newer than Stable,
-  it remains visible but disabled as unavailable without blocking the other channels. The
+  their version, short commit, pin date and warning. When Beta or Nightly is not semver-newer
+  than Stable, it remains visible but disabled as unavailable without blocking the others. The
   releases are v7.3.0 and v7.2.0 (Zebra) and v1.9.1 and v1.9.0 (Zakura); "Download now" takes
   2 s, listed as downloading, and verifies any tag that starts with `v` (another fails). With
   `?os=macos` or `?os=windows` no release is offered: "Zebra and Zakura publish Linux binaries
@@ -266,13 +266,16 @@ The flags are read from the query string once, when the page loads; the table at
 ## Node channels and offline documentation
 
 Zebra nodes choose Stable, Beta or Nightly when they are created. Stable is the
-default and recommended channel. Beta is selectable only when its semantic
-version is newer than Stable; otherwise it stays visible as unavailable and
-disabled, a non-fatal state that leaves Stable and Nightly selectable. Beta and
-Nightly display their version, short commit, pin date and a development-software
-warning. Node settings can switch a node's channel, with a warning: newer Zebra
-database formats cannot safely be reopened by Stable. A separate node and data
-folder is the safe way to try another channel.
+default and recommended channel. Beta and Nightly are each selectable only
+when their semantic version is newer than Stable; otherwise the channel stays
+visible as unavailable and disabled, a non-fatal state that leaves Stable
+selectable, and a node already on it keeps running it. Beta and Nightly display
+their version, short commit, pin date and a development-software warning. Node
+settings can switch a node's channel, with a warning: an older zebrad cannot
+reopen a newer database format. At the current pins Beta and Nightly are older
+than Stable and not offered, so a node on either can be switched to Stable but
+not back. A separate node and data folder is the safe way to try another
+channel.
 
 The Docs tab exposes Book, Config and Changes through
 `AppState::open_docs(DocsSection)`, for a node on a bundled zebrad (its program
@@ -292,8 +295,8 @@ CSP allowing mdBook's local/inline styles and scripts, `self`/`data:` images and
 local search fetches to `self`, while denying remote origins, frames, objects,
 media, workers, forms and base URIs. External hyperlinks remain available.
 
-The mock covers channel selection and unavailable-Beta state, channel
-details, all three documentation sections and their loading/error states. In
+The mock covers channel selection and the unavailable Beta and Nightly states,
+channel details, all three documentation sections and their loading/error states. In
 particular, `?herd` includes a Nightly Zebra node on Testnet so the channel and
 network warnings can be reviewed together.
 

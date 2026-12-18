@@ -14,6 +14,23 @@ use std::{io::Read, path::Path, time::Duration};
 
 use serde_json::{Value, json};
 
+/// The clock `epoch_ms` counts on, read alike by every process: the monotonic clock on Unix,
+/// which no step of the wall clock moves, and the Unix time elsewhere. On the wall clock, a step
+/// back moved every fake's schedule at once, so a block one fake had already shown came that
+/// much later on a fake that shows it later (one WSL2 machine stepped it back 2 s every 30 s).
+pub fn schedule_clock() -> Duration {
+    #[cfg(unix)]
+    {
+        nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+            .map(Duration::from)
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)).unwrap_or_default()
+    }
+}
+
 /// fake-zebrad's height (`getblockchaininfo`'s `blocks`) unless its chain is scripted.
 pub const TIP: u64 = 2_500_000;
 
@@ -73,8 +90,8 @@ pub struct Chain {
     pub ready_at: u64,
     /// `connections`: `getinfo`'s peer count.
     pub connections: u64,
-    /// `epoch_ms`: the Unix time in ms the tip moves from instead of start-up, so fakes share
-    /// one schedule.
+    /// `epoch_ms`: the time in ms on [`schedule_clock`] the tip moves from instead of start-up,
+    /// so fakes share one schedule.
     pub epoch_ms: Option<u64>,
     /// `lag_ms`: how much later than its schedule each block shows on this fake.
     pub lag_ms: u64,
