@@ -169,8 +169,9 @@ struct Site {
     /// The config at the start, whose name and data folder the session answer gives.
     started: Arc<Config>,
     run: Run,
-    /// The pools of the commands' permits: the reads of a viewer, then of an admin; the writes.
-    reads: [Arc<Semaphore>; 2],
+    /// The pools of the commands' permits: the reads of a viewer, of an admin, and a viewer's of
+    /// the history, one at a time, as the Recorder's one thread answers an admin's too; writes.
+    reads: [Arc<Semaphore>; 3],
     writes: Arc<Semaphore>,
 }
 
@@ -184,7 +185,7 @@ impl Site {
             counts,
             started,
             run,
-            reads: [(); 2].map(|()| Arc::new(Semaphore::new(READS))),
+            reads: [READS, READS, 1].map(|permits| Arc::new(Semaphore::new(permits))),
             writes: Arc::new(Semaphore::new(WRITES)),
         }
     }
@@ -304,9 +305,10 @@ impl Site {
             self.counts.role.fetch_add(1, Relaxed);
             return self.refuse(StatusCode::FORBIDDEN, b"refused for this session's role");
         }
-        let pool = match writes {
-            true => &self.writes,
-            false => &self.reads[usize::from(session.role == Role::Admin)],
+        let pool = match (writes, session.role) {
+            (true, _) => &self.writes,
+            (false, Role::Viewer) if cmd.history() => &self.reads[2],
+            (false, role) => &self.reads[usize::from(role == Role::Admin)],
         };
         let Ok(Ok(permit)) = timeout(WAIT, Arc::clone(pool).acquire_owned()).await else {
             let retry = [(header::RETRY_AFTER, "5")];

@@ -149,8 +149,10 @@ They differ from the desktop's in a few ways:
 | 503 with `Retry-After: 5` | no permit within 10 s, or Zeal is stopping |
 
 Every body but a 200's and a 422's is fixed per status and never repeats the request. A role's
-reads run 4 at a time, so a viewer never slows an admin, and the writes 16, so "Start all"
-runs beside a long config save. A command runs to its end, holding its permit, even when its
+reads run 4 at a time, so a viewer never takes an admin's permits, and the writes 16, so "Start
+all" runs beside a long config save. The history (`get_series`, `compare_nodes`,
+`get_peer_history`) is read on the Recorder's one thread, which every session shares: a viewer's
+reads of it run one at a time, so an admin's wait behind one at most. A command runs to its end, holding its permit, even when its
 client goes; its answer holds the permit until it is written. At `SIGTERM` the writes in flight
 end (10 s at most) before the nodes stop, and every later write gets 503.
 

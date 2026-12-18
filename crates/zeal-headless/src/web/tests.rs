@@ -373,7 +373,11 @@ struct Web {
 }
 
 /// The commands [`fake`] holds until the test lets them run.
-const HELD: [WebCmd; 2] = [WebCmd::CompareNodes, WebCmd::ApplyConfig];
+const HELD: [WebCmd; 3] = [
+    WebCmd::CompareNodes,
+    WebCmd::GetStatusDoc,
+    WebCmd::ApplyConfig,
+];
 
 /// Commands that answer their name, as JSON, and `remove_node`'s 422: [`HELD`] ones once `open`
 /// says so. Also the count of the commands that started.
@@ -1338,28 +1342,26 @@ async fn reads_have_4_permits_a_role_and_a_command_keeps_its_own_after_its_clien
     let web = Arc::new(both_tokens());
     let (admin, viewer) = web.both().await;
     web.open.send_replace(false);
-    let asks: Vec<_> = (0..20)
-        .map(|_| {
-            let (web, viewer) = (Arc::clone(&web), viewer.clone());
-            tokio::spawn(async move { web.invoke(&viewer, "compare_nodes", "{}").await })
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(web.ran.load(Relaxed), 4);
-    assert_eq!(web.site.reads[0].available_permits(), 0);
-
-    // An admin's poll, and a write, run while every viewer permit is held.
-    let poll = web.invoke(&admin, "web_poll", "{}").await;
-    assert_eq!(poll.status(), StatusCode::OK);
-    let apply = {
-        let (web, admin) = (Arc::clone(&web), admin.clone());
-        tokio::spawn(async move { web.invoke(&admin, "apply_config", "{}").await })
+    let ask = |cookie: &str, name: &'static str| {
+        let (web, cookie) = (Arc::clone(&web), cookie.to_string());
+        tokio::spawn(async move { web.invoke(&cookie, name, "{}").await })
     };
+    let asks: Vec<_> = (0..20).map(|_| ask(&viewer, "get_status_doc")).collect();
+    // A viewer's reads of the history run one at a time, beside its other reads.
+    let history = [ask(&viewer, "compare_nodes"), ask(&viewer, "get_series")];
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        web.invoke(&admin, "web_poll", "{}").await.status(),
-        StatusCode::OK
-    );
+    assert_eq!(web.ran.load(Relaxed), 5);
+    assert_eq!(web.site.reads[0].available_permits(), 0);
+    assert_eq!(web.site.reads[2].available_permits(), 0);
+
+    // An admin's history, its poll, and a write, run while every viewer permit is held.
+    let compared = ask(&admin, "compare_nodes");
+    let poll = async || web.invoke(&admin, "web_poll", "{}").await.status();
+    assert_eq!(poll().await, StatusCode::OK);
+    let apply = ask(&admin, "apply_config");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(poll().await, StatusCode::OK);
+    assert_eq!(web.ran.load(Relaxed), 9);
 
     // The clients go after their heads: the four that run keep their permits till they end.
     for ask in &asks {
@@ -1375,12 +1377,25 @@ async fn reads_have_4_permits_a_role_and_a_command_keeps_its_own_after_its_clien
     assert_eq!(busy.headers()["cache-control"], "no-store");
 
     web.open.send_replace(true);
-    assert_eq!(apply.await.expect("it answers").status(), StatusCode::OK);
+    let [compared_first, waited] = history.map(|ask| async { ask.await.expect("it answers") });
+    assert_eq!(compared_first.await.status(), StatusCode::OK);
+    assert_eq!(waited.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for write_or_read in [apply, compared] {
+        assert_eq!(
+            write_or_read.await.expect("it answers").status(),
+            StatusCode::OK
+        );
+    }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(web.site.reads[0].available_permits(), 4);
+    let available = web
+        .site
+        .reads
+        .each_ref()
+        .map(|pool| pool.available_permits());
+    assert_eq!(available, [4, 4, 1]);
     assert_eq!(web.site.writes.available_permits(), 16);
-    // The 4 held, the 2 polls and the write: no other command ran.
-    assert_eq!(web.ran.load(Relaxed), 7);
+    // The 4 held, the 2 compared, the 2 polls and the write: no other command ran.
+    assert_eq!(web.ran.load(Relaxed), 9);
 }
 
 #[tokio::test(start_paused = true)]

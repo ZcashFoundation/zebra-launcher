@@ -110,6 +110,11 @@ impl WebCmd {
     pub fn max_body(self) -> usize {
         16 * 1024 * if self == Self::ApplyConfig { 4 } else { 1 }
     }
+
+    /// Whether it reads the history on the Recorder's one thread, which every session shares.
+    pub fn history(self) -> bool {
+        self == Self::GetSeries || self == Self::CompareNodes || self == Self::GetPeerHistory
+    }
 }
 
 /// A command's arguments, Tauri's camelCase object: each command takes the fields it has, and
