@@ -6,6 +6,7 @@ use std::sync::Arc;
 use launcher_core::{
     nodes::{NodeError, NodeSpec},
     registry::NodeHandle,
+    settings::SettingsHandle,
     zeal::Zeal,
 };
 use launcher_types::NodeUpdate;
@@ -48,6 +49,15 @@ pub async fn on_sighup(
     }
 }
 
+/// The file's keys, over the settings as the actor holds them then: a key the website set
+/// that the file leaves out stays. A list without nodes has none to refuse.
+async fn file_keys(settings: &SettingsHandle, file: Arc<Config>) -> Result<(), String> {
+    let saved = settings.update(move |current| {
+        let _ = file.zeal.reconcile(current, &mut Vec::new());
+    });
+    saved.await.map(drop).map_err(|err| err.to_string())
+}
+
 /// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
 /// the rest still applies. The ports of the nodes removed or moved are free before any node
 /// is added or changed.
@@ -65,13 +75,7 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
              admin_token added or removed, waits for a restart"
         );
     }
-    // The file's keys, over the settings as the actor holds them then: a key the website set
-    // that the file leaves out stays. A list without nodes has none to refuse.
-    let file = Arc::clone(&next);
-    let saved = zeal.settings.update(move |current| {
-        let _ = file.zeal.reconcile(current, &mut Vec::new());
-    });
-    saved.await.map_err(|err| err.to_string())?;
+    file_keys(&zeal.settings, Arc::clone(&next)).await?;
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();
