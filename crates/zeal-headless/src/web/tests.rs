@@ -618,6 +618,27 @@ async fn a_reload_ends_the_sessions_whose_key_holds_another_hash() {
     }
 }
 
+/// A reload ends the sessions of a hash for good: the hash put back, with no request between
+/// the two reloads, revives none.
+#[tokio::test(start_paused = true)]
+async fn a_hash_put_back_revives_no_session_it_ended() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let web = Web::new(&admin, &viewer);
+    let host = "localhost:9901";
+    let (a, v) = (
+        web.signed_in(LOCAL, &admin).await,
+        web.signed_in(LOCAL, &viewer).await,
+    );
+    for key in [token("zeal_a_", 'o'), admin.clone()] {
+        web.reload(&key, &viewer);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(web.status(host, &a).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(web.status(host, &v).await, StatusCode::OK);
+    let again = web.signed_in(LOCAL, &admin).await;
+    assert_eq!(web.status(host, &again).await, StatusCode::OK);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_sign_in_never_reuses_a_cookie_or_reads_a_token_from_the_url() {
     let admin = token("zeal_a_", 'a');

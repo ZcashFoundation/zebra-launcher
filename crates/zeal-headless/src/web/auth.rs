@@ -113,12 +113,21 @@ pub struct Sessions {
 
 impl Sessions {
     pub fn new(config: watch::Receiver<Arc<Config>>) -> Self {
-        Self {
+        let sessions = Self {
             table: watch::Sender::new(HashMap::new()),
             config,
             next: AtomicU64::new(1),
             misnamed: AtomicBool::new(false),
-        }
+        };
+        let (purged, mut reloads) = (sessions.table.clone(), sessions.config.clone());
+        // A key's new hash ends its sessions for good: the old one put back revives none.
+        tokio::spawn(async move {
+            while reloads.changed().await.is_ok() {
+                let web = Arc::clone(&reloads.borrow_and_update());
+                purged.send_modify(|t| t.retain(|_, s| s.token.role(&web.web) == Some(s.role)));
+            }
+        });
+        sessions
     }
 
     /// A new session for `token` through `host`, with a new id, and how long it lasts. `None`
