@@ -29,6 +29,7 @@ fn signed_in(status: Option<u16>) -> Result<(), &'static str> {
 #[component]
 pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
     let token = NodeRef::<leptos::html::Input>::new();
+    token.on_load(|input| _ = input.focus());
     let error = RwSignal::new(note);
     let busy = RwSignal::new(false);
     let submit = move |event: leptos::ev::SubmitEvent| {
@@ -54,7 +55,7 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
     };
     view! {
         <div class="modal-backdrop">
-            <form class="modal sign-in" aria-labelledby="sign-in-title" on:submit=submit>
+            <form class="modal sign-in" role="dialog" aria-modal="true" aria-labelledby="sign-in-title" on:submit=submit>
                 <h2 id="sign-in-title">"Sign in to Zeal"</h2>
                 <label>
                     <span>"Token"</span>

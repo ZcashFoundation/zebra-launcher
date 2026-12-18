@@ -87,9 +87,11 @@ pub async fn start() {
     }
 }
 
-/// Shows the sign-in page over the app, once, and stops asking the server.
+/// Shows the sign-in page over the app, which turns inert, once, and stops asking the server.
 fn signed_out(note: Option<&'static str>) {
     if !with(|feed| std::mem::replace(&mut feed.signed_out, true)) {
+        let app = web_sys::window().and_then(|w| w.document()?.query_selector(".app").ok()?);
+        let _ = app.map(|app| app.set_attribute("inert", ""));
         leptos::mount::mount_to_body(move || leptos::view! { <SignIn note /> });
     }
 }
@@ -134,8 +136,11 @@ fn outcome(status: u16) -> Outcome {
     }
 }
 
-/// Invokes `cmd` and returns its value's JSON.
+/// Invokes `cmd` and returns its value's JSON; none once signed out, as the pages' timers run on.
 async fn call(cmd: &str, args: &JsValue) -> Result<String, JsValue> {
+    if with(|feed| feed.signed_out) {
+        return Err("not signed in".into());
+    }
     let (status, text) = fetch("POST", &format!("/api/v1/invoke/{cmd}"), Some(&json(args))).await?;
     match outcome(status) {
         Outcome::Value => Ok(text),
