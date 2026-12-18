@@ -53,6 +53,32 @@ pub fn strip_error(
         .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
+/// A Start, Stop or Restart from the strip that failed.
+#[derive(Clone, Debug)]
+struct Failure {
+    /// What the strip shows: "Could not start zebrad: ...".
+    text: String,
+    /// The node's [`Status::run`] when it failed.
+    run: u64,
+}
+
+/// The line under the strip, its label and its text: why the strip's last Stop failed, else
+/// its last Start or Restart, while the node is in the run it failed in; else [`strip_error`].
+/// A node started since, by the strip or another way (a restart after a crash, the stale
+/// banner, the tray), is past the failure.
+fn error_line(
+    stop: Option<&Failure>,
+    start: Option<&Failure>,
+    status: &Status,
+    rpc_error: Option<&RpcProblem>,
+) -> Option<(&'static str, String)> {
+    let current = |failure: &&Failure| failure.run == status.run;
+    stop.filter(current)
+        .or(start.filter(current))
+        .map(|failure| ("Last error", failure.text.clone()))
+        .or_else(|| strip_error(status, rpc_error))
+}
+
 /// Which of Start, Stop and Restart the strip offers: what the status allows (`can`), less what
 /// a command under way rules out. A start or a restart under way (`starting`) may download a
 /// release, then waits for zebrad's RPC, up to 30 s, so it offers Stop whatever the phase; a
@@ -88,9 +114,9 @@ pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
     // Per node: the strip stays mounted while the user picks another node. The starts and
     // restarts are kept apart from the stops, so one under way leaves Stop free ([`usable`]).
-    let starts = RwSignal::new(NodeCommands::<String>::default());
-    let stops = RwSignal::new(NodeCommands::<String>::default());
-    let under_way = move |kept: RwSignal<NodeCommands<String>>| {
+    let starts = RwSignal::new(NodeCommands::<Failure>::default());
+    let stops = RwSignal::new(NodeCommands::<Failure>::default());
+    let under_way = move |kept: RwSignal<NodeCommands<Failure>>| {
         kept.with(|kept| kept.is_busy(&state.node().id()))
     };
 
@@ -114,7 +140,10 @@ pub fn StatusStrip() -> impl IntoView {
                     command.verb(),
                     node.info.with_untracked(|i| i.kind.program()),
                 );
-                format!("Could not {verb} {program}: {error}")
+                Failure {
+                    text: format!("Could not {verb} {program}: {error}"),
+                    run: node.status.with_untracked(|status| status.run),
+                }
             });
             kept.update(|kept| kept.end(&id, failure));
         });
@@ -258,13 +287,12 @@ pub fn StatusStrip() -> impl IntoView {
         {move || {
             let node = state.node();
             let id = node.id();
-            stops
-                .with(|stops| stops.outcome(&id).cloned())
-                .or_else(|| starts.with(|starts| starts.outcome(&id).cloned()))
-                .map(|outcome| ("Last error", outcome))
-                .or_else(|| {
-                    node.status.with(|status| {
-                        node.rpc_error.with(|problem| strip_error(status, problem.as_ref()))
+            let stop = stops.with(|stops| stops.outcome(&id).cloned());
+            let start = starts.with(|starts| starts.outcome(&id).cloned());
+            node.status
+                .with(|status| {
+                    node.rpc_error.with(|problem| {
+                        error_line(stop.as_ref(), start.as_ref(), status, problem.as_ref())
                     })
                 })
                 .map(|(label, error)| {
@@ -282,9 +310,99 @@ pub fn StatusStrip() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::Phase;
+    use std::time::UNIX_EPOCH;
+
+    use launcher_types::{ExitClass, ExitInfo, Phase, RpcProblemKind};
 
     use super::*;
+
+    /// T9 (bug sweep 2): a Start, Stop or Restart from the strip that failed stayed as the
+    /// strip's "Last error" until the strip sent another command: beside a Running badge once
+    /// the node was started another way (the stale banner, a restart after a crash, the tray),
+    /// and ahead of any later RPC error. It now shows while the node is in the run it failed in.
+    #[test]
+    fn a_failure_goes_once_the_node_has_another_run() {
+        let at = |phase, run| Status {
+            phase,
+            run,
+            ..Status::default()
+        };
+        let failed = |text: &str, run| Failure {
+            text: text.to_owned(),
+            run,
+        };
+        let last_error = |text: &str| Some(("Last error", text.to_owned()));
+        let refused = RpcProblem {
+            message: "connection refused".to_owned(),
+            since: UNIX_EPOCH,
+            failures: 3,
+            kind: RpcProblemKind::Refused,
+        };
+        let backoff = || Phase::Backoff {
+            until: UNIX_EPOCH,
+            crashes: 1,
+        };
+
+        // Start finds a zebrad from an earlier launcher run and spawns nothing: run 3 stays.
+        let stale = "Could not start zebrad: a zebrad from an earlier launcher run is still \
+                     running (pid 4242)";
+        let start = failed(stale, 3);
+        assert_eq!(
+            error_line(None, Some(&start), &at(Phase::Stopped, 3), None),
+            last_error(stale)
+        );
+        // The stale banner's "Stop it and start" spawns run 4, which runs: the failure is
+        // past, and an RPC error of run 4 shows.
+        assert_eq!(
+            error_line(None, Some(&start), &at(Phase::Running, 4), None),
+            None
+        );
+        assert_eq!(
+            error_line(None, Some(&start), &at(Phase::Running, 4), Some(&refused)),
+            Some(("RPC error", rpc_problem_text(&refused)))
+        );
+        // Run 4 crashes later: its own exit shows, not the failure from before it.
+        let crashed = Status {
+            last_exit: Some(ExitInfo {
+                code: Some(1),
+                class: ExitClass::Crash,
+                detail: Some("panicked: boom".to_owned()),
+                at: UNIX_EPOCH,
+                requested: false,
+                spawned: true,
+            }),
+            ..at(backoff(), 4)
+        };
+        assert_eq!(
+            error_line(None, Some(&start), &crashed, None),
+            last_error("panicked: boom")
+        );
+
+        // A start whose zebrad exits while it starts fails in run 5, which waits to restart;
+        // the restart, run 6, starts.
+        let exited = "Could not start zebrad: zebrad exited while it started";
+        let start = failed(exited, 5);
+        assert_eq!(
+            error_line(None, Some(&start), &at(backoff(), 5), None),
+            last_error(exited)
+        );
+        assert_eq!(
+            error_line(None, Some(&start), &at(Phase::Starting, 6), None),
+            None
+        );
+
+        // A failure in the run under way stays, ahead of an RPC error.
+        let stop = failed("Could not stop zebrad: timed out", 6);
+        assert_eq!(
+            error_line(
+                Some(&stop),
+                Some(&start),
+                &at(Phase::Running, 6),
+                Some(&refused)
+            ),
+            last_error("Could not stop zebrad: timed out")
+        );
+    }
 
     /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
     /// 30 s, and Stop stayed greyed out meanwhile, while any command for the node was under

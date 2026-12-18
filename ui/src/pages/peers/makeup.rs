@@ -144,4 +144,21 @@ mod tests {
             "alone it would have a scale of its own"
         );
     }
+
+    /// A node whose book was not recorded in any column (stopped, or no metrics) is outlined as
+    /// "Not recorded", not said to have "No entries".
+    #[test]
+    fn a_book_never_recorded_is_not_an_empty_book() {
+        let unrecorded = |t| PeerColumn {
+            t,
+            book: None,
+            churn: None,
+        };
+        let data = over_time(&[&[unrecorded(0), unrecorded(60)]], |_| String::new());
+        let [Some(chart)] = data.as_slice() else {
+            panic!("one chart: {data:?}");
+        };
+        assert_eq!(chart.unknown, [true, true]);
+        assert!(!chart.blank(), "drawn as outlines, not as \"No entries\"");
+    }
 }

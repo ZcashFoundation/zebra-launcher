@@ -1108,6 +1108,8 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         fail(format!("zebrad could not be stopped for the update: {err}"));
         return;
     }
+    // After the cap: a slow write here does not fail a stop that succeeded.
+    node.before_install().await;
 
     let began = gate.send_if_modified(|gate| {
         if gate.closed {
@@ -1309,6 +1311,8 @@ mod tests {
         stop_grace_secs: Arc<AtomicUsize>,
         /// How long `stop` takes, in seconds.
         stop_delay_secs: Arc<AtomicUsize>,
+        /// How long the history's checkpoint takes, in seconds.
+        checkpoint_delay_secs: Arc<AtomicUsize>,
         /// Set while a stop is under way.
         stopping: Arc<AtomicBool>,
         /// A start arrived while a stop was under way.
@@ -1336,6 +1340,7 @@ mod tests {
                 starts: Arc::default(),
                 stop_grace_secs: Arc::new(AtomicUsize::new(60)),
                 stop_delay_secs: Arc::default(),
+                checkpoint_delay_secs: Arc::default(),
                 stopping: Arc::default(),
                 started_while_stopping: Arc::default(),
                 running: Arc::new(watch::channel(None).0),
@@ -1360,6 +1365,10 @@ mod tests {
             self.status.send_replace(Status::default());
             self.stopping.store(false, Ordering::SeqCst);
             Ok(())
+        }
+        async fn before_install(&self) {
+            let delay = self.checkpoint_delay_secs.load(Ordering::SeqCst) as u64;
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
         async fn start(&self) -> Result<(), String> {
             if self.stopping.load(Ordering::SeqCst) {
@@ -2167,6 +2176,32 @@ mod tests {
             h.handle.state()
         );
         assert_eq!(h.node.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_checkpoint_after_a_slow_stop_does_not_fail_the_install() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        let cap = supervisor::shutdown_cap(Duration::from_secs(60));
+        // A node is killed at the end of its grace, so the stop takes nearly
+        // the whole cap; the history's checkpoint then syncs its files on a
+        // disk still writing that node's state back, and takes 8 s.
+        h.node
+            .stop_delay_secs
+            .store((cap.as_secs() - 2) as usize, Ordering::SeqCst);
+        h.node.checkpoint_delay_secs.store(8, Ordering::SeqCst);
+        check_and_install(&h).await;
+        idle(cap).await;
+        // The nodes stopped: the install waits for the checkpoint.
+        assert_eq!(h.backend.count(|i| &i.installs), 0);
+        idle(Duration::from_secs(10)).await;
+        assert_eq!(
+            h.backend.count(|i| &i.installs),
+            1,
+            "{:?}",
+            h.handle.state()
+        );
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 0);
+        assert!(read_marker(&h.marker).expect("read").is_some());
     }
 
     #[tokio::test(start_paused = true)]

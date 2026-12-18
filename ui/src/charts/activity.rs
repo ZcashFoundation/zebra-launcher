@@ -86,6 +86,12 @@ impl Columns {
             .sum()
     }
 
+    /// Whether every column is known and its values add up to zero: the chart's `empty` text
+    /// stands in. A chart with an unknown column draws its outline, not a claim of zeros.
+    pub fn blank(&self) -> bool {
+        (0..self.count()).all(|column| !self.unknown(column) && self.sum(column) == 0)
+    }
+
     /// The tallest stack of its columns above zero, or below it, and at least its `reach`.
     pub fn tallest(&self, below: bool) -> f64 {
         let side = || self.layers.iter().filter(|layer| layer.below == below);
@@ -339,8 +345,8 @@ static CHARTS: AtomicUsize = AtomicUsize::new(0);
 /// A stacked column chart of `data`, with a legend, a tooltip per column that the pointer and
 /// the Left, Right, Home and End keys move, and a table view. `title` names it to a screen
 /// reader, `axis` heads the table's names, `unknown` is what an unknown column says, `empty`
-/// stands in while every value is zero, and `total`, when given, is the word for a column's
-/// sum (`lines`).
+/// stands in while every column is known and zero ([`Columns::blank`]), and `total`, when
+/// given, is the word for a column's sum (`lines`).
 #[component]
 pub fn ColumnChart(
     #[prop(into)] data: Signal<Columns>,
@@ -351,8 +357,7 @@ pub fn ColumnChart(
     #[prop(optional)] total: Option<&'static str>,
 ) -> impl IntoView {
     let layout = Memo::new(move |_| data.with(geometry));
-    let blank =
-        Memo::new(move |_| data.with(|data| (0..data.count()).all(|column| data.sum(column) == 0)));
+    let blank = Memo::new(move |_| data.with(Columns::blank));
     let show_table = RwSignal::new(false);
     let picked = RwSignal::new(None::<usize>);
     let number = CHARTS.fetch_add(1, Ordering::Relaxed);
@@ -827,6 +832,21 @@ mod tests {
         // Dots and hatch fill from a tile of their own; the other patterns are CSS alone.
         assert!(mark("chart-pattern-dots").is_some() && mark("chart-pattern-hatch").is_some());
         assert!(mark("chart-pattern-solid").is_none() && mark("chart-pattern-outline").is_none());
+    }
+
+    /// The `empty` text claims every column was zero: a column whose values are not known is
+    /// an outline, so a chart of them, or of them and zeros, is not blank.
+    #[test]
+    fn only_known_zero_columns_are_blank() {
+        let mut data = columns(2, vec![layer(false, vec![0, 0]), layer(true, vec![0, 0])]);
+        assert!(data.blank(), "every column known and zero");
+        data.unknown = vec![true, true];
+        assert!(!data.blank(), "nothing was recorded");
+        data.unknown = vec![false, true];
+        assert!(!data.blank(), "one column was not recorded");
+        data.unknown = Vec::new();
+        data.layers[1].values[1] = 3;
+        assert!(!data.blank(), "a value below zero");
     }
 
     #[test]

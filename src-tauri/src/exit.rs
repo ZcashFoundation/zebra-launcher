@@ -19,12 +19,19 @@
 //!
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
-//! without libappindicator) closing the window quits as above. The tray's
+//! without libappindicator) closing the window quits as above, and so it does
+//! on Linux without a session D-Bus, where the desktop may draw no icon and a
+//! second launch cannot reach this Zeal to show the window. The tray's
 //! Show item, a second launch and the macOS dock icon show it again. Each
 //! hide and show is also noted for the ticks and the herd events
 //! ([`crate::window_shown`]), which wait while the window is hidden. A
 //! second launch or a dock click while Zeal is quitting asks for a restart
-//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
+//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped. On
+//! Linux without a session D-Bus the second launch runs instead, and waits at
+//! the instance lock for this Zeal's exit, which the shutdown marks there
+//! ([`launcher_core::instance::InstanceLock::mark_quitting`]). One after a
+//! failed startup leaves the window hidden behind the error dialog: every
+//! command in it would fail without the app state.
 
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -40,12 +47,11 @@ use crate::app_state::AppState;
 /// A second launch (the single-instance plugin's callback) or a click on
 /// the macOS dock icon. While Zeal is quitting, showing the window would be
 /// lost when the process exits, so this asks for a restart, which the exit
-/// flow carries out once the nodes stopped.
+/// flow carries out once the nodes stopped. Once startup failed, the window
+/// stays hidden behind the error dialog ([`Relaunch::LeaveWindow`]).
 pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
-    let relaunch = app
-        .try_state::<AppState>()
-        .map_or(Relaunch::ShowWindow, |state| state.exit.relaunch());
-    match relaunch {
+    let state = app.try_state::<AppState>();
+    match Relaunch::of(state.as_ref().map(|state| &*state.exit)) {
         Relaunch::ShowWindow => crate::show_main_window(app),
         Relaunch::RestartAfterExit => {
             tracing::info!(
@@ -53,6 +59,9 @@ pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
             );
             restart(app);
         }
+        Relaunch::LeaveWindow => tracing::info!(
+            "Zeal was launched again before its startup finished, or after it failed; the window is left as it is"
+        ),
     }
 }
 
@@ -192,10 +201,23 @@ fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
 /// [`recorder::FLUSH_WAIT`]). When this runs twice (the end of the event loop
 /// waits for the exit flow's), the second flush finds the first done.
 ///
+/// First it notes in the instance lock that Zeal is quitting, with the sum
+/// of those caps, so a launch the single-instance plugin lets run meanwhile
+/// (Linux without a session D-Bus) starts after the exit instead of being
+/// refused.
+///
 /// The nodes' cap is the longest of the supervisors' (they stop side by
 /// side): each grace is fixed at launch, while the settings may have changed
 /// since.
 async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap: Duration) {
+    if let Some(instance) = &state.instance {
+        let within = install_cap
+            .saturating_add(state.registry.shutdown_cap())
+            .saturating_add(recorder::FLUSH_WAIT);
+        if let Err(err) = instance.mark_quitting(within) {
+            tracing::warn!(%err, "could not note in the instance lock that Zeal is quitting");
+        }
+    }
     if let Some(updater) = updater
         && tokio::time::timeout(install_cap, updater.close_for_exit())
             .await

@@ -6,6 +6,7 @@
 use std::{collections::HashMap, fmt, net::SocketAddr};
 
 use launcher_types::peers::{BookCounts, BookState};
+use tokio::time::Instant;
 
 use super::{printable, report::implementation, usable};
 use crate::rpc::{Bounded, NodeAddress};
@@ -28,10 +29,12 @@ pub(super) struct BookEntry {
     /// The node's own time of the peer's last message, in Unix seconds: 0 for none, and
     /// [`FUTURE`] more than 10 min after the fetch.
     pub(super) last_response: u32,
-    /// Its agent's implementation (`PeerCounts::implementations`), kept when the agent is not.
+    /// Its IP's implementation (`PeerCounts::implementations`), that of the agent below, kept
+    /// when the agent is not.
     pub(super) implementation: Option<u8>,
-    /// Its IP's one agent in [`Book::agents`], on each of the IP's entries, so a state that
-    /// keeps any of them keeps the agent.
+    /// Its IP's one agent in [`Book::agents`], that of the IP's newest entry with one, on each
+    /// of the IP's entries, so a state that keeps any of them keeps the agent and its
+    /// implementation together.
     pub(super) agent: Option<u16>,
 }
 
@@ -50,6 +53,8 @@ impl fmt::Debug for BookEntry {
 /// set, whose entries have an address only.
 pub(super) struct Book {
     pub(super) at: u64,
+    /// When it was fetched, on the monotonic clock, which ages it as it times the next fetch.
+    pub(super) mono: Instant,
     pub(super) full: bool,
     /// Sorted by address, each once.
     pub(super) entries: Vec<BookEntry>,
@@ -71,10 +76,15 @@ impl fmt::Debug for Book {
 }
 
 impl Book {
-    /// Reads an answer: each entry with a usable address, its agent [`printable`] and its
-    /// implementation; then each IP keeps the agent of its newest entry, while there is room,
-    /// on all its entries.
-    pub(super) fn read(answer: Bounded<NodeAddress, 5_001>, at: u64, full: bool) -> Book {
+    /// Reads an answer: each entry with a usable address and its agent [`printable`]; then each
+    /// IP keeps the agent of its newest entry with one, while there is room, and that agent's
+    /// implementation, on all its entries.
+    pub(super) fn read(
+        answer: Bounded<NodeAddress, 5_001>,
+        at: u64,
+        mono: Instant,
+        full: bool,
+    ) -> Book {
         let mut dropped = 0u32;
         let mut read = Vec::with_capacity(answer.items.len());
         for entry in answer.items {
@@ -105,23 +115,26 @@ impl Book {
             let newest = (same.iter_mut())
                 .filter(|(_, agent)| agent.is_some())
                 .max_by_key(|(entry, _)| entry.last_response);
-            let Some((_, Some(agent))) = newest else {
+            let Some((newest, Some(agent))) = newest else {
                 continue;
             };
-            if slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str()) {
+            let implementation = newest.implementation;
+            let room = slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str());
+            let slot = room.then(|| {
                 let next = u16::try_from(slots.len()).expect("at most 256 agents, which fit a u16");
-                let slot = *slots.entry(std::mem::take(agent)).or_insert(next);
-                same.iter_mut()
-                    .for_each(|(entry, _)| entry.agent = Some(slot));
-            } else {
-                dropped = dropped.saturating_add(1);
-            }
+                *slots.entry(std::mem::take(agent)).or_insert(next)
+            });
+            dropped = dropped.saturating_add(u32::from(!room));
+            same.iter_mut().for_each(|(entry, _)| {
+                (entry.implementation, entry.agent) = (implementation, slot)
+            });
         }
         let mut agents: Vec<(u16, String)> = slots.into_iter().map(|(a, s)| (s, a)).collect();
         agents.sort_unstable();
         let agents = agents.into_iter().map(|(_, agent)| agent.into_boxed_str());
         Book {
             at,
+            mono,
             full,
             entries: read.into_iter().map(|(entry, _)| entry).collect(),
             agents: agents.collect(),
@@ -207,6 +220,7 @@ mod tests {
                 json!({"address": "192.0.2.10", "port": 0, "connection_state": "connected"}),
             ]),
             AT,
+            Instant::now(),
             true,
         );
         assert_eq!(book.dropped, 2, "unspecified and port 0");
@@ -239,7 +253,10 @@ mod tests {
         let live = counts.states[BookState::Live as usize];
         let failed = counts.states[BookState::Failed as usize];
         assert_eq!((live, failed), ([2, 0], [0, 1]), "[not inbound, inbound]");
-        assert_eq!(Book::read(answer(Vec::new()), AT, false).counts(), None);
+        assert_eq!(
+            Book::read(answer(Vec::new()), AT, Instant::now(), false).counts(),
+            None
+        );
     }
 
     #[test]
@@ -263,7 +280,7 @@ mod tests {
             json!({"address": format!("203.0.{}.{}", i / 256, i % 256), "port": 8233,
                    "connection_state": "connected", "subver": agent})
         }));
-        let book = Book::read(answer(entries), AT, true);
+        let book = Book::read(answer(entries), AT, Instant::now(), true);
 
         assert_eq!(book.entries.len(), 1_256);
         assert_eq!(book.agents.len(), 256);
@@ -291,6 +308,7 @@ mod tests {
                                "connection_state": "connected",
                                "subver": "/Zebra:198.51.100.9/"})]),
             AT,
+            Instant::now(),
             true,
         );
         let printed = format!("{book:?} {book:#?} {:?}", book.entries[0]);

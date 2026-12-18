@@ -218,8 +218,12 @@ async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
 /// Seed 13: Zakura names its database families `zakura_state_rocksdb_*`, so a Zakura node's
 /// database size, memory and cache were empty, and its QUIC traffic was in neither network
 /// total. They read as zebrad's, the QUIC bytes added to the TCP ones.
+///
+/// From 1.9.1 Zakura keeps finalized transactions, about 95 % of the chain, in static files
+/// outside RocksDB, sized by their own gauge. The database size left them out, so the Disk tile
+/// read about a twentieth of the folder. Their size is added to it.
 #[tokio::test]
-async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes() {
+async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes_and_static_files() {
     let fake = spawn_fake(&impls::ZAKURA).await;
     let (_status_tx, status_rx) = watch::channel(Status {
         phase: Phase::Running,
@@ -237,7 +241,8 @@ async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes() {
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");
-    assert_eq!(snapshot.gauge(names::DISK_BYTES), Some(1_048_576.0));
+    // RocksDB's 1 MiB plus the static files' 20 MiB.
+    assert_eq!(snapshot.gauge(names::DISK_BYTES), Some(22_020_096.0));
     assert_eq!(snapshot.gauge(names::MEMORY_BYTES), Some(61_440.0));
     assert_eq!(snapshot.gauge(names::BLOCK_CACHE_BYTES), Some(87.0));
     // TCP plus QUIC, as the dashboard and the history read them.

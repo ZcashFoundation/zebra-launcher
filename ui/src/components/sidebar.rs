@@ -214,10 +214,10 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
 fn NodeItem(node: NodeState) -> impl IntoView {
     let state = AppState::get();
     let summary = Memo::new(move |_| {
-        let now = state.now.get();
+        let (now, woke_at) = (state.now.get(), state.woke_at.get());
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now, woke_at))
         })
     });
     let active = move || state.node() == node && state.tab.get().is_node_tab();

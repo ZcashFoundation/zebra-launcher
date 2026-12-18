@@ -299,6 +299,11 @@ pub enum LogEvent {
     EosHalt { message: String },
     /// The configuration file or environment could not be loaded.
     ConfigError,
+    /// The node refused its configuration before it ran, with its reason: Zakura's fatal error
+    /// line (which also follows its could-not-load line, after a [`LogEvent::ConfigError`], and
+    /// a log file it could not open), or its storage-mode or verification-limit refusal. A
+    /// start with the same file is refused again.
+    ConfigRefused { message: String },
     /// `zebrad fatal error: ...`, with the detail that follows it.
     FatalError { message: String },
     /// Another process holds the state database lock.
@@ -320,7 +325,7 @@ pub enum ExitClass {
     /// Exit code 0, or a kill by the launcher after the stop grace period. A non-zero exit
     /// or a panic during a requested stop keeps its own class.
     Clean,
-    /// The configuration could not be loaded.
+    /// The configuration could not be loaded, or the node refused it before it ran.
     ConfigError,
     /// The release is past its end of support.
     EosHalt,
@@ -492,7 +497,9 @@ pub struct Status {
     #[serde(default)]
     pub commit: Option<String>,
     /// The release a start waits for while it downloads, the phase still stopped or failed: a
-    /// stop ends that start. A status from a backend without the field reads as none.
+    /// stop ends that start. A restart's or a config apply's, the node still running, too: a
+    /// stop ends either, and an apply's also ends when the node exits or fails, as the apply
+    /// then starts nothing. A status from a backend without the field reads as none.
     #[serde(default)]
     pub downloading: Option<String>,
     /// The node's kind, whose program the texts about its runs name: fixed for the
@@ -775,8 +782,9 @@ pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) ->
 /// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
 /// tip, as the stored history keeps them, with the progress zebrad reports for them: the height
 /// over the estimate (zebra-rpc's `getblockchaininfo`). zebrad adds a block to its estimate for
-/// every 75 s since its newest block, so a synced node reads a few blocks behind whenever that
-/// block is a few minutes old; the progress keeps it at the tip, as it does for [`at_tip`].
+/// every target spacing (25 s from NU7, 75 s before) since its newest block, so a synced node
+/// reads a few blocks behind whenever that block is a few minutes old; the progress keeps it at
+/// the tip, as it does for [`at_tip`].
 pub fn at_tip_behind(height: u64, behind: u64) -> bool {
     let estimated_height = height.saturating_add(behind);
     let progress = if estimated_height == 0 {

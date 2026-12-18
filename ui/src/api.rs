@@ -640,7 +640,8 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
     Ok(tauri::invoke("fetch_release", &args).await?)
 }
 
-/// Fetches the release lists from GitHub now.
+/// Fetches the release lists from GitHub now, failing with each kind whose list was not fetched
+/// and why.
 pub async fn refresh_releases() -> ApiResult<()> {
     if !is_tauri() {
         mock::nodes::refresh_releases().await;
@@ -682,6 +683,15 @@ pub async fn free_space(path: String) -> ApiResult<Option<u64>> {
     Ok(tauri::invoke("free_space", &FreeSpaceArgs { path: &path }).await?)
 }
 
+/// The ids whose folder is in Zeal's data folder (`<data>/nodes/<id>`): the backend gives a new
+/// node none of them, so a removed node's kept folder holds its id back. Read-only.
+pub async fn node_ids_with_files() -> ApiResult<Vec<NodeId>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::node_ids_with_files().await)?);
+    }
+    Ok(tauri::invoke0("node_ids_with_files").await?)
+}
+
 /// Moves the alpha.4 state into the current state directory: a rename on the same volume,
 /// only while zebrad is stopped or failed.
 pub async fn import_legacy_state() -> ApiResult<ImportOutcome> {
@@ -700,8 +710,8 @@ pub async fn delete_legacy_state() -> ApiResult<u64> {
     Ok(tauri::invoke0("delete_legacy_state").await?)
 }
 
-/// Deletes a node's chain state and returns the bytes freed. Only while it is stopped or
-/// failed.
+/// Deletes a node's chain state and returns the bytes freed (0 when unknown). Only while it is
+/// stopped or failed.
 pub async fn delete_node_data(node: &NodeId) -> ApiResult<u64> {
     if !is_tauri() {
         return Ok(wire(

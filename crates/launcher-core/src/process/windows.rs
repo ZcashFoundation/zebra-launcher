@@ -21,7 +21,9 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, STILL_ACTIVE},
+    Foundation::{
+        ERROR_MORE_DATA, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_TIMEOUT,
+    },
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -36,8 +38,9 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, OpenProcess, OpenThread,
-            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
+            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
+            TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -235,8 +238,21 @@ impl Job {
     }
 }
 
-/// Returns true when a process with `pid` exists and has not exited.
+/// Returns true when a process with `pid` exists and has not ended.
+///
+/// `TerminateProcess` only starts a termination: its documentation calls it asynchronous and
+/// says to wait on the process handle to be sure the process has ended, which is once it has
+/// closed its handles, its sockets among them. So a process this user may wait on is alive until
+/// its process object is signaled; one it may not wait on falls back to its exit code.
 pub(super) fn is_alive(pid: u32) -> bool {
+    // SAFETY: OpenProcess has no preconditions; a null result is checked below.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !handle.is_null() {
+        // SAFETY: the handle was just returned by OpenProcess and is owned by us.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // SAFETY: the handle is valid and has SYNCHRONIZE access; a zero timeout only polls.
+        return unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+    }
     // SAFETY: OpenProcess has no preconditions; a null result is checked below.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {

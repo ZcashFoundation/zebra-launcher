@@ -5,10 +5,12 @@ versions, the OS, the settings, the last 200 lines of the launcher log and, for 
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
 zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
 a launcher log that a new day just started, is continued from the file before it.
-It never includes the RPC cookie, and credentials in the Grafana URL are redacted. The zebrad
-log lines can hold peer IP addresses ([PEERS.md](PEERS.md#what-zeal-keeps)): read the text
-before you post it in public. If the clipboard cannot be written, the text is shown below the
-button to copy by hand.
+It never includes the RPC cookie, and credentials in the Grafana URL are redacted, as are the
+values of credential keys (names ending in `password`, `secret`, `token`, `cookie`,
+`private_key` or `secret_key`, such as Zakura's `zakura_node_secret_key`) in the config
+files and log lines. The zebrad log lines can hold peer IP addresses
+([PEERS.md](PEERS.md#what-zeal-keeps)): read the text before you post it in public. If the
+clipboard cannot be written, the text is shown below the button to copy by hand.
 
 The logs live in the app log directory: `~/.local/share/org.zfnd.zeal/logs`
 (Linux), `~/Library/Logs/org.zfnd.zeal` (macOS),
@@ -23,14 +25,22 @@ directory.
 On Linux the tray icon needs `libayatana-appindicator3` (a dependency of the deb, bundled
 in the AppImage) and a desktop that shows AppIndicators. Stock GNOME does not: install
 the "AppIndicator and KStatusNotifierItem Support" extension (Ubuntu ships it enabled).
-On Linux the icon only has a menu (Show, Start zebrad, Stop zebrad, Quit; with several
-nodes, Start all and Stop all); clicking it does nothing else, and it shows no tooltip.
+On Linux the icon only has a menu (Show, Start zebrad, Stop zebrad, Quit; Start zakurad and
+Stop zakurad for a Zakura node; with several nodes, Start all and Stop all); clicking it does
+nothing else, and it shows no tooltip.
 
 If the library is missing, the launcher logs that it could not create the tray icon,
 and closing the window quits (stopping every node) instead of hiding it. If the library is
 present but the desktop does not show the icon, closing the window hides it while zebrad
 keeps running: start the launcher again to bring the window back, or turn off
 **Settings → Close to tray**.
+
+Without a session D-Bus (WSL without systemd, a session started without `dbus`), closing
+the window quits too, and the launcher log says so: a second launch cannot reach the
+running launcher there (it is refused as "another Zeal is already running"), so a hidden
+window could not come back if the desktop draws no icon. A launch while the launcher is
+quitting waits until it has stopped its nodes and exited, then starts; a second launch
+meanwhile is refused as soon as the first one starts.
 
 ## Not enough disk space
 
@@ -96,11 +106,17 @@ retry. Close the other zebrad.
 If it is the launcher's own zebrad from an earlier run (the launcher crashed or was
 killed), the launcher finds it through its pid file at the next start and shows a banner
 instead of starting a second one: "A zebrad from an earlier launcher run is still running
-(pid …), so the launcher cannot start its own." Its **Stop it and start** button
-terminates that zebrad and starts a fresh one; or wait for it to exit by itself, or end
-it yourself: the banner goes away within a second of it exiting.
+(pid …), so the launcher cannot start its own." (a zakurad, for a Zakura node). Its **Stop
+it and start** button terminates that zebrad and starts a fresh one; or wait for it to exit
+by itself, or end it yourself: the banner goes away within a second of it exiting.
+Until then the node reads "An earlier zebrad is still running" on its overview card and
+"blocked" in the sidebar, with a red status dot there and in its header, and the tray
+counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
-again once the node is stopped, so the removal never leaves it running unseen.
+again once the node is stopped, so the removal never leaves it running unseen. Settings →
+Delete node data is refused too, even before a start has met it: that zebrad has the chain
+open, so deleting it would free none of its space. Both refusals name its program
+(zakurad for a Zakura node) and pid.
 
 The launcher never reuses a terminal zebrad's state directory, so otherwise this means two
 launchers or a manual zebrad pointed at the launcher's data dir.
@@ -202,8 +218,11 @@ System Settings → Network → Firewall → Options.
 
 On Mainnet, zebrad refuses to run a number of days after its release that each release
 sets (56 for 7.0.0, 7 for 7.3.0, 32 for 8.0.0), and warns before that.
-The launcher shows a countdown, then a blocking card. Install the latest launcher release,
-or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
+The launcher shows a countdown, then a blocking card. A node more than 4 weeks behind, such
+as one in its first sync, shows no countdown until it is within 4 weeks of the network: until
+then its own estimate of the network's height can be well off, by about 0.5 % of how far
+behind it is, which is days for a node in its first sync. Install the latest launcher
+release, or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
 has halted, installed after a 60 s countdown that **Cancel** stops. The halt card itself

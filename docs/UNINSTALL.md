@@ -54,15 +54,27 @@ existing state; the old directory stays until you delete it.
 node's stored history (`history/`, `node.json` and `runs.jsonl`, in `<app_local_data_dir>`
 for the first node and in `nodes/<id>` for the others), which starts again from nothing:
 `zebrad.toml`, `launcher.json` (the launcher settings), the logs
-and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed. It refuses to delete anything that is not a `state` directory inside
-the launcher's data dir or the data dir chosen in the settings. A data dir you chose
+and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed when Zeal knows it (it does not
+measure the state just to count it); otherwise it says only that the data was deleted. When the node's data folder is missing
+(its disk unplugged, or the mount or network share it is in not mounted), it deletes nothing, the history
+included, and says so: connect the disk and try again. A data folder that is itself a mount point (for
+example `/mnt/ssd` from `/etc/fstab`, picked as the data folder) is an empty folder while its disk is not
+mounted, which Zeal cannot tell apart from a node that has not synced yet: it frees 0 bytes and deletes the
+history (a removal with its data deletes `nodes/<id>` too), and the chain stays on the disk, so mount it
+first. It refuses to delete anything that is not a `state` directory inside
+the launcher's data dir or the data dir chosen in the settings. It also deletes nothing while a
+zebrad from an earlier Zeal run still has the chain open (on macOS, one outlives a force-quit Zeal),
+as that would free none of its space: the error names its pid, so stop it and try again. A data dir you chose
 yourself is never removed by an uninstaller; delete it by hand if you no longer want it.
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
 later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
 launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
-in the data dir); its `zebrad.toml` and logs stay.
+in the data dir); its `zebrad.toml` and logs stay. A chain state whose data folder is missing
+stays where it is, and the error names it. The removal stops there, so the node's other files
+stay too: its `nodes/<id>` folder (`zebrad.toml`, logs, RPC cookie and history), or the first
+node's stored history. Delete them by hand: while `nodes/<id>` is there, no new node gets its id.
 Kept data stays where it is; delete it by hand if you no longer want it.
 
 ## Linux

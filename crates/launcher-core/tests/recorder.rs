@@ -34,8 +34,9 @@ use launcher_core::{
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
 use launcher_types::{
-    BuildId, ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
-    NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
+    BuildId, ExitClass, ExitInfo, MachineResources, MetricFamily, MetricKind, MetricSample,
+    MetricsSnapshot, Network, NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform,
+    Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
     peers::PeerGauges,
@@ -194,6 +195,7 @@ impl FakeNode {
             id: NodeId::new(NODE).expect("a valid id"),
             serial: SERIAL,
             name: NAME.into(),
+            network: Network::Mainnet,
             files: self.files.clone(),
             state: self.state.clone(),
             probe: self.probe.subscribe(),
@@ -305,9 +307,10 @@ fn closed(run: u64, spawned: u64, totals: NodeResources, exact: bool) -> RecMsg 
     }
 }
 
-/// A status whose last exit came at `at_secs`, of `class`, with `code`.
-fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
+/// The status once run `run` exited at `at_secs`, of `class`, with `code`, before a next spawn.
+fn exited(run: u64, at_secs: u64, class: ExitClass, code: i32) -> Status {
     Status {
+        run,
         last_exit: Some(ExitInfo {
             code: Some(code),
             class,
@@ -538,7 +541,7 @@ fn lifetime_counters_never_fall_across_runs() {
     ))
     .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 36, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 36, ExitClass::Clean, 0));
     node.stop();
     let stopped = tick(&mut recorder, &mut rows);
     assert_eq!(stopped.cpu_secs, 35.0);
@@ -654,7 +657,7 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 2, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     node.peer_samples.send_replace(Samples::default());
     assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
@@ -729,7 +732,7 @@ fn a_version_too_long_to_be_one_is_not_recorded() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     tick(&mut recorder, &mut rows);
     let lines = runs(&node.files);
@@ -762,7 +765,7 @@ fn a_release_run_records_the_commit_it_was_verified_with() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     tick(&mut recorder, &mut rows);
     let lines = runs(&node.files);
@@ -1174,7 +1177,7 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
         .expect("the recorder's channel");
     old.status
-        .send_replace(exited(T0 + 16, ExitClass::Clean, 0));
+        .send_replace(exited(3, T0 + 16, ExitClass::Clean, 0));
     old.stop();
     added_again.store(true, Ordering::SeqCst);
     recorder.tick_at(at(T0 + 20));
@@ -1216,7 +1219,7 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     ))
     .expect("the recorder's channel");
     new.status
-        .send_replace(exited(T0 + 46, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 46, ExitClass::Clean, 0));
     new.stop();
     recorder.tick_at(at(T0 + 50));
     assert_eq!(node_row(&recorder).now.cpu_secs, 19.0);
@@ -1243,7 +1246,7 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
 
     // Run 1 ended clean; run 2 runs.
     node.status
-        .send_replace(exited(T0 - 100, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 - 100, ExitClass::Clean, 0));
     node.probe.send_replace(Some(probe(2, T0)));
     node.sample(sample(2, T0, T0 + 10, 10.0, 100, GIB));
     recorder.tick_at(at(T0 + 10));
@@ -1263,7 +1266,7 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
 
     // Its exit lands: the run closes with it, its counters once.
     node.status
-        .send_replace(exited(T0 + 13, ExitClass::Crash, 101));
+        .send_replace(exited(2, T0 + 13, ExitClass::Crash, 101));
     recorder.tick_at(at(T0 + 30));
     let lines = runs(&node.files);
     assert_eq!(
@@ -1303,6 +1306,146 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
         [(12.0, Some(ExitClass::Crash), true), (2.0, None, true)]
     );
     assert_eq!(node_row(&recorder).now.cpu_secs, 14.0);
+}
+
+/// The start, class and code of each line of `runs.jsonl`.
+fn exits(files: &SeriesFiles) -> Vec<(u64, Option<ExitClass>, Option<i32>)> {
+    runs(files)
+        .iter()
+        .map(|line| (line.started, line.class, line.code))
+        .collect()
+}
+
+/// S4 (sweep 1): the status holds only the newest exit, and the Recorder took it for the exit
+/// of any run spawned before it. Two runs that ended within one tick both got the second's
+/// class and code: a clean stop followed by a restart that failed on its config was written
+/// as two config errors.
+#[test]
+fn a_run_is_not_given_a_later_runs_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 1 stops clean and run 2 starts before the tick: the status names run 2, and the
+    // exit it still holds is run 1's.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 12, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status.send_replace(Status {
+        run: 2,
+        started_at: Some(at(T0 + 13)),
+        ..exited(1, T0 + 12, ExitClass::Clean, 0)
+    });
+    node.probe.send_replace(Some(probe(2, T0 + 13)));
+    node.sample(sample(2, T0 + 13, T0 + 15, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 20));
+    assert_eq!(exits(&node.files), [(T0, Some(ExitClass::Clean), Some(0))]);
+
+    // Run 2 stops clean and run 3 fails on its config, both before the next tick: the status
+    // holds run 3's exit only.
+    tx.send(closed(
+        2,
+        T0 + 13,
+        sample(2, T0 + 13, T0 + 22, 2.0, 20, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    tx.send(closed(
+        3,
+        T0 + 23,
+        sample(3, T0 + 23, T0 + 24, 0.5, 5, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(3, T0 + 24, ExitClass::ConfigError, 1));
+    node.stop();
+    recorder.tick_at(at(T0 + 30));
+    assert_eq!(
+        exits(&node.files),
+        [
+            (T0, Some(ExitClass::Clean), Some(0)),
+            (T0 + 13, None, None),
+            (T0 + 23, Some(ExitClass::ConfigError), Some(1)),
+        ]
+    );
+}
+
+/// S4 (sweep 1): a start Zeal refused before it spawned anything replaces the status's exit,
+/// and the Recorder closed the run that had just stopped with the refusal's class.
+#[test]
+fn a_refused_start_is_no_runs_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 1 stops clean, then the next start is refused before the tick: its port is taken.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 12, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status.send_replace(Status {
+        last_exit: Some(ExitInfo {
+            code: None,
+            class: ExitClass::PortInUse,
+            detail: Some("the RPC port is in use".into()),
+            at: at(T0 + 13),
+            requested: false,
+            spawned: false,
+        }),
+        ..exited(1, T0 + 12, ExitClass::Clean, 0)
+    });
+    node.stop();
+    let mut t = T0 + 10;
+    for _ in 0..recorder::CLOSE_AFTER {
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    assert_eq!(exits(&node.files), [(T0, None, None)]);
+    assert_eq!(node_row(&recorder).now.cpu_secs, 2.0);
+}
+
+/// T12 (sweep 2): on Windows the update's installer ends Zeal with `process::exit`, so the
+/// history keeps only what the checkpoint before the install wrote. A run that ends without
+/// a final reading is closed by the hub when its task next follows the node, which may be
+/// after that checkpoint. The checkpoint left such a run open in `node.json`, and the next
+/// launch closed it with no class or code, ended when it started.
+#[test]
+fn the_checkpoint_before_an_install_closes_the_runs_that_stopped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut first, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    first.tick_at(at(T0 + 10));
+
+    // The update stops the node clean; the hub's close of run 1 has not come.
+    node.status
+        .send_replace(exited(1, T0 + 12, ExitClass::Clean, 0));
+    node.stop();
+    first.checkpoint(at(T0 + 20));
+    // The installer exits Zeal: no flush, and nothing dropped.
+    std::mem::forget(first);
+
+    // Zeal starts again after the update.
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0 + 100));
+    assert_eq!(
+        runs(&node.files)
+            .iter()
+            .map(|line| (line.started, line.ended, line.class, line.code, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, T0 + 10, Some(ExitClass::Clean), Some(0), 1.0)]
+    );
 }
 
 #[test]
@@ -1790,6 +1933,256 @@ fn a_refresh_from_the_answers_time_loses_no_row() {
     assert_eq!(skipped.points, [(112.0, Some(120.0))]);
 }
 
+/// A Recorder in `root` that reads `node` on the network `network` holds at each tick, as the
+/// node's spec has it once Settings > Network changed it, and appends its rows every tick.
+fn recorder_on(
+    root: &Path,
+    node: &FakeNode,
+    network: &watch::Sender<Network>,
+) -> (Recorder, RecorderSender) {
+    let (tx, rx) = recorder::channel();
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(Paths::under(root))
+    };
+    let feed = node.feed();
+    let on = network.subscribe();
+    let sources = Sources {
+        peers: node.peer_samples.subscribe(),
+        ..sources(move || {
+            vec![NodeFeed {
+                network: *on.borrow(),
+                ..feed.clone()
+            }]
+        })
+    };
+    (Recorder::new(config, rx, sources), tx)
+}
+
+/// Every point of the node's series of a chain's `kind` that `recorder` serves over `span` is
+/// of a row taken on Testnet: after `mainnet_until` for a series over time, below Mainnet's
+/// heights for one against the height. Some are drawn.
+fn assert_testnet_only(recorder: &Recorder, kind: SeriesKind, span: Span, mainnet_until: u64) {
+    let series = node_series(recorder, kind, span, None);
+    let what = format!("{kind:?} {span:?}");
+    assert!(
+        series.points.iter().any(|(_, y)| y.is_some()),
+        "{what}: nothing drawn"
+    );
+    for &(x, y) in &series.points {
+        if kind.x_is_height() {
+            assert!(x < 1_000_000.0, "{what}: a Mainnet height {x} ({y:?})");
+        } else {
+            assert!(
+                x > x_of(mainnet_until),
+                "{what}: a Mainnet row at {x} ({y:?})"
+            );
+        }
+    }
+}
+
+/// Settings > Network moved a stopped Mainnet node near the tip to Testnet, which syncs from
+/// genesis: its height, blocks behind and the series against its height are Testnet's from
+/// then on. Mainnet's heights are another chain's, from which the Height tile's change and
+/// Blocks per minute would count ("-3,100,000 in the last hour", "0.0" blocks a minute while
+/// it syncs thousands). Its CPU, the node's whichever chain it runs, still reaches back
+/// before the change. A chart refreshed with a `since` from before the change gets the whole
+/// span again, and Zeal started again keeps the change (bugs-sweep-2 T4).
+#[test]
+fn a_network_change_starts_the_chains_series_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+
+    // 30 minutes of a Mainnet run at the tip, a tick every 10 s.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=180u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(3_150_000 + u64::from(i / 60), 8)));
+        recorder.tick_at(at(t));
+    }
+    let mainnet_until = t;
+    // Stopped for 5 minutes, the network changed halfway.
+    node.stop();
+    node.stats.send_replace(None);
+    for i in 1..=30 {
+        if i == 15 {
+            network.send_replace(Network::Testnet);
+        }
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // 10 minutes of a Testnet run from genesis, 10 blocks a tick.
+    let spawned = t;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(10_000 + 10 * u64::from(i), 8)));
+        recorder.tick_at(at(t));
+    }
+
+    for kind in [
+        SeriesKind::Height,
+        SeriesKind::Behind,
+        SeriesKind::CpuByHeight,
+    ] {
+        for span in [Span::H1, Span::D1] {
+            assert_testnet_only(&recorder, kind, span, mainnet_until);
+        }
+    }
+    // The Height tile's change over the hour: Testnet's 590 blocks.
+    let heights = node_series(&recorder, SeriesKind::Height, Span::H1, None);
+    let drawn: Vec<f64> = heights.points.iter().filter_map(|&(_, y)| y).collect();
+    assert_eq!(
+        (drawn.first(), drawn.last()),
+        (Some(&10_010.0), Some(&10_600.0))
+    );
+    let cpu = node_series(&recorder, SeriesKind::CpuCores, Span::H1, None);
+    assert!(
+        cpu.points
+            .iter()
+            .any(|&(x, y)| x <= x_of(mainnet_until) && y.is_some()),
+        "the CPU before the change: {:?}",
+        cpu.points
+    );
+
+    // A chart whose last answer was before the change gets the whole span again; one after
+    // it gets only the newer points.
+    let names = [NODE.to_owned()];
+    let whole = recorder.series(&names, SeriesKind::Height, Span::H1, None);
+    let stale = recorder.series(&names, SeriesKind::Height, Span::H1, Some(mainnet_until));
+    assert_eq!((stale.at, stale.since), (t, None));
+    assert_eq!(stale.series, whole.series);
+    let since = t - 60;
+    let newer = recorder.series(&names, SeriesKind::Height, Span::H1, Some(since));
+    assert_eq!(newer.since, Some(since));
+    assert_eq!(newer.series[0].points.len(), 6);
+
+    // Zeal closes and opens again: the change is kept.
+    t += 10;
+    recorder.finish(at(t));
+    drop(recorder);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    t += 10;
+    node.sample(sample(2, spawned, t, 62.0, 0, GIB));
+    node.stats.send_replace(Some(stats(10_620, 8)));
+    recorder.tick_at(at(t));
+    for span in [Span::H1, Span::D1] {
+        assert_testnet_only(&recorder, SeriesKind::Height, span, mainnet_until);
+    }
+}
+
+/// The node's series of a chain's `kind` that `recorder` serves over `span` still has a point
+/// of the run that ended at `first_until` with heights below `next_height`, and a `since`
+/// from that run's end gets only the newer points.
+fn assert_first_run_kept(
+    recorder: &Recorder,
+    kind: SeriesKind,
+    span: Span,
+    first_until: u64,
+    next_height: f64,
+) {
+    let series = node_series(recorder, kind, span, None);
+    assert!(
+        series.points.iter().any(|&(x, y)| {
+            let first = if kind.x_is_height() {
+                x < next_height
+            } else {
+                x <= x_of(first_until)
+            };
+            first && y.is_some()
+        }),
+        "{kind:?} {span:?}: no point of the first run: {:?}",
+        series.points
+    );
+    let names = [NODE.to_owned()];
+    let reply = recorder.series(&names, kind, span, Some(first_until));
+    assert_eq!(reply.since, Some(first_until), "{kind:?} {span:?}");
+}
+
+/// Settings > Network moved a stopped Mainnet node to Testnet and back to Mainnet before it
+/// ran again. No Testnet row was taken, so nothing of another chain is in its history: its
+/// height, blocks behind and the series against its height keep the Mainnet rows from
+/// before, a `since` from before the change gets only the newer points, and Zeal started
+/// again keeps both (bugs-sweep-2 T4).
+#[test]
+fn a_network_change_reverted_before_a_run_keeps_the_chains_series() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+
+    // 30 minutes of a Mainnet run at the tip, a tick every 10 s.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=180u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(3_150_000 + u64::from(i / 60), 8)));
+        recorder.tick_at(at(t));
+    }
+    let first_until = t;
+    // Stopped for 5 minutes: Testnet saved, then Mainnet again.
+    node.stop();
+    node.stats.send_replace(None);
+    for i in 1..=30 {
+        if i == 10 {
+            network.send_replace(Network::Testnet);
+        } else if i == 20 {
+            network.send_replace(Network::Mainnet);
+        }
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // 10 more minutes of Mainnet, from blocks the first run did not reach.
+    let spawned = t;
+    let next_height: u32 = 3_150_010;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(u64::from(next_height + i / 20), 8)));
+        recorder.tick_at(at(t));
+    }
+    let next_height = f64::from(next_height);
+
+    let kinds = [
+        SeriesKind::Height,
+        SeriesKind::Behind,
+        SeriesKind::CpuByHeight,
+    ];
+    for kind in kinds {
+        for span in [Span::H1, Span::D1] {
+            assert_first_run_kept(&recorder, kind, span, first_until, next_height);
+        }
+    }
+
+    // Zeal closes and opens again.
+    t += 10;
+    recorder.finish(at(t));
+    drop(recorder);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    t += 10;
+    node.sample(sample(2, spawned, t, 62.0, 0, GIB));
+    node.stats.send_replace(Some(stats(3_150_013, 8)));
+    recorder.tick_at(at(t));
+    for kind in kinds {
+        for span in [Span::H1, Span::D1] {
+            assert_first_run_kept(&recorder, kind, span, first_until, next_height);
+        }
+    }
+}
+
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
 /// launcher's data, beside a node's from its own; a name with no series gets none. Asked
 /// through the handle, so the Recorder's thread answers between its ticks, as it answers peer
@@ -1853,8 +2246,8 @@ async fn machine_and_zeal_series_come_from_their_folders() {
         ]
     );
     for (series, cores) in found.iter().zip([0.25, 3.5, 1.0]) {
-        // The tick's own row ends each: Zeal's and the computer's watches are empty, so their
-        // counters stand still, and the node is stopped.
+        // The tick's own row ends each: Zeal's watch is empty, so its counters stand still,
+        // the computer's has no sample, so its row measured nothing, and the node is stopped.
         let stored = history::Series {
             points: series.points[..series.points.len() - 1].to_vec(),
             ..series.clone()
@@ -1875,6 +2268,192 @@ async fn machine_and_zeal_series_come_from_their_folders() {
     assert_eq!(history.at, latest.borrow().at);
     assert_eq!(history.nodes.first().map(|(id, _)| id), Some(&node));
     assert!(handle.flush().await, "the flush is answered");
+}
+
+/// Sweep S3: the Recorder's first tick, at once, often comes before the machine sampler's
+/// first sample. That row said the computer had 0 B in use, so the "Whole computer" line of
+/// every launch started at 0 B, and its CPU-seconds stood still to the next row, a rate of 0
+/// cores. After a panic of the computer's reader, every row said 0 B. A row taken with no
+/// sample measured nothing: the memory and the CPU are gaps there.
+#[test]
+fn the_computers_rows_without_a_sample_measure_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_tx, rx) = recorder::channel();
+    let machine = watch::Sender::new(None);
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(Vec::new)
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(Paths::under(dir.path())), rx, sources);
+
+    // The first tick, before the first sample.
+    recorder.tick_at(at(T0));
+    // Two samples, 10 s apart: 8 GiB in use and 2 cores busy.
+    for t in [T0 + 10, T0 + 20] {
+        machine.send_replace(Some(machine_sample(t)));
+        recorder.tick_at(at(t));
+    }
+    // The reader panicked: the sampler holds no sample from then on.
+    machine.send_replace(None);
+    recorder.tick_at(at(T0 + 30));
+
+    let points = |kind| machine_points(&recorder, kind);
+    let in_use = Some(IN_USE);
+    assert_eq!(
+        points(SeriesKind::Memory),
+        [
+            (x_of(T0), None),
+            (x_of(T0 + 10), in_use),
+            (x_of(T0 + 20), in_use),
+            (x_of(T0 + 30), None),
+        ]
+    );
+    assert_eq!(
+        points(SeriesKind::CpuCores),
+        [
+            (x_of(T0), None),
+            (x_of(T0 + 20), Some(2.0)),
+            (x_of(T0 + 30), None)
+        ]
+    );
+}
+
+/// Review of S3: Zeal started again within 3 ticks of its exit (the updater's restart, or a
+/// quick quit and reopen), and the sampler's first sample came before the Recorder's first
+/// tick. That row counted no CPU-seconds yet, so against the exit's row, 15 s before, it read
+/// 0 cores. The session's first row is a gap, sample or not.
+#[test]
+fn the_computers_first_row_after_a_quick_relaunch_is_not_0_cores() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    // The previous session's last row, at its exit 15 s ago.
+    let (mut stored, _) = SeriesStore::open(SeriesFiles::machine(&paths), T0 - 15)
+        .expect("the computer's history opens");
+    stored.append(&live_row(T0 - 15, 100.0));
+    stored.close().expect("the row is written");
+
+    let (_tx, rx) = recorder::channel();
+    // The sampler's first sample is in before the first tick.
+    let machine = watch::Sender::new(Some(machine_sample(T0)));
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(Vec::new)
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
+    recorder.tick_at(at(T0));
+    for t in [T0 + 10, T0 + 20] {
+        machine.send_replace(Some(machine_sample(t)));
+        recorder.tick_at(at(t));
+    }
+
+    let points = |kind| machine_points(&recorder, kind);
+    assert_eq!(
+        points(SeriesKind::CpuCores),
+        [(x_of(T0 - 15), None), (x_of(T0 + 20), Some(2.0))]
+    );
+    // `live_row`'s 1 GiB is below 2^53, so the f64 is exact.
+    let stored_in_use = Some(GIB as f64);
+    assert_eq!(
+        points(SeriesKind::Memory),
+        [
+            (x_of(T0 - 15), stored_in_use),
+            (x_of(T0), None),
+            (x_of(T0 + 10), Some(IN_USE)),
+            (x_of(T0 + 20), Some(IN_USE)),
+        ]
+    );
+}
+
+/// Sweep V15: a sample without a CPU or I/O figure (the computer's CPU on Windows with more
+/// than one processor group, a node's CPU under Rosetta, a node's I/O that the OS refuses) left
+/// its counter where it stood. Each pair of such rows read 0 cores or 0 B/s, so the charts drew
+/// flat lines at 0 where the figure is unknown. Those rates are gaps now; the memory beside them
+/// is still drawn.
+#[test]
+fn cpu_and_io_the_os_does_not_report_are_gaps_not_0() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (_tx, rx) = recorder::channel();
+    let machine = watch::Sender::new(None);
+    let feed = node.feed();
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(move || vec![feed.clone()])
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    for t in [T0 + 10, T0 + 20, T0 + 30, T0 + 40] {
+        // CPU and I/O not read: `cpu_secs` stays 0, as the fold leaves it.
+        node.sample(NodeResources {
+            cpu_cores: None,
+            read_bytes: None,
+            written_bytes: None,
+            ..sample(1, T0, t, 0.0, 0, GIB)
+        });
+        machine.send_replace(Some(MachineResources {
+            cpu_busy_cores: None,
+            ..machine_sample(t)
+        }));
+        recorder.tick_at(at(t));
+    }
+
+    let drawn = |points: &[(f64, Option<f64>)]| -> Vec<f64> {
+        points.iter().filter_map(|&(_, y)| y).collect()
+    };
+    for kind in [
+        SeriesKind::CpuCores,
+        SeriesKind::ReadRate,
+        SeriesKind::WriteRate,
+    ] {
+        let series = node_series(&recorder, kind, Span::H1, None);
+        assert_eq!(drawn(&series.points), [0.0; 0], "the node's {kind:?}");
+    }
+    assert_eq!(
+        drawn(&machine_points(&recorder, SeriesKind::CpuCores)),
+        [0.0; 0],
+        "the computer's CPU"
+    );
+    // GIB is below 2^53, so the f64 is exact.
+    let memory = node_series(&recorder, SeriesKind::Memory, Span::H1, None);
+    assert_eq!(drawn(&memory.points), [GIB as f64; 4], "the node's memory");
+    assert_eq!(
+        drawn(&machine_points(&recorder, SeriesKind::Memory)),
+        [IN_USE; 3],
+        "the computer's memory, after its first row of the session"
+    );
+}
+
+/// The bytes in use of [`machine_sample`]: 8 GiB is below 2^53, so the f64 is exact.
+const IN_USE: f64 = (8 * GIB) as f64;
+
+/// A sample of the computer taken at `t`: [`IN_USE`] of 16 GiB in use and 2 cores busy.
+fn machine_sample(t: u64) -> MachineResources {
+    MachineResources {
+        at: at(t),
+        logical_cpus: 8,
+        cpu_busy_cores: Some(2.0),
+        memory_total_bytes: 16 * GIB,
+        memory_available_bytes: Some(8 * GIB),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        commit_bytes: None,
+        commit_limit_bytes: None,
+        pressure: None,
+        volumes: Vec::new(),
+    }
+}
+
+/// The points of the computer's `kind` over the last hour.
+fn machine_points(recorder: &Recorder, kind: SeriesKind) -> Vec<(f64, Option<f64>)> {
+    let names = [recorder::MACHINE.to_owned()];
+    let mut reply = recorder.series(&names, kind, Span::H1, None);
+    reply
+        .series
+        .pop()
+        .expect("`machine` always names the computer's series")
+        .points
 }
 
 #[test]

@@ -18,7 +18,10 @@ use std::{
 use launcher_types::Phase;
 
 use crate::{
-    format::{bytes, cores, cores_number, mem_bytes, rough_duration, thousands},
+    format::{
+        bytes, cores, cores_number, day_month, mem_bytes, month_year, rough_duration, thousands,
+    },
+    pages::dashboard::tiles::rate_text,
     stats_history::Sample,
 };
 
@@ -511,6 +514,25 @@ pub fn hhmmss(time: SystemTime, tz_offset_min: i32) -> String {
     )
 }
 
+/// The local day `time` falls on, as days since 1 Jan 1970, in the zone `tz_offset_min`
+/// minutes behind UTC: two instants are on one day when their days are equal.
+pub fn local_day(time: SystemTime, tz_offset_min: i32) -> i64 {
+    (epoch_secs(time) - i64::from(tz_offset_min) * 60).div_euclid(86_400)
+}
+
+/// A sample's time in a chart's tooltip, table and summary: `03:10:00` on the local day
+/// `today` ([`local_day`]), else `9 Dec, 03:10:00`, so a point from days ago in the All range
+/// does not read as today's. In the zone `tz_offset_min` minutes behind UTC, the one in force
+/// at `time`.
+pub fn sample_time(time: SystemTime, today: i64, tz_offset_min: i32) -> String {
+    let clock = hhmmss(time, tz_offset_min);
+    if local_day(time, tz_offset_min) == today {
+        clock
+    } else {
+        format!("{}, {clock}", day_month(time, tz_offset_min))
+    }
+}
+
 /// The browser's zone at `time`, as minutes behind UTC (the `Date.getTimezoneOffset()`
 /// convention), for [`hhmm`] and [`hhmmss`]. Per instant, so a label follows the
 /// daylight-saving rule in force at its own time, not at the time the chart was built.
@@ -521,16 +543,40 @@ pub fn tz_offset_min_at(time: SystemTime) -> i32 {
     js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(millis)).get_timezone_offset() as i32
 }
 
-/// Tick times for the x axis: at most four clock times on a clean step (15 s up to a day),
-/// aligned to the local midnight of the zone `tz_offset_min` minutes behind UTC, inside
-/// `start..=end`. The flag says whether the labels need seconds to differ.
+/// Tick times for the x axis: at most four on a clean step (15 s up to 52 weeks, so the All
+/// range's two years of stored history get some too), aligned to the local midnight of the
+/// zone `tz_offset_min` minutes behind UTC, inside `start..=end`. The flag says whether the
+/// labels need seconds to differ.
 pub fn time_ticks(
     start: SystemTime,
     end: SystemTime,
     tz_offset_min: i32,
 ) -> (Vec<SystemTime>, bool) {
-    const STEPS: [i64; 14] = [
-        15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 21_600, 43_200, 86_400,
+    const DAY: i64 = 86_400;
+    // Each step at most four times the one before, so a span too long for four ticks of one
+    // holds a tick of the next.
+    const STEPS: [i64; 21] = [
+        15,
+        30,
+        60,
+        120,
+        300,
+        600,
+        900,
+        1800,
+        3600,
+        7200,
+        14_400,
+        21_600,
+        43_200,
+        DAY,
+        2 * DAY,
+        7 * DAY,
+        14 * DAY,
+        28 * DAY,
+        91 * DAY,
+        182 * DAY,
+        364 * DAY,
     ];
     let shift = i64::from(tz_offset_min) * 60;
     let (lo, hi) = (epoch_secs(start) - shift, epoch_secs(end) - shift);
@@ -630,6 +676,18 @@ pub fn phase_note(phase: &Phase) -> Option<&'static str> {
     }
 }
 
+/// The note of a phase after which zebrad answers only once the user starts it: stopping,
+/// stopped or failed (not [`Phase::is_active`]). A card with no data yet says it, not that it
+/// waits for an answer that will not come; `None` while zebrad starts, runs or waits to
+/// restart.
+pub fn idle_note(phase: &Phase) -> Option<&'static str> {
+    if phase.is_active() {
+        None
+    } else {
+        phase_note(phase)
+    }
+}
+
 /// What the sync hero shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyncSummary {
@@ -680,10 +738,7 @@ pub fn sync_summary(
             None if note.is_some() => {}
             None => parts.push("estimating…".to_owned()),
             Some(rate) => {
-                parts.push(format!(
-                    "{} blocks/min",
-                    thousands(rate.round().max(0.0) as u64)
-                ));
+                parts.push(format!("{} blocks/min", rate_text(rate)));
                 parts.push(match eta {
                     Some(eta) => eta_text(eta),
                     None => "not catching up".to_owned(),
@@ -871,12 +926,25 @@ pub fn geometry(
         .map(|(tick, label)| (y.apply(*tick), label))
         .collect();
     // Ticks align to the clock of the newest sample's zone; each label then reads in its own.
-    let (times, with_seconds) = time_ticks(first, last, tz_at(last));
+    let align = tz_at(last);
+    let (times, with_seconds) = time_ticks(first, last, align);
+    // A chart across a midnight names its days: a tick on a midnight reads as its date. That
+    // midnight is the aligning zone's, so a day tick keeps its date across a daylight-saving
+    // switch, where its own zone's clock reads 23:00 or 01:00. Over more than a year, where a
+    // date can come round again, the ticks are months apart and read as month and year.
+    let days = local_day(first, tz_at(first)) != local_day(last, align);
+    let years = span > 365.0 * 86_400.0;
     let x_ticks = times
         .iter()
         .map(|time| {
             let tz = tz_at(*time);
-            let label = if with_seconds {
+            let label = if days && day_seconds(*time, align) == 0 {
+                if years {
+                    month_year(*time, align)
+                } else {
+                    day_month(*time, align)
+                }
+            } else if with_seconds {
                 hhmmss(*time, tz)
             } else {
                 hhmm(*time, tz)
@@ -928,11 +996,13 @@ pub fn geometry(
 }
 
 /// The chart in one sentence, for its `aria-label`: each series' latest value is its last
-/// finite one, in `unit`. `tz_at` is as for [`geometry`].
+/// finite one, in `unit`. Its times are as [`sample_time`] writes them for the local day
+/// `today`; `tz_at` is as for [`geometry`].
 pub fn summary(
     title: &str,
     data: &ChartData,
     unit: Unit,
+    today: i64,
     tz_at: impl Fn(SystemTime) -> i32,
 ) -> String {
     let n = data.len();
@@ -949,8 +1019,8 @@ pub fn summary(
         .collect();
     format!(
         "{title}: {n} samples from {} to {}. Latest: {}.",
-        hhmmss(*first, tz_at(*first)),
-        hhmmss(*last, tz_at(*last)),
+        sample_time(*first, today, tz_at(*first)),
+        sample_time(*last, today, tz_at(*last)),
         latest.join(", ")
     )
 }
@@ -1263,10 +1333,22 @@ mod tests {
             known.line,
             "2,950,120 of 3,120,000 blocks · 1,240 blocks/min · about 2 h left · zebrad is stopped"
         );
+        // A pace under 10 a minute keeps its decimal, as the Blocks per minute tile does: a
+        // node that verifies 6 blocks in 15 min is slow, not stuck at "0 blocks/min".
+        let slow = sync_summary(
+            Some(&sample(0, 3_118_000, 8)),
+            Some(0.4),
+            Some(Duration::from_secs(300_000)),
+            None,
+        );
+        assert_eq!(
+            slow.line,
+            "3,118,000 of 3,120,000 blocks · 0.4 blocks/min · about 3 days left"
+        );
         let stuck = sync_summary(Some(&syncing), Some(0.0), None, None);
         assert_eq!(
             stuck.line,
-            "2,950,120 of 3,120,000 blocks · 0 blocks/min · not catching up"
+            "2,950,120 of 3,120,000 blocks · 0.0 blocks/min · not catching up"
         );
 
         let tip = sync_summary(
@@ -1281,6 +1363,20 @@ mod tests {
 
         assert_eq!(phase_note(&Phase::Running), None);
         assert_eq!(phase_note(&Phase::Stopped), Some("zebrad is stopped"));
+        // No answer comes until the user starts zebrad; a start or restart brings one.
+        assert_eq!(idle_note(&Phase::Stopped), Some("zebrad is stopped"));
+        assert_eq!(idle_note(&Phase::Stopping), Some("zebrad is stopping"));
+        let failed = Phase::Failed {
+            class: launcher_types::ExitClass::PortInUse,
+        };
+        assert_eq!(idle_note(&failed), Some("zebrad failed"));
+        assert_eq!(idle_note(&Phase::Starting), None);
+        assert_eq!(idle_note(&Phase::Running), None);
+        let backoff = Phase::Backoff {
+            until: std::time::UNIX_EPOCH,
+            crashes: 1,
+        };
+        assert_eq!(idle_note(&backoff), None);
     }
 
     #[test]
@@ -1398,11 +1494,11 @@ mod tests {
         );
 
         assert_eq!(
-            summary("Block height", &data, Unit::Count, |_| 0),
+            summary("Block height", &data, Unit::Count, 0, |_| 0),
             "Block height: 4 samples from 00:00:00 to 00:00:15. Latest: Height 2,950,300, Estimated height 3,120,000."
         );
         assert_eq!(
-            summary("Peers", &ChartData::default(), Unit::Count, |_| 0),
+            summary("Peers", &ChartData::default(), Unit::Count, 0, |_| 0),
             "Peers: no samples yet"
         );
     }
@@ -1462,7 +1558,7 @@ mod tests {
         assert_eq!(g.x_ticks, owned(&[(64.0, "00:00:00"), (454.0, "00:00:15")]));
         assert_eq!((g.end_label_series, g.end_label.as_str()), (0, "170K"));
         assert_eq!(
-            summary("Blocks behind the tip", &behind, Unit::Count, |_| 0),
+            summary("Blocks behind the tip", &behind, Unit::Count, 0, |_| 0),
             "Blocks behind the tip: 5 samples from 00:00:00 to 00:00:20. Latest: Behind 169,520."
         );
 
@@ -1486,7 +1582,7 @@ mod tests {
         assert_eq!((g.end_label_series, g.end_label.as_str()), (0, "8"));
         assert_eq!(g.ys[1][4], 119.6);
         assert_eq!(
-            summary("Peers", &peers, Unit::Count, |_| 0),
+            summary("Peers", &peers, Unit::Count, 0, |_| 0),
             "Peers: 5 samples from 00:00:00 to 00:00:20. Latest: Outbound 8, Inbound 4."
         );
     }
@@ -1613,7 +1709,7 @@ mod tests {
         assert!(!g.lines[0].contains("NaN"), "{}", g.lines[0]);
         assert_eq!(g.lines[0].matches('M').count(), 2, "{}", g.lines[0]);
         assert_eq!(
-            summary("CPU", &data, Unit::Cores, |_| 0),
+            summary("CPU", &data, Unit::Cores, 0, |_| 0),
             "CPU: 4 samples from 00:00:00 to 00:00:15. Latest: This node 3.0 cores, Whole computer 2.0 cores."
         );
         // Nothing to draw at all.
@@ -1667,9 +1763,125 @@ mod tests {
         // The wall clock read 03:30, then 03:00 at the switch, then 03:30 again. One offset
         // for every tick would have read 03:30, 04:00, 04:30.
         assert_eq!(labels, vec!["03:30", "03:00", "03:30"]);
+        let today = local_day(switch, tz_at(switch));
         assert_eq!(
-            summary("Peers", &data, Unit::Count, tz_at),
+            summary("Peers", &data, Unit::Count, today, tz_at),
             "Peers: 13 samples from 03:30:00 to 03:30:00. Latest: Peers 8."
+        );
+    }
+
+    /// Monday 14 Dec 2026, 00:00 UTC.
+    const MONDAY: u64 = 1_797_206_400;
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3600;
+
+    /// A Peers chart from `from` to `to`, sampled every 10 min as the All range's stored tier is.
+    fn peers_over(from: u64, to: u64) -> ChartData {
+        let samples: Vec<Sample> = (from..=to)
+            .step_by(600)
+            .map(|secs| sample(secs, 2_950_000, 8))
+            .collect();
+        ChartData::from_samples(&samples, &[("Peers", "chart-series-1", peer_count)])
+    }
+
+    /// The x axis of an All chart over the stored history: one over several days names the
+    /// days, and a tick still falls on a clean step past four days, up to the two years the
+    /// history keeps.
+    #[test]
+    fn a_chart_over_days_names_its_days() {
+        let labels = |data: &ChartData, tz_at: &dyn Fn(SystemTime) -> i32| -> Vec<String> {
+            geometry(data, true, Unit::Count, tz_at, VIEW_W)
+                .unwrap()
+                .x_ticks
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect()
+        };
+        let utc = |_: SystemTime| 0;
+        let week = peers_over(MONDAY - 7 * DAY + 10 * HOUR, MONDAY + 10 * HOUR);
+        // Clocks went back on Sunday 1 Nov 2026 at 06:00 UTC, from EDT to EST.
+        let switch = 1_793_512_800;
+        let us_eastern = |time: SystemTime| if time < at(switch) { 240 } else { 300 };
+        let two_years = time_ticks(at(MONDAY - 730 * DAY), at(MONDAY), 0).0.len();
+        // Friday 22 Oct 2027, 10:00 UTC.
+        let friday = MONDAY + 312 * DAY + 10 * HOUR;
+        assert_eq!(
+            [
+                // Three days: a tick on each midnight, with its date, not "00:00" three times.
+                labels(
+                    &peers_over(MONDAY - 3 * DAY + 10 * HOUR, MONDAY + 10 * HOUR),
+                    &utc
+                ),
+                // A week: no step of a day or less fits in four ticks, so every other day.
+                labels(&week, &utc),
+                // The days are the user's: three days to Monday 02:00 UTC are three days to
+                // Sunday 21:00 at UTC-5.
+                labels(
+                    &peers_over(MONDAY - 3 * DAY + 2 * HOUR, MONDAY + 2 * HOUR),
+                    &|_| 300
+                ),
+                // A day and a half: 12 h ticks, the midnight between them dated.
+                labels(&peers_over(MONDAY - 18 * HOUR, MONDAY + 18 * HOUR), &utc),
+                // Four hours across one midnight, as the 4 h range can be.
+                labels(&peers_over(MONDAY - 2 * HOUR, MONDAY + 2 * HOUR), &utc),
+                // Day ticks align to the midnights of the newest sample's zone (EST), which
+                // are 01:00 in EDT before the switch, and keep their dates.
+                labels(
+                    &peers_over(switch - DAY - 14 * HOUR, switch + DAY + 11 * HOUR),
+                    &us_eastern
+                ),
+                // Over more than a year a tick carries its year: two years of 52-week ticks
+                // fall a day earlier each year, and without it read as three days backwards.
+                labels(&peers_over(friday - 730 * DAY, friday), &utc),
+                // A year and a half of 26-week ticks.
+                labels(
+                    &peers_over(MONDAY - 548 * DAY + 10 * HOUR, MONDAY + 10 * HOUR),
+                    &utc
+                ),
+            ]
+            .map(|labels| labels.join(" ")),
+            [
+                "12 Dec 13 Dec 14 Dec",
+                "9 Dec 11 Dec 13 Dec",
+                "11 Dec 12 Dec 13 Dec",
+                "12:00 14 Dec 12:00",
+                "22:00 14 Dec 02:00",
+                "31 Oct 1 Nov 2 Nov",
+                "Oct 2025 Oct 2026 Oct 2027",
+                "Oct 2025 Apr 2026 Oct 2026",
+            ]
+        );
+        // Two years, all the stored history keeps: still a few ticks.
+        assert!((1..=4).contains(&two_years), "{two_years} ticks");
+    }
+
+    /// The tooltip, the table and the summary of a chart over days date a sample from an
+    /// earlier day than today.
+    #[test]
+    fn a_sample_from_an_earlier_day_is_dated() {
+        let today = local_day(at(MONDAY + 10 * HOUR), 0);
+        let monday_0310_utc = at(MONDAY + 3 * HOUR + 600);
+        // Today is the user's: 03:10 UTC on Monday is 22:10 on Sunday at UTC-5.
+        let today_at_utc_minus_5 = local_day(at(MONDAY + 10 * HOUR), 300);
+        assert_eq!(
+            [
+                sample_time(monday_0310_utc, today, 0),
+                sample_time(at(MONDAY - 5 * DAY + 3 * HOUR + 600), today, 0),
+                sample_time(monday_0310_utc, today_at_utc_minus_5, 300),
+                summary(
+                    "Peers",
+                    &peers_over(MONDAY - 3 * DAY + 10 * HOUR, MONDAY + 10 * HOUR),
+                    Unit::Count,
+                    today,
+                    |_| 0
+                ),
+            ],
+            [
+                "03:10:00",
+                "9 Dec, 03:10:00",
+                "13 Dec, 22:10:00",
+                "Peers: 433 samples from 11 Dec, 10:00:00 to 10:00:00. Latest: Peers 8.",
+            ]
         );
     }
 }

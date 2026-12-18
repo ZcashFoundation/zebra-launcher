@@ -1306,6 +1306,37 @@ async fn a_change_the_node_list_could_not_keep_leaves_zebrad_toml_as_it_was() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A picked data folder whose name ends in whitespace (Linux and macOS allow such names;
+/// Windows strips trailing spaces) is the node's data folder as picked, not the folder of the
+/// same name without it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_whose_name_ends_in_whitespace_is_kept_as_picked() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let picked = fx.dir.path().join("zcash ");
+    fs::create_dir(&picked).expect("a folder whose name ends in a space");
+
+    let (info, _) = within(
+        fx.registry
+            .choose_data_dir(&first.id, &picked.display().to_string()),
+    )
+    .await
+    .expect("the picked folder");
+    assert_eq!(info.data_dir, picked.display().to_string());
+    assert_eq!(first.state_dir(), picked.join("state"));
+    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(
+        toml.contains(&*picked.join("state").to_string_lossy()),
+        "{toml}"
+    );
+    assert!(
+        !fx.dir.path().join("zcash").exists(),
+        "a folder the user did not pick was created"
+    );
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     let fx = fixture().await;
@@ -1850,10 +1881,11 @@ async fn a_program_saved_while_a_start_resolves_the_old_one_is_the_one_it_runs()
     within(fx.registry.shutdown()).await;
 }
 
-/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
+/// Zakura renames a zebrad database it finds in its chain state (`state/v26` to `v30`) into its
 /// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
 /// moved there. A folder with Zakura 1.9's own database (`v32`) is accepted. M4 review: a zebrad
-/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it.
+/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it. Sweep
+/// 4 (V20): zebrad 1.9 to 2.3's `v26` was accepted, and Zakura 1.9.1 walks down to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1880,7 +1912,7 @@ async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     within(registry.choose_data_dir(&zakura.id, &own.display().to_string()))
         .await
         .expect("Zakura's own database");
-    for (folder, version) in [("chain-7", "v29"), ("chain-8", "v30")] {
+    for (folder, version) in [("chain-2.3", "v26"), ("chain-7", "v29"), ("chain-8", "v30")] {
         let chain = dir.path().join(folder);
         let zebrads = chain.join("state").join("state").join(version);
         fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
@@ -2344,6 +2376,66 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
     within(fx.registry.shutdown()).await;
 }
 
+/// Delete node data on a node whose data folder is missing (its disk
+/// unplugged, or the mount it is in not mounted) deletes nothing and says
+/// so: the chain on that disk and the node's history stay. A removal with
+/// the data takes the node off the list and names the chain state it could
+/// not delete, and stops there: the node's own folder stays too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_data_of_a_node_whose_data_folder_is_missing_deletes_nothing() {
+    let fx = fixture().await;
+    let usb = fx.dir.path().join("usb");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(usb.join("zcash").display().to_string()),
+        ..draft(Network::Testnet, "On the SSD")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = node.state_dir().join("v27").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    let block = chain.join("000001.sst");
+    fs::write(&block, b"blocks").expect("a block file");
+    earlier_history(SeriesFiles::node(&node.paths));
+    let files = SeriesFiles::node(&node.paths);
+    let away = fx.dir.path().join("usb-away");
+    fs::rename(&usb, &away).expect("the disk is unplugged");
+
+    let err = within(fx.registry.delete_data(&added.id))
+        .await
+        .expect_err("nothing was deleted");
+    assert!(
+        err.to_string()
+            .contains(&node.data_dir().display().to_string()),
+        "{err}"
+    );
+    for kept in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(kept.exists(), "{kept:?} is kept");
+    }
+
+    let err = within(fx.registry.remove(&added.id, true))
+        .await
+        .expect_err("the chain stays on the disk");
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { path, .. } if *path == node.state_dir().display().to_string()
+        ),
+        "{err}"
+    );
+    assert!(
+        fx.registry.node(&added.id).is_err(),
+        "the node left the list"
+    );
+    assert!(node.paths.data_dir().exists(), "its folder stays");
+    for kept in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(kept.exists(), "{kept:?} is kept");
+    }
+    fs::rename(&away, &usb).expect("the disk is back");
+    assert!(block.exists(), "the chain is still on the disk");
+    within(fx.registry.shutdown()).await;
+}
+
 /// A removal saves the list before it deletes anything, so what cannot be
 /// deleted leaves the node off the list, named in the error, with its
 /// folder keeping its id from a new node.
@@ -2635,6 +2727,160 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
         .await
         .expect("removed");
     assert!(!chain.exists());
+    within(fx.registry.shutdown()).await;
+}
+
+/// Sweep 4 V3: on macOS a zebrad outlives a force-quit Zeal and keeps the
+/// chain open. Delete node data looked only at the phase, which reads
+/// Stopped, so it deleted the chain and the history and said so, while that
+/// zebrad kept the files' space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_data_from_being_deleted() {
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = node.state_dir().join("v29").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    fs::write(node.paths.runs_jsonl(), b"").expect("a history");
+    let mut orphan = std::process::Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
+
+    let refused = within(fx.registry.delete_data(&added.id)).await;
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    let refused = refused.expect_err("the orphan was still running");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("(pid {})", orphan.id())),
+        "{refused}"
+    );
+    assert!(chain.join("000001.sst").exists(), "the chain stays");
+    assert!(node.paths.runs_jsonl().exists(), "and its history");
+
+    // Once it is gone, the data can go.
+    within(fx.registry.delete_data(&added.id))
+        .await
+        .expect("deleted");
+    assert!(!chain.exists());
+    assert!(!node.paths.runs_jsonl().exists());
+    within(fx.registry.shutdown()).await;
+}
+
+/// V3 review: the refusals of Delete node data and Remove named "a zebrad" for every node, so a
+/// zakurad left by an earlier run was one the user could not find under that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakurad_left_by_an_earlier_launcher_run_is_named_as_zakurad() {
+    let fx = fixture().await;
+    let (_link, zakurad) = fake_named("zakurad");
+    let mut ports = zebrad_ports();
+    ports.push(NodePort {
+        role: PortRole::Quic,
+        port: free_ports(1)[0],
+    });
+    let added = within(fx.registry.add(NodeDraft {
+        kind: NodeKind::Zakura,
+        ports: Some(ports),
+        program: NodeProgram::File {
+            path: zakurad.display().to_string(),
+        },
+        ..draft(Network::Mainnet, "Zakura · Mainnet")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let mut orphan = std::process::Command::new(&zakurad)
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &zakurad).expect("pid file");
+
+    let deleting = within(fx.registry.delete_data(&added.id)).await;
+    let removing = within(fx.registry.remove(&added.id, true)).await;
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    let expected = format!(
+        "a zakurad from an earlier launcher run is still running (pid {})",
+        orphan.id()
+    );
+    for refused in [
+        deleting.expect_err("the orphan was still running"),
+        removing.expect_err("the orphan was still running"),
+    ] {
+        let refused = refused.to_string();
+        assert!(refused.contains(&expected), "{refused}");
+        assert!(!refused.contains("zebrad"), "{refused}");
+    }
+    within(fx.registry.shutdown()).await;
+}
+
+/// Sweep 4 V1: a start refused because a zebrad from an earlier launcher
+/// run still holds the node leaves it stopped, and the list the tray reads
+/// had only the phase: it counted the node as stopped and offered Start all,
+/// which was refused again without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_list_shows_a_zebrad_left_by_an_earlier_launcher_run() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("the first node");
+    let mut orphan = std::process::Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
+
+    let refused = within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect_err("the orphan is still running");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("(pid {})", orphan.id())),
+        "{refused}"
+    );
+    let mut summaries = fx.registry.watch_summaries();
+    let stale = |stale: bool| {
+        let id = node.id.clone();
+        move |all: &Vec<registry::NodeSummary>| {
+            (all.iter()).any(|s| s.info.id == id && s.phase == Phase::Stopped && s.stale == stale)
+        }
+    };
+    within(summaries.wait_for(stale(true)))
+        .await
+        .expect("the registry runs");
+
+    // Once it is gone, the node is stopped and nothing more.
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    within(summaries.wait_for(stale(false)))
+        .await
+        .expect("the registry runs");
     within(fx.registry.shutdown()).await;
 }
 

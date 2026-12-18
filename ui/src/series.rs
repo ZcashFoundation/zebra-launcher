@@ -128,6 +128,9 @@ impl Kind {
 pub struct DashSeries {
     node: String,
     span: Span,
+    /// How many times the node's data had been deleted when these began
+    /// ([`NodeState::chain_forgotten`](crate::node_state::NodeState::chain_forgotten)).
+    chain: u64,
     /// One per [`KINDS`], in its order.
     kinds: [Kind; KINDS.len()],
     version: u64,
@@ -139,6 +142,7 @@ impl DashSeries {
         DashSeries {
             node: node.into(),
             span,
+            chain: 0,
             kinds: Default::default(),
             version: 0,
         }
@@ -159,15 +163,17 @@ impl DashSeries {
         self.version
     }
 
-    /// Starts over for `node` over `span`, unless these are its series already: another node's
-    /// or span's points are not these, and answers asked for them do not fit. Says whether it
-    /// started over.
-    pub fn follow(&mut self, node: &str, span: Span) -> bool {
-        if self.node == node && self.span == span {
+    /// Starts over for `node` over `span` once its data was deleted `chain` times, unless these
+    /// are its series already: another node's or span's points are not these, nor a deleted
+    /// chain's, which the backend forgot, and answers asked for them do not fit. Says whether
+    /// it started over.
+    pub fn follow(&mut self, node: &str, span: Span, chain: u64) -> bool {
+        if self.node == node && self.span == span && self.chain == chain {
             return false;
         }
         let version = self.version.wrapping_add(1);
         *self = DashSeries::new(node, span);
+        self.chain = chain;
         self.version = version;
         true
     }
@@ -819,11 +825,18 @@ mod tests {
         );
         // Another node or span starts over, with a new version.
         let version = series.version();
-        assert!(!series.follow(NODE, Span::H1));
-        assert!(series.follow(NODE, Span::H6));
+        assert!(!series.follow(NODE, Span::H1, 0));
+        assert!(series.follow(NODE, Span::H6, 0));
         assert!(series.version() > version);
         assert!(!series.has_points(SeriesKind::Height));
         assert!(series.asks().iter().all(|(_, _, since)| since.is_none()));
+        // So does a deletion of the node's data.
+        let mut series = fetched(old, Span::H6);
+        assert!(series.has_points(SeriesKind::Height));
+        assert!(series.follow(NODE, Span::H6, 1));
+        assert!(!series.has_points(SeriesKind::Height));
+        assert!(series.asks().iter().all(|(_, _, since)| since.is_none()));
+        assert!(!series.follow(NODE, Span::H6, 1));
     }
 
     /// The computer's line beside the node's: one time axis, each line drawn where it has a

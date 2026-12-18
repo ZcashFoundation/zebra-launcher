@@ -56,8 +56,14 @@ pub const EOS_APPROACH_WINDOW: Duration = Duration::from_secs(28 * DAY.as_secs()
 pub const STALE_CHECK_AFTER: Duration = Duration::from_secs(14 * DAY.as_secs());
 /// How long an automatic install counts down before it starts.
 pub const AUTO_INSTALL_COUNTDOWN: Duration = Duration::from_secs(60);
-/// After an update, zebrad must reach `Running` with RPC within this long.
+/// After an update, zebrad must reach `Running` with RPC within this long, counting only the
+/// time the computer is awake.
 pub const HEALTH_GATE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The health gate counts its time limit in steps of at most this long.
+const GATE_STEP: Duration = Duration::from_secs(10);
+/// A step of the health gate this long or longer by the monotonic clock spans a sleep, which
+/// that clock counts on Windows (QueryPerformanceCounter), unlike on Linux and macOS.
+const GATE_WAKE_GAP: Duration = Duration::from_secs(60);
 
 /// The updater's record in the config directory.
 pub const RECORD_FILE: &str = "updater.json";
@@ -406,6 +412,13 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     /// Stops zebrad gracefully (then by force after the grace period) and
     /// waits until it exited.
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Saves what the exit flow would, once [`Self::stop`] returned and
+    /// before the install, which on Windows ends Zeal without that flow.
+    /// Outside [`Self::shutdown_cap`], so it bounds its own wait. Nothing by
+    /// default.
+    fn before_install(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
     /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT) with
     /// zebrad still `Starting`.
@@ -484,7 +497,8 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 /// Checks that the launcher came back healthy after the update in `pending`:
 /// it runs the new version (or a newer one the user installed since) and, if
 /// zebrad was running before, zebrad reaches `Running` with an RPC address
-/// within `timeout`.
+/// within `timeout` of the time the computer is awake: a sleep during the
+/// check does not use it up.
 ///
 /// A zebrad left by an earlier launcher run (`Status::stale`) is not a
 /// failure of the update: the gate waits for the user to resolve it, and the
@@ -503,7 +517,8 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 ///
 /// This compatibility entry point does not check zebrad's version. The gates
 /// created by [`run_health_gate`] also check RPC stats when the node provides
-/// them.
+/// them: they wait, within the same time limit, for stats that carry zebrad's
+/// version, since stats published after a failed first `getinfo` carry none.
 pub async fn health_gate(
     pending: &PendingUpdate,
     current_version: &str,
@@ -554,7 +569,9 @@ async fn health_gate_inner(
     if !pending.zebrad_was_running {
         return Ok(());
     }
-    let mut deadline = Instant::now() + timeout;
+    // The awake time left, counted up to `counted_to`.
+    let mut left = timeout;
+    let mut counted_to = Instant::now();
     let mut stale: Option<StaleProcessInfo> = None;
     // A stale zebrad that blocked the start and has since exited, while the node stays
     // stopped: nothing starts it again by itself.
@@ -613,7 +630,8 @@ async fn health_gate_inner(
             let stopped = matches!(status.phase, Phase::Stopped);
             if blocked.is_some() && (!stopped || status.stale.is_some()) {
                 if !stopped {
-                    deadline = Instant::now() + timeout;
+                    left = timeout;
+                    counted_to = Instant::now();
                 }
                 blocked = None;
             }
@@ -624,8 +642,14 @@ async fn health_gate_inner(
             let Some((channel, stats)) = zebrad.as_mut() else {
                 return Ok(());
             };
-            if let Some(reported) = stats.borrow_and_update().clone() {
-                let actual = reported.zebrad_version;
+            // The monitor publishes its first stats once getinfo was asked, also when that
+            // failed: an empty version is one zebrad has not reported yet, asked again later.
+            let reported = stats
+                .borrow_and_update()
+                .as_ref()
+                .map(|stats| stats.zebrad_version.clone())
+                .filter(|version| !version.is_empty());
+            if let Some(actual) = reported {
                 return if channel.version_matches(&actual) {
                     Ok(())
                 } else {
@@ -678,7 +702,18 @@ async fn health_gate_inner(
             }, if stats_open => {
                 stats_open = changed.is_ok();
             },
-            () = tokio::time::sleep_until(deadline) => {
+            () = tokio::time::sleep_until(counted_to + left.min(GATE_STEP)) => {
+                let now = Instant::now();
+                let step = now.saturating_duration_since(counted_to);
+                counted_to = now;
+                // While the computer is awake this fires at most GATE_STEP after the last
+                // count, so a step of GATE_WAKE_GAP or more spans a sleep: it counts nothing.
+                if step < GATE_WAKE_GAP {
+                    left = left.saturating_sub(step);
+                }
+                if !left.is_zero() {
+                    continue;
+                }
                 if user_stopped(&status.borrow(), stop_before.as_ref()) {
                     tracing::info!("zebrad was stopped during the post-update check");
                     return Ok(());
@@ -1197,6 +1232,54 @@ mod tests {
         check_channel_version_gate(ZebradChannel::Nightly).await;
     }
 
+    /// Sweep 2 T11: zebrad's first getinfo fails (it times out while zebrad upgrades its
+    /// state), so the monitor publishes its first stats with no version. The gate waits for
+    /// the next getinfo, a minute later, instead of calling the right version a mismatch; a
+    /// version that never comes fails at the time limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_getinfo_that_failed_is_not_a_version_mismatch() {
+        let channel = ZebradChannel::Stable;
+        let gate = |stats| {
+            let (status_tx, status) = watch::channel(running());
+            tokio::spawn(async move {
+                let result = health_gate_inner(
+                    &pending("0.2.0", true),
+                    "0.2.0",
+                    status,
+                    Some((channel, stats)),
+                    HEALTH_GATE_TIMEOUT,
+                    "u",
+                )
+                .await;
+                drop(status_tx);
+                result
+            })
+        };
+
+        let (stats_tx, stats) = watch::channel(Some(rpc_stats("")));
+        let checked = gate(stats);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!checked.is_finished(), "{:?}", checked.await);
+        stats_tx.send_replace(Some(rpc_stats(channel.version())));
+        let result = tokio::time::timeout(T, checked)
+            .await
+            .expect("in time")
+            .expect("gate task");
+        assert_eq!(result, Ok(()));
+
+        let (_stats_tx, stats) = watch::channel(Some(rpc_stats("")));
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate(stats))
+            .await
+            .expect("in time")
+            .expect("gate task")
+            .expect_err("no version within the time limit");
+        assert!(
+            failure.message.contains("did not report its version"),
+            "{}",
+            failure.message
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn gate_passes_when_zebrad_reaches_running_with_rpc() {
         let (tx, rx) = watch::channel(Status {
@@ -1255,6 +1338,80 @@ mod tests {
             ]
         );
         assert!(failure.message.contains("5 minutes"), "{}", failure.message);
+    }
+
+    /// Sweep 2 T2: the computer sleeps for an hour one minute into the check, while zebrad
+    /// opens its database. Windows' monotonic clock (QueryPerformanceCounter) counts the
+    /// sleep, so at the wake every timer that came due in it fires. zebrad, which comes up 3
+    /// minutes after the wake, still passes.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_during_the_check_does_not_use_up_its_time() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // The sleep, as Windows' clock counts it.
+        tokio::time::advance(Duration::from_secs(60 * 60)).await;
+        tokio::time::sleep(Duration::from_secs(3 * 60)).await;
+        tx.send_replace(running());
+        let result = tokio::time::timeout(T, gate)
+            .await
+            .expect("in time")
+            .expect("join");
+        assert_eq!(result, Ok(()));
+    }
+
+    /// The time limit still holds across such a sleep: it counts the awake time on both
+    /// sides of it, so a node that never comes up fails about 4 minutes after the wake.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_counts_the_awake_time_around_a_sleep() {
+        let (_tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::advance(Duration::from_secs(60 * 60)).await;
+        let woke = Instant::now();
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+            .await
+            .expect("in time")
+            .expect("join")
+            .expect_err("never Running");
+        assert!(
+            failure
+                .message
+                .contains("did not reach Running with RPC within 5 minutes"),
+            "{}",
+            failure.message
+        );
+        // The step of the gate's timer that the sleep falls in counts nothing.
+        let after_wake = woke.elapsed();
+        assert!(
+            after_wake >= Duration::from_secs(4 * 60)
+                && after_wake <= Duration::from_secs(4 * 60 + 10),
+            "{after_wake:?}"
+        );
     }
 
     /// The status a stop the user asked for leaves: `Stopped`, with the stop recorded.

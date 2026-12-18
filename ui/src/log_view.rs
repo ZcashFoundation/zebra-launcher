@@ -1,7 +1,7 @@
 //! The log page's data model: a capped, de-duplicated buffer of lines in `seq` order, markers
 //! for dropped lines, and the level and text filters. Pure Rust, tested natively.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::SystemTime};
 
 use launcher_types::{LogLevel, LogLine, LogStream};
 
@@ -324,6 +324,25 @@ pub fn time_of_day(timestamp: &str) -> &str {
         .nth(4)
         .map_or(time.len(), |(offset, _)| dot + offset);
     &time[..end]
+}
+
+/// The Logs list's time cell: the time of day of a line's RFC 3339 UTC timestamp in the zone
+/// `tz_offset_min_at` gives for its instant (minutes behind UTC, the
+/// `Date.getTimezoneOffset()` convention), with the fraction cut as [`time_of_day`] cuts it.
+/// At UTC-5, `2026-10-23T18:35:01.937583Z` is `13:35:01.937`, the clock time the analysis
+/// panel beside the list gives the same instant. Text that is not such a timestamp is shown
+/// as [`time_of_day`] cuts it.
+pub fn log_time(timestamp: &str, tz_offset_min_at: impl Fn(SystemTime) -> i32) -> String {
+    let clock = time_of_day(timestamp);
+    let Some(at) = crate::insights::fields::parse_timestamp(timestamp) else {
+        return clock.to_owned();
+    };
+    // Zones are whole minutes, so the fraction is the same in every zone.
+    let fraction = clock.find('.').map_or("", |dot| &clock[dot..]);
+    format!(
+        "{}{fraction}",
+        crate::charts::hhmmss(at, tz_offset_min_at(at))
+    )
 }
 
 #[cfg(test)]
@@ -662,5 +681,34 @@ mod tests {
         assert_eq!(time_of_day("xT01.éèêëZ"), "01.éèê");
         assert_eq!(time_of_day("T.€"), ".€");
         assert_eq!(time_of_day("日本T時.間"), "時.間");
+    }
+
+    /// The list's time is in the zone the analysis panel beside it uses: one event, one clock
+    /// time on the page.
+    #[test]
+    fn log_time_is_in_the_zone_the_analysis_panel_uses() {
+        let ts = "2026-10-23T18:35:01.937583Z";
+        // UTC-5 (`Date.getTimezoneOffset()` is 300): Recent problems reads 13:35:01.
+        assert_eq!(log_time(ts, |_| 300), "13:35:01.937");
+        let at = crate::insights::fields::parse_timestamp(ts).expect("test timestamp");
+        assert_eq!(
+            log_time(ts, |_| 300)[..8],
+            crate::charts::hhmmss(at, 300),
+            "the same clock time as Recent problems' local_hhmmss"
+        );
+        // The offset is the one in force at the line's own instant.
+        assert_eq!(
+            log_time(ts, |time| if time == at { 300 } else { 0 }),
+            "13:35:01.937"
+        );
+        assert_eq!(log_time(ts, |_| 0), "18:35:01.937");
+        // East of UTC, past midnight, and a half-hour zone.
+        assert_eq!(log_time(ts, |_| -540), "03:35:01.937");
+        assert_eq!(log_time(ts, |_| -330), "00:05:01.937");
+        // The fraction as printed, cut to milliseconds.
+        assert_eq!(log_time("2026-10-23T18:35:01Z", |_| 300), "13:35:01");
+        assert_eq!(log_time("2026-10-23T18:35:01.9Z", |_| 300), "13:35:01.9");
+        // Not a timestamp: shown as time_of_day cuts it.
+        assert_eq!(log_time("garbage", |_| 300), "garbage");
     }
 }

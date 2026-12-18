@@ -267,6 +267,9 @@ pub struct AppState {
     /// itself, so the window is neither minimized nor hidden to the tray ([`PageClock`]).
     /// What the UI asks for on a timer it asks only then.
     pub shown: RwSignal<bool>,
+    /// When the computer last woke from a sleep, as the page noticed it ([`PageClock`]); `None`
+    /// before the first. The silent RPC and stall timers count from it at the earliest.
+    pub woke_at: RwSignal<Option<SystemTime>>,
     /// The last error from loading or subscribing, shown under the header.
     pub backend_error: RwSignal<Option<String>>,
     /// What the updater is doing, `None` until loaded.
@@ -676,7 +679,25 @@ fn follow_first_node(
 /// How long a page shown again keeps its clock for the tick it asked for ([`PageClock`]).
 const SHOW_HOLD: Duration = Duration::from_secs(2);
 
-/// The 1 Hz clock, [`AppState::now`], and whether the page is shown, [`AppState::shown`], from
+/// A step of the page's clocks this much longer by the wall clock than by the monotonic one
+/// (`performance.now()`) spanned a sleep: the monotonic clock stops in one on Linux and macOS.
+const WAKE_SLACK: Duration = Duration::from_secs(30);
+
+/// The clocks step every second while the page is shown: a step this long, the page shown
+/// throughout, spanned a sleep where the monotonic clock counts it (Windows).
+const WAKE_GAP: Duration = Duration::from_secs(60);
+
+/// The page's clocks at a step of [`PageClock::wake_check`].
+#[derive(Clone, Copy)]
+struct Reading {
+    wall: SystemTime,
+    mono: Duration,
+    /// The page was shown then, and has not been hidden since.
+    shown: bool,
+}
+
+/// The 1 Hz clock, [`AppState::now`], the computer's last wake, [`AppState::woke_at`]
+/// ([`PageClock::wake_check`]), and whether the page is shown, [`AppState::shown`], from
 /// its two reports: its `visibilitychange` (`document.hidden`), and Zeal's own hides and shows
 /// of its window (the `window_shown` event), which a webview may not report to the page. Hidden
 /// by either, the page is hidden. The clock stands still while the page is hidden, where moving
@@ -693,16 +714,48 @@ struct PageClock {
     hidden_by_zeal: StoredValue<bool>,
     /// When the page was shown again, until a tick lands or [`SHOW_HOLD`] passes.
     shown_at: StoredValue<Option<SystemTime>>,
+    /// When the computer last woke from a sleep: [`AppState::woke_at`].
+    woke_at: RwSignal<Option<SystemTime>>,
+    /// The clocks at the last [`PageClock::wake_check`].
+    read: StoredValue<Option<Reading>>,
 }
 
 impl PageClock {
-    fn new(now: RwSignal<SystemTime>, shown: RwSignal<bool>) -> Self {
+    fn new(
+        now: RwSignal<SystemTime>,
+        shown: RwSignal<bool>,
+        woke_at: RwSignal<Option<SystemTime>>,
+    ) -> Self {
         PageClock {
             now,
             shown,
             hidden_by_zeal: StoredValue::new(false),
             shown_at: StoredValue::new(None),
+            woke_at,
+            read: StoredValue::new(None),
         }
+    }
+
+    /// The interval's reading of the wall clock, `now`, and of the monotonic one, `mono`, each
+    /// second whether the page is shown or not, before [`Self::second`]. A step that spanned a
+    /// sleep makes `now` the wake, as the herd's `wake_check` finds one: a step much longer by
+    /// the wall clock than by the monotonic clock, which stops in a sleep on Linux and macOS;
+    /// or, the page shown throughout, a step of [`WAKE_GAP`] or more by the monotonic clock,
+    /// which counts a sleep on Windows. A sleep while the page is hidden goes unnoticed there.
+    fn wake_check(self, now: SystemTime, mono: Duration) {
+        let shown = !self.hidden();
+        if let Some(last) = self.read.get_value() {
+            let wall = now.duration_since(last.wall).unwrap_or_default();
+            let step = mono.saturating_sub(last.mono);
+            if wall > step + WAKE_SLACK || (last.shown && shown && step >= WAKE_GAP) {
+                self.woke_at.set(Some(now));
+            }
+        }
+        self.read.set_value(Some(Reading {
+            wall: now,
+            mono,
+            shown,
+        }));
     }
 
     fn hidden(self) -> bool {
@@ -745,6 +798,13 @@ impl PageClock {
         }
         if shown {
             self.shown_at.set_value(Some(now));
+        } else {
+            // A hidden page's steps are far apart, which is no sleep.
+            self.read.update_value(|read| {
+                if let Some(read) = read {
+                    read.shown = false;
+                }
+            });
         }
     }
 
@@ -1030,6 +1090,7 @@ pub fn App() -> impl IntoView {
         preview_theme: RwSignal::new(None),
         now: RwSignal::new(clock::now()),
         shown: RwSignal::new(!page_hidden()),
+        woke_at: RwSignal::new(None),
         backend_error: RwSignal::new(None),
         update: RwSignal::new(None),
         update_health: RwSignal::new(None),
@@ -1047,9 +1108,13 @@ pub fn App() -> impl IntoView {
     // The clock and the backend's ticks and herd events stand still while the page is hidden
     // (the window minimized or hidden to the tray), where no one sees them. Shown again, the
     // backend sends a tick with every current value, and the clock moves with it.
-    let page_clock = PageClock::new(state.now, state.shown);
+    let page_clock = PageClock::new(state.now, state.shown, state.woke_at);
     set_interval(
-        move || page_clock.second(clock::now()),
+        move || {
+            let now = clock::now();
+            page_clock.wake_check(now, clock::mono());
+            page_clock.second(now);
+        },
         Duration::from_secs(1),
     );
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
@@ -1495,11 +1560,11 @@ pub(crate) mod tests {
         owner.with(|| {
             let now = RwSignal::new(at(0));
             let shown = RwSignal::new(true);
-            let clock = PageClock::new(now, shown);
+            let clock = PageClock::new(now, shown, RwSignal::new(None));
             let page = |hidden: bool, at: SystemTime| clock.page(hidden, at);
             // A syncing node's line in the sidebar, at the clock's time.
             let summary = |stats: &NodeStats| {
-                let summary = summarize(&running, Some(stats), now.get_untracked());
+                let summary = summarize(&running, Some(stats), now.get_untracked(), None);
                 (summary.tone, summary.text)
             };
             let syncing = (Tone::Busy, "Syncing 50.0 %".to_owned());
@@ -1585,7 +1650,11 @@ pub(crate) mod tests {
         let owner = Owner::new();
         owner.with(|| {
             let shown = RwSignal::new(true);
-            let clock = PageClock::new(RwSignal::new(SystemTime::UNIX_EPOCH), shown);
+            let clock = PageClock::new(
+                RwSignal::new(SystemTime::UNIX_EPOCH),
+                shown,
+                RwSignal::new(None),
+            );
             let now = SystemTime::UNIX_EPOCH;
             // Hidden to the tray, with no `visibilitychange`; shown again from the tray.
             clock.window(false, false, now);
@@ -1609,6 +1678,53 @@ pub(crate) mod tests {
             assert!(!shown.get_untracked(), "Zeal has not shown it yet");
             clock.window(true, false, now);
             assert!(shown.get_untracked());
+        });
+    }
+
+    /// Sweep 2 T1: nothing in the UI noticed that the computer slept, so the verdict timed the
+    /// node's silence across the sleep. The page's clocks find it, as the herd's `wake_check`
+    /// does: the monotonic clock stops in a sleep on Linux and macOS, whether the page was shown
+    /// or not, and on Windows counts it, where a shown page's step of more than a minute is one.
+    #[test]
+    fn the_page_clock_notices_a_sleep() {
+        const HOUR: u64 = 60 * 60;
+        let owner = Owner::new();
+        owner.with(|| {
+            let woke_at = RwSignal::new(None);
+            let clock = PageClock::new(
+                RwSignal::new(SystemTime::UNIX_EPOCH),
+                RwSignal::new(true),
+                woke_at,
+            );
+            let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            let mono = Duration::from_secs;
+            // Shown, a step each second.
+            for second in 1..=10 {
+                clock.wake_check(at(second), mono(second));
+            }
+            assert_eq!(woke_at.get_untracked(), None);
+            // Linux and macOS: the lid closed for 8 h, the monotonic clock stood still.
+            let woke = 10 + 8 * HOUR;
+            clock.wake_check(at(woke), mono(11));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke)));
+            // Windows: the monotonic clock counted a 2 h sleep.
+            clock.wake_check(at(woke + 1), mono(12));
+            let woke = woke + 1 + 2 * HOUR;
+            clock.wake_check(at(woke), mono(12 + 2 * HOUR));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke)));
+
+            // Minimized for an hour without a sleep, the hidden page's steps far apart: no wake.
+            let mono_base = 12 + 2 * HOUR;
+            clock.page(true, at(woke + 1));
+            clock.wake_check(at(woke + 600), mono(mono_base + 600));
+            clock.page(false, at(woke + HOUR));
+            clock.wake_check(at(woke + HOUR), mono(mono_base + HOUR));
+            clock.wake_check(at(woke + HOUR + 1), mono(mono_base + HOUR + 1));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke)));
+            // Hidden through a sleep where the monotonic clock stops: its first step finds it.
+            clock.page(true, at(woke + HOUR + 2));
+            clock.wake_check(at(woke + 9 * HOUR), mono(mono_base + HOUR + 60));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke + 9 * HOUR)));
         });
     }
 
@@ -2120,6 +2236,7 @@ pub(crate) mod tests {
             preview_theme: RwSignal::new(None),
             now: RwSignal::new(now),
             shown: RwSignal::new(true),
+            woke_at: RwSignal::new(None),
             backend_error: RwSignal::new(None),
             update: RwSignal::new(None),
             update_health: RwSignal::new(None),
