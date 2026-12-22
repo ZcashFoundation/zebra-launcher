@@ -179,8 +179,9 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 /// What answers a command once it has run: its value's JSON, or why not.
 pub type Done = Result<Vec<u8>, Fail>;
 
-/// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths` and whose
-/// follow mode runs `follow`, with `file` the `headless.toml` applied.
+/// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths`, with
+/// `file` the `headless.toml` applied and `started` the one Zeal started with, whose follow mode
+/// and GeoIP table run until a restart.
 pub async fn run(
     cmd: WebCmd,
     a: Args,
@@ -188,13 +189,14 @@ pub async fn run(
     zeal: &Zeal,
     paths: &Paths,
     file: Arc<Config>,
-    follow: &FollowConfig,
+    started: &Config,
 ) -> Done {
     use WebCmd::*;
     let (registry, recorder) = (&zeal.registry, &zeal.recorder);
     let id = || a.node.as_ref().ok_or(Fail::Bad);
     let node = || Ok::<_, Fail>(registry.node(id()?)?);
     let unanswered = "the history recorder did not answer";
+    let follow = &started.zeal.follow;
     match cmd {
         ListNodes => json(registry.infos()),
         GetStatus => json(node()?.supervisor.status()),
@@ -334,7 +336,7 @@ pub async fn run(
         }
         RefreshReleases => ok(zeal.releases.refresh().await),
         Geoip => match has(a.action)? {
-            GeoCmd::Cancel if file.geoip => Err(DECLARED.into()),
+            GeoCmd::Cancel if started.geoip => Err(DECLARED.into()),
             action => match zeal.geo.cmds.try_send(action) {
                 Err(TrySendError::Closed(_)) => Err("the GeoIP task has stopped".into()),
                 // Full only while the table builds, which drops the commands sent meanwhile.

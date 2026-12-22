@@ -181,7 +181,7 @@ owner of their own.
 | A node added on the website, or one follow mode made and no longer runs | The website | Everything. Neither a start nor a reload touches it |
 | `status_addr`, `[alerts]`, `[perf]` and `[map] crawl`, when the file sets them | The file | See them. A change gets the same 422 as a file node |
 | The same settings, when the file leaves them out | The website | Change them: a reload keeps them |
-| `[map] geoip = true` | The file | Fetch the newest table. Cancel gets 422 |
+| `[map] geoip = true` in the file Zeal started with (a change waits for a restart) | The file | Fetch the newest table. Cancel gets 422 |
 | The webhook and heartbeat URLs | The file, the environment or `launcher.json` | Neither see nor change them |
 
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is

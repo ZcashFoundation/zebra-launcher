@@ -2098,3 +2098,45 @@ fn a_reloads_settings_are_the_files_while_it_still_stops_a_node() {
         setup.stderr()
     );
 }
+
+/// `[map] geoip` waits for a restart, and so does its Cancel: Zeal keeps the table current as the
+/// file it started with says, so a reload that turns geoip on leaves Cancel to the website.
+#[test]
+fn geoip_cancel_follows_the_file_zeal_started_with() {
+    let setup = Setup::new(0, "");
+    let port = free_ports(1)[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&web);
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let a = signed_in(port, &admin);
+    let cancel = || invoke(port, &a, "geoip", r#"{"action":"cancel"}"#);
+    assert_eq!(cancel(), ("200".into(), "null".into()));
+
+    // `[perf]` shows when the reload applied.
+    setup.write(&format!(
+        "{web}[map]\ngeoip = true\n[perf]\nenabled = false\n"
+    ));
+    sighup(&child);
+    let launcher_json = setup.dir.path().join("data/launcher.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if saved["perf"]["enabled"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(setup.stderr().contains("[map] geoip"), "{}", setup.stderr());
+    assert_eq!(cancel(), ("200".into(), "null".into()));
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
