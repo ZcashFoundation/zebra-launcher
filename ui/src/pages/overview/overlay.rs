@@ -99,7 +99,8 @@ pub fn overlay(
 }
 
 /// Takes `result`, the answer to `want` asked from `since`, into `held`, and keeps `failing`.
-/// The text for the banner, for the first failure of a streak only.
+/// The text for the banner, for the first failure of a streak only; nothing once the overlay
+/// went.
 fn land(
     wanted: Memo<Option<Ask>>,
     held: RwSignal<Option<(Ask, Kind)>>,
@@ -111,9 +112,11 @@ fn land(
     let span = span_of(want.1);
     let was = failing.try_update_value(|f| std::mem::replace(f, result.is_err()));
     match result {
-        // An answer to an ask no longer wanted is dropped.
-        Ok(reply) if wanted.get_untracked().as_ref() == Some(&want) => {
-            held.update(|held| {
+        // An answer to an ask no longer wanted is dropped, and so is one that lands after the
+        // overlay went (it is mounted only while the Overview is shown): reading its disposed
+        // values would panic.
+        Ok(reply) if wanted.try_get_untracked().flatten().as_ref() == Some(&want) => {
+            held.try_update(|held| {
                 let kept = held
                     .take()
                     .filter(|(ask, _)| since.is_some() && *ask == want);
@@ -281,5 +284,48 @@ mod tests {
             (data.series[0].values[0], data.series[1].values[0]),
             (0.0, 0.0)
         );
+    }
+
+    /// Sweep 5, W7: the overlay is mounted only while the Overview is shown, so an answer can
+    /// land after it went. Its check of what the overlay wants read the disposed memo, which
+    /// panics, and in wasm stops the whole UI. Now the answer is dropped, and so is a failure:
+    /// the failure streak was the overlay's.
+    #[test]
+    fn an_answer_that_lands_after_the_overview_went_is_dropped() {
+        let app = Owner::new();
+        app.with(|| {
+            let want: Ask = (SeriesKind::CpuCores, Range::Hour1, vec!["zebrad-a".into()]);
+            let page = app.child();
+            let (wanted, held, failing) = page.with(|| {
+                let shown = want.clone();
+                (
+                    Memo::new(move |_| Some(shown.clone())),
+                    RwSignal::new(None::<(Ask, Kind)>),
+                    StoredValue::new(false),
+                )
+            });
+            assert_eq!(wanted.get_untracked(), Some(want.clone()));
+            page.cleanup();
+            let reply = SeriesReply {
+                at: 1_765_000_000,
+                since: None,
+                series: Vec::new(),
+            };
+            assert_eq!(
+                land(wanted, held, failing, want.clone(), None, Ok(reply)),
+                None
+            );
+            assert_eq!(
+                land(
+                    wanted,
+                    held,
+                    failing,
+                    want,
+                    None,
+                    Err(api::ApiError("timed out".into()))
+                ),
+                None
+            );
+        });
     }
 }
