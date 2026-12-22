@@ -72,7 +72,7 @@ follow_min_free_gb = { zebrad = 350, zakura = 40 }
 
 [perf]
 enabled = true                       # default true
-baseline = { mainnet = "zebrad-v7-3-0" }   # default: each network's first zebrad node with figures
+baseline = { mainnet = "zebrad-v8-0-0" }   # default: each network's first zebrad node with figures
 
 [map]
 crawl = false                        # Network crawling: every reachable Zcash node sees this IP
@@ -85,9 +85,9 @@ admin_token = ""                     # "sha256:<64 hex>", from `zeal-headless to
 viewer_token = ""                    # optional read-only token, from `zeal-headless token viewer`
 
 [[node]]
-id = "zebrad-v7-3-0"
+id = "zebrad-v8-0-0"
 kind = "zebrad"                      # "zebrad" or "zakura"
-program = { release = "v7.3.0" }     # or { file = "/opt/zebrad-main/zebrad" }
+program = { release = "v8.0.0" }     # or { file = "/opt/zebrad-main/zebrad" }
 network = "mainnet"                  # "mainnet" or "testnet"
 # ports = { p2p = 28233, rpc = 28232, metrics = 19999, health = 18080 }   # each optional
 
@@ -252,7 +252,7 @@ each kind as nodes on `follow_network`, as consmon does: the window of `[release
 releases ([MULTI-NODE.md](MULTI-NODE.md#releases)). Once a minute, from a minute after the
 start:
 
-- A release new in the window gets a node `<kind>-<tag>-<network>` (`zebrad-v7-3-0-mainnet`) in
+- A release new in the window gets a node `<kind>-<tag>-<network>` (`zebrad-v8-0-0-mainnet`) in
   `<data>/nodes`, running that release, set to start at launch, pruned if it is a Zakura and
   `follow_prune` is on, and started at once. Only when the volume of `<data>/nodes` has
   `follow_min_free_gb` free for it beyond what each node follow mode made, the newer releases'

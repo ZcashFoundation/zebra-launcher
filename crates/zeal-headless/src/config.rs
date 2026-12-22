@@ -102,7 +102,7 @@ struct Perf {
     baseline: Baseline,
 }
 
-/// `baseline = { mainnet = "zebrad-v7-3-0" }`, each optional.
+/// `baseline = { mainnet = "zebrad-v8-0-0" }`, each optional.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline {
@@ -148,7 +148,7 @@ struct Node {
     prune: bool,
 }
 
-/// `{ release = "v7.3.0" }` or `{ file = "/opt/zebrad" }`; `bundled` is read only to refuse it.
+/// `{ release = "v8.0.0" }` or `{ file = "/opt/zebrad" }`; `bundled` is read only to refuse it.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Program {
