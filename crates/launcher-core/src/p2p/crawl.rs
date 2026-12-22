@@ -332,7 +332,11 @@ impl<S: BuildHasher> Crawl<S> {
     /// its connection as a listener connection, `Some((id, until))`: while the sample is short and
     /// the node is eligible but for the gap, which this same contact fills. The listener's own
     /// dial 150 s later would need a free slot again, which a nearly full remote seldom has.
+    /// None while the daily budget is spent or the first pass waits, as for [`next`](Self::next).
     pub fn adopt(&mut self, at: PeerAddr, now: u64) -> Option<(u64, u64)> {
+        if self.paused || now < self.hold.unwrap_or(0) {
+            return None;
+        }
         let kept = ipv4(at.to_connect().ip())?;
         match self.listen(Some(kept), now)? {
             Dial::Listen { id, until, .. } => Some((id, until)),
@@ -1377,6 +1381,23 @@ mod tests {
         assert_eq!(rested, None, "resting 6 h from the sample");
         crawl.done(nth(1), Ok(reached(100_000)), until + REPROBE);
         assert!(crawl.adopt(nth(1), until + REPROBE).is_some());
+    }
+
+    /// A probe that gets in after the daily budget paused the crawl keeps no connection: the
+    /// pause closes the sample, so the node would only rest 6 h from it.
+    #[test]
+    fn a_probe_that_gets_in_while_paused_keeps_no_connection() {
+        let mut crawl = Test::default();
+        crawl.own(100_000, [], [], BUILT, T0);
+        seed(&mut crawl, [nth(1)], T0);
+        crawl.budget([0, 0], T0);
+        assert!(crawl.next(T0).is_some(), "a probe");
+        let now = T0 + SECOND;
+        crawl.budget([DAILY, 0], now);
+        assert!(crawl.paused);
+        crawl.done(nth(1), Ok(reached(100_000)), now);
+        assert_eq!(crawl.adopt(nth(1), now), None, "paused");
+        assert!(crawl.open.is_empty());
     }
 
     // First sightings.
