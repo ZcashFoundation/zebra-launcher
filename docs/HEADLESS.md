@@ -183,7 +183,7 @@ running config stays. A new `data_dir` (the log names the folder that waits for 
 node whose kind, network or `prune` changed, is logged as an error and changes nothing but the
 tokens: the rest of the running config stays. A node that cannot be added, changed or removed
 (one still starting cannot be removed) is logged, and the rest applies; a later SIGHUP tries it
-again. A change refused for a port another change of the reload frees is tried again once that
+again, and a node the file no longer names can be removed on the website meanwhile. A change refused for a port another change of the reload frees is tried again once that
 one is made, but two nodes cannot swap ports in one reload (move one to a free port first): a
 node stopped for new ports it cannot have starts again on its old ones. A restart that fails (a
 release that cannot be downloaded) leaves a node whose program alone changed running as it was,

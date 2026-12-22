@@ -283,12 +283,12 @@ pub async fn run(
                 || update.ports.as_ref().is_some_and(|p| *p != spec.ports)
                 || update.network.is_some_and(|n| n != spec.network)
             {
-                owned(&spec, follow)?;
+                owned(&spec, &file.zeal, follow)?;
             }
             json(registry.update(id()?, update).await?)
         }
         RemoveNode => {
-            owned(&node()?.spec(), follow)?;
+            owned(&node()?.spec(), &file.zeal, follow)?;
             json(registry.remove(id()?, has(a.delete_data)?).await?)
         }
         StartNode | StartNodeKillingStale => {
@@ -357,11 +357,13 @@ fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
 }
 
-/// Refuses removing `node`, or changing its program, ports or network, when the file made it,
-/// or `follow` made it and still runs its kind on its network.
-fn owned(node: &NodeSpec, follow: &FollowConfig) -> Result<(), Fail> {
+/// Refuses removing `node`, or changing its program, ports or network, when the file made it
+/// and the applied `file` still names it (a reload's removal may have failed), or `follow` made
+/// it and still runs its kind on its network.
+fn owned(node: &NodeSpec, file: &Headless, follow: &FollowConfig) -> Result<(), Fail> {
     let runs = follow.kinds.contains(&node.kind) && follow.network == node.network;
-    match (node.from_file, node.followed && runs) {
+    let named = node.from_file && file.nodes.iter().any(|n| n.id == node.id);
+    match (named, node.followed && runs) {
         (true, _) => Err(DECLARED.into()),
         (_, true) => Err(FOLLOWED.into()),
         _ => Ok(()),
@@ -552,15 +554,16 @@ mod tests {
     #[test]
     fn a_node_of_the_file_or_of_follow_mode_is_the_files() {
         let mut node = NodeSpec::first(Network::Testnet);
+        let named = Headless::default();
         let follow = FollowConfig {
             kinds: vec![NodeKind::Zebrad],
             network: Network::Testnet,
             ..FollowConfig::default()
         };
-        assert_eq!(said(owned(&node, &follow)), "accepted");
+        assert_eq!(said(owned(&node, &named, &follow)), "accepted");
         node.followed = true;
         assert_eq!(
-            said(owned(&node, &follow)),
+            said(owned(&node, &named, &follow)),
             "made by headless.toml's [releases] follow, which removes it when its release leaves \
              the window"
         );
@@ -573,15 +576,42 @@ mod tests {
             ..follow.clone()
         };
         for orphaned in [FollowConfig::default(), elsewhere, zakura] {
-            assert_eq!(said(owned(&node, &orphaned)), "accepted", "{orphaned:?}");
+            assert_eq!(
+                said(owned(&node, &named, &orphaned)),
+                "accepted",
+                "{orphaned:?}"
+            );
         }
         node.from_file = true;
+        let named = Headless {
+            nodes: vec![node.clone()],
+            ..Headless::default()
+        };
         for follow in [follow, FollowConfig::default()] {
             assert_eq!(
-                said(owned(&node, &follow)),
+                said(owned(&node, &named, &follow)),
                 "declared in headless.toml: edit the file and reload"
             );
         }
+    }
+
+    /// A node the applied file no longer names is the website's, though the reload that dropped
+    /// it could not remove it (it was starting): the edit is made, and the website may finish it.
+    #[test]
+    fn a_node_the_applied_file_no_longer_names_is_the_websites() {
+        let mut node = NodeSpec::first(Network::Testnet);
+        node.from_file = true;
+        let follow = FollowConfig::default();
+        let named = Headless {
+            nodes: vec![node.clone()],
+            ..Headless::default()
+        };
+        assert_eq!(
+            said(owned(&node, &named, &follow)),
+            "declared in headless.toml: edit the file and reload"
+        );
+        let dropped = Headless::default();
+        assert_eq!(said(owned(&node, &dropped, &follow)), "accepted");
     }
 
     /// The `headless.toml` of `text`, from a folder that is gone once it is read.
