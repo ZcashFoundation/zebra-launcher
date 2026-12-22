@@ -1028,9 +1028,6 @@ fn sighup_moves_ports_between_nodes_in_one_reload() {
     );
 }
 
-/// A node follow mode made that a reload's file names becomes the file's at once, in the running
-/// registry, which saves it to launcher.json: follow mode no longer touches it, even when its
-/// program and ports stay as they were.
 /// A node's stop grace, as the website may raise it in launcher.json, and the website's drain
 /// lengthen the stop that `check`'s TimeoutStopSec must cover.
 #[test]
@@ -1065,6 +1062,9 @@ fn check_covers_the_longest_stop_grace_and_the_website_drain() {
     assert_eq!(stop(&setup), 340);
 }
 
+/// A node follow mode made that a reload's file names becomes the file's at once, in the running
+/// registry, which saves it to launcher.json: follow mode no longer touches it, even when its
+/// program and ports stay as they were.
 #[test]
 fn sighup_hands_a_followed_node_to_the_file() {
     let setup = Setup::new(1, "");
