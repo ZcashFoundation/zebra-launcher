@@ -55,7 +55,7 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 |---|---|
 | `POST /api/v1/login` with `{"token":"..."}` | 204 with a new session's cookie. 401 with the fixed body `not signed in` for any other token. The body is at most 256 bytes (413) and must arrive within 2 s (408) |
 | `POST /api/v1/logout` | 204, ending the session, with the cookie cleared (`Max-Age=0`) |
-| `GET /api/v1/session` | 200 with `{role, expires_in, name, version, ui_build, default_data_dir, releases_offered, bundled_offered}` (launcher-types' `WebSession`) |
+| `GET /api/v1/session` | 200 with `{role, expires_in, name, version, ui_build, default_data_dir, releases_offered}` (launcher-types' `WebSession`) |
 | Any other `/api/` route without a session, the session route included | 401 with the fixed body, which names no server, version or path |
 | `GET` or `HEAD` to the sign-in or sign-out routes, or another method than `GET` to the session's | 405 |
 

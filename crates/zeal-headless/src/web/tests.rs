@@ -562,7 +562,7 @@ async fn a_token_signs_in_only_as_the_role_of_the_key_that_holds_it() {
     let about: serde_json::Value = serde_json::from_str(&text(&session)).expect("json");
     assert_eq!(about["role"], "viewer");
     assert_eq!(about["name"], "bench");
-    assert_eq!(about["bundled_offered"], false);
+    assert!(about.get("bundled_offered").is_none());
     let stop = [LOCAL[0], LOCAL[1], JSON, ("cookie", &cookie)];
     let refused = web
         .send("POST", "/api/v1/invoke/stop_node", &stop, "{}")

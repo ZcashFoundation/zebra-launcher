@@ -277,7 +277,6 @@ impl Site {
                     default_data_dir: self.started.data_dir.display().to_string(),
                     // zeal-headless runs on Linux only, where Zebra and Zakura publish binaries.
                     releases_offered: true,
-                    bundled_offered: false,
                 });
                 self.json(StatusCode::OK, json)
             }

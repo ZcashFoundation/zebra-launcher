@@ -38,8 +38,6 @@ pub struct WebSession {
     pub default_data_dir: String,
     /// Whether the server runs the releases Zeal downloads.
     pub releases_offered: bool,
-    /// Whether the server offers a bundled zebrad: never.
-    pub bundled_offered: bool,
 }
 
 /// `web_poll`: whole, what the desktop's `nodes`, `status`, `herd` and `tick` events bring.
@@ -69,7 +67,6 @@ mod tests {
             ui_build: Some("0123456789abcdef".into()),
             default_data_dir: "/var/lib/zeal".into(),
             releases_offered: true,
-            bundled_offered: false,
         };
         let json = serde_json::to_value(&session).expect("a session serializes");
         let mut keys: Vec<&str> = (json.as_object().expect("an object").keys())
@@ -83,7 +80,6 @@ mod tests {
             "ui_build",
             "default_data_dir",
             "releases_offered",
-            "bundled_offered",
         ];
         keys.sort_unstable();
         expected.sort_unstable();
