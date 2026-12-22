@@ -484,7 +484,7 @@ async fn a_file_that_does_not_decompress_is_invalid_and_one_past_a_cap_too_large
     for (case, file, limits, kind) in [
         ("truncated", truncated, LIMITS, GeoFail::Invalid),
         ("a wrong CRC", crc, LIMITS, GeoFail::Invalid),
-        ("over the uncompressed cap", good.clone(), bytes, GeoFail::TooLarge),
+        ("over the size cap", good.clone(), bytes, GeoFail::TooLarge),
         ("over the row cap", good, rows, GeoFail::TooLarge),
     ] {
         let (addr, _) = serve(Site::from([("2026-12", Answer::File(file))])).await;
