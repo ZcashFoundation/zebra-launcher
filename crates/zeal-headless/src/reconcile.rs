@@ -17,17 +17,20 @@ use crate::config::{self, Config};
 /// Reads the config again at each SIGHUP and applies it over the one `applied` holds. Each file
 /// loaded goes to `loaded` at once, even while an earlier reload still applies (its nodes take
 /// their stop grace), so the website's tokens change before a new data_dir or the nodes can hold
-/// them up; `applied` gets it once it applied. Reloads apply one at a time, each the newest file
-/// loaded. One that cannot be read or applied is logged, and the one before stays.
+/// them up; `applied` gets it once its settings keys applied, before its nodes wait on their
+/// stops, so the website refuses changing them from then on. Reloads apply one at a time, each
+/// the newest file loaded. One that cannot be read or applied is logged, and the one before
+/// stays.
 pub async fn on_sighup(
     zeal: Zeal,
     hup: Signal,
     loaded: watch::Sender<Arc<Config>>,
     applied: watch::Sender<Arc<Config>>,
 ) {
+    let owns = applied.clone();
     let apply = |old: Arc<Config>, next| {
-        let zeal = zeal.clone();
-        async move { apply(&zeal, &old, next).await }
+        let (zeal, owns) = (zeal.clone(), owns.clone());
+        async move { apply(&zeal, &old, next, &owns).await }
     };
     reload(hup, loaded, applied, apply).await
 }
@@ -97,10 +100,16 @@ async fn file_keys(settings: &SettingsHandle, file: Arc<Config>) -> Result<(), S
     saved.await.map(drop).map_err(|err| err.to_string())
 }
 
-/// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
-/// the rest still applies. The ports of the nodes removed or moved are free before any node
-/// is added or changed.
-async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Config>, String> {
+/// Applies `next` over `old`, sending it to `owns` once its settings keys applied: what it names
+/// is the file's on the website from then on. A node that cannot be added, changed or removed is
+/// logged, and the rest still applies. The ports of the nodes removed or moved are free before
+/// any node is added or changed.
+async fn apply(
+    zeal: &Zeal,
+    old: &Config,
+    next: Arc<Config>,
+    owns: &watch::Sender<Arc<Config>>,
+) -> Result<Arc<Config>, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;
@@ -115,6 +124,7 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
         );
     }
     file_keys(&zeal.settings, Arc::clone(&next)).await?;
+    owns.send_replace(Arc::clone(&next));
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();

@@ -173,7 +173,8 @@ nodes in the same way:
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
   win over the file's. `[perf]` applies at the Alerts task's next tick, and `[map] crawl` at
   once: the crawler starts or stops. Only the settings the file sets change: one the website
-  set that the file leaves out stays.
+  set that the file leaves out stays. The website refuses a change to those the file sets as
+  soon as they apply, while the reload still stops nodes.
 - A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key,
   and an `admin_token` added or removed (the website listens only with one), waits for a
   restart, which the log says.

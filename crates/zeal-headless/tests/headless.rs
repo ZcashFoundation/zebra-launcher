@@ -2045,3 +2045,56 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
         setup.stderr()
     );
 }
+
+/// A setting the reloaded file sets is the file's once the reload applied it, though the reload
+/// still waits on a dropped node's stop: the website cannot overwrite it meanwhile.
+#[test]
+fn a_reloads_settings_are_the_files_while_it_still_stops_a_node() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(5);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!("{web}{}", node(0, &ports[1..])));
+    let stop = [("FAKE_ZEBRAD_STOP_DELAY_MS", "15000")];
+    let (mut child, notify) = setup.run_with("ok", &stop);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    setup.status_until(|doc| states(doc) == [("fake-0".into(), "running".into())]);
+    let a = signed_in(port, &admin);
+    let (_, body) = invoke(port, &a, "get_settings", "{}");
+    let mut settings: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(settings["perf"]["enabled"], true);
+
+    // The reload turns perf off and drops fake-0, whose stop takes 15 s.
+    setup.write(&format!("{web}[perf]\nenabled = false\n"));
+    sighup(&child);
+    let launcher_json = setup.dir.path().join("data/launcher.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if saved["perf"]["enabled"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let ids: Vec<_> = (setup.saved_nodes().iter())
+        .filter_map(|node| node["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids, ["fake-0"], "the reload still stops it");
+    settings["perf"]["enabled"] = true.into();
+    let body = serde_json::json!({ "settings": settings }).to_string();
+    let declared = "\"declared in headless.toml: edit the file and reload\"";
+    assert_eq!(
+        invoke(port, &a, "set_settings", &body),
+        ("422".into(), declared.into())
+    );
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
