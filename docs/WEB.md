@@ -211,7 +211,7 @@ sees what the desktop shows. A viewer token is as sensitive as that data.
 | Peer IPs, ports and user agents; the Peers page's prefixes and counts; address books; the map | yes | yes | no |
 | Node logs, which hold peer IPs and paths | yes | yes | no |
 | zebrad.toml, data and program paths, pids, process names | yes | yes | no |
-| The credentials in a node's config file, such as Zakura's `zakura_node_secret_key` | yes | no | no |
+| The credentials in a node's config file, such as Zakura's `zakura_node_secret_key`, also where a node's log quotes them | yes | no | no |
 | `check_program`, `free_space` | yes | no | no |
 | Tokens, session ids, webhook and heartbeat URLs, diagnostics | never | never | never |
 | The page and its files, which hold no data | yes | yes | yes |

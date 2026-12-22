@@ -202,7 +202,7 @@ pub async fn run(
         // whole ring for a `since` past its newest line (a node made again).
         LogHistory => {
             let subscription = node()?.supervisor.subscribe().await?;
-            Ok(cut(&subscription.from_seq(has(a.since)?).history))
+            Ok(cut(&subscription.from_seq(has(a.since)?).history, role))
         }
         ReadConfig => {
             let paths = node()?.paths;
@@ -425,11 +425,21 @@ fn names(nodes: Option<Vec<String>>) -> Result<Vec<String>, Fail> {
     Ok(nodes)
 }
 
-/// `lines` as a JSON list of at most [`LOG_ANSWER`] bytes, but at least one line.
-fn cut(lines: &[Arc<LogLine>]) -> Vec<u8> {
+/// `lines` as a JSON list of at most [`LOG_ANSWER`] bytes, but at least one line. A viewer's
+/// lines have their credentials redacted, as diagnostics redacts a log: a TOML parse error
+/// quotes the line of the config it refused, which may hold Zakura's node key.
+fn cut(lines: &[Arc<LogLine>], role: Role) -> Vec<u8> {
     let mut list = b"[".to_vec();
     for line in lines {
-        let json = json_of(&**line);
+        let json = if role == Role::Viewer {
+            let message = diagnostics::redact_lines(&line.message);
+            json_of(&LogLine {
+                message,
+                ..LogLine::clone(line)
+            })
+        } else {
+            json_of(&**line)
+        };
         if list.len() > 1 {
             if list.len() + json.len() + 2 > LOG_ANSWER {
                 break;
@@ -490,13 +500,35 @@ mod tests {
             list.iter().map(|line| line.seq).collect()
         };
         let three = [line(1, 100), line(2, 100), line(3, 100)];
-        let answer = cut(&three);
+        let answer = cut(&three, Role::Admin);
         assert!(answer.len() <= LOG_ANSWER, "{}", answer.len());
         assert_eq!(lines(answer), [1, 2]);
-        assert_eq!(lines(cut(&three[2..])), [3]);
+        assert_eq!(lines(cut(&three[2..], Role::Admin)), [3]);
         let large = [line(4, 300), line(5, 1)];
-        assert_eq!(lines(cut(&large)), [4]);
-        assert_eq!(cut(&[]), b"[]");
+        assert_eq!(lines(cut(&large, Role::Admin)), [4]);
+        assert_eq!(cut(&[], Role::Admin), b"[]");
+    }
+
+    /// A viewer sees no credential a node's log quotes, such as the line of its config a TOML
+    /// parse error prints; an admin sees the lines as the node printed them.
+    #[test]
+    fn a_viewer_gets_node_logs_with_credentials_redacted() {
+        let line = |seq, message: &str| {
+            let mut line = LogLine::gap_marker(0, seq);
+            line.message = message.into();
+            Arc::new(line)
+        };
+        let ring = [
+            line(1, "3 | zakura_node_secret_key = \"SECRET\""),
+            line(2, "x secret=s3"),
+            line(3, "synced"),
+        ];
+        let text = |role| String::from_utf8(cut(&ring, role)).expect("JSON is UTF-8");
+        let viewer = text(Role::Viewer);
+        assert!(!viewer.contains("SECRET") && !viewer.contains("s3"), "{viewer}");
+        assert!(viewer.contains("synced") && viewer.contains("[redacted]"), "{viewer}");
+        let admin = text(Role::Admin);
+        assert!(admin.contains("SECRET") && admin.contains("s3"), "{admin}");
     }
 
     /// The error a refusal gives, as text.

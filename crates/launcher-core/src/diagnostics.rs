@@ -297,7 +297,7 @@ fn redact_table(table: &mut dyn TableLike) -> bool {
 /// TOML, `key=value` in a log's fields) replaced by `"[redacted]"`. It covers what a TOML
 /// parser does not see: keys in comments, a file that does not parse, and the line a TOML
 /// parse error quotes in a log.
-fn redact_lines(text: &str) -> String {
+pub fn redact_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
