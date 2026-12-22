@@ -486,6 +486,12 @@ fn crawling_asks_one_getblock_per_block_within_the_bucket() {
         printed(&child.stdout),
         printed(&child.stderr)
     );
+    // A name that matches no test runs none and still exits 0.
+    assert!(
+        printed(&child.stdout).contains("test result: ok. 1 passed"),
+        "the child ran no crawl test\n{}",
+        printed(&child.stdout)
+    );
 }
 
 async fn crawling_asks_one_getblock_per_block() {
