@@ -322,8 +322,9 @@ impl Rules {
         }
         record.start_height = record.start_height.or(stats.map(|s| s.height));
         // A starting node's first rows have no height yet: Efficiency counts blocks from the
-        // first row with one, and a heightless row stays only until then.
-        let high = |row: &Row| row.height.is_some();
+        // first row with one, and a heightless row stays only until then, or until SYNCED,
+        // after which the record stays as it was.
+        let high = |row: &Row| row.height.is_some() || record.synced_at.is_some();
         let start = record.at_start.filter(high);
         record.at_start = start
             .or(node.counters.filter(high))
@@ -1350,6 +1351,43 @@ mod tests {
         assert_eq!(
             record.at_start.map(|row| (row.height, row.cpu_secs)),
             Some((Some(0), 10.0))
+        );
+    }
+
+    #[test]
+    fn a_synced_record_keeps_its_start_row() {
+        // A record saved after SYNCED keeps its start row, even a heightless one an older build
+        // saved: a later row would come after its sync row and empty the sync's spans.
+        let mut fake = Fake::new();
+        let heightless = Row {
+            cpu_secs: 1.0,
+            ..Row::default()
+        };
+        fake.rules.state.sync.insert(
+            id("alpha"),
+            SyncRecord {
+                start_height: Some(0),
+                synced_at: Some(600),
+                at_start: Some(heightless),
+                ..SyncRecord::default()
+            },
+        );
+        let later = |wall| {
+            look(vec![NodeObs {
+                stats: Some(stats(3_000_000, 3_000_000, wall)),
+                counters: Some(Row {
+                    height: Some(3_000_000),
+                    cpu_secs: 900.0,
+                    ..Row::default()
+                }),
+                ..node("alpha", Phase::Running)
+            }])
+        };
+        assert_eq!(fake.step(30, later), []);
+        let record = &fake.rules.state.sync[&id("alpha")];
+        assert_eq!(
+            record.at_start.map(|row| (row.height, row.cpu_secs)),
+            Some((None, 1.0))
         );
     }
 
