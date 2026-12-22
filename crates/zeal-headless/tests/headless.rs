@@ -1926,6 +1926,10 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
             "update_node",
             fake0(serde_json::json!({"network": "mainnet"})),
         ),
+        (
+            "update_node",
+            fake0(serde_json::json!({"autostart": false})),
+        ),
     ] {
         assert_eq!(call(&a, name, body), declared, "{name}");
     }

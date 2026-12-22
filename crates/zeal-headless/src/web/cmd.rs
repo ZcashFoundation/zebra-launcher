@@ -282,6 +282,7 @@ pub async fn run(
             if update.program.as_ref().is_some_and(|p| *p != spec.program)
                 || update.ports.as_ref().is_some_and(|p| *p != spec.ports)
                 || update.network.is_some_and(|n| n != spec.network)
+                || update.autostart.is_some_and(|on| !on && spec.autostart)
             {
                 owned(&spec, &file.zeal, follow)?;
             }
@@ -357,9 +358,9 @@ fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
 }
 
-/// Refuses removing `node`, or changing its program, ports or network, when the file made it
-/// and the applied `file` still names it (a reload's removal may have failed), or `follow` made
-/// it and still runs its kind on its network.
+/// Refuses removing `node`, changing its program, ports or network, or turning off its start at
+/// launch, when the file made it and the applied `file` still names it (a reload's removal may
+/// have failed), or `follow` made it and still runs its kind on its network.
 fn owned(node: &NodeSpec, file: &Headless, follow: &FollowConfig) -> Result<(), Fail> {
     let runs = follow.kinds.contains(&node.kind) && follow.network == node.network;
     let named = node.from_file && file.nodes.iter().any(|n| n.id == node.id);
