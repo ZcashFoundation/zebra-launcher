@@ -195,6 +195,7 @@ async fn install(config: &GeoConfig, out: &Out, month: String) -> Result<Arc<Geo
     match tokio::task::spawn_blocking(build).await {
         Ok(Ok(table)) => Ok(Arc::new(table)),
         Ok(Err(TableError::Io(_))) => Err(GeoFail::Disk),
+        Ok(Err(TableError::TooLarge(_))) => Err(GeoFail::TooLarge),
         _ => Err(GeoFail::Invalid),
     }
 }

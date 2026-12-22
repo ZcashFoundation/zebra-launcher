@@ -470,20 +470,22 @@ async fn the_client_puts_no_time_limit_on_a_download() {
 }
 
 #[tokio::test]
-async fn a_file_that_does_not_decompress_or_passes_the_uncompressed_cap_is_invalid() {
+async fn a_file_that_does_not_decompress_is_invalid_and_one_past_a_cap_too_large() {
     let good = gz(CSV);
     let truncated = good[..good.len() - 4].to_vec();
     let mut crc = good.clone();
     let at = crc.len() - 8;
     crc[at] ^= 1;
-    let small = Limits {
+    let bytes = Limits {
         bytes: 100,
         ..LIMITS
     };
-    for (case, file, limits) in [
-        ("truncated", truncated, LIMITS),
-        ("a wrong CRC", crc, LIMITS),
-        ("over the uncompressed cap", good, small),
+    let rows = Limits { rows: 2, ..LIMITS };
+    for (case, file, limits, kind) in [
+        ("truncated", truncated, LIMITS, GeoFail::Invalid),
+        ("a wrong CRC", crc, LIMITS, GeoFail::Invalid),
+        ("over the uncompressed cap", good.clone(), bytes, GeoFail::TooLarge),
+        ("over the row cap", good, rows, GeoFail::TooLarge),
     ] {
         let (addr, _) = serve(Site::from([("2026-12", Answer::File(file))])).await;
         let root = tempfile::tempdir().expect("tempdir");
@@ -493,7 +495,6 @@ async fn a_file_that_does_not_decompress_or_passes_the_uncompressed_cap_is_inval
         };
         let mut handle = geo::spawn(config);
         fetch(&handle).await;
-        let kind = GeoFail::Invalid;
         let view = until(&mut handle, GeoState::Failed { kind }).await;
         assert!(view.table.is_none(), "{case}");
         assert!(
