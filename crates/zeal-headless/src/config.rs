@@ -42,6 +42,8 @@ const MAX_FREE_GB: u64 = 1_000_000;
 /// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
 /// and a margin.
 const STOP_MARGIN: Duration = Duration::from_secs(30);
+/// The website's writes in flight, which end before the nodes stop: up to 10 s.
+const WEB_DRAIN: Duration = Duration::from_secs(10);
 /// Where the website listens by default.
 const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9901);
 /// The warnings `check` prints and a start logs ([`Config::warnings`]).
@@ -407,8 +409,9 @@ fn hostname() -> String {
 }
 
 impl Config {
-    /// The plan `check` prints. URLs show as the first 8 hex digits of their sha256.
-    pub fn plan(&self) -> String {
+    /// The plan `check` prints, with `grace` the longest stop grace of the nodes a start would
+    /// have. URLs show as the first 8 hex digits of their sha256.
+    pub fn plan(&self, grace: Duration) -> String {
         let (saved, z) = ("as launcher.json has it".to_string(), &self.zeal);
         let addr = z.status_addr.map_or(saved.clone(), |addr| {
             addr.map_or("off".into(), |addr| addr.to_string())
@@ -470,9 +473,14 @@ impl Config {
             let program = node.program.label(node.kind);
             format!("node          {id}: {kind} on {network}{pruned}, {program}{ports}")
         }));
-        // The nodes stop side by side, each within its cap; then the history and the outbox.
-        let cap = supervisor::shutdown_cap(Duration::from_secs(DEFAULT_STOP_GRACE_SECS));
-        let stop = cap.saturating_add(STOP_MARGIN).as_secs();
+        // The website's writes end first; then the nodes stop side by side, each within its cap;
+        // then the history and the outbox.
+        let drain = self.web.listen.map_or(Duration::ZERO, |_| WEB_DRAIN);
+        let cap = supervisor::shutdown_cap(grace);
+        let stop = drain
+            .saturating_add(cap)
+            .saturating_add(STOP_MARGIN)
+            .as_secs();
         lines.push(format!("TimeoutStopSec={stop} or more"));
         lines.join("\n")
     }

@@ -307,8 +307,11 @@ sudo systemctl enable --now zeal-headless
 - **Reload.** `ExecReload` runs `check` first, so `systemctl reload` fails on a broken file,
   then sends SIGHUP.
 - **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
-  `TimeoutStopSec` must cover their stop: `check` prints the least value (100 s with the
-  default grace); the unit has 130.
+  `TimeoutStopSec` must cover the website's drain, their stop and the history's and the
+  outbox's: `check` prints the least value, from the longest stop grace among the nodes (110 s
+  with the default grace and the website on, 100 s without it); the unit has 130. A node whose
+  grace is raised, on the website or in `launcher.json`, needs a longer `TimeoutStopSec`: run
+  `check` again and raise it in an override (`systemctl edit zeal-headless`).
 - **Restarts.** `Restart=on-failure`, except after exit 2 and 3, which a restart cannot mend.
   Each restart of Zeal restarts its nodes, which are its children.
 - `ProtectHome` is not set, as a picked binary often lives under `/home`.

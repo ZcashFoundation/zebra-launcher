@@ -269,7 +269,7 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
         "follow        off",
         "perf          as launcher.json has it",
         "map           crawl as launcher.json has it, geoip off",
-        "TimeoutStopSec=100",
+        "TimeoutStopSec=110",
     ] {
         assert!(stdout.contains(line), "{line}:\n{stdout}");
     }
@@ -1031,6 +1031,40 @@ fn sighup_moves_ports_between_nodes_in_one_reload() {
 /// A node follow mode made that a reload's file names becomes the file's at once, in the running
 /// registry, which saves it to launcher.json: follow mode no longer touches it, even when its
 /// program and ports stay as they were.
+/// A node's stop grace, as the website may raise it in launcher.json, and the website's drain
+/// lengthen the stop that `check`'s TimeoutStopSec must cover.
+#[test]
+fn check_covers_the_longest_stop_grace_and_the_website_drain() {
+    let setup = Setup::new(1, "");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(100)).code(), Some(0));
+    let file = setup.dir.path().join("data/launcher.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).expect("saved")).expect("json");
+    saved["nodes"][0]["stop_grace_secs"] = 300.into();
+    fs::write(&file, saved.to_string()).expect("launcher.json can be written");
+    let stop = |setup: &Setup| {
+        let plan = setup.check();
+        let stdout = String::from_utf8_lossy(&plan.stdout).into_owned();
+        assert!(plan.status.success(), "{plan:?}");
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="));
+        let secs = line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+        secs.unwrap_or_else(|| panic!("no TimeoutStopSec:\n{stdout}"))
+    };
+    // The website's writes drain first, up to 10 s; then 300 s of grace and the 10 s past it,
+    // the history's flush and the outbox's drain, and a margin.
+    assert_eq!(stop(&setup), 350);
+    // Without the website, no drain.
+    let config = fs::read_to_string(&setup.config).expect("the config");
+    let off = format!("{config}\n[web]\nlisten = \"\"\n");
+    fs::write(&setup.config, off).expect("the config can be written");
+    assert_eq!(stop(&setup), 340);
+}
+
 #[test]
 fn sighup_hands_a_followed_node_to_the_file() {
     let setup = Setup::new(1, "");
