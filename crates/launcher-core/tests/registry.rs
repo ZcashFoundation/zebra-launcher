@@ -2787,6 +2787,71 @@ async fn a_launch_deletes_what_a_cut_short_deletion_left() {
     within(registry.shutdown()).await;
 }
 
+/// Sweep 5 W21: a removal with data of a node in a chosen data folder, cut
+/// short once its chain state was moved aside, leaves `state.deleting` in that
+/// folder, which no listed node names. The next launch deletes it all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_deletes_what_a_cut_short_removal_left_in_a_chosen_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    let big = fx.dir.path().join("big-disk");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "Old")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    // A folder in the chain state whose files cannot be removed: the deletion
+    // stops once the state was moved aside, as a quit there would.
+    let locked = node.state_dir().join("v29").join("testnet");
+    fs::create_dir_all(&locked).expect("a chain");
+    fs::write(locked.join("000001.sst"), b"blocks").expect("a block file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+    if fs::write(locked.join("probe"), b"").is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+    let err = within(fx.registry.remove(&added.id, true))
+        .await
+        .expect_err("the locked folder stays");
+    assert!(matches!(&err, NodeError::LeftBehind { .. }), "{err}");
+    let trash = firstrun::trash_dir(&node.state_dir());
+    fs::set_permissions(
+        trash.join("v29").join("testnet"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("unlock");
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while fs::symlink_metadata(&trash).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(big.exists(), "the chosen folder stays");
+    // Its entry leaves `deleting.json` once the trash is empty.
+    within(async {
+        while fs::read_to_string(fx.paths.deleting_file()).is_ok_and(|json| json.trim() != "[]") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+}
+
 /// A `state` link whose folder was deleted by hand does not keep its node's
 /// folder, and so its id, from going with the node.
 #[cfg(unix)]

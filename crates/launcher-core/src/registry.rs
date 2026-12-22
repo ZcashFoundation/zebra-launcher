@@ -765,9 +765,13 @@ enum Event {
     /// A removal deleted its node's files, or could not.
     Deleted {
         serial: u64,
+        /// The [`trash::Trash::id`] of its chain state.
+        trash: u64,
         result: Result<u64, NodeError>,
         reply: Reply<u64>,
     },
+    /// The sweep at launch emptied these [`trash::Trash`] entries' trash ([`sweep_trash`]).
+    Swept(Vec<u64>),
     /// An add's check of the data folder the user chose ended: the node to
     /// add, or why Zeal cannot use the folder.
     Checked {
@@ -936,6 +940,8 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes: Vec::new(),
         adding: Vec::new(),
         deleting: Vec::new(),
+        trash: Vec::new(),
+        next_trash: 1,
         next_serial: 1,
         stopped_for_update: Vec::new(),
         closed: false,
@@ -945,6 +951,9 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes_tx: watch::channel(Arc::new(Vec::new())).0,
         summaries_tx: watch::channel(Vec::new()).0,
     };
+    actor.trash = trash::load(&actor.config.paths);
+    // `load` numbers its entries from 1, and a list's length fits in a u64.
+    actor.next_trash = actor.trash.len() as u64 + 1;
     let mut specs = actor.settings.nodes();
     let refusal = actor.config.port_in_use.clone();
     let probe = |role, port| refusal(role, port).is_some();
@@ -968,7 +977,12 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
             }
         });
     }
-    sweep_trash(&actor.config.paths, &actor.nodes);
+    sweep_trash(
+        &actor.config.paths,
+        &actor.nodes,
+        actor.trash.clone(),
+        actor.events_tx.clone(),
+    );
     let handle = RegistryHandle {
         cmd: cmd_tx,
         nodes: actor.nodes_tx.subscribe(),
@@ -1617,6 +1631,11 @@ struct Actor {
     /// Removed nodes whose files a removal is deleting, by serial: no node
     /// may take their folders until it has ended.
     deleting: Vec<(u64, NodeSpec)>,
+    /// The chain states removals with data are deleting, or left in their trash, as
+    /// `deleting.json` has them ([`trash`]).
+    trash: Vec<trash::Trash>,
+    /// The next [`trash::Trash::id`].
+    next_trash: u64,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
     /// A shutdown was asked for: no more changes.
@@ -1859,6 +1878,19 @@ impl Actor {
         }
     }
 
+    /// Takes the entries `ids` out of `deleting.json`: their trash is empty.
+    async fn forget_trash(&mut self, ids: &[u64]) {
+        let before = self.trash.len();
+        self.trash.retain(|entry| !ids.contains(&entry.id));
+        if self.trash.len() == before {
+            return;
+        }
+        if let Err(err) = trash::save(&self.config.paths, &self.trash).await {
+            // The entries stay in the file: the next launch finds their trash empty.
+            tracing::warn!(%err, "could not update deleting.json");
+        }
+    }
+
     async fn save(&self, specs: Vec<NodeSpec>) -> Result<(), NodeError> {
         self.settings
             .save_nodes(specs)
@@ -1925,12 +1957,19 @@ impl Actor {
             }
             Event::Deleted {
                 serial,
+                trash,
                 result,
                 reply,
             } => {
                 self.deleting.retain(|(deleting, _)| *deleting != serial);
+                // What a deletion that failed left waits in `deleting.json` for the next
+                // launch.
+                if result.is_ok() {
+                    self.forget_trash(&[trash]).await;
+                }
                 let _ = reply.send(result);
             }
+            Event::Swept(swept) => self.forget_trash(&swept).await,
             Event::Checked { id, result, reply } => {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
@@ -2437,10 +2476,32 @@ impl Actor {
             let _ = reply.send(Err(err));
             return;
         }
+        // The chain state goes in `deleting.json` before the node leaves the list: a quit
+        // during its deletion leaves its trash where no listed node may name it.
+        let trash_id = self.next_trash;
+        if delete_data {
+            let node = &self.nodes[index].handle;
+            self.next_trash += 1;
+            self.trash.push(trash::Trash {
+                state: node.state_dir(),
+                roots: node.data_roots(),
+                id: trash_id,
+            });
+            if let Err(err) = trash::save(&self.config.paths, &self.trash).await {
+                self.trash.pop();
+                self.nodes[index].removing = false;
+                let why = format!("could not note the deletion in deleting.json: {err}");
+                let _ = reply.send(Err(NodeError::Failed(why)));
+                return;
+            }
+        }
         let mut specs = self.specs();
         let spec = specs.remove(index);
         if let Err(err) = self.save(specs).await {
             self.nodes[index].removing = false;
+            if delete_data {
+                self.forget_trash(&[trash_id]).await;
+            }
             let _ = reply.send(Err(err));
             return;
         }
@@ -2488,6 +2549,7 @@ impl Actor {
                     let _ = events
                         .send(Event::Deleted {
                             serial,
+                            trash: trash_id,
                             result,
                             reply,
                         })
@@ -2709,8 +2771,16 @@ async fn remove_history(paths: &NodePaths) -> Result<(), (PathBuf, io::Error)> {
 /// the nodes that are no longer listed (the launcher's own and every folder
 /// under the nodes folder), within the launcher's data folder only. The rest
 /// of a state can be hundreds of GB that nothing else would name or delete.
+/// So are the states `deleting.json` names (`trash`), within the roots it
+/// keeps for each: those of removed nodes in data folders of their own
+/// choosing; the actor hears which of them were emptied (`events`).
 /// What cannot be deleted is logged and waits for the next launch.
-fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
+fn sweep_trash(
+    paths: &Paths,
+    nodes: &[Runtime],
+    trash: Vec<trash::Trash>,
+    events: mpsc::Sender<Event>,
+) {
     let mut states: Vec<(PathBuf, Vec<PathBuf>)> = nodes
         .iter()
         .map(|runtime| (runtime.handle.state_dir(), runtime.handle.data_roots()))
@@ -2741,16 +2811,23 @@ fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
                 states.push((state, vec![data_dir.clone()]));
             }
         }
-        for (state, roots) in states {
+        let noted = trash
+            .into_iter()
+            .map(|entry| (entry.state, entry.roots, Some(entry.id)));
+        let mut swept = Vec::new();
+        for (state, roots, id) in states.into_iter().map(|(s, r)| (s, r, None)).chain(noted) {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            if let Err(err) = firstrun::empty_state_trash(&state, &roots) {
-                tracing::warn!(
+            match firstrun::empty_state_trash(&state, &roots) {
+                Ok(()) => swept.extend(id),
+                Err(err) => tracing::warn!(
                     %err,
                     dir = %firstrun::trash_dir(&state).display(),
                     "could not delete what an earlier deletion left"
-                );
+                ),
             }
         }
+        // An actor that ended keeps the entries for the next launch.
+        let _ = events.blocking_send(Event::Swept(swept));
     });
 }
 
@@ -2786,6 +2863,8 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(io::Error::other)?
 }
+
+mod trash;
 
 #[cfg(test)]
 mod tests {
