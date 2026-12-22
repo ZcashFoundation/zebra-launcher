@@ -956,9 +956,10 @@ pub fn log_target<N>(tab: Tab, selected: N, visible: bool) -> Option<N> {
 struct LogStreams {
     /// The node whose log the window should stream.
     wanted: StoredValue<Option<NodeState>>,
-    /// The node the last call asked the backend to stream, `Some(None)` for none; `None` before
-    /// the first call, while the backend may stream for an earlier page.
-    streamed: StoredValue<Option<Option<NodeState>>>,
+    /// The node the last call asked the backend to stream, `Some(None)` for none, with its
+    /// [`NodeState::replaced`] then; `None` before the first call, while the backend may stream
+    /// for an earlier page. A node another took the id of is streamed again, from the start.
+    streamed: StoredValue<Option<(Option<NodeState>, u64)>>,
     calls: Serial,
 }
 
@@ -1012,9 +1013,12 @@ impl LogStreams {
         self.calls
             .run(async || {
                 let target = self.wanted.get_value();
-                if self.streamed.get_value() != Some(target) {
+                let replaced = target
+                    .and_then(|node| node.replaced.try_get_untracked())
+                    .unwrap_or(0);
+                if self.streamed.get_value() != Some((target, replaced)) {
                     call(target).await;
-                    self.streamed.set_value(Some(target));
+                    self.streamed.set_value(Some((target, replaced)));
                 }
             })
             .await;
@@ -1372,8 +1376,13 @@ pub fn App() -> impl IntoView {
         let target = state
             .nodes_loaded
             .get()
-            .then(|| log_target(state.tab.get(), state.selected.get(), state.shown.get()));
-        log_streams.show(state, target.flatten());
+            .then(|| log_target(state.tab.get(), state.selected.get(), state.shown.get()))
+            .flatten();
+        // Another node took the target's id: it is streamed again ([`LogStreams::run`]).
+        if let Some(node) = target {
+            node.replaced.track();
+        }
+        log_streams.show(state, target);
     });
 
     // The shell shows the first node's network once the backend's list says which it is, and
@@ -1965,6 +1974,43 @@ pub(crate) mod tests {
             calls.answered.set(3);
             assert!(run.as_mut().poll(&mut context).is_ready());
             assert_eq!(*calls.made.borrow(), [None, Some(node), None]);
+        });
+    }
+
+    /// Another node took the streamed node's id ([`NodeState::replaced`]): the stream asks for
+    /// lines after the old node's last, so the node is subscribed again, from the start.
+    #[test]
+    fn a_node_replaced_under_its_id_is_subscribed_again() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = NodeState::new_at(node_state::placeholder(), SystemTime::UNIX_EPOCH);
+            let streams = LogStreams::new();
+            let calls = Calls::new();
+            let mut context = Context::from_waker(Waker::noop());
+
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(1);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+
+            // Shown again, the same node makes no call.
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.made.borrow(), [Some(node)]);
+
+            node.replaced.update(|replaced| *replaced += 1);
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(2);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.made.borrow(), [Some(node), Some(node)]);
         });
     }
 
