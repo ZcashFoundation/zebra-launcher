@@ -49,6 +49,8 @@ pub const MAX_QUEUE: usize = 200;
 const MAX_TAKEN: usize = MAX_QUEUE;
 /// The most bytes of `outbox.json` read: 200 alerts with their details stay far below.
 const MAX_OUTBOX: u64 = 4 << 20;
+/// The alerts refused for good in a row, with none taken, that make the webhook failing.
+const MAX_REFUSED: u32 = 3;
 
 /// The Notifier's times; [`Timing::default`] has docs/ALERTS.md's ("Webhook").
 #[derive(Clone, Copy, Debug)]
@@ -242,6 +244,7 @@ async fn supervise(
                     outbox,
                     saved: Vec::new(),
                     failing: false,
+                    refused: 0,
                     url,
                     backoff: config.timing.retry_first,
                     retry_at: Due::after(Duration::ZERO, (config.wall_clock)()),
@@ -271,8 +274,11 @@ struct Notifier<'a> {
     outbox: Outbox,
     /// `outbox.json` as it was last saved.
     saved: Vec<u8>,
-    /// The last POST failed.
+    /// The last POST failed, or the webhook refuses every alert ([`Notifier::refusing`]).
     failing: bool,
+    /// The alerts refused for good since one was taken; [`MAX_REFUSED`] once it answered that
+    /// it is gone.
+    refused: u32,
     /// The webhook URL as last seen: a new one is tried at once.
     url: Option<String>,
     /// The wait after the next failed POST.
@@ -366,8 +372,16 @@ impl Notifier<'_> {
                 self.config.timing.retry_first,
             );
             self.url = url;
+            // A new webhook has neither failed nor refused anything yet.
+            (self.failing, self.refused) = (false, 0);
         }
         self.publish();
+    }
+
+    /// The webhook refused [`MAX_REFUSED`] alerts in a row, or answered that it is gone: every
+    /// alert is lost, as it would be at a webhook that cannot be reached.
+    fn refusing(&self) -> bool {
+        self.refused >= MAX_REFUSED
     }
 
     /// POSTs the oldest alert: sent or refused for good, it leaves the outbox; otherwise it is
@@ -386,6 +400,10 @@ impl Notifier<'_> {
             Ok(answer) if refused(answer.status()) => {
                 let status = answer.status();
                 tracing::warn!(%status, "the webhook refused an alert for good: it is dropped");
+                self.refused = match gone(status) {
+                    true => MAX_REFUSED,
+                    false => self.refused.saturating_add(1),
+                };
                 Ok(false)
             }
             Ok(answer) => {
@@ -398,11 +416,13 @@ impl Notifier<'_> {
                 Err(None)
             }
         };
-        // An alert refused for good says nothing of the webhook's health: with the outbox empty
-        // after it, `failing` would hold until the next alert and raise ZEAL ERROR an hour on.
-        if answer != Ok(false) {
-            self.failing = answer.is_err();
+        // Any answer proves the webhook reachable: an alert refused for good alone does not make
+        // it failing, nor leave a failure before it standing with the outbox empty after it,
+        // which would raise ZEAL ERROR an hour on. A webhook that refuses every alert does.
+        if answer == Ok(true) {
+            self.refused = 0;
         }
+        self.failing = answer.is_err() || self.refusing();
         match answer {
             Ok(sent) => {
                 if sent {
@@ -426,8 +446,9 @@ impl Notifier<'_> {
         }
     }
 
-    /// Logs a `zeal::heartbeat` line, then GETs the heartbeat URL while the Alerts task ticks
-    /// and no alert is stuck at the webhook. Without one, the alerts kept wait for nothing.
+    /// Logs a `zeal::heartbeat` line, then GETs the heartbeat URL while the Alerts task ticks,
+    /// no alert is stuck at the webhook and the webhook does not refuse every alert. Without
+    /// one, the alerts kept wait for nothing.
     async fn heartbeat(&mut self) {
         let (t, settings) = (self.config.timing, self.settings());
         let ticking = self.ticked.elapsed() < t.stale;
@@ -435,7 +456,8 @@ impl Notifier<'_> {
         let oldest = front.filter(|_| settings.webhook_url.is_some());
         let oldest = oldest.map(|item| item.queued_at);
         let waited = oldest.map(|at| unix(SystemTime::now()).saturating_sub(at));
-        let stuck = waited.is_some_and(|secs| secs > t.stuck.as_secs());
+        let refusing = self.refusing() && settings.webhook_url.is_some();
+        let stuck = refusing || waited.is_some_and(|secs| secs > t.stuck.as_secs());
         let (pending, dropped) = (self.outbox.items.len(), self.outbox.dropped);
         tracing::info!(target: "zeal::heartbeat", pending, dropped, ticking, stuck, "Zeal runs");
         let Some(url) = settings.heartbeat_url.filter(|_| ticking && !stuck) else {
@@ -496,6 +518,17 @@ impl Notifier<'_> {
 fn refused(status: StatusCode) -> bool {
     let again = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
     status.is_client_error() && !again.contains(&status)
+}
+
+/// A 401, 403, 404 or 410: the webhook is revoked or deleted, and refuses every alert.
+fn gone(status: StatusCode) -> bool {
+    let gone = [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::GONE,
+    ];
+    gone.contains(&status)
 }
 
 /// The answer's `Retry-After` in seconds; its date form is not read.

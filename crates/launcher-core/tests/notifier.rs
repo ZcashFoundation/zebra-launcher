@@ -2,8 +2,9 @@
 //! sink down the outbox survives a restart and drains in order; the 201st alert drops the
 //! oldest, and alerts that come together are saved in one write; a 400 is dropped and a 429
 //! waits for its Retry-After, which never shortens the backoff and which only a new URL cuts
-//! short; the heartbeat GET stops while an alert is stuck at the webhook or the Alerts tick is
-//! stale; UNREACHABLE is not sent unless asked for; a digest goes out; the Notifier ends with
+//! short; a 4xx after a failure leaves the webhook healthy, but one that is gone or refuses
+//! every alert is failing; the heartbeat GET stops while an alert is stuck at the webhook, the
+//! webhook refuses every alert or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a digest goes out; the Notifier ends with
 //! the settings, and after a panic starts again from its outbox and counts it. No log line,
 //! whatever its level, holds a URL.
 
@@ -49,6 +50,9 @@ const SECRET: &str = "s3cret-path";
 
 const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const BAD: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const GONE: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const DOWN: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const LATER: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// A request the sink took.
@@ -476,6 +480,58 @@ async fn a_refused_alert_alone_leaves_the_webhook_healthy() {
     let health = run.health(dropped).await;
     assert!(!health.failing);
     run.end().await;
+}
+
+/// A 4xx after a failed POST proves the webhook reachable: with nothing more to send, an hour
+/// of quiet after it must not raise ZEAL ERROR `webhook`.
+#[tokio::test]
+async fn a_refusal_after_a_failure_leaves_the_webhook_healthy() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![DOWN, BAD]).await;
+    let mut run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("too big", AlertKind::Stalled)).await;
+    next(&mut got, 2).await;
+    let dropped = |h: &NotifierHealth| h.webhook.as_ref().is_some_and(|w| w.dropped == 1);
+    let health = run.health(dropped).await;
+    assert!(!health.failing);
+    run.end().await;
+}
+
+/// A webhook that is gone (404) or refuses three alerts in a row is failing, and the heartbeat
+/// GETs stop, until an alert is taken again.
+#[tokio::test]
+async fn a_webhook_that_refuses_every_alert_is_failing_and_stops_the_heartbeat() {
+    for script in [vec![GONE], vec![BAD, BAD, BAD]] {
+        let dir = tempfile::tempdir().expect("a folder");
+        let refusals = script.len();
+        let (url, mut posts) = sink(script).await;
+        let (beat, mut beats) = sink(vec![]).await;
+        let settings = AlertSettings {
+            heartbeat_url: Some(format!("{beat}/beat/{SECRET}")),
+            ..webhook(format!("{url}/hook/{SECRET}"))
+        };
+        let mut run = start(&dir.path().join("outbox.json"), settings, timing());
+        let _ticking = ticks(&run.status);
+        next(&mut beats, 1).await;
+        for n in 0..refusals {
+            run.send(alert(&format!("refused {n}"), AlertKind::Stalled))
+                .await;
+            next(&mut posts, 1).await;
+        }
+        let health = run.health(|h| h.failing).await;
+        assert_eq!(health.webhook.expect("a webhook").pending, 0);
+        quiet(&mut beats, Duration::from_millis(300)).await;
+        // An alert taken: healthy again, and the GETs go on.
+        run.send(alert("taken", AlertKind::Stalled)).await;
+        next(&mut posts, 1).await;
+        run.health(|h| !h.failing).await;
+        next(&mut beats, 2).await;
+        run.end().await;
+    }
 }
 
 #[tokio::test]

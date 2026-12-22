@@ -208,12 +208,15 @@ that gives other users access 0600 and logs that once, with its path, not the UR
   answer's body is never read.
 - **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
   `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
-  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`; a 4xx that
-  drops an alert neither starts nor ends that hour.
+  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`. Any answer
+  proves the webhook reachable, so a 4xx that drops an alert ends a failure; but a webhook that
+  refuses 3 alerts in a row, or answers 401, 403, 404 or 410 (revoked or deleted), fails until
+  it takes one again or its URL changes.
 - **Heartbeat.** Every 5 minutes Zeal logs a `zeal::heartbeat` line with the outbox's counts,
-  and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s and no alert has
-  waited over 30 min for the webhook: a monitor on the other end then hears of a Zeal that
-  hangs or cannot deliver as well as of one that stopped. The alerts kept after the
+  and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s, no alert has
+  waited over 30 min for the webhook and the webhook does not refuse every alert, as above: a
+  monitor on the other end then hears of a Zeal that hangs or cannot deliver as well as of one
+  that stopped. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
   `webhook_url` is removed wait for nothing, so they do not stop the GETs.
 - **After a panic**, or when no HTTP client can be built, a task beside the Notifier starts it
   again 30 s later from `outbox.json`, with the alerts that came in between, and adds the
