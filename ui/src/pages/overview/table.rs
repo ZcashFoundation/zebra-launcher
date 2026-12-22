@@ -452,7 +452,7 @@ pub fn order(rows: &[Row], by: Option<(usize, bool)>) -> Vec<NodeId> {
 }
 
 /// Zeal's own row: its CPU, memory and write rate, its requests to the nodes, and what network
-/// crawling cost since it started; on macOS its WebKit processes are not counted, and Windows
+/// crawling cost: today's bytes, and its CPU since it started; on macOS its WebKit processes are not counted, and Windows
 /// measures no CPU.
 pub fn zeal_text(
     zeal: &ZealStatus,
@@ -477,9 +477,12 @@ pub fn zeal_text(
         let since = time_of(p2p.since as f64).map_or_else(|| "—".to_owned(), hhmm);
         let secs = updated_at.saturating_sub(p2p.since);
         let share = (secs > 0).then(|| p2p.cpu_ms as f64 / 10.0 / secs as f64);
-        let share = share.map_or_else(String::new, |s| format!(" · {s:.2} % of a core"));
+        let share = share.map_or_else(String::new, |s| {
+            format!(" · {s:.2} % of a core since {since}")
+        });
+        // The bytes are today's, against the daily budget (`P2pCost`), as the map says.
         parts.push(format!(
-            "P2P since {since}: {} in · {} out{share}",
+            "P2P today: {} in · {} out{share}",
             bytes(p2p.bytes_in),
             bytes(p2p.bytes_out)
         ));
@@ -865,17 +868,18 @@ mod tests {
     }
 
     /// Zeal's row: its CPU (not measured on Windows, WebKit not counted on macOS), memory,
-    /// writes, requests, and crawling's cost since it started.
+    /// writes, requests, and crawling's cost: today's bytes, and its CPU since it started.
     #[test]
     fn zeals_row_names_its_own_cost() {
         let doc = doc();
         let text = zeal_text(&doc.zeal, doc.updated_at, Some(Platform::Linux), |_| {
             "14:05".to_owned()
         });
-        assert!(text.starts_with("0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes · P2P since 14:05"), "{text}");
-        assert!(
-            text.ends_with(": 20.0 MB in · 5.0 MB out · 1.00 % of a core"),
-            "{text}"
+        // Sweep 5, W9: the bytes are today's (from 00:00 UTC, as the map says), and only the
+        // CPU share is since crawling started.
+        assert_eq!(
+            text,
+            "0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes · P2P today: 20.0 MB in · 5.0 MB out · 1.00 % of a core since 14:05"
         );
         assert!(
             zeal_text(&doc.zeal, doc.updated_at, Some(Platform::Windows), |_| {
