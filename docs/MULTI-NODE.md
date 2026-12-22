@@ -302,7 +302,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
   it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
-  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays.
+  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays. A release
+  folder that holds anything besides its program and `verified.json` (a node's data folder
+  chosen as it, or inside it) loses only those two files, at cleanup and when the release is
+  downloaded again, so the chain beside them stays.
 - **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
   newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
   `refresh_releases` fetches the lists now, and fails with each kind whose list was not
