@@ -10,6 +10,7 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixDatagram},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -159,13 +160,63 @@ impl Setup {
     }
 }
 
-/// Distinct free ports: each listener is held until all are bound.
+/// The ports [`free_ports`] hands out: below Linux's ephemeral range (32768-60999), from which
+/// the system gives a port to every socket bound to port 0 and every outgoing connection, of any
+/// program. A port a test had been handed there could be taken before its node bound it. The
+/// range is launcher-core's tests', whose binaries reserve their blocks the same way.
+const TEST_PORTS: std::ops::Range<u16> = 20_000..26_000;
+
+/// A test process hands out the ports of a block of this many that it reserved.
+const BLOCK: u16 = 100;
+
+/// The next port to hand out: `first << 16 | handed_out` of this process's block, or
+/// [`NO_BLOCK`] before its first block.
+static HANDING_OUT: AtomicU32 = AtomicU32::new(NO_BLOCK);
+const NO_BLOCK: u32 = u32::MAX;
+
+/// A block of [`TEST_PORTS`]: its first port, held by a listener for as long as this process
+/// runs, so another test process (of this crate or launcher-core's) takes another block.
+fn reserve_block() -> (u16, TcpListener) {
+    let blocks = (TEST_PORTS.end - TEST_PORTS.start) / BLOCK;
+    let start = u16::try_from(std::process::id() % u32::from(blocks)).expect("below `blocks`");
+    (0..blocks)
+        .map(|i| TEST_PORTS.start + (start + i) % blocks * BLOCK)
+        .find_map(|first| {
+            TcpListener::bind(("127.0.0.1", first))
+                .ok()
+                .map(|l| (first, l))
+        })
+        .expect("a block of test ports no other test process holds")
+}
+
+/// The next port of this process's block, which no other test got; no thread waits on another.
+fn next_port() -> u16 {
+    loop {
+        let state = HANDING_OUT.load(Ordering::SeqCst);
+        let handed_out = u16::try_from(state & 0xFFFF).expect("16 bits");
+        if state != NO_BLOCK && handed_out < BLOCK - 1 {
+            let first = u16::try_from(state >> 16).expect("16 bits");
+            if (HANDING_OUT.compare_exchange(state, state + 1, Ordering::SeqCst, Ordering::SeqCst))
+                .is_ok()
+            {
+                return first + 1 + handed_out;
+            }
+            continue;
+        }
+        let (first, lock) = reserve_block();
+        let next = (u32::from(first) << 16) | 1;
+        if (HANDING_OUT.compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)).is_ok() {
+            std::mem::forget(lock);
+            return first + 1;
+        }
+    }
+}
+
+/// Distinct ports that bound over TCP on every address a moment ago and that no other test got.
 fn free_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<TcpListener> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("a free port"))
-        .collect();
-    (listeners.iter())
-        .map(|listener| listener.local_addr().expect("bound").port())
+    std::iter::repeat_with(next_port)
+        .filter(|&port| TcpListener::bind(("0.0.0.0", port)).is_ok())
+        .take(count)
         .collect()
 }
 
