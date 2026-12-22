@@ -269,7 +269,7 @@ server {
     # The browser's Host as sent, port included: nginx sends 127.0.0.1:9901 without this
     # line, and $host drops a port other than 443. Either way every sign-in gets 403.
     proxy_set_header Host $http_host;
-    proxy_read_timeout 180s;            # apply_config waits for a stop, then a start
+    proxy_read_timeout 75m;             # a Stop waits up to its grace (at most 1 h), a Start may download
     proxy_max_temp_file_size 0;         # peer lists and logs never spill to the proxy's disk
     limit_conn zeal_conn 16;            # request bodies are buffered by default (proxy_request_buffering)
     limit_req_status 429;               # the sign-in page says "Too many sign-ins" for 429, not 503
@@ -278,6 +278,11 @@ server {
 }
 ```
 
+- **Long commands.** A Start or Configure save waits for a release to download and for the
+  node's RPC; a Stop waits up to the node's stop grace, at most an hour. Caddy waits as long as
+  it takes; nginx's `proxy_read_timeout` above covers an hour's grace and a quarter hour's
+  download. A proxy that stops waiting answers 504: the page then says the command may still be
+  at work, and the node's status shows how it ended.
 - **Rate limits.** Limits per client address belong at the proxy. Caddy's core has none: use
   fail2ban on its log, or nginx's `limit_req` above.
 - **Access logs.** Caddy leaves `Cookie` and `Set-Cookie` out of its access log by default, and

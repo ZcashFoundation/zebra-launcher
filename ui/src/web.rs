@@ -116,7 +116,7 @@ pub async fn fetch(method: &str, path: &str, body: Option<&str>) -> Result<(u16,
 
 /// What an invoke's status gives its caller: the value (200); the command's error as Tauri
 /// rejects with it, which `ApiError` and `ApplyError` read (422); the sign-in page (401); or a
-/// fixed message, never the answer's body.
+/// fixed message, never the answer's body (a proxy's 504 says the command may still be at work).
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Value,
@@ -132,6 +132,11 @@ fn outcome(status: u16) -> Outcome {
         401 => Outcome::SignedOut,
         403 => Outcome::Refused("this session may not do that"),
         503 => Outcome::Refused("Zeal is busy: try again in a moment"),
+        // The proxy in front stopped waiting: a start that downloads its release, or a stop
+        // with a long grace, goes on on the server.
+        504 => Outcome::Refused(
+            "the proxy stopped waiting, but Zeal may still be at it: watch the node's status",
+        ),
         _ => Outcome::Refused("Zeal did not answer the request"),
     }
 }
@@ -424,6 +429,19 @@ mod tests {
             assert!(matches!(outcome(status), Outcome::Refused(_)), "{status}");
         }
         assert_ne!(outcome(403), outcome(503));
+    }
+
+    /// W27 (bug sweep 5): a proxy that stopped waiting (504) for a Start that downloads its
+    /// release, or a Stop with a long grace, said Zeal "did not answer the request", while the
+    /// command went on and succeeded on the server. It now says the command may still be at
+    /// work there.
+    #[test]
+    fn a_proxy_timeout_says_the_command_may_still_be_at_work() {
+        let Outcome::Refused(message) = outcome(504) else {
+            panic!("504 is refused with a fixed message");
+        };
+        assert_ne!(outcome(504), outcome(502));
+        assert!(message.contains("may still be"), "{message}");
     }
 
     fn parts(parts: &[(&'static str, &str)]) -> Vec<Part> {
