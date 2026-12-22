@@ -56,7 +56,7 @@ are about no one network.
 |---|---|---|
 | DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min. A volume that has held no node's folder for 5 min is forgotten: its DISK LOW closes with no alert, and a later one on it is raised again |
 | VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
-| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder has published no row for 6 min (1 min to count as failing, then the 5: its thread hangs, as on a folder on a mount that hangs), or it or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
 
 ### Peer sets
 

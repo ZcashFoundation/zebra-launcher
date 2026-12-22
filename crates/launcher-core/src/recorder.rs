@@ -4,7 +4,7 @@
 //!
 //! ```text
 //!   ResourceHub ──RecMsg::RunClosed, Memory──┐
-//!   exit path ───RecMsg::Flush──────────────┴─▶ std mpsc ─▶ thread "zeal-recorder", every 10 s
+//!   exit path ───RecMsg::Flush──────────────┴─▶ std sync_channel ─▶ thread "zeal-recorder", every 10 s
 //!   every node's watches, PeerWatch's samples,
 //!   Zeal's row, the computer's ────────────────────────borrow──▶ │ one Row per series
 //!                                                                ├─▶ 6 h ring, tier files (store)
@@ -86,6 +86,12 @@ pub const FLUSH_WAIT: Duration = Duration::from_secs(10);
 /// How long [`forget`] waits for the Recorder: on a disk that stalls, the caller deletes the
 /// files itself.
 pub const FORGET_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the Recorder may publish no [`Latest`] before Zeal's alerts take its thread as
+/// hung (`recorder` ZEAL ERROR): its file work blocks in the kernel, on a node's history in a
+/// folder on a mount that hangs, and no write fails. A tick, with its flush, prune or a
+/// comparison, takes far less.
+pub const STALLED_AFTER: Duration = Duration::from_secs(60);
 
 /// How long [`RecorderHandle::series`] waits for the Recorder.
 pub const SERIES_WAIT: Duration = Duration::from_secs(10);
@@ -215,15 +221,38 @@ pub type PeerQuery = (
     oneshot::Sender<PeerHistory>,
 );
 
-/// The sending half of the Recorder's channel. Cheap to clone; sending never blocks.
-pub type RecorderSender = mpsc::Sender<RecMsg>;
+/// The sending half of the Recorder's channel. Cheap to clone. Send with [`offer`], which
+/// never blocks: the channel is bounded.
+pub type RecorderSender = mpsc::SyncSender<RecMsg>;
 
 /// The receiving half, which [`spawn`] gives the Recorder's thread.
 pub type RecorderReceiver = mpsc::Receiver<RecMsg>;
 
-/// The Recorder's channel, made before the Recorder, so the hub can hold its sender.
+/// The most messages the Recorder's channel holds. Its thread takes them as they come, so the
+/// channel fills only while the thread hangs (its file work blocked on a folder on a mount
+/// that hangs): the hub's memory readings, the perf records and the queries asked again and
+/// again then stop at this, about 17 minutes of the hub's readings, rather than growing for
+/// as long as the hang lasts, and a thread that comes back works through no more.
+pub const QUEUE: usize = 1_024;
+
+/// The Recorder's channel, made before the Recorder, so the hub can hold its sender. Holds at
+/// most [`QUEUE`] messages.
 pub fn channel() -> (RecorderSender, RecorderReceiver) {
-    mpsc::channel()
+    mpsc::sync_channel(QUEUE)
+}
+
+/// Sends `message` to the Recorder on `tx` without blocking. Whether it was queued: not when
+/// the Recorder ended, nor when its channel is full, as the Recorder hangs; the message is
+/// dropped then, and ZEAL ERROR `recorder` tells of the hang ([`STALLED_AFTER`]).
+pub fn offer(tx: &RecorderSender, message: RecMsg) -> bool {
+    match tx.try_send(message) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) => {
+            tracing::debug!("the Recorder's channel is full: a message to it is dropped");
+            false
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
 }
 
 /// Has the Recorder on `tx` forget a node's history ([`RecMsg::Forget`]): its files and the
@@ -234,7 +263,7 @@ pub async fn forget(
     files: SeriesFiles,
 ) -> Option<Result<(), (PathBuf, io::Error)>> {
     let (done, forgotten) = oneshot::channel();
-    tx.send(RecMsg::Forget { files, done }).ok()?;
+    offer(tx, RecMsg::Forget { files, done }).then_some(())?;
     tokio::time::timeout(FORGET_WAIT, forgotten)
         .await
         .ok()?
@@ -482,7 +511,7 @@ impl RecorderHandle {
     /// answer in time, or ended without a flush (its thread panicked).
     pub async fn flush(&self) -> bool {
         let (done, answered) = oneshot::channel();
-        if self.tx.send(RecMsg::Flush(done)).is_ok() {
+        if offer(&self.tx, RecMsg::Flush(done)) {
             // Answered, or dropped by a Recorder that ended first: the flag tells.
             let _ = tokio::time::timeout(FLUSH_WAIT, answered).await;
         }
@@ -494,7 +523,7 @@ impl RecorderHandle {
     /// process immediately on Windows), as [`Recorder::checkpoint`] does.
     pub async fn checkpoint(&self) -> bool {
         let (done, answered) = oneshot::channel();
-        if self.tx.send(RecMsg::Checkpoint(done)).is_ok()
+        if offer(&self.tx, RecMsg::Checkpoint(done))
             && matches!(tokio::time::timeout(FLUSH_WAIT, answered).await, Ok(Ok(())))
         {
             return true;
@@ -521,7 +550,7 @@ impl RecorderHandle {
             since,
             reply,
         };
-        self.tx.send(RecMsg::Series(query)).ok()?;
+        offer(&self.tx, RecMsg::Series(query)).then_some(())?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 
@@ -535,7 +564,7 @@ impl RecorderHandle {
     ) -> Option<PeerHistory> {
         let (reply, answer) = oneshot::channel();
         let query = (nodes, range, since, reply);
-        self.tx.send(RecMsg::PeerHistory(query)).ok()?;
+        offer(&self.tx, RecMsg::PeerHistory(query)).then_some(())?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 
@@ -544,14 +573,14 @@ impl RecorderHandle {
     /// each node's chain.
     pub async fn compare(&self, nodes: Vec<String>) -> Option<CompareReply> {
         let (reply, answer) = oneshot::channel();
-        self.tx.send(RecMsg::Compare(bounded(nodes), reply)).ok()?;
+        offer(&self.tx, RecMsg::Compare(bounded(nodes), reply)).then_some(())?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 
     /// Stores a perf record of `network` with the next flush of the rows.
     pub fn perf(&self, network: Network, block: PerfBlock) {
-        // A Recorder that ended stores nothing more.
-        let _ = self.tx.send(RecMsg::Perf(network, block));
+        // A Recorder that ended stores nothing more, nor one that hangs.
+        offer(&self.tx, RecMsg::Perf(network, block));
     }
 
     /// `network`'s perf records from `since_ms` (Unix ms) on, the ones not written yet
@@ -559,7 +588,7 @@ impl RecorderHandle {
     pub async fn perf_blocks(&self, network: Network, since_ms: u64) -> Option<Vec<PerfBlock>> {
         let (reply, answer) = oneshot::channel();
         let query = RecMsg::PerfBlocks(network, since_ms, reply);
-        self.tx.send(query).ok()?;
+        offer(&self.tx, query).then_some(())?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 }
