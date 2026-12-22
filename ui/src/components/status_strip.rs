@@ -14,6 +14,7 @@ use crate::{
         phase_label, sync_percent, thousands,
     },
     health::rpc_problem_text,
+    node_state::NodeState,
     pages::docs::DocsSection,
 };
 
@@ -123,6 +124,18 @@ impl Command {
     }
 }
 
+/// What the strip shows for `node`'s `command` that failed with `error`: nothing once the
+/// node left the list while the command was under way (another website admin removed it, or
+/// a reload of the server's file dropped it), which disposed of its state.
+fn failure(node: NodeState, command: Command, error: &str) -> Option<Failure> {
+    let program = node.info.try_with_untracked(|i| i.kind.program())?;
+    let run = node.status.try_with_untracked(|status| status.run)?;
+    Some(Failure {
+        text: format!("Could not {} {program}: {error}", command.verb()),
+        run,
+    })
+}
+
 #[component]
 pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
@@ -149,16 +162,9 @@ pub fn StatusStrip() -> impl IntoView {
                 Command::Stop => node.stop().await,
                 Command::Restart => node.restart().await,
             };
-            let failure = result.err().map(|error| {
-                let (verb, program) = (
-                    command.verb(),
-                    node.info.with_untracked(|i| i.kind.program()),
-                );
-                Failure {
-                    text: format!("Could not {verb} {program}: {error}"),
-                    run: node.status.with_untracked(|status| status.run),
-                }
-            });
+            let failure = result
+                .err()
+                .and_then(|error| failure(node, command, &error.to_string()));
             kept.update(|kept| kept.end(&id, failure));
         });
     };
@@ -447,6 +453,22 @@ mod tests {
         assert!(notes_link(Backend::Mock, true));
         assert!(!notes_link(Backend::Tauri, false));
         assert!(!notes_link(Backend::Web, true));
+    }
+
+    /// W25 (bug sweep 5): a Start, Stop or Restart that failed read the node's info and
+    /// status after the await. On the website another admin may remove the node meanwhile,
+    /// and the list without it disposes of its state: the reads panicked, which aborts the
+    /// wasm UI. A node gone by then has no failure to show.
+    #[test]
+    fn a_failure_for_a_removed_node_is_dropped() {
+        let node = NodeState::new_at(crate::node_state::placeholder(), UNIX_EPOCH);
+        let failed = failure(node, Command::Stop, "the node's task stopped").expect("a failure");
+        assert_eq!(
+            failed.text,
+            "Could not stop zebrad: the node's task stopped"
+        );
+        node.dispose();
+        assert!(failure(node, Command::Stop, "the node's task stopped").is_none());
     }
 
     /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
