@@ -527,7 +527,8 @@ network's nodes only when its Compare button is pressed, as it reads every store
 node's chain ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Common range"): the block
 range all of them synced, and per node its two rows' heights, CPU-seconds per 1,000 blocks,
 bytes written and received per block, wall and running time, and the load beside it; no
-figures under 10,000 blocks in common.
+figures under 10,000 blocks in common. The answer shows only on the network it was asked on:
+after a switch, Compare asks again.
 
 Start all starts the nodes side by side, since each start
 waits for its node's RPC (up to 30 s); Stop all stops them one after the other.
