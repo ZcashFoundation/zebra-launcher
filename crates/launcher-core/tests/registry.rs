@@ -99,6 +99,11 @@ fn configure_fake(
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
             ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
         ];
+        // A stop on Windows ends zebrad's job at once, and the run with it, unless it closes
+        // zebrad's stdin, which `hang-on-signal` ignores as it ignores SIGTERM: so a node that
+        // ignores its stop stays Stopping until the grace ends in a kill on every platform.
+        supervisor.command.shutdown_on_stdin_close =
+            cfg!(windows) && mode(spec) == "hang-on-signal";
         supervisor.stop_grace = Duration::from_secs(3);
         supervisor.exit_drain = Duration::from_millis(500);
         supervisor.restart = RestartPolicy {
@@ -517,9 +522,6 @@ async fn a_stop_during_a_start_ends_the_start_without_an_error() {
                 .command
                 .env
                 .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
-            // A stop on Windows ends zebrad's job at once, unless it closes zebrad's stdin,
-            // which the fake ignores as it ignores SIGTERM.
-            supervisor.command.shutdown_on_stdin_close = cfg!(windows);
         }));
         config
     })
