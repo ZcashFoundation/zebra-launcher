@@ -321,7 +321,14 @@ impl Rules {
             record.synced_before = s.ready == Some(true) || (s.height > 0 && synced);
         }
         record.start_height = record.start_height.or(stats.map(|s| s.height));
-        record.at_start = record.at_start.or(node.counters);
+        // A starting node's first rows have no height yet: Efficiency counts blocks from the
+        // first row with one, and a heightless row stays only until then.
+        let high = |row: &Row| row.height.is_some();
+        let start = record.at_start.filter(high);
+        record.at_start = start
+            .or(node.counters.filter(high))
+            .or(record.at_start)
+            .or(node.counters);
         if record.synced_at.is_some() || record.synced_before {
             return None;
         }
@@ -1295,6 +1302,55 @@ mod tests {
         assert_eq!(fake.step(30, genesis), []);
         assert_eq!(fake.step(30, at_tip), []);
         assert_eq!(kinds(&fake.step(30, at_tip)), [AlertKind::Synced]);
+    }
+
+    #[test]
+    fn the_sync_record_starts_at_the_first_row_with_a_height() {
+        // A fresh node's first rows, while it starts, have no height: the record's start row
+        // is the first one with a height, so Efficiency can count blocks from it.
+        let mut fake = Fake::new();
+        let at = |phase, height, cpu_secs, stats| NodeObs {
+            stats,
+            counters: Some(Row {
+                height,
+                cpu_secs,
+                ..Row::default()
+            }),
+            ..node("alpha", phase)
+        };
+        assert_eq!(
+            fake.step(0, |_| look(vec![at(Phase::Starting, None, 1.0, None)])),
+            []
+        );
+        let syncing = |wall| {
+            look(vec![at(
+                Phase::Running,
+                Some(0),
+                10.0,
+                Some(stats(0, 3_000_000, wall)),
+            )])
+        };
+        assert_eq!(fake.step(30, syncing), []);
+        let record = &fake.rules.state.sync[&id("alpha")];
+        assert_eq!(
+            record.at_start.map(|row| (row.height, row.cpu_secs)),
+            Some((Some(0), 10.0))
+        );
+        // A later row does not move it.
+        let later = |wall| {
+            look(vec![at(
+                Phase::Running,
+                Some(5_000),
+                90.0,
+                Some(stats(5_000, 3_000_000, wall)),
+            )])
+        };
+        assert_eq!(fake.step(30, later), []);
+        let record = &fake.rules.state.sync[&id("alpha")];
+        assert_eq!(
+            record.at_start.map(|row| (row.height, row.cpu_secs)),
+            Some((Some(0), 10.0))
+        );
     }
 
     #[test]

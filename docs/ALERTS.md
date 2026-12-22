@@ -107,8 +107,8 @@ consmon counts it.
 ## Sync record
 
 Zeal keeps one record per node from the first time it sees the node start: when that was,
-the height at its first answer (above 0, the sync is partial), its lifetime counters then and
-at its sync, the load on the computer then and at its sync (the computer's busy CPU-seconds and
+the height at its first answer (above 0, the sync is partial), its lifetime counters at its first
+recorded row with a height and at its sync, the load on the computer then and at its sync (the computer's busy CPU-seconds and
 recorded seconds, and every other series' lifetime CPU-seconds by name, from the Recorder's
 newest rows), and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
