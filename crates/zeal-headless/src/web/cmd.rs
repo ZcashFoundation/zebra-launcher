@@ -525,8 +525,14 @@ mod tests {
         ];
         let text = |role| String::from_utf8(cut(&ring, role)).expect("JSON is UTF-8");
         let viewer = text(Role::Viewer);
-        assert!(!viewer.contains("SECRET") && !viewer.contains("s3"), "{viewer}");
-        assert!(viewer.contains("synced") && viewer.contains("[redacted]"), "{viewer}");
+        assert!(
+            !viewer.contains("SECRET") && !viewer.contains("s3"),
+            "{viewer}"
+        );
+        assert!(
+            viewer.contains("synced") && viewer.contains("[redacted]"),
+            "{viewer}"
+        );
         let admin = text(Role::Admin);
         assert!(admin.contains("SECRET") && admin.contains("s3"), "{admin}");
     }

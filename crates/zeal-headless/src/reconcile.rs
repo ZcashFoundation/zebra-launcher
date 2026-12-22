@@ -323,7 +323,10 @@ mod tests {
 
         raise(SIGHUP).expect("the test can raise SIGHUP");
         let first = timeout(published, newest.changed()).await;
-        assert!(matches!(first, Ok(Ok(()))), "the first reload publishes its file");
+        assert!(
+            matches!(first, Ok(Ok(()))),
+            "the first reload publishes its file"
+        );
         assert!(!newest.borrow().geoip);
 
         write(true);
