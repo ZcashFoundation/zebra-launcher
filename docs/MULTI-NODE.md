@@ -495,7 +495,7 @@ picks the columns:
 | Group | Columns |
 |---|---|
 | Now | height (and how far below the herd's top), blocks a minute or "at tip", peers with inbound and outbound, CPU, memory now and its run's peak, data size and writes, reads, network in and out |
-| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
+| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it; while it syncs, the wall time from its first start "so far"), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
 | Peers | TCP peers turned away per hour (by reason in the tooltip), mean TCP handshake time, ping p50 · p90 with the stalled pings, bytes and CPU-ms per peer·minute at the tip with the mean peers, open files against the soft limit |
 
 A header sorts its column, a second click the other way, empty values last; Zeal's row stays

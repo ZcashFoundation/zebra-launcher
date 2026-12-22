@@ -58,6 +58,8 @@ fn dash(why: String) -> Cell {
 /// network's herd, and its QUIC (P2P v2) connections.
 pub struct Facts<'a> {
     pub doc: Option<&'a NodeStatus>,
+    /// When the status document was written (Unix seconds): a sync not done yet runs to it.
+    pub at: u64,
     pub stats: Option<&'a NodeStats>,
     pub top: Option<u64>,
     pub v2: Option<u32>,
@@ -201,7 +203,11 @@ const EFFICIENCY: [Column; 8] = [
         Best::No,
         |f| {
             let s = f.doc?.sync?;
-            let wall = s.wall_secs?;
+            let Some(wall) = s.wall_secs else {
+                // Still syncing: from its first start to now, its running time not known yet.
+                let wall = f.at.saturating_sub(s.first_started_at);
+                return cell(format!("{} so far", dur(wall)), num(wall));
+            };
             let running = s.run_secs.map_or_else(|| "—".to_owned(), dur);
             let mut text = format!("{} · {running} running", dur(wall));
             if let Some(from) = s.start_height.filter(|h| *h > 0) {
@@ -509,6 +515,7 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
                 .map(|(id, stats, v2)| {
                     let facts = Facts {
                         doc: entry(id),
+                        at: doc.as_ref().map_or(0, |doc| doc.updated_at),
                         stats: stats.as_ref(),
                         top,
                         v2: *v2,
@@ -698,6 +705,7 @@ mod tests {
                     n.id.clone(),
                     Facts {
                         doc: Some(n),
+                        at: doc.updated_at,
                         stats: None,
                         top: None,
                         v2: None,
@@ -794,6 +802,21 @@ mod tests {
         );
     }
 
+    /// Sweep 5, W10: "Sync time" says "to SYNCED, or to now", so a node still syncing shows
+    /// the time since its first start, to the document's, and sorts by it; it was "—".
+    #[test]
+    fn a_syncing_nodes_sync_time_runs_to_now() {
+        let mut doc = doc();
+        let started = doc.updated_at - 3_600;
+        let sync = doc.nodes[0].sync.as_mut().expect("the mock's");
+        (sync.first_started_at, sync.synced_at) = (started, None);
+        (sync.wall_secs, sync.run_secs) = (None, None);
+        (sync.sibling_cores, sync.elsewhere_cores) = (None, None);
+        let rows = super::rows(Group::Efficiency, &facts(&doc));
+        assert_eq!(texts(&rows[0])[0], "1 h so far");
+        assert_eq!(rows[0].cells[0].0.key, Some(3_600.0));
+    }
+
     /// Now and Peers read the tick and the document; a sort puts empty values last either way.
     #[test]
     fn the_rows_sort_by_a_column_with_empty_values_last() {
@@ -818,6 +841,7 @@ mod tests {
             .map(|(n, stats)| {
                 let facts = Facts {
                     doc: Some(n),
+                    at: doc.updated_at,
                     stats: stats.as_ref(),
                     top: Some(3_160_010),
                     v2: Some(3),
