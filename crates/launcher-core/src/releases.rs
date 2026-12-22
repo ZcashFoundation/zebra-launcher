@@ -27,7 +27,7 @@ use std::{
 
 use launcher_types::{NodeKind, ReleaseInfo, ReleaseState};
 use reqwest_tls::{
-    Client, Response, StatusCode,
+    Client, RequestBuilder, Response, StatusCode,
     header::{ACCEPT, ETAG, IF_NONE_MATCH},
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ use crate::{
     clock::{Due, WALL_CLOCK_LOOK},
     fetch::{self, FetchError},
     fsutil,
+    geo::Sending,
     impls::{self, NoVersion},
     paths::Paths,
 };
@@ -361,6 +362,10 @@ pub struct ReleasesConfig {
     pub download_stall: Duration,
     /// The wall clock, which counts the time the computer sleeps; tests move it.
     pub wall_clock: fn() -> SystemTime,
+    /// How a list's or a release file's request is sent. Tests answer within the runtime, not
+    /// over a socket: a paused clock moves on whenever the runtime waits, a byte still on its way
+    /// included.
+    pub send: fn(RequestBuilder) -> Sending,
     /// How many of each kind's newest stable releases are offered: [`KEEP`].
     pub keep: usize,
 }
@@ -379,6 +384,7 @@ impl ReleasesConfig {
             max_download: MAX_DOWNLOAD,
             download_stall: DOWNLOAD_STALL,
             wall_clock: SystemTime::now,
+            send: |get| Box::pin(get.send()),
             keep: KEEP,
         }
     }
@@ -847,7 +853,8 @@ impl Task {
             self.config.downloads, source.repo
         );
         let stall = self.config.download_stall;
-        let get = |name: &str| request(client, format!("{base}{name}"), stall);
+        let send = self.config.send;
+        let get = |name: &str| request(client, send, format!("{base}{name}"), stall);
         let signed = async {
             let sums = body(get(source.sums).await?, verify::MAX_SIGNED, stall).await?;
             let signature = body(get(source.signature).await?, verify::MAX_SIGNED, stall).await?;
@@ -1065,7 +1072,7 @@ impl Task {
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
         }
-        let response = request.send().await.map_err(failed)?;
+        let response = (self.config.send)(request).await.map_err(failed)?;
         if response.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -1203,11 +1210,16 @@ async fn body(
     Ok(body)
 }
 
-/// A release file, whose answer must start within `stall`. One that is not there is
-/// Unsupported, not tried again: the tag does not exist, or its release does not publish the
-/// file.
-async fn request(client: &Client, url: String, stall: Duration) -> Result<Response, ReleaseError> {
-    let response = fetch::unstalled(stall, client.get(&url).send()).await?;
+/// A release file, sent by `send`, whose answer must start within `stall`. One that is not
+/// there is Unsupported, not tried again: the tag does not exist, or its release does not publish
+/// the file.
+async fn request(
+    client: &Client,
+    send: fn(RequestBuilder) -> Sending,
+    url: String,
+    stall: Duration,
+) -> Result<Response, ReleaseError> {
+    let response = fetch::unstalled(stall, send(client.get(&url))).await?;
     if response.status() == StatusCode::NOT_FOUND {
         let file = url.rsplit('/').next().unwrap_or_default();
         let why = format!("there is no such release, or it has no {file}");
