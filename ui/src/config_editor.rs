@@ -490,7 +490,8 @@ enum NodeChange {
     Same,
     /// The same node under another id: the first node list hands the placeholder's state
     /// (`zebrad-mainnet`) to the first node whatever its id, and a network change renames a
-    /// node. Its file is read again around a pending draft, as after a reset elsewhere.
+    /// node. Its file is read again around a pending draft, as after a reset elsewhere (the
+    /// placeholder's was never read: [`file_read`]).
     Renamed,
     /// Another node: its file replaces the draft.
     Other,
@@ -505,6 +506,40 @@ fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeCha
     } else {
         NodeChange::Same
     }
+}
+
+/// How the editor reads the selected node's file after a change of the node, its id or whether
+/// the node list holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRead {
+    /// The fresh file replaces the draft.
+    Replace,
+    /// The file is read around a pending draft ([`ConfigEditor::reload_pending`]).
+    AroundDraft,
+}
+
+/// What a change of the selected node from `before` to `now`, each its state, its id and
+/// whether the node list holds it, means for the editor, and the read it asks for. A node no
+/// list holds (the placeholder before the first list, or after the website's last node went)
+/// has no file the backend would read, so nothing is read until a list holds it; then its file
+/// replaces the draft, which holds nothing of it.
+fn file_read<N: PartialEq>(
+    before: Option<&(N, NodeId, bool)>,
+    now: &(N, NodeId, bool),
+) -> (NodeChange, Option<FileRead>) {
+    let change = before.map_or(NodeChange::Same, |before| {
+        node_change(&(&before.0, before.1.clone()), &(&now.0, now.1.clone()))
+    });
+    let read = match (now.2, before) {
+        (false, _) => None,
+        (true, None | Some((_, _, false))) => Some(FileRead::Replace),
+        (true, Some(_)) => match change {
+            NodeChange::Same => None,
+            NodeChange::Renamed => Some(FileRead::AroundDraft),
+            NodeChange::Other => Some(FileRead::Replace),
+        },
+    };
+    (change, read)
 }
 
 /// The editor's signals that hold the file the page shows and its draft, without the app's
@@ -598,7 +633,8 @@ pub struct ConfigEditor {
 }
 
 impl ConfigEditor {
-    /// Creates the editor for the selected node's file, reads it, and keeps it re-read: when
+    /// Creates the editor for the selected node's file, reads it once a node list holds the
+    /// node ([`file_read`]), and keeps it re-read: when
     /// another node is picked (its file replaces the draft), when the selected node gets another
     /// id or the file is replaced elsewhere (a reset, which bumps `config_changed`), both around
     /// a pending draft, and when the Configure tab is opened without pending changes.
@@ -678,28 +714,26 @@ impl ConfigEditor {
             last_edited: RwSignal::new(None),
         };
 
-        spawn_local(async move {
-            editor.reload(Reload::Replace).await;
-        });
-
-        // Another node's file: read it, replacing the draft, which was the other file's. The
-        // same node under another id ([`NodeChange::Renamed`]) is read around a pending draft.
-        Effect::new(move |previous: Option<(NodeState, NodeId)>| {
+        // The selected node's file, once a node list holds the node ([`file_read`]): another
+        // node's replaces the draft, which was the other file's, and the same node's under
+        // another id ([`NodeChange::Renamed`]) is read around a pending draft.
+        Effect::new(move |previous: Option<(NodeState, NodeId, bool)>| {
             let node = state.node();
-            let shown = (node, node.info.with(|info| info.id.clone()));
-            let change =
-                previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown));
+            let listed =
+                state.nodes_loaded.get() && state.nodes.with(|nodes| nodes.contains(&node));
+            let shown = (node, node.info.with(|info| info.id.clone()), listed);
+            let (change, read) = file_read(previous.as_ref(), &shown);
             editor.shown_file().follow(change);
-            match change {
-                NodeChange::Same => {}
-                NodeChange::Renamed => spawn_local(editor.reload_pending()),
-                NodeChange::Other => {
-                    // The last outcome was the other node's.
-                    editor.notice.clear();
-                    spawn_local(async move {
-                        editor.reload(Reload::Replace).await;
-                    });
-                }
+            if change == NodeChange::Other {
+                // The last outcome was the other node's.
+                editor.notice.clear();
+            }
+            match read {
+                None => {}
+                Some(FileRead::AroundDraft) => spawn_local(editor.reload_pending()),
+                Some(FileRead::Replace) => spawn_local(async move {
+                    editor.reload(Reload::Replace).await;
+                }),
             }
             shown
         });
@@ -1153,8 +1187,51 @@ pub(crate) mod fixtures {
 mod tests {
     use super::{fixtures::*, *};
 
-    /// The Configure page reads the file at once, for the placeholder node (`zebrad-mainnet`);
-    /// the first node list then hands that state to a first node whose id may be another one.
+    /// The Configure page reads no file for the placeholder node (`zebrad-mainnet`), which no
+    /// list holds and the backend refuses; the first node list then hands that state to a first
+    /// node, under its id or another one, whose file is read then, once.
+    #[test]
+    fn only_a_listed_nodes_file_is_read() {
+        let mainnet = NodeId::new("zebrad-mainnet").unwrap();
+        let testnet = NodeId::new("zebrad-testnet").unwrap();
+        let placeholder = (0, mainnet.clone(), false);
+        // The page opens before the list: nothing is read.
+        assert_eq!(file_read(None, &placeholder), (NodeChange::Same, None));
+        // The page opens after it: the file is read.
+        let listed = (0, mainnet.clone(), true);
+        assert_eq!(
+            file_read(None, &listed),
+            (NodeChange::Same, Some(FileRead::Replace))
+        );
+        // The first list holds the placeholder's id, or another one: one read either way.
+        assert_eq!(
+            file_read(Some(&placeholder), &listed),
+            (NodeChange::Same, Some(FileRead::Replace))
+        );
+        assert_eq!(
+            file_read(Some(&placeholder), &(0, testnet.clone(), true)),
+            (NodeChange::Renamed, Some(FileRead::Replace))
+        );
+        // A listed node: as before, nothing for the same one, its draft kept under another
+        // id, and another node's file in place of the draft.
+        assert_eq!(file_read(Some(&listed), &listed), (NodeChange::Same, None));
+        assert_eq!(
+            file_read(Some(&listed), &(0, testnet.clone(), true)),
+            (NodeChange::Renamed, Some(FileRead::AroundDraft))
+        );
+        assert_eq!(
+            file_read(Some(&listed), &(1, testnet, true)),
+            (NodeChange::Other, Some(FileRead::Replace))
+        );
+        // The website's last node goes: the fresh placeholder is not read.
+        assert_eq!(
+            file_read(Some(&listed), &(2, mainnet, false)),
+            (NodeChange::Other, None)
+        );
+    }
+
+    /// The first node list hands the placeholder's state to a first node whose id may be
+    /// another one.
     #[test]
     fn a_node_that_gets_another_id_has_its_file_read_again() {
         let mainnet = NodeId::new("zebrad-mainnet").unwrap();
