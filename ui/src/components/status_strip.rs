@@ -6,7 +6,7 @@ use launcher_types::{NodeStats, Phase, RpcProblem, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
-    app::AppState,
+    app::{AppState, Tab},
     backend,
     components::node_commands::NodeCommands,
     format::{
@@ -97,6 +97,13 @@ fn usable(can: Controls, starting: bool, stopping: bool) -> Controls {
         stop: (can.stop || starting) && !stopping,
         restart: can.restart && free,
     }
+}
+
+/// Whether the strip shows zebrad's version as a link to its release notes on the Docs tab:
+/// Zeal has them offline for its bundled zebrad only (`bundled`), where `backend` shows them
+/// ([`Tab::visible`]): not on the website.
+fn notes_link(backend: backend::Backend, bundled: bool) -> bool {
+    bundled && Tab::Docs.visible(backend)
 }
 
 #[derive(Clone, Copy)]
@@ -226,13 +233,12 @@ pub fn StatusStrip() -> impl IntoView {
                     <dd>
                         {move || {
                             let node = state.node();
-                            // Zeal has release notes offline for its bundled zebrad only.
                             let bundled = node.info.with(|info| info.program.channel().is_some());
                             let version = node.stats.with(|stats| {
                                 stats.as_ref().map(|stats| stats.zebrad_version.clone())
                             });
                             match version {
-                                Some(version) if bundled => {
+                                Some(version) if notes_link(backend::get(), bundled) => {
                                     let label = format!("Read zebrad {version} release notes");
                                     view! {
                                         <button
@@ -429,6 +435,18 @@ mod tests {
             ),
             last_error("Could not stop zebrad: timed out")
         );
+    }
+
+    /// W28 (bug sweep 5): on the website the strip's zebrad version was a "Read release notes"
+    /// button that opened the Docs tab, which the website has not: the shell moved the user to
+    /// the Dashboard instead. It is plain text there, as the herd header's Docs tab is gone.
+    #[test]
+    fn the_website_shows_the_version_without_a_docs_link() {
+        use backend::Backend;
+        assert!(notes_link(Backend::Tauri, true));
+        assert!(notes_link(Backend::Mock, true));
+        assert!(!notes_link(Backend::Tauri, false));
+        assert!(!notes_link(Backend::Web, true));
     }
 
     /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
