@@ -198,15 +198,15 @@ pub fn load(path: &Path) -> Result<Config, String> {
     check(path, file).map_err(at)
 }
 
-/// `err` with its line and column, but not toml's excerpt of that line, which may hold a URL:
-/// `line 5, column 1: unknown field ...`. A URL in the message itself, such as a string given
-/// where a boolean goes, shows as `<url>`.
 /// Whether listeners at `a` and `b` would refuse each other: the same port, on the same address
 /// or with either on every address (Linux refuses a wildcard beside a specific address).
 pub fn clash(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
+/// `err` with its line and column, but not toml's excerpt of that line, which may hold a URL:
+/// `line 5, column 1: unknown field ...`. A URL in the message itself, such as a string given
+/// where a boolean goes, shows as `<url>`.
 fn toml_error(text: &str, err: &toml::de::Error) -> String {
     let message = hide_urls(err.message().trim_end());
     let Some(span) = err.span() else {
