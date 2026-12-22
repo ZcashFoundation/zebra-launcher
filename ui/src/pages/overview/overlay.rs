@@ -3,7 +3,8 @@
 //! dashed line where it has one. The lines are read on one grid of at most 720 x values
 //! ([`one_grid`]); by height each starts at 0 where all have begun, so the cursor reads each
 //! node's cost over the same blocks. While it is on screen it asks `get_series` for them at once
-//! and every 30 s, each time only for the rows after those it holds.
+//! and every 30 s, each time only for the rows after those it holds (by height, for the whole
+//! range each time).
 
 use launcher_types::history::{SeriesKind, SeriesReply, ZEAL};
 use leptos::{prelude::*, task::spawn_local};
@@ -98,6 +99,16 @@ pub fn overlay(
     one_grid(&refs, x_kind, GRID_POINTS, by_height)
 }
 
+/// The `since` to ask `want` from, given the lines `held`: after the rows held, by time. By
+/// height a point's x is no time, so an answer from a `since` cannot be joined to the held
+/// points, and the whole range is asked for each time.
+fn asked_since(want: &Ask, held: &Option<(Ask, Kind)>) -> Option<u64> {
+    let step = span_of(want.1).step_secs();
+    (held.as_ref())
+        .filter(|(ask, _)| ask == want && !want.0.x_is_height())
+        .and_then(|(_, lines)| lines.since(step))
+}
+
 /// Takes `result`, the answer to `want` asked from `since`, into `held`, and keeps `failing`.
 /// The text for the banner, for the first failure of a streak only; nothing once the overlay
 /// went.
@@ -152,15 +163,10 @@ pub fn Overlay() -> impl IntoView {
     let ask = move |want: &Ask, fresh: bool| {
         let want = want.clone();
         let span = span_of(want.1);
-        let mine = |held: &Option<(Ask, Kind)>| {
-            held.as_ref()
-                .filter(|(ask, _)| *ask == want)
-                .map(|(_, k)| k.since(span.step_secs()))
-        };
         let since = if fresh {
             None
         } else {
-            held.with_untracked(|h| mine(h).flatten())
+            held.with_untracked(|held| asked_since(&want, held))
         };
         spawn_local(async move {
             let result = api::get_series(&want.2, want.0, span, since).await;
@@ -327,5 +333,46 @@ mod tests {
                 None
             );
         });
+    }
+
+    /// Sweep 5, W8: by height a point's x is a height, not a time. Taking an answer cut every
+    /// point older than the range's reach by time, which every height is, so the by-height
+    /// charts were empty on every range but All; and a later answer from a `since` kept every
+    /// held point by time and appended the rows read again. By height the overlay now asks for
+    /// the whole range each time, and its answer replaces the lines.
+    #[test]
+    fn the_by_height_overlay_keeps_its_points_and_asks_for_all_of_them() {
+        use launcher_types::history::Series;
+
+        let at = 1_765_000_000;
+        let reply = |since| SeriesReply {
+            at,
+            since,
+            series: vec![Series {
+                node: "zebrad-a".into(),
+                name: "Zebra".into(),
+                x_is_height: true,
+                points: (1_000..=1_100)
+                    .map(|h| (f64::from(h), Some(f64::from(h - 1_000))))
+                    .collect(),
+            }],
+        };
+        let span = span_of(Range::Hour1);
+        let mut lines = Kind::default();
+        lines.take(SeriesKind::CpuByHeight, reply(None), span.secs());
+        assert_eq!(lines.lines[0].1.len(), 101, "every height is kept");
+        let label = |_: &str| ("Zebra".to_owned(), 0);
+        let data = overlay(SeriesKind::CpuByHeight, Range::Hour1, &lines, label);
+        assert!(!data.xs.is_empty(), "the 1 h by-height chart draws");
+
+        let want = |kind| (kind, Range::Hour1, vec!["zebrad-a".to_owned()]);
+        let held = Some((want(SeriesKind::CpuByHeight), lines.clone()));
+        assert_eq!(asked_since(&want(SeriesKind::CpuByHeight), &held), None);
+        let held = Some((want(SeriesKind::CpuCores), lines));
+        assert_eq!(
+            asked_since(&want(SeriesKind::CpuCores), &held),
+            held.as_ref().unwrap().1.since(span.step_secs()),
+            "by time it asks only for the rows after those it holds"
+        );
     }
 }

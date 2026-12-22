@@ -516,7 +516,8 @@ All); or the CPU-seconds and bytes written against the height, each line from 0 
 all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
 are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
 differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
-and every 30 s, each time only for the rows after those it holds, as the Dashboard does.
+and every 30 s, each time only for the rows after those it holds, as the Dashboard does; by
+height, whose x is no time, it asks for the whole range each time.
 
 "Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
 network's nodes only when its Compare button is pressed, as it reads every stored row of each
