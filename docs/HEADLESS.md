@@ -304,8 +304,9 @@ sudo systemctl enable --now zeal-headless
 - **Check.** Outside the unit `$STATE_DIRECTORY` is not set, so a `check` run by hand reads
   the `launcher.json` of the file's `data_dir`, else of `~/.local/share/zeal-headless`: give it
   the unit's folder, as above, unless the file sets `data_dir`.
-- **Reload.** `ExecReload` runs `check` first, so `systemctl reload` fails on a broken file,
-  then sends SIGHUP.
+- **Reload.** `ExecReload` sends SIGHUP, then runs `check`, so `systemctl reload` fails on a
+  file `check` refuses. The SIGHUP comes first so that the tokens still apply from a file whose
+  nodes are refused ([WEB.md](WEB.md#tokens)); a file that cannot be read changes nothing.
 - **Stop.** `KillMode=mixed` sends SIGTERM to Zeal only, which stops its nodes.
   `TimeoutStopSec` must cover the website's drain, their stop and the history's and the
   outbox's: `check` prints the least value, from the longest stop grace among the nodes (110 s

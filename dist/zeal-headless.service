@@ -13,9 +13,10 @@ After=network-online.target
 Type=notify
 User=zeal
 ExecStart=/usr/local/bin/zeal-headless run --config /etc/zeal/headless.toml
-# A broken config fails the reload before SIGHUP, which would keep the running config anyway.
-ExecReload=/usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml
+# SIGHUP first: it applies the tokens even from a file whose nodes check refuses, and keeps the
+# running config from one it cannot read. Then check fails the reload on what it refuses.
 ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml
 # ZEAL_WEBHOOK_URL and ZEAL_HEARTBEAT_URL, kept out of the config file and launcher.json.
 EnvironmentFile=-/etc/zeal/secrets.env
 # /var/lib/zeal, the data folder ($STATE_DIRECTORY). Its launcher.json holds the config file's

@@ -38,7 +38,7 @@ listens only once `admin_token` is set, and binds at the start: the first token 
 - **Rotation.** Run the command again, replace the line, and `systemctl reload zeal-headless`.
   The reload applies the tokens as soon as it reads the file, even one whose new `data_dir`
   waits for a restart or whose node it refuses ([HEADLESS.md](HEADLESS.md#reloading)), and logs
-  `web: tokens reloaded`. Every session signed in with a hash that its role's key no longer
+  `web: tokens reloaded`; `systemctl reload` still fails on a file `check` refuses. Every session signed in with a hash that its role's key no longer
   holds ends at once, for good, even if a later reload puts the hash back: a new `admin_token`
   ends the admin sessions only, removing `viewer_token` ends every viewer's, and swapping the two
   ends both.

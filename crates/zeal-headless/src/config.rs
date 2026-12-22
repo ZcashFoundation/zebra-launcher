@@ -551,6 +551,24 @@ mod tests {
         assert_eq!(perf.baseline.mainnet, None);
     }
 
+    /// The unit's `systemctl reload` sends SIGHUP before it runs `check`, so a file `check`
+    /// refuses (a node whose network changed) still applies its tokens, as SIGHUP applies them
+    /// (docs/WEB.md, "Rotation"); the reload still fails on what `check` refuses.
+    #[test]
+    fn the_units_reload_sends_sighup_before_check_can_fail_it() {
+        let unit = include_str!("../../../dist/zeal-headless.service");
+        let reloads: Vec<&str> = (unit.lines())
+            .filter_map(|line| line.strip_prefix("ExecReload="))
+            .collect();
+        assert_eq!(
+            reloads,
+            [
+                "/bin/kill -HUP $MAINPID",
+                "/usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml",
+            ]
+        );
+    }
+
     /// `[map] crawl` goes to launcher.json's Network crawling setting, which keeps its own
     /// without it; `geoip` is off unless set; another key in `[map]` is refused.
     #[test]
