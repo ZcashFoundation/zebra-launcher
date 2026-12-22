@@ -184,8 +184,8 @@ owner of their own.
 | `[map] geoip = true` | The file | Fetch the newest table. Cancel gets 422 |
 | The webhook and heartbeat URLs | The file, the environment or `launcher.json` | Neither see nor change them |
 
-`set_settings` also refuses a `status_addr` that is `[web] listen` (422): the status server
-could not listen there.
+`set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
+`0.0.0.0` or `[::]` (422): one of the two could not listen there.
 
 ### What an admin token can do
 

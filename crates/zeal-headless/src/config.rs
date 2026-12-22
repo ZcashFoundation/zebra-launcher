@@ -201,6 +201,12 @@ pub fn load(path: &Path) -> Result<Config, String> {
 /// `err` with its line and column, but not toml's excerpt of that line, which may hold a URL:
 /// `line 5, column 1: unknown field ...`. A URL in the message itself, such as a string given
 /// where a boolean goes, shows as `<url>`.
+/// Whether listeners at `a` and `b` would refuse each other: the same port, on the same address
+/// or with either on every address (Linux refuses a wildcard beside a specific address).
+pub fn clash(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 fn toml_error(text: &str, err: &toml::de::Error) -> String {
     let message = hide_urls(err.message().trim_end());
     let Some(span) = err.span() else {
@@ -270,7 +276,9 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
             format!("[web] listen {addr:?} is not an address and port, such as {LISTEN}")
         })?),
     };
-    if listen.is_some() && status_addr == Some(listen) {
+    if let (Some(listen), Some(Some(status))) = (listen, status_addr)
+        && clash(listen, status)
+    {
         return Err("[web] listen must differ from status_addr".into());
     }
     // A mistake never shows the text given for a token.
@@ -496,7 +504,7 @@ impl Config {
         let warnings = [
             (loose(&self.path) || loose(folder.unwrap_or(Path::new(".")))).then_some(LOOSE),
             (listen.is_some_and(|addr| !addr.ip().is_loopback())).then_some(PUBLIC),
-            (listen.is_some() && listen == status_addr).then_some(SHARED),
+            (listen.zip(status_addr).is_some_and(|(a, b)| clash(a, b))).then_some(SHARED),
             (listen.is_some() && self.web.admin.is_none()).then_some(OFF),
         ];
         warnings.into_iter().flatten().collect()
@@ -567,6 +575,39 @@ mod tests {
                 "/usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml",
             ]
         );
+    }
+
+    /// `[web] listen` and `status_addr` clash on one port where either is a wildcard, as Linux
+    /// refuses the second listener there: the load refuses it, and the start warns of it.
+    #[test]
+    fn listen_and_status_addr_clash_through_a_wildcard() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let loaded = |status: &str, listen: &str| {
+            let text = format!("{data}status_addr = {status:?}\n[web]\nlisten = {listen:?}\n");
+            std::fs::write(&path, text).expect("the config");
+            load(&path)
+        };
+        for (status, listen) in [
+            ("127.0.0.1:9901", "0.0.0.0:9901"),
+            ("[::]:9901", "127.0.0.1:9901"),
+            ("0.0.0.0:9901", "[::1]:9901"),
+        ] {
+            let err = loaded(status, listen).err().unwrap_or_default();
+            let refused = "[web] listen must differ from status_addr";
+            assert!(err.ends_with(refused), "{status} {listen}: {err}");
+        }
+        let apart = loaded("127.0.0.2:9901", "127.0.0.1:9901").expect("two addresses");
+        let wildcard = loaded("127.0.0.1:9900", "0.0.0.0:9901").expect("two ports");
+        let shared = |config: &Config, addr: &str| {
+            let warnings = config.warnings(addr.parse().ok());
+            warnings.contains(&SHARED)
+        };
+        assert!(shared(&wildcard, "127.0.0.1:9901"));
+        assert!(shared(&wildcard, "[::]:9901"));
+        assert!(!shared(&wildcard, "127.0.0.1:9900"));
+        assert!(!shared(&apart, "127.0.0.2:9901"));
     }
 
     /// `[map] crawl` goes to launcher.json's Network crawling setting, which keeps its own

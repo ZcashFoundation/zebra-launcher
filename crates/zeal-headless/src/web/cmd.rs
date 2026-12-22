@@ -27,7 +27,7 @@ use launcher_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking};
 
-use crate::config::Config;
+use crate::config::{Config, clash};
 
 /// The most `log_history` answers, in bytes of JSON: at least one line, though.
 const LOG_ANSWER: usize = 256 * 1024;
@@ -376,7 +376,8 @@ fn check_settings(file: &Config, current: &Settings, incoming: &Settings) -> Res
         return Err(DECLARED.into());
     }
     let to = incoming.status_addr;
-    if to.is_some() && to == file.web.listen && to != current.status_addr {
+    let clashes = to.zip(file.web.listen).is_some_and(|(a, b)| clash(a, b));
+    if clashes && to != current.status_addr {
         return Err(LISTENS.into());
     }
     Ok(())
@@ -638,6 +639,32 @@ mod tests {
             said(check_settings(&file(""), &current, &elsewhere)),
             "accepted"
         );
+    }
+
+    /// The status server cannot listen on the website's port where either listens on every
+    /// address: Linux refuses a wildcard beside a specific address on one port.
+    #[test]
+    fn a_status_addr_on_the_websites_port_through_a_wildcard_is_refused() {
+        let listens = "the website listens there: give the status server another address";
+        let current = Settings::default();
+        let to = |addr: &str| Settings {
+            status_addr: addr.parse().ok(),
+            ..current.clone()
+        };
+        let wildcard = file("[web]\nlisten = \"0.0.0.0:9901\"\n");
+        for addr in ["127.0.0.1:9901", "0.0.0.0:9901", "[::]:9901"] {
+            let refused = check_settings(&wildcard, &current, &to(addr));
+            assert_eq!(said(refused), listens, "{addr}");
+        }
+        // `[web] listen` is 127.0.0.1:9901 by default.
+        for addr in ["0.0.0.0:9901", "[::]:9901"] {
+            let refused = check_settings(&file(""), &current, &to(addr));
+            assert_eq!(said(refused), listens, "{addr}");
+        }
+        for (web, addr) in [("", "127.0.0.2:9901"), ("", "0.0.0.0:9902")] {
+            let accepted = check_settings(&file(web), &current, &to(addr));
+            assert_eq!(said(accepted), "accepted", "{addr}");
+        }
     }
 
     #[test]

@@ -110,7 +110,7 @@ prune = true                         # Zakura only
 | `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there |
 | `[map]` | `crawl`: [Network crawling](MAP.md#network-crawling), as the desktop's setting, off by default. `geoip`: keep [DB-IP's GeoIP table](MAP.md#geoip) current, off by default; on, Zeal downloads it when it has none and once the month has turned, and after a failure, as before DB-IP publishes the month, tries again a day later, a day that passes while the computer sleeps included (within a minute of the wake). Setting it on is the consent to those downloads |
 | `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
-| `[web]` | The website. `listen`: an address and port, not `status_addr`'s (exit 2). The website stays off until `admin_token` is set and Zeal restarts. `admin_token` and `viewer_token`: `sha256:` and 64 lowercase hex digits, as `zeal-headless token` prints them, the viewer's not the admin's (exit 2); `""` or left out is not set. `check` prints `web http://127.0.0.1:9901/, admin token set, viewer token not set`, or `web off`, and never a hash |
+| `[web]` | The website. `listen`: an address and port, not `status_addr`'s (exit 2), nor its port where either is `0.0.0.0` or `[::]`. The website stays off until `admin_token` is set and Zeal restarts. `admin_token` and `viewer_token`: `sha256:` and 64 lowercase hex digits, as `zeal-headless token` prints them, the viewer's not the admin's (exit 2); `""` or left out is not set. `check` prints `web http://127.0.0.1:9901/, admin token set, viewer token not set`, or `web off`, and never a hash |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
@@ -127,8 +127,8 @@ digits of their sha256), and a mistake in the file is shown by its line and colu
   names the programs Zeal runs and the website's tokens.
 - `[web] listen` is not a loopback address: the hop from the proxy to Zeal is plain HTTP, so
   only the proxy's address may reach it through the firewall.
-- `[web] listen` is `launcher.json`'s `status_addr` too, when the file sets none: the website
-  cannot listen there.
+- `[web] listen` is `launcher.json`'s `status_addr` too, or its port where either is `0.0.0.0`
+  or `[::]`, when the file sets none: the website cannot listen there.
 - No `admin_token`, unless `listen = ""`: the website is off until one is set with
   `zeal-headless token admin`, then Zeal restarts.
 
