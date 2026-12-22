@@ -39,6 +39,14 @@ jobs:
           # shellcheck disable=SC2086 # LINUX_PACKAGES is a word list
           sudo apt-get install -y --no-install-recommends ${packages}
       - run: cargo fmt --all --check
+      # On the website a script injected into an admin's page controls the server (docs/WEB.md):
+      # the UI builds no HTML from strings and runs no code it was given.
+      - name: Check that the UI builds no HTML from strings
+        run: |
+          if git grep -nE 'inner_html|outer_html|insert_adjacent_html|js_sys::eval|Function::new|document\(\)\.write' -- ui/src; then
+            echo "::error::the UI builds HTML from a string or runs code it was given (docs/WEB.md)"
+            exit 1
+          fi
       # tauri-build requires every sidecar named in bundle.externalBin.
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh
@@ -75,6 +83,20 @@ jobs:
           echo "${wasm[0]}: $(wc -c < "${wasm[0]}") bytes, ${size} gzip -9; budget ${budget}"
           if [ "${size}" -gt "${budget}" ]; then
             echo "::error file=ui/wasm-budget::the UI's wasm is ${size} bytes gzip -9, over its budget of ${budget}"
+            exit 1
+          fi
+      # zeal-headless's website embeds this UI (crates/zeal-headless/build.rs), as release.yml's
+      # headless job does: a trunk change that breaks build.rs's rules (one inline loader, the
+      # types it serves) fails here rather than at a release.
+      - name: Embed the UI in zeal-headless
+        env:
+          ZEAL_WEB_DIST: ui/dist
+        run: |
+          set -euo pipefail
+          cargo build --locked -p zeal-headless
+          target/debug/zeal-headless --version
+          if ! target/debug/zeal-headless --version | grep -qE '^ui [0-9a-f]{16}$'; then
+            echo "::error::zeal-headless embedded no UI: its --version says placeholder"
             exit 1
           fi
 

@@ -968,6 +968,19 @@ details.diagnostics pre {
   border-top: 1px solid var(--border);
 }
 
+/* The website's sign-in page (pages/sign_in.rs), on the modal's backdrop */
+
+.sign-in {
+  width: min(400px, 100%);
+}
+
+.sign-in label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 12px 0;
+}
+
 /* Launcher updates */
 
 .banner-update {

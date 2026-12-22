@@ -7,12 +7,14 @@ use leptos::prelude::*;
 
 use crate::{
     app::{AppState, Tab},
+    backend,
     components::{
         nav::{focus_tab, network_class, tab_for_key_in},
         zebrad_channel::ProgramChip,
     },
     format::version_tag,
     node_summary::summarize,
+    pages::sign_in::SignOut,
 };
 
 /// The tabs a node offers: Docs only with offline documentation, which Zeal has for its bundled
@@ -30,9 +32,10 @@ fn names_network(tab: Tab) -> bool {
     matches!(tab, Tab::Overview | Tab::Performance)
 }
 
-/// Whether the node runs a bundled zebrad, which has offline documentation.
+/// Whether the node runs a bundled zebrad, which has offline documentation, where the backend
+/// shows it ([`Tab::visible`]).
 fn bundled(node: &crate::node_state::NodeState) -> bool {
-    node.info.with(|info| info.program.channel().is_some())
+    Tab::Docs.visible(backend::get()) && node.info.with(|info| info.program.channel().is_some())
 }
 
 #[component]
@@ -134,6 +137,7 @@ pub fn HerdHeader() -> impl IntoView {
                 <span class="launcher-version muted" title="Zeal version">
                     {version}
                 </span>
+                <SignOut />
             </div>
         </div>
     }

@@ -100,6 +100,10 @@ pub struct NodeState {
     /// ends starts its series of the stored history over: the backend forgot them, and a
     /// refresh, which asks only for the rows after those the page has, would keep its points.
     pub chain_forgotten: RwSignal<u64>,
+    /// Bumped when a status shows that another node took the node's id
+    /// ([`from_another_supervisor`]), so the window subscribes to its log again, from the
+    /// start: the old subscription asks for lines after the old node's last.
+    pub replaced: RwSignal<u64>,
     /// The reactive owner of the signals above, and of what the shell makes for the node under
     /// it ([`NodeState::within`]: its effect and its status read), which go with the node
     /// when it leaves the list ([`NodeState::dispose`]). Kept here, inside it: an owner that is
@@ -145,6 +149,7 @@ impl NodeState {
             phase_since: RwSignal::new(now),
             config_changed: RwSignal::new(0),
             chain_forgotten: RwSignal::new(0),
+            replaced: RwSignal::new(0),
         })
     }
 
@@ -232,7 +237,12 @@ impl NodeState {
     /// [`NodeState::record_status`] at `now`, for native tests.
     pub(crate) fn record_status_at(&self, status: Status, now: SystemTime) {
         let previous = self.status.get_untracked();
-        let loaded = self.status_loaded.get_untracked();
+        let mut loaded = self.status_loaded.get_untracked();
+        // Another node took the id: its status is a first one, and its log starts over.
+        if loaded && from_another_supervisor(&previous, &status) {
+            self.start_over();
+            loaded = false;
+        }
         if loaded {
             for event in status_events(&previous, &status, now) {
                 self.record_event(event);
@@ -256,6 +266,18 @@ impl NodeState {
                 .update(|insights| insights.run_spawned(spawned));
         }
         self.status.set(status);
+    }
+
+    /// Forgets what the UI kept of the node's log, once another node took its id
+    /// ([`from_another_supervisor`]): its lines, their analysis and the badge counts seen, and,
+    /// by bumping [`NodeState::replaced`], the window's subscription, which asks for lines
+    /// after the old node's last.
+    fn start_over(&self) {
+        self.logs.set(LogBuffer::default());
+        self.insights.set(Insights::default());
+        self.log_counts_seen.set(LogCounts::default());
+        self.replaced
+            .update(|replaced| *replaced = replaced.wrapping_add(1));
     }
 
     /// The backend found a zebrad from an earlier launcher run: a status change too.
@@ -399,6 +421,18 @@ pub fn unseen_since(counts: LogCounts, seen: LogCounts) -> u32 {
         _ => counts.problems_total,
     };
     u32::try_from(unseen).unwrap_or(u32::MAX)
+}
+
+/// Whether `next` comes from another supervisor than `previous`: the node was removed and one
+/// with its id added. A supervisor numbers its runs from 1 and sets `started_at` only as it
+/// spawns one, so its run never goes back, and a run keeps its start. A backend without `run`
+/// reads 0 for every run, which tells nothing.
+pub fn from_another_supervisor(previous: &Status, next: &Status) -> bool {
+    next.run < previous.run
+        || (next.run == previous.run
+            && next.run > 0
+            && next.started_at.is_some()
+            && next.started_at != previous.started_at)
 }
 
 /// A node's `phase_since` once `next` arrives after `previous` (`None` for the first status),
@@ -1033,6 +1067,107 @@ mod tests {
             started_at: started_at.map(at),
             ..Status::default()
         }
+    }
+
+    /// Run `run` of a supervisor, started at `started_at` while it lives.
+    fn run(run: u64, phase: Phase, started_at: Option<u64>) -> Status {
+        Status {
+            run,
+            ..status(phase, started_at)
+        }
+    }
+
+    /// A supervisor numbers its runs from 1 and sets `started_at` only as a run spawns, so a
+    /// run that goes back, or a run whose spawn time changes, is another supervisor's: the node
+    /// was removed and one with its id added.
+    #[test]
+    fn a_status_tells_another_supervisor_by_its_run() {
+        use Phase::{Running, Stopped};
+        let running = run(2, Running, Some(100));
+        // The same supervisor: its run stops, another starts, a status repeats.
+        assert!(!from_another_supervisor(&running, &run(2, Stopped, None)));
+        assert!(!from_another_supervisor(
+            &running,
+            &run(3, Running, Some(200))
+        ));
+        assert!(!from_another_supervisor(&running, &running));
+        // Another one: its runs count from 1 again, or its run 2 started at another time.
+        assert!(from_another_supervisor(
+            &running,
+            &run(1, Running, Some(300))
+        ));
+        assert!(from_another_supervisor(&running, &run(0, Stopped, None)));
+        assert!(from_another_supervisor(
+            &running,
+            &run(2, Running, Some(300))
+        ));
+        assert!(from_another_supervisor(
+            &run(2, Stopped, None),
+            &run(2, Running, Some(300))
+        ));
+        // A backend without `run` reads 0 for every run: nothing tells.
+        assert!(!from_another_supervisor(
+            &status(Running, Some(0)),
+            &status(Running, Some(40))
+        ));
+    }
+
+    /// A node removed and one with its id added between two polls (the website, with the page
+    /// hidden or another page's writes): the UI keeps the same state for the id, so the status
+    /// of the new node's supervisor starts its log and analysis over. Without that, the old
+    /// log stays on the Logs page, the analysis keeps the old node's cards, and it takes in no
+    /// line of the new log, whose seqs start at 0 again, until they pass the old ones.
+    #[test]
+    fn a_node_readded_with_its_id_starts_its_log_and_insights_over() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            node.record_status_at(run(3, Phase::Running, Some(100)), at(100));
+            let old: Vec<LogLine> = (0..50).map(|seq| logged(seq, LogLevel::Warn)).collect();
+            node.record_logs_at(old, at(150));
+            node.apply_tick(NodeTick {
+                logs: Some(counts(3, 50, 0, 0, 50)),
+                ..unchanged()
+            });
+            untrack(|| node.mark_problems_seen());
+            let replaced = node.replaced.get_untracked();
+
+            node.record_status_at(run(1, Phase::Running, Some(400)), at(400));
+            assert_eq!(listed(&node), (Vec::new(), 0), "the old log is gone");
+            assert_eq!(
+                node.insights.with_untracked(Insights::next_seq),
+                None,
+                "a new subscription replays the whole ring"
+            );
+            assert_eq!(
+                node.replaced.get_untracked(),
+                replaced.wrapping_add(1),
+                "the window subscribes again"
+            );
+            assert_eq!(node.phase_since.get_untracked(), at(400), "a first status");
+
+            let new: Vec<LogLine> = (0..3).map(|seq| logged(seq, LogLevel::Warn)).collect();
+            node.record_logs_at(new, at(410));
+            assert_eq!(listed(&node), ((0..3).collect(), 0));
+            let counted: u32 = node.insights.with_untracked(|insights| {
+                insights
+                    .activity(at(410))
+                    .iter()
+                    .map(MinuteBucket::total)
+                    .sum()
+            });
+            assert_eq!(counted, 3, "the new lines, and only them");
+            node.apply_tick(NodeTick {
+                logs: Some(counts(1, 3, 0, 0, 3)),
+                ..unchanged()
+            });
+            assert_eq!(untrack(|| node.unseen_problems()), 3);
+
+            // Its own next run keeps them.
+            node.record_status_at(run(2, Phase::Running, Some(500)), at(500));
+            assert_eq!(listed(&node), ((0..3).collect(), 0));
+            assert_eq!(node.replaced.get_untracked(), replaced.wrapping_add(1));
+        });
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,6 +33,7 @@ use std::{
 
 use launcher_core::{
     clock,
+    geo::Sending,
     impls::ZAKURA,
     monitor::Cadence,
     nodes::NodeSpec,
@@ -49,6 +50,10 @@ use launcher_core::{
 use launcher_types::{
     ExitClass, Network, NodeDraft, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, ReleaseInfo,
     ReleaseState, Settings, Status,
+};
+use reqwest_tls::{
+    Body, RequestBuilder, StatusCode,
+    header::{ETAG as ETAG_HEADER, IF_NONE_MATCH},
 };
 use support::{LIMIT, contains, fake_zebrad, free_ports, wait_status, within};
 use tokio::{
@@ -134,12 +139,39 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
     }
     let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
     let path = head.split_whitespace().nth(1).unwrap_or_default();
+    let revalidated = head.contains(&format!("if-none-match: {ETAG}"));
+    let Some((status, etag, body)) = reply(&site, &counts, path, revalidated) else {
+        return stream_archive(stream, &site).await;
+    };
+    let reason = (StatusCode::from_u16(status).ok())
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or_default();
+    let extra = etag
+        .map(|etag| format!("ETag: {etag}\r\n"))
+        .unwrap_or_default();
+    let len = body.len();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {len}\r\nConnection: close\r\n{extra}\r\n"
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+}
+
+/// The site's answer to a request for `path` (lowercase), which sent the list's ETag back if
+/// `revalidated`: its status, ETag and body, or `None` for an archive that [`stream_archive`]
+/// answers.
+fn reply(
+    site: &Site,
+    counts: &Counts,
+    path: &str,
+    revalidated: bool,
+) -> Option<(u16, Option<&'static str>, Vec<u8>)> {
     if path.contains("/releases/download/") {
         counts.downloads.fetch_add(1, Ordering::SeqCst);
     }
     let offline = site.offline.load(Ordering::SeqCst) && path.contains("/releases/download/");
-    let (status, extra, body) = if offline {
-        ("503 Service Unavailable", String::new(), Vec::new())
+    Some(if offline {
+        (503, None, Vec::new())
     } else if path.starts_with("/repos/zakura-core/zakura/releases") {
         counts.lists.fetch_add(1, Ordering::SeqCst);
         let refused = (site.refuse_lists)
@@ -148,25 +180,20 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
             })
             .is_ok();
         if refused {
-            ("403 Forbidden", String::new(), Vec::new())
-        } else if head.contains(&format!("if-none-match: {ETAG}")) {
+            (403, None, Vec::new())
+        } else if revalidated {
             counts.not_modified.fetch_add(1, Ordering::SeqCst);
-            ("304 Not Modified", String::new(), Vec::new())
+            (304, None, Vec::new())
         } else {
-            let etag = format!("ETag: {ETAG}\r\n");
-            ("200 OK", etag, site.list.clone().into_bytes())
+            (200, Some(ETAG), site.list.clone().into_bytes())
         }
     } else if !path.contains("/v1.9.1/") {
         // Only v1.9.1 was published.
-        ("404 Not Found", String::new(), Vec::new())
+        (404, None, Vec::new())
     } else if path.ends_with("/sha256sums.txt") {
-        ("200 OK", String::new(), site.sums.clone())
+        (200, None, site.sums.clone())
     } else if path.ends_with("/sha256sums.txt.minisig") {
-        (
-            "200 OK",
-            String::new(),
-            fixture(site.dir, "SHA256SUMS.txt.minisig"),
-        )
+        (200, None, fixture(site.dir, "SHA256SUMS.txt.minisig"))
     } else if path.ends_with(".tar.gz") {
         match site.archive {
             Archive::Good | Archive::Altered => {
@@ -174,42 +201,75 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
                 if matches!(site.archive, Archive::Altered) {
                     archive[100] ^= 1;
                 }
-                ("200 OK", String::new(), archive)
+                (200, None, archive)
             }
-            Archive::Endless => {
-                let _ = (stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")).await;
-                while stream.write_all(&[0; 64 * 1024]).await.is_ok() {}
-                return;
-            }
-            Archive::Stalls => {
-                let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n0123456789";
-                let _ = stream.write_all(head.as_bytes()).await;
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                return;
-            }
-            Archive::Slow => {
-                let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
-                let len = archive.len();
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
-                let _ = stream.set_nodelay(true);
-                let _ = stream.write_all(head.as_bytes()).await;
-                for byte in archive {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    if stream.write_all(&[byte]).await.is_err() {
-                        return;
-                    }
-                }
-                return;
-            }
+            Archive::Endless | Archive::Stalls | Archive::Slow => return None,
         }
     } else {
-        ("404 Not Found", String::new(), Vec::new())
+        (404, None, Vec::new())
+    })
+}
+
+/// The archive of a site whose archive is [`Archive::Endless`], [`Archive::Stalls`] or
+/// [`Archive::Slow`].
+async fn stream_archive(mut stream: TcpStream, site: &Site) {
+    match site.archive {
+        Archive::Good | Archive::Altered => unreachable!("answered whole by `reply`"),
+        Archive::Endless => {
+            let _ = (stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")).await;
+            while stream.write_all(&[0; 64 * 1024]).await.is_ok() {}
+        }
+        Archive::Stalls => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n0123456789";
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        Archive::Slow => {
+            let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+            let len = archive.len();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            let _ = stream.set_nodelay(true);
+            let _ = stream.write_all(head.as_bytes()).await;
+            for byte in archive {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if stream.write_all(&[byte]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The sites that paused-clock test `N` answers within the runtime, as [`within_runtime`] does.
+static IN_RUNTIME: [OnceLock<(Site, Counts)>; 2] = [const { OnceLock::new() }; 2];
+
+/// Serves `site` to test `N`'s releases task within the runtime, not over a socket: a paused
+/// clock moves on whenever the runtime waits, and a byte on its way through a socket may arrive
+/// after the clock passed a time limit, or the test's deadline. Only whole answers: no archive
+/// that [`stream_archive`] sends.
+fn serve_in_runtime<const N: usize>(root: &Path, site: Site) -> (ReleasesConfig, Counts) {
+    let (_, counts) = IN_RUNTIME[N].get_or_init(|| (site, Counts::default()));
+    let config = ReleasesConfig {
+        send: within_runtime::<N>,
+        ..config(root, ([192, 0, 2, 1], 80).into())
     };
-    let len = body.len();
-    let head =
-        format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n{extra}\r\n");
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.write_all(&body).await;
+    (config, counts.clone())
+}
+
+/// Test `N`'s site's answer to `get`, at once.
+fn within_runtime<const N: usize>(get: RequestBuilder) -> Sending {
+    let (site, counts) = IN_RUNTIME[N].get().expect("the test serves its site");
+    let request = get.build().expect("a request");
+    let path = request.url().path().to_ascii_lowercase();
+    let revalidated = (request.headers().get(IF_NONE_MATCH)).is_some_and(|etag| etag == ETAG);
+    let (status, etag, body) = reply(site, counts, &path, revalidated).expect("a whole answer");
+    let mut response = http::Response::builder().status(status);
+    if let Some(etag) = etag {
+        response = response.header(ETAG_HEADER, etag);
+    }
+    let response = response.body(Body::from(body)).expect("a response");
+    let response = reqwest_tls::Response::from(response);
+    Box::pin(async { Ok(response) })
 }
 
 /// GitHub's list of `releases`, each `(tag, days ago)`, with Linux archives for both
@@ -532,11 +592,11 @@ fn wall_secs<const N: usize>() -> u64 {
 /// by the wall clock too, and are fetched within a minute of waking.
 #[tokio::test]
 async fn the_lists_due_while_the_computer_slept_are_fetched_soon_after_it_wakes() {
-    let (addr, counts) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
+    let (config, counts) = serve_in_runtime::<0>(root.path(), site(Archive::Good));
     let handle = releases::spawn(ReleasesConfig {
         wall_clock: wall::<0>,
-        ..config(root.path(), addr)
+        ..config
     });
     // The lists fetched when Zeal opens.
     let mut watch = handle.watch();
@@ -544,8 +604,7 @@ async fn the_lists_due_while_the_computer_slept_are_fetched_soon_after_it_wakes(
     fetched.expect("the task runs");
     assert_eq!(counts.not_modified.load(Ordering::SeqCst), 0);
 
-    // Waiting takes no time from here. The test looks every second, so the clock never jumps
-    // past a timeout while the server answers.
+    // Waiting takes no time from here.
     tokio::time::pause();
     // Asleep for 7 hours: the wall clock moves on, the monotonic one does not.
     SLEPT[0].fetch_add(7 * 60 * 60, Ordering::SeqCst);
@@ -598,9 +657,9 @@ async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
         refuse_lists: AtomicUsize::new(1),
         ..site(Archive::Good)
     };
-    let (addr, counts) = serve(site).await;
     let root = tempfile::tempdir().expect("tempdir");
-    let handle = releases::spawn(config(root.path(), addr));
+    let (config, counts) = serve_in_runtime::<1>(root.path(), site);
+    let handle = releases::spawn(config);
     // The lists fetched when Zeal opens: refused.
     within(async {
         while counts.lists.load(Ordering::SeqCst) == 0 {
@@ -609,8 +668,7 @@ async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
     })
     .await;
 
-    // Waiting takes no time from here. The test looks every second, so the clock never jumps
-    // past a timeout while the server answers.
+    // Waiting takes no time from here.
     tokio::time::pause();
     let refused = tokio::time::Instant::now();
     let watch = handle.watch();

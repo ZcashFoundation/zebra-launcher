@@ -17,6 +17,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
+    backend,
     components::{outcome_note::OutcomeNote, transient::Transient},
     format::{controls, local_datetime_short},
     herd_view,
@@ -131,23 +132,25 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
         <div class="overview">
             <div class="overview-head">
                 <p class="overview-line">{line}</p>
-                <div class="buttons">
-                    <button type="button" on:click=move |_| run_all(true)>
-                        "Start all"
-                    </button>
-                    <button type="button" on:click=move |_| run_all(false)>
-                        "Stop all"
-                    </button>
-                    <button
-                        type="button"
-                        class="primary"
-                        title=move || state.add_refused()
-                        disabled=move || state.add_refused().is_some()
-                        on:click=move |_| on_add.run(())
-                    >
-                        "Add node"
-                    </button>
-                </div>
+                {backend::can_write().then(|| view! {
+                    <div class="buttons">
+                        <button type="button" on:click=move |_| run_all(true)>
+                            "Start all"
+                        </button>
+                        <button type="button" on:click=move |_| run_all(false)>
+                            "Stop all"
+                        </button>
+                        <button
+                            type="button"
+                            class="primary"
+                            title=move || state.add_refused()
+                            disabled=move || state.add_refused().is_some()
+                            on:click=move |_| on_add.run(())
+                        >
+                            "Add node"
+                        </button>
+                    </div>
+                })}
             </div>
             <HerdLine />
             <div class="overview-tables">
@@ -159,9 +162,11 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                     view! {
                         <div class="card overview-empty">
                             <p>{format!("No {} nodes yet.", network.as_str())}</p>
-                            <button type="button" class="primary" on:click=move |_| on_add.run(())>
-                                {format!("Add a {} node", network.as_str())}
-                            </button>
+                            {backend::can_write().then(|| view! {
+                                <button type="button" class="primary" on:click=move |_| on_add.run(())>
+                                    {format!("Add a {} node", network.as_str())}
+                                </button>
+                            })}
                         </div>
                     }
                     .into_any()

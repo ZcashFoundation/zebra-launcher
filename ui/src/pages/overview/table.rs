@@ -16,6 +16,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     app::{AppState, Tab},
+    backend,
     charts::node_class,
     components::{
         log_insights::local_hhmm, radio_choice::RadioChoice, zebrad_channel::ProgramChip,
@@ -640,9 +641,11 @@ fn NodeRow(node: NodeState, rows: Memo<Vec<Row>>) -> impl IntoView {
                 {move || summary.with(|s| s.progress).map(|p| view! { <meter min="0" max="100" value=p aria-label="Sync progress"></meter> })}
                 {move || herd().map(|(word, sentence, tone)| view! { <span class=tone.class() title=sentence><span class="herd-word">{word}</span></span> })}
                 {move || row.get()?.stalled.then(|| view! { <span class="herd-tone-problem"><span class="herd-word">"STALLED"</span></span> })}
-                <button type="button" disabled=move || { let can = can(); !(can.start || can.stop) } on:click=toggle>
-                    {move || if can().start { "Start" } else { "Stop" }}
-                </button>
+                {backend::can_write().then(|| view! {
+                    <button type="button" disabled=move || { let can = can(); !(can.start || can.stop) } on:click=toggle>
+                        {move || if can().start { "Start" } else { "Stop" }}
+                    </button>
+                })}
             </td>
             {cells}
         </tr>

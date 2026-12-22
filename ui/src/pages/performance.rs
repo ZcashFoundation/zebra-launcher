@@ -20,6 +20,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
+    backend,
     charts::{ChartData, Series, Unit, XKind, line_chart::LineChart, node_class},
     components::log_insights::local_hhmm,
     format::{share, thousands},
@@ -538,7 +539,7 @@ pub fn Performance() -> impl IntoView {
         Some(view! {
             <label class="field">
                 <span>"Baseline"</span>
-                <select on:change=pick prop:value=value>{options.collect_view()}</select>
+                <select on:change=pick prop:value=value disabled=!backend::can_write()>{options.collect_view()}</select>
             </label>
         })
     };

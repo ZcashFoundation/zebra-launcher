@@ -66,7 +66,9 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   automatically when zebrad rejects the change.
 - **Headless:** `zeal-headless` runs the nodes a config file names on a Linux server, under
   systemd, with the status document over HTTP and alerts to a webhook
-  ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)).
+  ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)). Its website serves this same
+  interface to a browser signed in with a token: an admin has every control, a viewer reads
+  ([WEB.md](docs/WEB.md)).
 - **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, opt-in
   Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
   [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
@@ -80,7 +82,7 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
 - [Architecture](docs/ARCHITECTURE.md)
 - [Development](docs/DEVELOPMENT.md)
 - [Grafana dashboards](docs/GRAFANA.md) and the [observability stack](docs/observability/)
-- [Headless](docs/HEADLESS.md) and [alerts](docs/ALERTS.md)
+- [Headless](docs/HEADLESS.md), [its website](docs/WEB.md) and [alerts](docs/ALERTS.md)
 - [Releasing](docs/RELEASING.md)
 - [Security](docs/SECURITY.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)

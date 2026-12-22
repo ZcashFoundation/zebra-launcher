@@ -265,7 +265,7 @@ fn is_secret_key(key: &str) -> bool {
 /// replaced by `"[redacted]"`. A file that parses has those values replaced at any depth,
 /// whatever lines they span; then [`redact_lines`] covers keys in comments, and a file that
 /// does not parse.
-fn redact_config(text: &str) -> String {
+pub fn redact_config(text: &str) -> String {
     if let Ok(mut doc) = text.parse::<DocumentMut>()
         && redact_table(doc.as_table_mut())
     {

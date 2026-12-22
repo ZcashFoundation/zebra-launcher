@@ -1,5 +1,5 @@
 //! The Zeal user interface: a client-side rendered Leptos app that trunk builds to
-//! WebAssembly and Tauri serves from `ui/dist`.
+//! WebAssembly and Tauri serves from `ui/dist`, as zeal-headless's website does too.
 //!
 //! The crate also compiles natively so the workspace-wide `cargo clippy` and `cargo test` cover
 //! it, including the unit tests of the pure modules (those without views: [`format`],
@@ -11,6 +11,7 @@
 
 mod api;
 mod app;
+mod backend;
 mod charts;
 mod clipboard;
 mod clock;
@@ -34,6 +35,7 @@ mod stats_history;
 mod tauri;
 mod theme;
 mod update_text;
+mod web;
 
 mod components {
     pub mod add_node;
@@ -72,6 +74,7 @@ mod pages {
     pub mod peers;
     pub mod performance;
     pub mod settings;
+    pub mod sign_in;
 }
 
 // Trunk does not copy files referenced only by CSS @import, so these ship inside the Wasm app.
@@ -82,7 +85,13 @@ const PEERS_CSS: &str = include_str!("../styles/peers.css");
 #[cfg(target_arch = "wasm32")]
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(app::App);
+    // The website's page mounts once it has read its session (`web::start`). Leptos's executor
+    // starts with the first mount, so this runs on wasm-bindgen's.
+    if backend::is_web() {
+        wasm_bindgen_futures::spawn_local(web::start());
+    } else {
+        leptos::mount::mount_to_body(app::App);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -6,7 +6,7 @@ use launcher_types::{NodeDocs, ZebradChannel};
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
 
-use crate::{api, app::AppState, tauri::is_tauri};
+use crate::{api, app::AppState, backend::is_mock};
 
 /// The three documents shipped for each Zebra channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,7 +185,7 @@ pub fn Docs() -> impl IntoView {
         });
     });
 
-    let browser = !is_tauri();
+    let browser = is_mock();
     view! {
         <div class="docs">
             <div class="toolbar docs-toolbar">

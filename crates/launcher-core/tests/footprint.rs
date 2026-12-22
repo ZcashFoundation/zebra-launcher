@@ -24,7 +24,7 @@
 //!
 //! It runs with Network crawling off, as by default. What crawling asks of the nodes is
 //! [`crawling_asks_one_getblock_per_block_within_the_bucket`]'s, a short test that runs with the
-//! others.
+//! others, in a child process of its own.
 
 #![cfg(target_os = "linux")]
 
@@ -108,6 +108,9 @@ const STOP_LIMIT: Duration = Duration::from_secs(90);
 const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// The id of the real zebrad that `ZEAL_FOOTPRINT_ZEBRAD` adds.
 const REAL_ID: &str = "real-zebrad";
+/// Set for the child process that runs the crawl
+/// ([`crawling_asks_one_getblock_per_block_within_the_bucket`]).
+const CRAWL_CHILD: &str = "ZEAL_FOOTPRINT_CRAWL_CHILD";
 /// The bridge's herd throttle (`HERD_INTERVAL` in `src-tauri/src/bridge.rs`). The log batching,
 /// the throttle itself and the tick loop are the app's own, from `launcher_core::stream` and
 /// `launcher_core::tick`.
@@ -455,8 +458,43 @@ async fn measure(reads: TreeReads) {
 /// no more than Origins' bucket gives: 6 at once, then one every 10 s, so at most 11 in any
 /// minute. Until each has ended, more blocks keep the bucket empty, so a second call that went
 /// around it would show.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
+///
+/// It runs in a child process of this test binary: crawling makes the process not dumpable,
+/// which gives `/proc/self/task/*/io` to root, so the tests beside it here that read the
+/// threads' I/O ([`the_log_files_write_syscalls_are_counted_apart`]) would read nothing.
+#[test]
+fn crawling_asks_one_getblock_per_block_within_the_bucket() {
+    if std::env::var_os(CRAWL_CHILD).is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a Tokio runtime can be built");
+        return runtime.block_on(crawling_asks_one_getblock_per_block());
+    }
+    let exe = std::env::current_exe().expect("this test binary");
+    let name = "crawling_asks_one_getblock_per_block_within_the_bucket";
+    let child = std::process::Command::new(exe)
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CRAWL_CHILD, "1")
+        .output()
+        .expect("the child runs");
+    let printed = |out: &[u8]| String::from_utf8_lossy(out).into_owned();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        printed(&child.stdout),
+        printed(&child.stderr)
+    );
+    // A name that matches no test runs none and still exits 0.
+    assert!(
+        printed(&child.stdout).contains("test result: ok. 1 passed"),
+        "the child ran no crawl test\n{}",
+        printed(&child.stdout)
+    );
+}
+
+async fn crawling_asks_one_getblock_per_block() {
     let dir = tempfile::tempdir().expect("a folder");
     let registry = synced_fakes(dir.path(), 2).await;
     let nodes = registry.nodes();

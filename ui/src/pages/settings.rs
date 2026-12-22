@@ -21,6 +21,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::{AppState, Tab},
+    backend,
     clipboard::copy_to_clipboard,
     components::{
         icons::warning_icon, outcome_note::OutcomeNote, radio_choice::RadioChoice, rows::Rows,
@@ -480,7 +481,8 @@ pub fn SettingsPage() -> impl IntoView {
 
     let save = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if busy.get_untracked().is_some() {
+        // Enter in a field submits the form, which a website viewer has no Save for.
+        if busy.get_untracked().is_some() || !backend::can_write() {
             return;
         }
         let (Some(draft), Some(node_choices)) = (draft.get_untracked(), node_draft.get_untracked())
@@ -592,6 +594,24 @@ pub fn SettingsPage() -> impl IntoView {
     };
     ask_while(cost_wanted, PEERS_EVERY, ask_cost, ask_cost);
     let cost = move || Some(cost_line(&crawl.get().filter(|_| crawling())?));
+    // The website never serves the alert URLs (docs/WEB.md): their fields give way to the
+    // first digits of the webhook's sha256, which the status document carries. It is read each
+    // time the page comes on screen, as a reload may change it; `None` until read.
+    let web = backend::is_web();
+    let hook = RwSignal::new(None::<Option<String>>);
+    Effect::new(move |_| {
+        if web && shown() {
+            spawn_local(async move {
+                let doc = api::get_status_doc(false).await.ok();
+                hook.try_set(doc.map(|doc| doc.zeal.webhook.map(|webhook| webhook.url_hash)));
+            });
+        }
+    });
+    let hook_line = move || match hook.get() {
+        Some(Some(hash)) => format!("The server has a webhook URL; its sha256 begins {hash}."),
+        Some(None) => "The server has no webhook URL.".to_owned(),
+        None => "The alert URLs are kept on the server.".to_owned(),
+    };
     view! {
         <Show
             when=move || draft.with(Option::is_some) && node_draft.with(Option::is_some)
@@ -600,37 +620,41 @@ pub fn SettingsPage() -> impl IntoView {
             <form class="settings" on:submit=save>
                 <h2>"Settings"</h2>
 
-                <fieldset>
-                    <legend>"Updates"</legend>
-                    <UpdateModeChoice
-                        name="update-mode"
-                        selected=Signal::derive(move || {
-                            draft.with(|d| d.as_ref().map(|d| d.update_mode))
-                        })
-                        on_select=Callback::new(move |mode| {
-                            draft.update(|d| {
-                                if let Some(d) = d {
-                                    d.update_mode = mode;
-                                }
-                            });
-                            outcome.clear();
-                        })
-                    />
-                    <UpdateStatus />
-                </fieldset>
-
-                <fieldset>
-                    <legend>"Behaviour"</legend>
-                    <label class="check">
-                        <input
-                            type="checkbox"
-                            prop:checked=read(|s| s.close_to_tray)
-                            on:change=move |event| {
-                                update(|s, v| s.close_to_tray = v, event_target_checked(&event))
-                            }
+                {(!web).then(|| view! {
+                    <fieldset>
+                        <legend>"Updates"</legend>
+                        <UpdateModeChoice
+                            name="update-mode"
+                            selected=Signal::derive(move || {
+                                draft.with(|d| d.as_ref().map(|d| d.update_mode))
+                            })
+                            on_select=Callback::new(move |mode| {
+                                draft.update(|d| {
+                                    if let Some(d) = d {
+                                        d.update_mode = mode;
+                                    }
+                                });
+                                outcome.clear();
+                            })
                         />
-                        "Keep running in the tray when the window is closed"
-                    </label>
+                        <UpdateStatus />
+                    </fieldset>
+                })}
+
+                <fieldset disabled=!backend::can_write()>
+                    <legend>"Behaviour"</legend>
+                    {(!web).then(|| view! {
+                        <label class="check">
+                            <input
+                                type="checkbox"
+                                prop:checked=read(|s| s.close_to_tray)
+                                on:change=move |event| {
+                                    update(|s, v| s.close_to_tray = v, event_target_checked(&event))
+                                }
+                            />
+                            "Keep running in the tray when the window is closed"
+                        </label>
+                    })}
                     <label class="check">
                         <input
                             type="checkbox"
@@ -685,7 +709,7 @@ pub fn SettingsPage() -> impl IntoView {
                     </Show>
                 </fieldset>
 
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Appearance"</legend>
                     <RadioChoice
                         name="theme"
@@ -710,7 +734,7 @@ pub fn SettingsPage() -> impl IntoView {
                 </fieldset>
 
                 <Show when=one_node>
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Node"</legend>
                     <label class="field">
                         <span>"Network"</span>
@@ -747,48 +771,51 @@ pub fn SettingsPage() -> impl IntoView {
 
                 <Nodes />
 
-                <fieldset>
-                    <legend>"Metrics"</legend>
-                    <label class="field">
-                        <span>"Grafana dashboard URL"</span>
-                        <input
-                            type="url"
-                            placeholder="http://127.0.0.1:3000/d/zebra-overview"
-                            class:invalid=move || grafana_error.get().is_some()
-                            prop:value=move || fields.with(|f| f.grafana_url.clone())
-                            on:input=move |event| {
-                                fields.update(|f| f.grafana_url = event_target_value(&event));
-                                outcome.clear();
-                            }
-                        />
-                        <span class="muted">
-                            "Embedded in the Grafana tab. Only Grafana on this computer (http://127.0.0.1 or http://localhost, any port) can be embedded; leave empty and the tab explains how to set one up."
-                        </span>
-                        {move || grafana_error.get().map(|e| view! { <span class="error">{e}</span> })}
-                    </label>
-                </fieldset>
+                {(!web).then(|| view! {
+                    <fieldset>
+                        <legend>"Metrics"</legend>
+                        <label class="field">
+                            <span>"Grafana dashboard URL"</span>
+                            <input
+                                type="url"
+                                placeholder="http://127.0.0.1:3000/d/zebra-overview"
+                                class:invalid=move || grafana_error.get().is_some()
+                                prop:value=move || fields.with(|f| f.grafana_url.clone())
+                                on:input=move |event| {
+                                    fields.update(|f| f.grafana_url = event_target_value(&event));
+                                    outcome.clear();
+                                }
+                            />
+                            <span class="muted">
+                                "Embedded in the Grafana tab. Only Grafana on this computer (http://127.0.0.1 or http://localhost, any port) can be embedded; leave empty and the tab explains how to set one up."
+                            </span>
+                            {move || grafana_error.get().map(|e| view! { <span class="error">{e}</span> })}
+                        </label>
+                    </fieldset>
+                })}
 
-                <fieldset>
+                <fieldset disabled=!backend::can_write()>
                     <legend>"Alerts"</legend>
-                    {text_field(
+                    {web.then(|| view! { <p class="muted">{hook_line}</p> })}
+                    {(!web).then(|| text_field(
                         ["Webhook URL", "https://hooks.slack.com/services/…", "Alerts are POSTed here (docs/ALERTS.md)."],
                         (fields, outcome),
                         |f| &f.webhook_url,
                         |f, url| f.webhook_url = url,
                         |f| parse_alert_url(&f.webhook_url).err(),
-                    )}
+                    ))}
                     <label class="check">
                         <input type="checkbox" prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
                             on:change=move |event| update(|s, json| s.alerts.webhook_format = if json { WebhookFormat::Json } else { WebhookFormat::Text }, event_target_checked(&event)) />
                         "Send JSON ({\"zeal\",\"alert\"}) instead of text (Slack, Google Chat)"
                     </label>
-                    {text_field(
+                    {(!web).then(|| text_field(
                         ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
                         (fields, outcome),
                         |f| &f.heartbeat_url,
                         |f, url| f.heartbeat_url = url,
                         |f| parse_alert_url(&f.heartbeat_url).err(),
-                    )}
+                    ))}
                     <label class="check">
                         <input type="checkbox" prop:checked=read(|s| s.alerts.digest)
                             on:change=move |event| update(|s, v| s.alerts.digest = v, event_target_checked(&event)) />
@@ -818,33 +845,35 @@ pub fn SettingsPage() -> impl IntoView {
                     </Show>
                 </fieldset>
 
-                <div class="buttons">
-                    <button
-                        type="button"
-                        disabled=move || busy.get().is_some() || !dirty()
-                        on:click=move |_| {
-                            reset();
-                            outcome.clear();
-                        }
-                    >
-                        "Revert"
-                    </button>
-                    <button
-                        type="submit"
-                        class="primary"
-                        disabled=move || {
-                            busy.get().is_some() || !dirty() || refused.get()
-                                || grace_error.get().is_some()
-                        }
-                    >
-                        {move || if saving() { "Saving…" } else { "Save" }}
-                    </button>
-                    <OutcomeNote outcome=outcome.signal() />
-                </div>
+                {backend::can_write().then(|| view! {
+                    <div class="buttons">
+                        <button
+                            type="button"
+                            disabled=move || busy.get().is_some() || !dirty()
+                            on:click=move |_| {
+                                reset();
+                                outcome.clear();
+                            }
+                        >
+                            "Revert"
+                        </button>
+                        <button
+                            type="submit"
+                            class="primary"
+                            disabled=move || {
+                                busy.get().is_some() || !dirty() || refused.get()
+                                    || grace_error.get().is_some()
+                            }
+                        >
+                            {move || if saving() { "Saving…" } else { "Save" }}
+                        </button>
+                        <OutcomeNote outcome=outcome.signal() />
+                    </div>
+                })}
             </form>
             <section class="settings">
-                <Diagnostics />
-                <Show when=one_node>
+                {(!web).then(|| view! { <Diagnostics /> })}
+                <Show when=move || one_node() && backend::can_write()>
                     <DeleteNodeData busy />
                 </Show>
                 <About />
@@ -957,13 +986,16 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
             take_free_space(dir_in_use, free_in_use, &dir, free);
         });
     };
-    read_free_space(
-        dir_in_use,
-        on_screen.into(),
-        deleting.into(),
-        free_in_use,
-        read,
-    );
+    // The probe reads the server's disk, which a website viewer may not.
+    if backend::can_write() {
+        read_free_space(
+            dir_in_use,
+            on_screen.into(),
+            deleting.into(),
+            free_in_use,
+            read,
+        );
+    }
 
     let change = move |_| {
         if busy.get_untracked().is_some() {
@@ -1008,24 +1040,26 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
                     .filter(|_| outcome.get().is_none())
                     .map(free_space_view)
             }}
-            <div class="buttons">
-                <button
-                    type="button"
-                    disabled=move || busy.get().is_some() || !allowed()
-                    on:click=change
-                >
-                    "Change…"
-                </button>
-                <span class="muted">
-                    {move || {
-                        if allowed() {
-                            "The chain state goes into its state folder. Changing it does not move the state already synced; that stays in the old folder until you delete it."
-                        } else {
-                            "Stop the node to change it."
-                        }
-                    }}
-                </span>
-            </div>
+            {backend::can_write().then(|| view! {
+                <div class="buttons">
+                    <button
+                        type="button"
+                        disabled=move || busy.get().is_some() || !allowed()
+                        on:click=change
+                    >
+                        "Change…"
+                    </button>
+                    <span class="muted">
+                        {move || {
+                            if allowed() {
+                                "The chain state goes into its state folder. Changing it does not move the state already synced; that stays in the old folder until you delete it."
+                            } else {
+                                "Stop the node to change it."
+                            }
+                        }}
+                    </span>
+                </div>
+            })}
             <OutcomeNote outcome=outcome.signal() />
         </div>
     }
@@ -1066,17 +1100,19 @@ fn Nodes() -> impl IntoView {
         <fieldset>
             <legend>"Nodes"</legend>
             <p class="muted">{summary}</p>
-            <div class="buttons">
-                <button
-                    type="button"
-                    class="settings-add-node"
-                    disabled=move || !state.nodes_loaded.get() || state.add_refused().is_some()
-                    on:click=move |_| state.add_node.run(())
-                >
-                    "Add a node…"
-                </button>
-                {move || state.add_refused().map(|why| view! { <span class="muted">{why}</span> })}
-            </div>
+            {backend::can_write().then(|| view! {
+                <div class="buttons">
+                    <button
+                        type="button"
+                        class="settings-add-node"
+                        disabled=move || !state.nodes_loaded.get() || state.add_refused().is_some()
+                        on:click=move |_| state.add_node.run(())
+                    >
+                        "Add a node…"
+                    </button>
+                    {move || state.add_refused().map(|why| view! { <span class="muted">{why}</span> })}
+                </div>
+            })}
         </fieldset>
     }
 }
@@ -1137,17 +1173,19 @@ fn About() -> impl IntoView {
                 ("zebrad", zebrad.into_any()),
                 ("Network", network.into_any()),
             ] />
-            <div class="buttons">
-                <button type="button" on:click=move |_| open(OpenTarget::LogDir, "the logs folder")>
-                    "Open logs folder"
-                </button>
-                <button type="button" on:click=move |_| open(OpenTarget::DataDir, "the data folder")>
-                    "Open data folder"
-                </button>
-                <button type="button" on:click=move |_| open(OpenTarget::ConfigDir, "the config folder")>
-                    "Open config folder"
-                </button>
-            </div>
+            {(!backend::is_web()).then(|| view! {
+                <div class="buttons">
+                    <button type="button" on:click=move |_| open(OpenTarget::LogDir, "the logs folder")>
+                        "Open logs folder"
+                    </button>
+                    <button type="button" on:click=move |_| open(OpenTarget::DataDir, "the data folder")>
+                        "Open data folder"
+                    </button>
+                    <button type="button" on:click=move |_| open(OpenTarget::ConfigDir, "the config folder")>
+                        "Open config folder"
+                    </button>
+                </div>
+            })}
             <OutcomeNote outcome=note.signal() block=true />
         </fieldset>
     }

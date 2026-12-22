@@ -10,7 +10,8 @@
 #   draft        creates the draft release once; the matrix jobs upload to it
 #   build        UNPRIVILEGED, no secrets: compiles the app (`--no-bundle`)
 #   headless     UNPRIVILEGED, no secrets: zeal-headless tarballs for Linux
-#                x86_64 and aarch64 (docs/HEADLESS.md), which `manifest` uploads
+#                x86_64 and aarch64 (docs/HEADLESS.md), which `manifest` uploads;
+#                after `build`, whose x86_64 Linux leg gives it the UI (`ui-dist`)
 #   bundle_sign  environment `release` (required reviewer), NO caches:
 #                `cargo tauri bundle` packages the compiled app and does the
 #                platform signing; a separate step, the only one with the
@@ -472,13 +473,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # The UI once more, alone, for the headless job's website: built once, here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          name: ui-dist
+          path: staged/ui-dist/
+          if-no-files-found: error
+          retention-days: 7
+
   # ---------------------------------------------------------------------------
   # headless: UNPRIVILEGED compile of zeal-headless, Linux only. No secrets,
   # read-only token, no caches; `manifest` adds the tarballs to the draft.
+  # It embeds the UI the build job's x86_64 Linux leg built (`ui-dist`), so
+  # it starts after the build matrix.
   # ---------------------------------------------------------------------------
   headless:
     name: zeal-headless (${{ matrix.target }})
-    needs: verify
+    needs: [verify, build]
     runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
     timeout-minutes: 60
@@ -515,7 +527,16 @@ jobs:
         with:
           compile: "false"
 
+      # Only the UI, not the app's build artifacts.
+      - name: Download the UI for the website
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ${{ runner.temp }}/ui-dist
+
       - name: Compile zeal-headless
+        env:
+          ZEAL_WEB_DIST: ${{ runner.temp }}/ui-dist
         run: cargo build --release --locked -p zeal-headless --target "${TARGET}"
 
       - name: Check the glibc floor
@@ -528,6 +549,10 @@ jobs:
           mkdir -p "${dir}"
           cp "target/${TARGET}/release/zeal-headless" dist/zeal-headless.service docs/HEADLESS.md "${dir}/"
           "${dir}/zeal-headless" --version
+          if ! "${dir}/zeal-headless" --version | grep -qE '^ui [0-9a-f]{16}$'; then
+            echo "::error::zeal-headless embedded no UI: its --version says placeholder"
+            exit 1
+          fi
           tar -czf "${dir}.tar.gz" "${dir}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

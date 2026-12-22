@@ -255,6 +255,18 @@
   opacity: 0.6;
 }
 
+/* A field's value and its reset, in a fieldset that a website viewer's session disables, so its
+   help stays open to it: laid out as if the fieldset were not there. */
+.cfg-value {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 /* Sections */
 
 .cfg-section {

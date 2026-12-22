@@ -65,9 +65,10 @@ or is removed counts no departures.
 
 ## Address books
 
-Only the desktop reads address books, while it shows a book view, with `getnodeaddresses`,
-which Zebra PR #12847 adds (no release has it yet). `zeal-headless`, which has no book view,
-never reads one, and the planned website will not either.
+Zeal reads address books only while a book view shows them, on the desktop or on
+`zeal-headless`'s website ([WEB.md](WEB.md#privacy-who-sees-what)), with `getnodeaddresses`,
+which Zebra PR #12847 adds (no release has it yet). `zeal-headless` without a signed-in book
+view never reads one.
 
 - **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
   old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with
@@ -132,8 +133,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   its layers shown, and its entries in each, a bubble's blocks among them ("connected peers:
   1").
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
-  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
-  and are never sent anywhere." That click is the only way the download starts. While it runs,
+  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs
+  and are never sent anywhere." That click is the only way the download starts; a website
+  viewer, who has no such button, sees neither. While it runs,
   the card shows its progress with Cancel and asks for the report every 5 s until the table is
   built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
   installed before stays in use under it. Once a newer month is out, **Update** offers it.
@@ -313,8 +315,8 @@ have cookie authentication, a managed key that config edits cannot turn off.
 These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
 
 - **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends
-  or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
-  after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
+  or three polls in a row fail, and its latest book, which goes 10 minutes after a book view,
+  on the desktop or the website, last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
   Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
   highest protocol version and tip, the IPs their lists hold, their outbound peers, and the
   fewest outbound peers one of them lists ([MAP.md](MAP.md#network-crawling)); their `Debug`
@@ -328,8 +330,8 @@ These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `get
   group prefix, agent or book. The one thing it publishes with IPs is Mainnet's own
   nodes (`OwnNet`), which it hands in memory to the crawler alone (Memory only, above), with no
   protocol version while a Running Mainnet node has no list, so the crawler waits. The
-  planned website shows the same interface as the desktop, peer IPs included, to signed-in
-  users only. The map's layer holds 1° cells, country codes and counts only.
+  website shows the same interface as the desktop, peer IPs included, to signed-in users only
+  ([WEB.md](WEB.md#privacy-who-sees-what)). The map's layer holds 1° cells, country codes and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`

@@ -7,6 +7,8 @@ mod config;
 mod reconcile;
 #[cfg(target_os = "linux")]
 mod sd_notify;
+#[cfg(target_os = "linux")]
+mod web;
 
 use std::process::ExitCode;
 
@@ -25,6 +27,9 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "check" => ("check", rest),
         Some((first, rest)) if first == "notify-test" => ("notify-test", rest),
         Some((first, [])) if first == "--version" => ("--version", &[][..]),
+        Some((first, [role])) if first == "token" && (role == "admin" || role == "viewer") => {
+            return ExitCode::from(headless::token(role == "admin"));
+        }
         _ => ("run", &args[..]),
     };
     let path = match path {
@@ -33,13 +38,15 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: zeal-headless [run] [--config PATH] | check [--config PATH] | \
-                 notify-test [--config PATH] | --version"
+                 notify-test [--config PATH] | token admin|viewer | --version"
             );
             return ExitCode::from(headless::INVALID);
         }
     };
     if cmd == "--version" {
-        println!("zeal-headless {}", env!("CARGO_PKG_VERSION"));
+        let ui = web::assets::EMBEDDED.build;
+        let ui = ui.map_or("ui: placeholder".into(), |build| format!("ui {build}"));
+        println!("zeal-headless {}\n{ui}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let config = match config::load(&headless::config_path(path)) {
@@ -51,7 +58,10 @@ fn main() -> ExitCode {
     };
     match cmd {
         "check" => match headless::check(&config) {
-            Ok(saved) => {
+            Ok((saved, status_addr)) => {
+                for warning in config.warnings(status_addr) {
+                    eprintln!("zeal-headless: {warning}");
+                }
                 println!("{}\n{saved}", config.plan());
                 ExitCode::SUCCESS
             }
@@ -65,6 +75,7 @@ fn main() -> ExitCode {
 #[cfg(target_os = "linux")]
 mod headless {
     use std::{
+        net::SocketAddr,
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
@@ -88,11 +99,16 @@ mod headless {
     };
     use tokio::{
         signal::unix::{SignalKind, signal},
-        sync::mpsc,
+        sync::{mpsc, watch},
     };
     use tracing_subscriber::{EnvFilter, Layer, filter, fmt, prelude::*};
 
-    use crate::{config::Config, reconcile, sd_notify::notify};
+    use crate::{
+        config::Config,
+        reconcile,
+        sd_notify::notify,
+        web::{self, auth},
+    };
 
     pub const FAILED: u8 = 1;
     pub const INVALID: u8 = 2;
@@ -120,16 +136,38 @@ mod headless {
         Paths::new(data, data, data.join("logs"))
     }
 
+    /// `token admin|viewer`: a new token on stdout, then the line that puts its hash in
+    /// `headless.toml`. It reads and writes no file.
+    pub fn token(admin: bool) -> u8 {
+        let roles = [("zeal_v_", "viewer_token"), ("zeal_a_", "admin_token")];
+        let (prefix, key) = roles[usize::from(admin)];
+        let Ok(random) = auth::random() else {
+            eprintln!("zeal-headless: the system gave no random bytes");
+            return FAILED;
+        };
+        let token = format!("{prefix}{random}");
+        eprintln!("Sign in with the first line, and put the second in headless.toml's [web] table");
+        println!(
+            "{token}\n{key} = \"{}\"",
+            auth::TokenHash::of(&token).in_file()
+        );
+        0
+    }
+
     /// `check`'s test of `launcher.json`: the config applied to it as a start applies it, saving
-    /// nothing. The plan's last line, or the exit code once the mistake is printed. A file this
-    /// user cannot read is only noted: the service's user may.
-    pub fn check(config: &Config) -> Result<String, u8> {
+    /// nothing. The plan's last line and the status address in use, or the exit code once the
+    /// mistake is printed. A file this user cannot read is only noted: the service's user may.
+    pub fn check(config: &Config) -> Result<(String, Option<SocketAddr>), u8> {
         let err = match zeal::check_headless(&paths(&config.data_dir), &config.zeal) {
-            Ok(()) => return Ok("launcher.json takes the config".into()),
-            Err(StartupError::Settings(SettingsError::Io(err))) => {
-                return Ok(format!(
-                    "launcher.json not read ({err}): a start may refuse it"
+            Ok(settings) => {
+                return Ok((
+                    "launcher.json takes the config".into(),
+                    settings.status_addr,
                 ));
+            }
+            Err(StartupError::Settings(SettingsError::Io(err))) => {
+                let line = format!("launcher.json not read ({err}): a start may refuse it");
+                return Ok((line, None));
             }
             // The settings' own words, without a start's "could not load the launcher settings".
             Err(StartupError::Settings(err)) => err.to_string(),
@@ -248,7 +286,7 @@ mod headless {
         );
         let config = Arc::new(config);
         let started = zeal::start(ZealConfig {
-            paths,
+            paths: paths.clone(),
             // A bundled program never gets here: `start` refuses it in headless.
             resolver: Arc::new(|spec| registry::resolve_program(spec, |_| PathBuf::new())),
             customize: None,
@@ -273,6 +311,14 @@ mod headless {
                 return if invalid { INVALID } else { FAILED };
             }
         };
+        for warning in config.warnings(zeal.settings.current().status_addr) {
+            tracing::warn!("{warning}");
+        }
+        // The newest file loaded, whose tokens the website reads, and the one applied, which owns
+        // what it names there: SIGHUP sends each.
+        let (loaded, newest) = watch::channel(Arc::clone(&config));
+        let (applied, running) = watch::channel(Arc::clone(&config));
+        let site = web::spawn(newest, running, zeal.clone(), paths).await;
         // `[map] geoip`: DB-IP's table, fetched when absent and each month.
         if config.geoip {
             geo::keep_current(zeal.geo.clone(), geo::RETRY, std::time::SystemTime::now);
@@ -281,7 +327,7 @@ mod headless {
         for node in nodes.iter().filter(|node| node.spec().autostart) {
             node.clone().start_detached(settings.clone(), false);
         }
-        let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), config, hup));
+        let reloads = tokio::spawn(reconcile::on_sighup(zeal.clone(), hup, loaded, applied));
         tracing::info!(nodes = nodes.len(), "zeal-headless is ready");
         notify("READY=1");
         // The Alerts task publishes the status document at each tick: the watchdog's beat.
@@ -296,8 +342,19 @@ mod headless {
         tracing::info!("{name}: stopping the nodes");
         notify("STOPPING=1");
         reloads.abort();
+        let (site, writes) = site.unzip();
+        if let Some(site) = site {
+            site.abort();
+        }
+        // The website's writes in flight end first: its kept-alive connections outlive it.
+        let stopped = async {
+            if let Some(writes) = &writes {
+                web::drain(writes).await;
+            }
+            stop(&zeal).await;
+        };
         tokio::select! {
-            () = stop(&zeal) => 0,
+            () = stopped => 0,
             _ = term.recv() => kill_nodes(&zeal),
             _ = int.recv() => kill_nodes(&zeal),
         }

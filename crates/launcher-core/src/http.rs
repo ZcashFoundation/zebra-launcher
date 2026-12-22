@@ -16,7 +16,7 @@ use std::{
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     header::{ALLOW, CONTENT_TYPE, HOST, HeaderValue},
     http::uri::Authority,
     server::conn::http1,
@@ -35,8 +35,9 @@ use tokio::{
 pub const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9900);
 /// The status server's connections at once. A new one past them is closed until one ends.
 pub const CONNECTIONS: usize = 16;
-/// The largest request head, in bytes: hyper answers 431 past it.
+/// The largest request head, in bytes, and its most header lines: hyper answers 431 past them.
 pub const MAX_HEAD: usize = 8 * 1024;
+pub const MAX_HEADERS: usize = 32;
 /// The time a request head has to arrive in, which also closes an idle kept-alive connection.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest a write to a client may make no progress: a client too slow to take its answer
@@ -51,11 +52,13 @@ pub type Answer = Response<Full<Bytes>>;
 const TEXT: &str = "text/plain; charset=utf-8";
 
 /// Serves the connections `listener` accepts with `route`, for as long as Zeal runs: at most
-/// `connections` at once, and one accepted past them is closed at once.
-pub async fn serve<R, F>(listener: TcpListener, connections: usize, route: R)
+/// `connections` at once, and one accepted past them is closed at once. An answer's body is
+/// dropped once hyper has taken its last byte, so it may hold what the answer needs till then.
+pub async fn serve<R, F, B>(listener: TcpListener, connections: usize, route: R)
 where
     R: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
-    F: Future<Output = Answer> + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
 {
     let slots = Arc::new(Semaphore::new(connections));
     loop {
@@ -63,7 +66,7 @@ where
             Ok((socket, _)) => socket,
             Err(err) => {
                 // Out of file descriptors, say: wait rather than spin.
-                tracing::warn!(%err, "the status server could not accept a connection");
+                tracing::warn!(%err, "could not accept a connection");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -81,6 +84,7 @@ where
             .timer(TokioTimer::new())
             .header_read_timeout(HEAD_TIMEOUT)
             .max_buf_size(MAX_HEAD)
+            .max_headers(MAX_HEADERS)
             .serve_connection(TokioIo::new(WriteGuard::new(socket, WRITE_STALL)), service);
         tokio::spawn(async move {
             // A connection's error is its client's (a refused head, a reset, a stalled write):
@@ -264,7 +268,7 @@ impl StatusRoutes {
 
 /// Whether `host`, a `Host` header, names this computer: `localhost` or a loopback IP, with or
 /// without a port.
-fn names_this_computer(host: &HeaderValue) -> bool {
+pub fn names_this_computer(host: &HeaderValue) -> bool {
     let Ok(authority) = Authority::try_from(host.as_bytes()) else {
         return false;
     };

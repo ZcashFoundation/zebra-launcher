@@ -11,7 +11,7 @@ use launcher_types::{
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
-    api,
+    api, backend,
     charts::{byte_rate, uptime_text},
     clipboard::copy_to_clipboard,
     components::{
@@ -374,7 +374,8 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                     view! {
                         <span class="dash-folder">
                             <span>{folder}</span>
-                            <button class="link" type="button" on:click=open_data_dir>"Open"</button>
+                            // The website's browser cannot open a folder on the server.
+                            {(!backend::is_web()).then(|| view! { <button class="link" type="button" on:click=open_data_dir>"Open"</button> })}
                             {move || {
                                 note_for(open_error.get(), &state.node().id())
                                     .map(|error| view! { <span class="error">{error}</span> })

@@ -16,7 +16,9 @@ use leptos::{
 use wasm_bindgen::JsCast;
 
 use crate::{
-    api, clock,
+    api,
+    backend::{self, Backend},
+    clock,
     components::{
         add_node::AddNode,
         herd_header::HerdHeader,
@@ -129,6 +131,25 @@ impl Tab {
         herd || !matches!(self, Tab::Overview | Tab::Performance)
     }
 
+    /// Whether `backend` has the page: the website has no Grafana, which only the server's own
+    /// browser could embed, and no offline docs, which come with a bundled zebrad.
+    pub fn visible(self, backend: Backend) -> bool {
+        backend != Backend::Web || !matches!(self, Tab::Grafana | Tab::Docs)
+    }
+
+    /// The page the shell shows for `self` with `nodes` nodes on `backend`: `self` if offered
+    /// ([`Tab::offered`]) and there ([`Tab::visible`]); else the node's Dashboard, or with no
+    /// node (a website whose server runs none) the overview, which says so.
+    pub fn or_home(self, nodes: usize, backend: Backend) -> Tab {
+        if nodes == 0 && (self.is_node_tab() || !self.visible(backend)) {
+            Tab::Overview
+        } else if self.offered(nodes != 1) && self.visible(backend) {
+            self
+        } else {
+            Tab::Dashboard
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
@@ -147,14 +168,6 @@ impl Tab {
     /// The tab's position, 1 to 8: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
     pub fn number(self) -> usize {
         Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
-    }
-
-    /// The tab `by` places to the right (to the left when negative), wrapping around the ends:
-    /// the arrow keys in the tab bar.
-    pub fn step(self, by: i32) -> Tab {
-        let len = Tab::ALL.len() as i32;
-        let index = (self.number() as i32 - 1 + by).rem_euclid(len);
-        Tab::ALL[index as usize]
     }
 
     /// Whether the tab's page stays mounted while another page is on screen: the pages that
@@ -208,15 +221,19 @@ impl Tab {
     }
 
     /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `8`, or the
-    /// layout-independent `Digit1` to `Digit8`. The caller checks the modifier.
-    pub fn from_shortcut(key: &str, code: &str) -> Option<Tab> {
+    /// layout-independent `Digit1` to `Digit8`, unless a shell with `nodes` nodes on `backend`
+    /// shows another page for it ([`Tab::or_home`]). The caller checks the modifier.
+    pub fn from_shortcut(key: &str, code: &str, nodes: usize, backend: Backend) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
         } else {
             code.strip_prefix("Digit")?
         };
         let number: usize = digit.parse().ok()?;
-        Tab::ALL.get(number.checked_sub(1)?).copied()
+        Tab::ALL
+            .get(number.checked_sub(1)?)
+            .copied()
+            .filter(|tab| tab.or_home(nodes, backend) == *tab)
     }
 
     /// The mark on the tab, if anything there wants a look.
@@ -350,9 +367,10 @@ impl AppState {
         })
     }
 
-    /// Whether the backend runs several nodes, tracked: the sidebar then replaces the tab bar.
+    /// Whether the backend runs several nodes, or none (on the website), tracked: the sidebar
+    /// then replaces the tab bar.
     pub fn herd(&self) -> bool {
-        self.nodes.with(|nodes| nodes.len() > 1)
+        self.nodes.with(|nodes| nodes.len() != 1)
     }
 
     /// Why no node can be added now, tracked: at most [`MAX_NODES`].
@@ -361,9 +379,11 @@ impl AppState {
             .then(|| format!("Zeal runs at most {MAX_NODES} nodes."))
     }
 
-    /// The first node, tracked: the one the first run sets up.
+    /// The first node, tracked: the one the first run sets up; the selected one while there is
+    /// none.
     pub fn first_node(&self) -> NodeState {
-        self.nodes.with(|nodes| nodes[0])
+        let first = self.nodes.with(|nodes| nodes.first().copied());
+        first.unwrap_or_else(|| self.selected.get())
     }
 
     /// The nodes on `network`, in the backend's order, tracked.
@@ -488,9 +508,34 @@ impl AppState {
     /// log ([`fetch_status`]); a node that left the list leaves, and its state is disposed of
     /// ([`NodeState::dispose`]). The first list fills the placeholder. It may run under any owner, a Leptos `on:` handler's
     /// view's included: a new node's owner is a root of its own ([`NodeState::new_at`]), which
-    /// no view's cleanup takes along.
+    /// no view's cleanup takes along. An empty list changes nothing, but on the website, whose
+    /// server may run no node ([`AppState::clear_nodes_at`]).
     pub fn apply_nodes(self, list: Vec<NodeInfo>) {
+        if list.is_empty() && backend::is_web() {
+            self.clear_nodes_at(clock::now());
+        }
         self.apply_nodes_at(list, clock::now(), fetch_status);
+    }
+
+    /// The website's server runs no node, none yet or none left (a SIGHUP dropped the last):
+    /// the list empties and its nodes' states are disposed of, last, after the selection moved
+    /// to a fresh placeholder that no list holds, so no page reads a disposed node. A node page
+    /// gives way to the overview, which says so ([`Tab::or_home`]); the next list's first
+    /// node replaces the placeholder ([`AppState::apply_nodes_at`]).
+    fn clear_nodes_at(self, now: SystemTime) {
+        let current = self.nodes.get_untracked();
+        if current.contains(&self.selected.get_untracked()) {
+            self.selected
+                .set(NodeState::new_at(node_state::placeholder(), now));
+        }
+        if self.tab.get_untracked().is_node_tab() {
+            self.tab.set(Tab::Overview);
+        }
+        self.nodes.set(Vec::new());
+        self.nodes_loaded.set(true);
+        for node in current {
+            node.dispose();
+        }
     }
 
     /// [`AppState::apply_nodes`] with a new node's state started at `now`, and its values
@@ -534,6 +579,8 @@ impl AppState {
         }
         let several = next.len() > 1;
         let selected = self.selected.get_untracked();
+        // The placeholder [`AppState::clear_nodes_at`] selected, which no list held.
+        let unlisted = !current.contains(&selected);
         self.nodes.set(next.clone());
         self.nodes_loaded.set(true);
         if !next.contains(&selected) {
@@ -559,6 +606,9 @@ impl AppState {
             if !kept {
                 node.dispose();
             }
+        }
+        if unlisted {
+            selected.dispose();
         }
     }
 
@@ -643,10 +693,10 @@ fn apply_node_ticks(loaded: bool, nodes: &[NodeState], ticks: Vec<NodeTick>) {
     }
 }
 
-/// For each node of the backend's list (`new`, its ids in order), the index in `current` of
-/// the state it keeps: the one with its id, or, for a node whose id the first run changed, the
-/// one in its place whose id left the list (on the first list, the placeholder in the first
-/// place). `None`: a fresh state.
+/// For each node of the backend's list (`new`, its ids in order), the index in `current` of the
+/// state it keeps: the one with its id, or, for a node whose id the first run changed (not on the
+/// website, whose poll may bring a removal and an addition), the one in its place whose id left
+/// the list (on the first list, the placeholder in the first place). `None`: a fresh state.
 pub fn reuse_plan(current: &[NodeId], new: &[NodeId], first_load: bool) -> Vec<Option<usize>> {
     let mut used = vec![false; current.len()];
     new.iter()
@@ -654,7 +704,8 @@ pub fn reuse_plan(current: &[NodeId], new: &[NodeId], first_load: bool) -> Vec<O
         .map(|(index, id)| {
             let by_id = current.iter().position(|known| known == id);
             let by_place = (index < current.len()
-                && ((first_load && index == 0) || !new.contains(&current[index])))
+                && ((first_load && index == 0)
+                    || (!backend::is_web() && !new.contains(&current[index]))))
             .then_some(index);
             let pick = by_id.or(by_place).filter(|&pick| !used[pick]);
             if let Some(pick) = pick {
@@ -905,9 +956,10 @@ pub fn log_target<N>(tab: Tab, selected: N, visible: bool) -> Option<N> {
 struct LogStreams {
     /// The node whose log the window should stream.
     wanted: StoredValue<Option<NodeState>>,
-    /// The node the last call asked the backend to stream, `Some(None)` for none; `None` before
-    /// the first call, while the backend may stream for an earlier page.
-    streamed: StoredValue<Option<Option<NodeState>>>,
+    /// The node the last call asked the backend to stream, `Some(None)` for none, with its
+    /// [`NodeState::replaced`] then; `None` before the first call, while the backend may stream
+    /// for an earlier page. A node another took the id of is streamed again, from the start.
+    streamed: StoredValue<Option<(Option<NodeState>, u64)>>,
     calls: Serial,
 }
 
@@ -961,9 +1013,12 @@ impl LogStreams {
         self.calls
             .run(async || {
                 let target = self.wanted.get_value();
-                if self.streamed.get_value() != Some(target) {
+                let replaced = target
+                    .and_then(|node| node.replaced.try_get_untracked())
+                    .unwrap_or(0);
+                if self.streamed.get_value() != Some((target, replaced)) {
                     call(target).await;
-                    self.streamed.set_value(Some(target));
+                    self.streamed.set_value(Some((target, replaced)));
                 }
             })
             .await;
@@ -1130,7 +1185,8 @@ pub fn App() -> impl IntoView {
     set_interval(
         move || {
             let now = clock::now();
-            page_clock.wake_check(now, clock::mono());
+            // No wake on the website: the server never slept, and its times say what is stale.
+            (!backend::is_web()).then(|| page_clock.wake_check(now, clock::mono()));
             page_clock.second(now);
         },
         Duration::from_secs(1),
@@ -1293,7 +1349,8 @@ pub fn App() -> impl IntoView {
         if event.default_prevented() || !(event.ctrl_key() || event.meta_key()) || event.alt_key() {
             return;
         }
-        if let Some(tab) = Tab::from_shortcut(&event.key(), &event.code()) {
+        let nodes = state.nodes.with_untracked(Vec::len);
+        if let Some(tab) = Tab::from_shortcut(&event.key(), &event.code(), nodes, backend::get()) {
             event.prevent_default();
             state.tab.set(tab);
         }
@@ -1319,8 +1376,13 @@ pub fn App() -> impl IntoView {
         let target = state
             .nodes_loaded
             .get()
-            .then(|| log_target(state.tab.get(), state.selected.get(), state.shown.get()));
-        log_streams.show(state, target.flatten());
+            .then(|| log_target(state.tab.get(), state.selected.get(), state.shown.get()))
+            .flatten();
+        // Another node took the target's id: it is streamed again ([`LogStreams::run`]).
+        if let Some(node) = target {
+            node.replaced.track();
+        }
+        log_streams.show(state, target);
     });
 
     // The shell shows the first node's network once the backend's list says which it is, and
@@ -1337,10 +1399,13 @@ pub fn App() -> impl IntoView {
         network
     });
     // With one node left there is no overview, no Performance page and no node header: its
-    // pages are the tab bar's.
+    // pages are the tab bar's. The website has no Grafana or Docs page, and no node page while
+    // its server runs no node ([`Tab::or_home`]).
     Effect::new(move |_| {
-        if !state.tab.get().offered(state.herd()) {
-            state.tab.set(Tab::Dashboard);
+        let tab = state.tab.get();
+        let home = tab.or_home(state.nodes.with(Vec::len), backend::get());
+        if home != tab {
+            state.tab.set(home);
         }
     });
     // A change of network keeps the shell on that network: the selected node becomes the
@@ -1382,7 +1447,8 @@ pub fn App() -> impl IntoView {
     // Only the page on screen is mounted, and the pages with an unsaved draft
     // ([`Tab::stays_mounted`]), which are hidden instead so the draft survives a switch of
     // tabs. Each page is the tab panel of its tab button in the header.
-    let mounted = move |tab: Tab| move || tab.mounted(state.tab.get());
+    let mounted =
+        move |tab: Tab| move || tab.visible(backend::get()) && tab.mounted(state.tab.get());
     let hidden = move |tab: Tab| move || state.tab.get() != tab;
     // While the first-run wizard is open, the app behind it takes no input.
     let first_run_open = RwSignal::new(false);
@@ -1411,8 +1477,8 @@ pub fn App() -> impl IntoView {
                     <StatusStrip />
                 </Show>
                 <StaleBanner />
-                <UpdateBanner />
-                <HealthFailureBanner />
+                // The website's server updates on its own: no browser installs it.
+                {(!backend::is_web()).then(|| view! { <UpdateBanner /><HealthFailureBanner /> })}
                 {move || {
                     state
                         .backend_error
@@ -1548,7 +1614,8 @@ pub fn App() -> impl IntoView {
             </main>
             </div>
         </div>
-        <FirstRun open=first_run_open />
+        // The website's server was set up with its file: it has no first run.
+        {(!backend::is_web()).then(|| view! { <FirstRun open=first_run_open /> })}
         <AddNode open=adding return_focus />
     }
 }
@@ -1910,6 +1977,43 @@ pub(crate) mod tests {
         });
     }
 
+    /// Another node took the streamed node's id ([`NodeState::replaced`]): the stream asks for
+    /// lines after the old node's last, so the node is subscribed again, from the start.
+    #[test]
+    fn a_node_replaced_under_its_id_is_subscribed_again() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = NodeState::new_at(node_state::placeholder(), SystemTime::UNIX_EPOCH);
+            let streams = LogStreams::new();
+            let calls = Calls::new();
+            let mut context = Context::from_waker(Waker::noop());
+
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(1);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+
+            // Shown again, the same node makes no call.
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.made.borrow(), [Some(node)]);
+
+            node.replaced.update(|replaced| *replaced += 1);
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(2);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.made.borrow(), [Some(node), Some(node)]);
+        });
+    }
+
     #[test]
     fn a_change_of_network_keeps_or_moves_the_selection() {
         use Network::{Mainnet, Testnet};
@@ -2098,19 +2202,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn steps_wrap_around_the_tab_bar() {
-        assert_eq!(Tab::Dashboard.step(1), Tab::Peers);
-        assert_eq!(Tab::Grafana.step(-1), Tab::Logs);
-        assert_eq!(Tab::Docs.step(1), Tab::NodeSettings);
-        // Past either end, the bar wraps.
-        assert_eq!(Tab::Settings.step(1), Tab::Dashboard);
-        assert_eq!(Tab::Dashboard.step(-1), Tab::Settings);
-        assert_eq!(Tab::Logs.step(0), Tab::Logs);
-        assert_eq!(Tab::Logs.step(8), Tab::Logs);
-        assert_eq!(Tab::Logs.step(-10), Tab::Dashboard);
-    }
-
-    #[test]
     fn ids_link_each_tab_to_its_page() {
         for tab in Tab::ALL {
             assert_eq!(
@@ -2166,19 +2257,76 @@ pub(crate) mod tests {
 
     #[test]
     fn shortcuts_map_digits_to_tabs() {
-        assert_eq!(Tab::from_shortcut("1", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(Tab::from_shortcut("2", "Digit2"), Some(Tab::Peers));
-        assert_eq!(Tab::from_shortcut("4", "Digit4"), Some(Tab::Grafana));
-        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::Docs));
-        assert_eq!(Tab::from_shortcut("7", "Digit7"), Some(Tab::NodeSettings));
-        assert_eq!(Tab::from_shortcut("8", "Digit8"), Some(Tab::Settings));
+        let shortcut = |key, code| Tab::from_shortcut(key, code, 1, Backend::Tauri);
+        assert_eq!(shortcut("1", "Digit1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("2", "Digit2"), Some(Tab::Peers));
+        assert_eq!(shortcut("4", "Digit4"), Some(Tab::Grafana));
+        assert_eq!(shortcut("6", "Digit6"), Some(Tab::Docs));
+        assert_eq!(shortcut("7", "Digit7"), Some(Tab::NodeSettings));
+        assert_eq!(shortcut("8", "Digit8"), Some(Tab::Settings));
         // Layouts where Ctrl changes the key: the code still names the digit.
-        assert_eq!(Tab::from_shortcut("&", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(Tab::from_shortcut("0", "Digit0"), None);
-        assert_eq!(Tab::from_shortcut("9", "Digit9"), None);
-        assert_eq!(Tab::from_shortcut("a", "KeyA"), None);
-        assert_eq!(Tab::from_shortcut("Enter", "Enter"), None);
-        assert_eq!(Tab::from_shortcut("1", "Numpad1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("&", "Digit1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("0", "Digit0"), None);
+        assert_eq!(shortcut("9", "Digit9"), None);
+        assert_eq!(shortcut("a", "KeyA"), None);
+        assert_eq!(shortcut("Enter", "Enter"), None);
+        assert_eq!(shortcut("1", "Numpad1"), Some(Tab::Dashboard));
+    }
+
+    /// M8: the website has no Grafana or Docs page, so their tabs and shortcuts are gone there,
+    /// and the other tabs keep their numbers.
+    #[test]
+    fn the_website_has_no_grafana_or_docs() {
+        for tab in Tab::ALL {
+            assert!(tab.visible(Backend::Tauri), "{tab:?}");
+            assert!(tab.visible(Backend::Mock), "{tab:?}");
+            let web = !matches!(tab, Tab::Grafana | Tab::Docs);
+            assert_eq!(tab.visible(Backend::Web), web, "{tab:?}");
+        }
+        let web = |key: &str| Tab::from_shortcut(key, "", 1, Backend::Web);
+        let shown: Vec<_> = (1..=8).filter_map(|n: u8| web(&n.to_string())).collect();
+        assert_eq!(
+            shown,
+            [
+                Tab::Dashboard,
+                Tab::Peers,
+                Tab::Logs,
+                Tab::Configure,
+                Tab::NodeSettings,
+                Tab::Settings
+            ]
+        );
+        assert_eq!(web("4"), None);
+        assert_eq!(web("6"), None);
+        assert_eq!(web("5"), Some(Tab::Configure));
+        assert_eq!(
+            Tab::from_shortcut("4", "", 1, Backend::Mock),
+            Some(Tab::Grafana)
+        );
+    }
+
+    /// Review of M8 S10: a website whose server ran no node still opened a node's pages on
+    /// Ctrl+1, 2, 3, 5 or 7, for the placeholder or a node a SIGHUP removed. With no node, a
+    /// node page gives way to the overview and its shortcut changes nothing.
+    #[test]
+    fn with_no_node_the_website_shows_no_node_page() {
+        for tab in Tab::NODE.into_iter().chain([Tab::Grafana]) {
+            assert_eq!(tab.or_home(0, Backend::Web), Tab::Overview, "{tab:?}");
+        }
+        for tab in [Tab::Overview, Tab::Performance, Tab::Settings] {
+            assert_eq!(tab.or_home(0, Backend::Web), tab, "{tab:?}");
+        }
+        let shown: Vec<_> = (1..=8)
+            .filter_map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 0, Backend::Web))
+            .collect();
+        assert_eq!(shown, [Tab::Settings]);
+        // Otherwise as before: one node has no overview, and every node page is offered.
+        assert_eq!(Tab::Overview.or_home(1, Backend::Web), Tab::Dashboard);
+        assert_eq!(Tab::Docs.or_home(2, Backend::Web), Tab::Dashboard);
+        for tab in Tab::ALL {
+            assert_eq!(tab.or_home(1, Backend::Tauri), tab, "{tab:?}");
+            assert_eq!(tab.or_home(3, Backend::Tauri), tab, "{tab:?}");
+        }
     }
 
     /// M6: the Performance page sits under the overview in the sidebar, outside the tab bar's
@@ -2187,7 +2335,7 @@ pub(crate) mod tests {
     #[test]
     fn the_performance_page_needs_several_nodes_and_moves_no_shortcut() {
         let digits = (1..=8)
-            .map(|n: u8| Tab::from_shortcut(&n.to_string(), ""))
+            .map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 2, Backend::Tauri))
             .collect::<Vec<_>>();
         assert_eq!(digits, Tab::ALL.map(Some));
         assert_eq!(
@@ -2404,6 +2552,54 @@ pub(crate) mod tests {
             // dropped, and asks for no gap's lines (that read b's id, which panics now).
             state.record_logs_at(b, vec![LogLine::gap_marker(5, 20)], at(5));
             assert_eq!(run_tasks(), 1);
+        });
+    }
+
+    /// Review of M8 S10: on the website, a list that emptied (a SIGHUP dropped the last node)
+    /// kept the nodes' states and the gone node selected, whose pages a shortcut still showed.
+    /// The states go, a fresh placeholder no list holds is selected meanwhile, a node page gives
+    /// way to the overview, and the next list's node replaces the placeholder, which goes too.
+    #[test]
+    fn an_emptied_list_disposes_of_every_node() {
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = shell_state(at(0));
+            state.apply_nodes_at(
+                vec![node_info("zebrad-mainnet"), node_info("zebrad-mainnet-2")],
+                at(1),
+                |_, _| {},
+            );
+            let (a, b) = (
+                listed(state, "zebrad-mainnet"),
+                listed(state, "zebrad-mainnet-2"),
+            );
+            assert_eq!(run_tasks(), 2, "each node's config effect runs");
+            state.selected.set(b);
+            state.tab.set(Tab::Logs);
+
+            state.clear_nodes_at(at(2));
+
+            let placeholder = state.selected.get_untracked();
+            assert!(state.nodes.with_untracked(Vec::is_empty));
+            assert!(state.nodes_loaded.get_untracked());
+            assert!(a.is_disposed() && b.is_disposed());
+            assert!(!placeholder.is_disposed() && placeholder != a && placeholder != b);
+            assert_eq!(state.tab.get_untracked(), Tab::Overview);
+            assert_eq!(run_tasks(), 0, "the config effects ended with their nodes");
+
+            // Again (the next read of the list): nothing more changes, and Settings stays.
+            state.tab.set(Tab::Settings);
+            state.clear_nodes_at(at(3));
+            assert_eq!(state.selected.get_untracked(), placeholder);
+            assert_eq!(state.tab.get_untracked(), Tab::Settings);
+
+            state.apply_nodes_at(vec![node_info("zebrad-mainnet-3")], at(4), |_, _| {});
+            let c = listed(state, "zebrad-mainnet-3");
+            assert_eq!(state.selected.get_untracked(), c);
+            assert!(placeholder.is_disposed());
+            assert!(!c.is_disposed());
         });
     }
 

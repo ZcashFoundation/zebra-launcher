@@ -29,6 +29,7 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::{AppState, Tab},
+    backend,
     charts::{ChartData, Range, Series, line_chart::LineChart},
     clock,
     components::{
@@ -861,17 +862,19 @@ pub fn Dashboard() -> impl IntoView {
             <Details dash />
             // One node has no Overview: its alerts are here.
             {move || (!state.herd()).then(|| view! { <AlertList /> })}
-            <p class="dash-grafana muted">
-                <span>
-                    {move || {
-                        let kind = state.node().status.with(|status| status.kind);
-                        grafana_line_text(has_grafana_url(), kind)
-                    }}
-                </span>
-                <button class="link" on:click=move |_| state.tab.set(Tab::Grafana)>
-                    "Open the Grafana tab"
-                </button>
-            </p>
+            {Tab::Grafana.visible(backend::get()).then(|| view! {
+                <p class="dash-grafana muted">
+                    <span>
+                        {move || {
+                            let kind = state.node().status.with(|status| status.kind);
+                            grafana_line_text(has_grafana_url(), kind)
+                        }}
+                    </span>
+                    <button class="link" on:click=move |_| state.tab.set(Tab::Grafana)>
+                        "Open the Grafana tab"
+                    </button>
+                </p>
+            })}
         </div>
     }
 }

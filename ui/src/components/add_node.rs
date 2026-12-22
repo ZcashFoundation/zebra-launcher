@@ -47,9 +47,10 @@ fn new_node_id(
     NodeId::suggest(kind, network, taken)
 }
 
-/// Where a kind's program comes from, and where it runs, for its card.
+/// Where a kind's program comes from (the website's server bundles none), for its card.
 fn requirement(kind: NodeKind) -> &'static str {
     match kind {
+        NodeKind::Zebrad if crate::backend::is_web() => "A verified release or your own zebrad",
         NodeKind::Zebrad => "Bundled with Zeal, a verified release (Linux) or your own zebrad",
         NodeKind::Zakura => "A verified release (Linux x86-64 and arm64) or your own zakurad",
     }
@@ -156,7 +157,7 @@ pub fn AddNode(
 ) -> impl IntoView {
     let state = AppState::get();
     // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
-    let beta_unavailable = !crate::tauri::is_tauri() && crate::mock::force_beta_unavailable();
+    let beta_unavailable = crate::backend::is_mock() && crate::mock::force_beta_unavailable();
     let step = RwSignal::new(Step::Kind);
     let kind = RwSignal::new(NodeKind::Zebrad);
     let network = RwSignal::new(Network::Testnet);
