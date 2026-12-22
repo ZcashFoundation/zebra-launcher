@@ -155,8 +155,9 @@ mode runs, or change a setting it sets (422), and changes the rest ([WEB.md](WEB
 On SIGHUP (`systemctl reload zeal-headless`) the file is read again and applied to the running
 nodes in the same way:
 
-- The website's `admin_token` and `viewer_token` apply first, as soon as the file is read, and
-  the log says `web: tokens reloaded` when they changed. The sessions signed in with a hash that
+- The website's `admin_token` and `viewer_token` apply first, as soon as the file is read, even
+  while an earlier reload still stops its nodes, and the log says `web: tokens reloaded` when
+  they changed. The rest applies one reload at a time, from the newest file read. The sessions signed in with a hash that
   its role's key no longer holds end ([WEB.md](WEB.md#tokens)).
 - A node the file no longer names is stopped and removed, its folder kept, even the last one.
 - A node whose ports changed is stopped, side by side with the removals and before any node is

@@ -15,40 +15,77 @@ use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 use crate::config::{self, Config};
 
 /// Reads the config again at each SIGHUP and applies it over the one `applied` holds. Each file
-/// loaded goes to `loaded` at once, so the website's tokens change before a new data_dir or the
-/// nodes can hold them up; `applied` gets it once it applied. One that cannot be read or applied
-/// is logged, and the one before stays.
+/// loaded goes to `loaded` at once, even while an earlier reload still applies (its nodes take
+/// their stop grace), so the website's tokens change before a new data_dir or the nodes can hold
+/// them up; `applied` gets it once it applied. Reloads apply one at a time, each the newest file
+/// loaded. One that cannot be read or applied is logged, and the one before stays.
 pub async fn on_sighup(
     zeal: Zeal,
-    mut hup: Signal,
+    hup: Signal,
     loaded: watch::Sender<Arc<Config>>,
     applied: watch::Sender<Arc<Config>>,
 ) {
-    while hup.recv().await.is_some() {
-        tracing::info!("SIGHUP: reading the config again");
-        let config = Arc::clone(&applied.borrow());
-        let path = config.path.clone();
-        let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
-        let outcome = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
-            Ok(next) => {
-                let old = loaded.send_replace(Arc::clone(&next));
-                if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
-                    tracing::info!("web: tokens reloaded");
+    let apply = |old: Arc<Config>, next| {
+        let zeal = zeal.clone();
+        async move { apply(&zeal, &old, next).await }
+    };
+    reload(hup, loaded, applied, apply).await
+}
+
+/// [`on_sighup`], with `apply` the change of the running config.
+async fn reload<F, A>(
+    mut hup: Signal,
+    loaded: watch::Sender<Arc<Config>>,
+    applied: watch::Sender<Arc<Config>>,
+    mut apply: F,
+) where
+    F: FnMut(Arc<Config>, Arc<Config>) -> A,
+    A: Future<Output = Result<Arc<Config>, String>>,
+{
+    let path = applied.borrow().path.clone();
+    // The newest file read, for the applier: one read while it applies replaces any before it.
+    let (files, mut newest) = watch::channel(None::<Arc<Config>>);
+    let reads = async move {
+        while hup.recv().await.is_some() {
+            tracing::info!("SIGHUP: reading the config again");
+            let path = path.clone();
+            let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
+            match next.map_err(|err| err.to_string()).flatten() {
+                Ok(next) => {
+                    let next = Arc::new(next);
+                    let old = loaded.send_replace(Arc::clone(&next));
+                    if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
+                        tracing::info!("web: tokens reloaded");
+                    }
+                    files.send_replace(Some(next));
                 }
-                if next.data_dir == config.data_dir {
-                    apply(&zeal, &config, next).await
-                } else {
-                    let dir = next.data_dir.display();
-                    Err(format!("a new data_dir, {dir}, waits for a restart"))
+                Err(err) => {
+                    tracing::error!(%err, "the config was not applied: the running one stays")
                 }
             }
-            Err(err) => Err(err),
-        };
-        match outcome {
-            Ok(next) => drop(applied.send_replace(next)),
-            Err(err) => tracing::error!(%err, "the config was not applied: the running one stays"),
         }
-    }
+    };
+    let applies = async move {
+        while newest.changed().await.is_ok() {
+            let Some(next) = Option::clone(&newest.borrow_and_update()) else {
+                continue;
+            };
+            let config = Arc::clone(&applied.borrow());
+            let outcome = if next.data_dir == config.data_dir {
+                apply(config, next).await
+            } else {
+                let dir = next.data_dir.display();
+                Err(format!("a new data_dir, {dir}, waits for a restart"))
+            };
+            match outcome {
+                Ok(next) => drop(applied.send_replace(next)),
+                Err(err) => {
+                    tracing::error!(%err, "the config was not applied: the running one stays")
+                }
+            }
+        }
+    };
+    tokio::join!(reads, applies);
 }
 
 /// The file's keys, over the settings as the actor holds them then: a key the website set
@@ -245,5 +282,59 @@ mod tests {
         let after = settings.current();
         assert!(!after.perf.enabled, "the website's change stays");
         assert_eq!(after.crawl_network, crawl, "the file's key applies");
+    }
+    /// A SIGHUP while an earlier reload still applies (a removed node's stop takes its grace)
+    /// reads the file and publishes it to `loaded` at once, so a rotated token ends the leaked
+    /// one's sessions then, not once the earlier reload's nodes stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighup_publishes_its_file_while_an_earlier_reload_still_applies() {
+        use std::time::Duration;
+
+        use nix::sys::signal::{Signal::SIGHUP, raise};
+        use tokio::{
+            signal::unix::{SignalKind, signal},
+            sync::Semaphore,
+            time::timeout,
+        };
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let write = |geoip: bool| {
+            let text = format!("{data}[map]\ngeoip = {geoip}\n");
+            std::fs::write(&path, text).expect("the test's folder is writable");
+        };
+        write(false);
+        let first = Arc::new(config::load(&path).expect("the file keeps the rules"));
+        let (loaded, mut newest) = watch::channel(Arc::clone(&first));
+        let (applied, running) = watch::channel(first);
+        // Each apply waits on a gate that never opens: the first reload never finishes.
+        let gate = Arc::new(Semaphore::new(0));
+        let apply = move |_old, next| {
+            let gate = Arc::clone(&gate);
+            async move {
+                let _ = gate.acquire().await;
+                Ok(next)
+            }
+        };
+        let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
+        let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
+        let published = Duration::from_secs(10);
+
+        raise(SIGHUP).expect("the test can raise SIGHUP");
+        let first = timeout(published, newest.changed()).await;
+        assert!(matches!(first, Ok(Ok(()))), "the first reload publishes its file");
+        assert!(!newest.borrow().geoip);
+
+        write(true);
+        raise(SIGHUP).expect("the test can raise SIGHUP");
+        let second = timeout(published, newest.changed()).await;
+        assert!(
+            matches!(second, Ok(Ok(()))),
+            "the second reload publishes its file while the first still applies"
+        );
+        assert!(newest.borrow().geoip);
+        assert!(!running.has_changed().expect("the reloads hold `applied`"));
+        reloads.abort();
     }
 }
