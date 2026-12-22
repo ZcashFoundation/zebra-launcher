@@ -5,7 +5,7 @@
 //! node's cost over the same blocks. While it is on screen it asks `get_series` for them at once
 //! and every 30 s, each time only for the rows after those it holds.
 
-use launcher_types::history::{SeriesKind, ZEAL};
+use launcher_types::history::{SeriesKind, SeriesReply, ZEAL};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -98,6 +98,36 @@ pub fn overlay(
     one_grid(&refs, x_kind, GRID_POINTS, by_height)
 }
 
+/// Takes `result`, the answer to `want` asked from `since`, into `held`, and keeps `failing`.
+/// The text for the banner, for the first failure of a streak only.
+fn land(
+    wanted: Memo<Option<Ask>>,
+    held: RwSignal<Option<(Ask, Kind)>>,
+    failing: StoredValue<bool>,
+    want: Ask,
+    since: Option<u64>,
+    result: api::ApiResult<SeriesReply>,
+) -> Option<String> {
+    let span = span_of(want.1);
+    let was = failing.try_update_value(|f| std::mem::replace(f, result.is_err()));
+    match result {
+        // An answer to an ask no longer wanted is dropped.
+        Ok(reply) if wanted.get_untracked().as_ref() == Some(&want) => {
+            held.update(|held| {
+                let kept = held
+                    .take()
+                    .filter(|(ask, _)| since.is_some() && *ask == want);
+                let mut lines = kept.map(|(_, lines)| lines).unwrap_or_default();
+                lines.take(want.0, reply, span.secs());
+                *held = Some((want, lines));
+            });
+            None
+        }
+        Err(error) if was == Some(false) => Some(format!("Reading the overlay: {error}")),
+        _ => None,
+    }
+}
+
 /// Every node's line of the kind picked, over the range picked.
 #[component]
 pub fn Overlay() -> impl IntoView {
@@ -131,25 +161,8 @@ pub fn Overlay() -> impl IntoView {
         };
         spawn_local(async move {
             let result = api::get_series(&want.2, want.0, span, since).await;
-            let was = failing.try_update_value(|f| std::mem::replace(f, result.is_err()));
-            match result {
-                // An answer to an ask no longer wanted is dropped.
-                Ok(reply) if wanted.get_untracked().as_ref() == Some(&want) => {
-                    held.update(|held| {
-                        let kept = held
-                            .take()
-                            .filter(|(ask, _)| since.is_some() && *ask == want);
-                        let mut lines = kept.map(|(_, lines)| lines).unwrap_or_default();
-                        lines.take(want.0, reply, span.secs());
-                        *held = Some((want, lines));
-                    })
-                }
-                Err(error) if was == Some(false) => {
-                    state
-                        .backend_error
-                        .set(Some(format!("Reading the overlay: {error}")));
-                }
-                _ => {}
+            if let Some(error) = land(wanted, held, failing, want, since, result) {
+                state.backend_error.set(Some(error));
             }
         });
     };
