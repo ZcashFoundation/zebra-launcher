@@ -326,6 +326,7 @@ pub async fn run(
             json(blank(saved.await?))
         }
         ChooseDataDir => {
+            owned(&node()?.spec(), &file.zeal, follow)?;
             let (node, free_bytes) = registry.choose_data_dir(id()?, &has(a.path)?).await?;
             json(NodeDataDirChoice { node, free_bytes })
         }
@@ -360,8 +361,8 @@ fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
 }
 
-/// Refuses removing `node`, changing its program, ports or network, or turning off its start at
-/// launch, when the file made it and the applied `file` still names it (a reload's removal may
+/// Refuses removing `node`, moving its data folder, changing its program, ports or network, or
+/// turning off its start at launch, when the file made it and the applied `file` still names it (a reload's removal may
 /// have failed), or `follow` made it and still runs its kind on its network.
 fn owned(node: &NodeSpec, file: &Headless, follow: &FollowConfig) -> Result<(), Fail> {
     let runs = follow.kinds.contains(&node.kind) && follow.network == node.network;

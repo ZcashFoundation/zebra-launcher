@@ -1916,10 +1916,19 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
         .map(|(role, port)| serde_json::json!({"role": role, "port": port}))
         .collect();
     let fake0 = |update: serde_json::Value| serde_json::json!({"node": "fake-0", "update": update});
+    // Stopped, so only its owner refuses the move of its data folder.
+    let (status, body) = call(&a, "stop_node", serde_json::json!({"node": "fake-0"}));
+    assert_eq!(status, "200", "{body}");
+    let elsewhere = setup.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("the folder can be made");
     for (name, body) in [
         (
             "remove_node",
             serde_json::json!({"node": "fake-0", "deleteData": false}),
+        ),
+        (
+            "choose_data_dir",
+            serde_json::json!({"node": "fake-0", "path": elsewhere}),
         ),
         ("update_node", fake0(serde_json::json!({ "ports": moved }))),
         (
