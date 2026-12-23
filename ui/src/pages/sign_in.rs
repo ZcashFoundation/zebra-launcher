@@ -1,6 +1,8 @@
 //! The website's sign-in page (docs/WEB.md): one field for a token from `zeal-headless token`,
 //! sent once for a session cookie, and kept only in the field. It names no server: without a
-//! session the server tells nothing. The page reloads after sign-in and sign-out.
+//! session the server tells nothing. The page reloads after sign-out, and after a sign-in
+//! unless the app under it carries on with the same session ([`web::resume`]), keeping any
+//! unsaved draft.
 
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsValue;
@@ -32,6 +34,7 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
     token.on_load(|input| _ = input.focus());
     let error = RwSignal::new(note);
     let busy = RwSignal::new(false);
+    let done = RwSignal::new(false);
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if !may_send_token(web_sys::window().is_some_and(|window| window.is_secure_context())) {
@@ -45,6 +48,7 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
             let body = format!("{{\"token\":{}}}", web::json(&JsValue::from(field.value())));
             let answer = web::fetch("POST", "/api/v1/login", Some(&body)).await;
             match signed_in(answer.ok().map(|(status, _)| status)) {
+                Ok(()) if web::resume().await => done.set(true),
                 Ok(()) => reload(),
                 Err(message) => {
                     error.set(Some(message));
@@ -53,20 +57,23 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
             }
         });
     };
+    // Gone once the app under it carries on: the token leaves the page with the field.
     view! {
-        <div class="modal-backdrop">
-            <form class="modal sign-in" role="dialog" aria-modal="true" aria-labelledby="sign-in-title" on:submit=submit>
-                <h2 id="sign-in-title">"Sign in to Zeal"</h2>
-                <label>
-                    <span>"Token"</span>
-                    <input node_ref=token type="password" autocomplete="current-password" />
-                </label>
-                {move || error.get().map(|error| view! { <p class="error" role="alert">{error}</p> })}
-                <button type="submit" class="primary" disabled=busy>
-                    "Sign in"
-                </button>
-            </form>
-        </div>
+        <Show when=move || !done.get()>
+            <div class="modal-backdrop">
+                <form class="modal sign-in" role="dialog" aria-modal="true" aria-labelledby="sign-in-title" on:submit=submit>
+                    <h2 id="sign-in-title">"Sign in to Zeal"</h2>
+                    <label>
+                        <span>"Token"</span>
+                        <input node_ref=token type="password" autocomplete="current-password" />
+                    </label>
+                    {move || error.get().map(|error| view! { <p class="error" role="alert">{error}</p> })}
+                    <button type="submit" class="primary" disabled=busy>
+                        "Sign in"
+                    </button>
+                </form>
+            </div>
+        </Show>
     }
 }
 

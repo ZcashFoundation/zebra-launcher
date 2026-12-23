@@ -62,6 +62,9 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 - **Sessions** live in memory only: a restart signs everyone out. A sign-in always makes a new
   id (32 random bytes); a cookie it presents is never reused, so no one can plant one.
 - **Lifetimes** are absolute: 8 hours for an admin, 24 for a viewer, whatever the session does.
+  When a session ends while its page is open, the sign-in page shows over it. Signing in again
+  with the same role on the same server carries on in the page, keeping unsaved drafts; another
+  role, or a server since upgraded, reloads it.
 - **At most 8 admin and 32 viewer sessions.** A sign-in past them ends its own role's oldest
   session, so a viewer token never signs an admin out.
 - **Audit.** The log says `web: s3 admin signed in` and `web: s3 admin signed out`: the

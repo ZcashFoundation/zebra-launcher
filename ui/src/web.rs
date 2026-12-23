@@ -115,13 +115,55 @@ pub async fn start() {
     }
 }
 
-/// Shows the sign-in page over the app, which turns inert, once, and stops asking the server.
+/// Shows the sign-in page over the app, which turns inert, once, and stops asking the server
+/// until a sign-in [`resume`]s.
 fn signed_out(note: Option<&'static str>) {
     if !with(|feed| std::mem::replace(&mut feed.signed_out, true)) {
         let app = web_sys::window().and_then(|w| w.document()?.query_selector(".app").ok()?);
         let _ = app.map(|app| app.set_attribute("inert", ""));
         leptos::mount::mount_to_body(move || leptos::view! { <SignIn note /> });
     }
+}
+
+/// Whether a sign-in that gave `after` may carry on in the page mounted for `before`, keeping
+/// what the pages hold (an unsaved Configure or Settings draft): the same session but for its
+/// time left. A page with no app yet, or one for another role or another server, reloads.
+fn resumes(before: Option<&WebSession>, after: &WebSession) -> bool {
+    before.is_some_and(|before| {
+        let before = WebSession {
+            expires_in: after.expires_in,
+            ..before.clone()
+        };
+        before == *after
+    })
+}
+
+/// After a sign-in over the app: carries on in the page, which turns live again and polls,
+/// when the new session [`resumes`] the one it was mounted for, and returns whether it did; the
+/// caller reloads otherwise.
+pub async fn resume() -> bool {
+    let session = match fetch("GET", "/api/v1/session", None).await {
+        Ok((200, text)) => js_sys::JSON::parse(&text).and_then(tauri::from_js::<WebSession>),
+        _ => return false,
+    };
+    let Ok(session) = session else {
+        return false;
+    };
+    let resumed = with(|feed| {
+        let resumed = resumes(feed.session.as_ref(), &session);
+        if resumed {
+            (feed.session, feed.signed_out) = (Some(session), false);
+        }
+        resumed
+    });
+    if resumed {
+        let app = web_sys::window().and_then(|w| w.document()?.query_selector(".app").ok()?);
+        let _ = app.map(|app| app.remove_attribute("inert"));
+        if let Some(loops) = with(|feed| feed.shown.then(|| next_loops(feed))) {
+            spawn_loops(loops);
+        }
+    }
+    resumed
 }
 
 /// Sends `body` as JSON to the server's `path`, and returns the answer's status and text.
@@ -209,16 +251,26 @@ pub fn set_shown(shown: bool) {
     let start = with(|feed| {
         let start = shown && !feed.shown;
         (feed.shown, feed.due) = (shown, !start);
-        feed.polls = feed.polls.wrapping_add(start.into());
-        feed.logs = feed.logs.wrapping_add(start.into());
-        start.then_some((feed.polls, feed.logs))
+        start.then(|| next_loops(feed))
     });
-    if let Some((polls, logs)) = start {
-        // A page shown again counts its wait for an answer from now.
-        with(|feed| feed.contact.heard(clock::mono(), clock::now()));
-        spawn_local(poll_loop(polls));
-        spawn_local(log_loop(logs));
+    if let Some(loops) = start {
+        spawn_loops(loops);
     }
+}
+
+/// Ends the polls' loops under way, and returns the generations of the next.
+fn next_loops(feed: &mut Feed) -> (u32, u32) {
+    feed.polls = feed.polls.wrapping_add(1);
+    feed.logs = feed.logs.wrapping_add(1);
+    (feed.polls, feed.logs)
+}
+
+/// Starts the polls' loops of generations `polls` and `logs`, with one poll at once.
+fn spawn_loops((polls, logs): (u32, u32)) {
+    // A page shown again, or signed in again, counts its wait for an answer from now.
+    with(|feed| feed.contact.heard(clock::mono(), clock::now()));
+    spawn_local(poll_loop(polls));
+    spawn_local(log_loop(logs));
 }
 
 fn running(feed: &Feed, loop_of: u32, current: u32) -> bool {
@@ -492,6 +544,39 @@ mod tests {
         assert_eq!(contact.lost(mono(400)), Some(wall(1_000)));
         contact.heard(mono(401), wall(1_301));
         assert_eq!(contact.lost(mono(402)), None);
+    }
+
+    /// W26 (bug sweep 5): a sign-in after the session ended mid-use (its 8 h passed, a newer
+    /// sign-in ended it, or the token was rotated) reloaded the page, which dropped unsaved
+    /// Configure, Node settings and Settings drafts. The same session but for its time left now
+    /// carries on in the page; another role or another server still reloads.
+    #[test]
+    fn a_sign_in_to_the_same_session_keeps_the_page() {
+        let admin = WebSession {
+            role: launcher_types::web::Role::Admin,
+            expires_in: 10,
+            name: "zeal".into(),
+            version: "1.0.0".into(),
+            ui_build: Some("abc".into()),
+            default_data_dir: "/var/lib/zeal".into(),
+            releases_offered: true,
+        };
+        let renewed = WebSession {
+            expires_in: 28_800,
+            ..admin.clone()
+        };
+        assert!(resumes(Some(&admin), &renewed));
+        assert!(!resumes(None, &renewed), "no app was mounted");
+        let viewer = WebSession {
+            role: launcher_types::web::Role::Viewer,
+            ..renewed.clone()
+        };
+        assert!(!resumes(Some(&admin), &viewer));
+        let upgraded = WebSession {
+            ui_build: Some("def".into()),
+            ..renewed
+        };
+        assert!(!resumes(Some(&admin), &upgraded));
     }
 
     /// W27 (bug sweep 5): a proxy that stopped waiting (504) for a Start that downloads its
