@@ -28,7 +28,8 @@ use crate::{
 
 #[wasm_bindgen]
 extern "C" {
-    /// `window.__TAURI__.core.convertFileSrc(path)`: an absolute resource path as a webview URL.
+    /// `window.__TAURI__.core.convertFileSrc(path)`: an absolute resource path as a webview URL;
+    /// of `""`, the asset protocol's root ([`asset_url`]).
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"], js_name = convertFileSrc)]
     fn convert_file_src(path: &str) -> String;
 }
@@ -419,12 +420,46 @@ pub async fn get_node_docs(node: &NodeId) -> ApiResult<NodeDocs> {
         )?);
     }
     let docs: NodeDocs = tauri::invoke("get_node_docs", &NodeArgs { node }).await?;
+    let base = convert_file_src("");
     Ok(NodeDocs {
         channel: docs.channel,
-        book: convert_file_src(&docs.book),
-        config: convert_file_src(&docs.config),
-        changes: convert_file_src(&docs.changes),
+        book: asset_url(&base, &docs.book),
+        config: asset_url(&base, &docs.config),
+        changes: asset_url(&base, &docs.changes),
     })
+}
+
+/// The webview URL of the file at the absolute `path`, under `base`, Tauri's asset protocol
+/// root (`convertFileSrc("")`), which serves the URL's path percent-decoded. Each segment is
+/// encoded on its own: `convertFileSrc(path)` encodes the separators too, making the path one
+/// segment, so the book's relative links (its styles, scripts and chapters) led out of it. A
+/// Unix path's leading `/` stays in the first segment (`%2F`); a Windows path loses its `\\?\`
+/// prefix and takes `/` as its separator, which the protocol's scope check resolves back.
+fn asset_url(base: &str, path: &str) -> String {
+    let path = path
+        .strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
+        .replace('\\', "/");
+    let (lead, rest) = match path.strip_prefix('/') {
+        Some(rest) => ("%2F", rest),
+        None => ("", path.as_str()),
+    };
+    let segments: Vec<String> = rest.split('/').map(encode_component).collect();
+    format!("{base}{lead}{}", segments.join("/"))
+}
+
+/// `s` as JavaScript's `encodeURIComponent` encodes it.
+fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 pub async fn read_config(node: &NodeId) -> ApiResult<ConfigDocument> {
@@ -940,4 +975,87 @@ pub async fn open_path(target: OpenTarget, node: Option<&NodeId>) -> ApiResult<(
         return web::open(target).map_err(ApiError);
     }
     Ok(tauri::invoke("open_path", &OpenPathArgs { target, node }).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asset_url;
+
+    /// Where a link of the page at `url` to `relative` leads: the URL's last segment replaced,
+    /// with `..` going up a segment, as a browser resolves it.
+    fn resolve(url: &str, relative: &str) -> String {
+        let (origin, path) = url.split_at(url.find("://").expect("a scheme") + 3);
+        let (host, path) = path.split_at(path.find('/').expect("a path"));
+        let mut segments: Vec<&str> = path[1..].split('/').collect();
+        segments.pop();
+        for part in relative.split('/') {
+            match part {
+                ".." => {
+                    segments.pop();
+                }
+                part => segments.push(part),
+            }
+        }
+        format!("{origin}{host}/{}", segments.join("/"))
+    }
+
+    /// The file Tauri's asset protocol serves for `url`: its path without the leading `/`,
+    /// percent-decoded.
+    fn served(url: &str) -> String {
+        let path = &url[url.find("://").expect("a scheme") + 3..];
+        let path = &path[path.find('/').expect("a path") + 1..];
+        let mut bytes = Vec::new();
+        let mut rest = path.as_bytes();
+        while let [first, tail @ ..] = rest {
+            if *first == b'%' {
+                let hex = std::str::from_utf8(&tail[..2]).expect("ascii");
+                bytes.push(u8::from_str_radix(hex, 16).expect("hex"));
+                rest = &tail[2..];
+            } else {
+                bytes.push(*first);
+                rest = tail;
+            }
+        }
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    #[test]
+    fn a_books_relative_links_stay_in_the_book() {
+        let base = "asset://localhost/";
+        let index = asset_url(base, "/opt/Zeal Docs/zebra-docs/stable/book/index.html");
+        assert_eq!(
+            served(&index),
+            "/opt/Zeal Docs/zebra-docs/stable/book/index.html"
+        );
+        assert_eq!(
+            served(&resolve(&index, "css/general.css")),
+            "/opt/Zeal Docs/zebra-docs/stable/book/css/general.css"
+        );
+        let chapter = resolve(&index, "dev/overview.html");
+        assert_eq!(
+            served(&resolve(&chapter, "../introduction.html")),
+            "/opt/Zeal Docs/zebra-docs/stable/book/introduction.html"
+        );
+    }
+
+    #[test]
+    fn a_windows_path_is_served_with_forward_slashes() {
+        let base = "http://asset.localhost/";
+        let index = asset_url(
+            base,
+            r"\\?\C:\Program Files\Zeal\zebra-docs\beta\book\index.html",
+        );
+        assert_eq!(
+            served(&index),
+            "C:/Program Files/Zeal/zebra-docs/beta/book/index.html"
+        );
+        assert_eq!(
+            served(&resolve(&index, "css/general.css")),
+            "C:/Program Files/Zeal/zebra-docs/beta/book/css/general.css"
+        );
+        // Characters a URL gives a meaning stay in their segment.
+        let odd = asset_url(base, r"C:\a#b?c%d\index.html");
+        assert_eq!(served(&odd), "C:/a#b?c%d/index.html");
+        assert!(!odd.contains('#') && !odd.contains('?'), "{odd}");
+    }
 }
