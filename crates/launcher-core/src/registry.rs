@@ -2833,7 +2833,11 @@ async fn remove_history(paths: &NodePaths) -> Result<(), (PathBuf, io::Error)> {
 /// of a state can be hundreds of GB that nothing else would name or delete.
 /// So are the states `deleting.json` names (`trash`), within the roots it
 /// keeps for each: those of removed nodes in data folders of their own
-/// choosing; the actor hears which of them were emptied (`events`).
+/// choosing; the actor hears which of them were emptied (`events`). One
+/// whose data folder is missing was not: like a deletion, the sweep cannot
+/// tell an unplugged disk from an empty trash, so it waits for a launch
+/// that finds the folder. A data folder that is itself a mount point is an
+/// empty folder while unmounted, so that one is not caught.
 /// What cannot be deleted is logged and waits for the next launch.
 fn sweep_trash(
     paths: &Paths,
@@ -2878,6 +2882,9 @@ fn sweep_trash(
         for (state, roots, id) in states.into_iter().map(|(s, r)| (s, r, None)).chain(noted) {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
             match firstrun::empty_state_trash(&state, &roots) {
+                // A removal whose data folder is missing (its disk unplugged, or the mount
+                // it is in not mounted) keeps its entry: its trash is still on that disk.
+                Ok(()) if id.is_some() && !state.parent().is_some_and(Path::exists) => {}
                 Ok(()) => swept.extend(id),
                 Err(err) => tracing::warn!(
                     %err,

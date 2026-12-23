@@ -2852,6 +2852,65 @@ async fn a_launch_deletes_what_a_cut_short_removal_left_in_a_chosen_folder() {
     within(registry.shutdown()).await;
 }
 
+/// Sweep 5 W21: a launch while the chosen data folder of a cut-short removal is
+/// missing (its disk unplugged, or the mount it is in not mounted) keeps that
+/// removal in `deleting.json`: its trash is still on that disk. The launch once
+/// the folder is back deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_keeps_a_removal_whose_chosen_folder_is_missing() {
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+    let away = fx.dir.path().join("unplugged");
+    let here = fx.dir.path().join("plugged");
+    let state = |folder: &Path| folder.join("state");
+    let entry = |folder: &Path| serde_json::json!({ "state": state(folder), "roots": [folder] });
+    fs::create_dir_all(firstrun::trash_dir(&state(&here)).join("v29")).expect("trash here");
+    fs::create_dir_all(fx.paths.deleting_file().parent().expect("in a folder")).expect("folder");
+    fs::write(
+        fx.paths.deleting_file(),
+        serde_json::to_vec(&[entry(&away), entry(&here)]).expect("json"),
+    )
+    .expect("deleting.json");
+    let saved = || fs::read_to_string(fx.paths.deleting_file()).expect("deleting.json reads");
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    // The sweep took out the entry it emptied.
+    within(async {
+        while saved().contains(&*here.display().to_string()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        saved().contains(&*away.display().to_string()),
+        "the removal on the missing disk stays noted: {}",
+        saved()
+    );
+    within(registry.shutdown()).await;
+    drop(registry);
+    drop(settings);
+
+    // The disk is back.
+    let trash = firstrun::trash_dir(&state(&away));
+    fs::create_dir_all(trash.join("v29")).expect("trash on the disk");
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while fs::symlink_metadata(&trash).is_ok() || saved().trim() != "[]" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+}
+
 /// A `state` link whose folder was deleted by hand does not keep its node's
 /// folder, and so its id, from going with the node.
 #[cfg(unix)]

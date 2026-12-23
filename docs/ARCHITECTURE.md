@@ -185,7 +185,8 @@ files are brought up to date and its actors started in
   (the user stops it, or starts the node and lets Zeal stop it). With its data, its chain
   state and data roots are first noted in `<app data>/zeal/deleting.json`, until the deletion
   ends, so the next launch also empties the `state.deleting` of a data folder no listed node
-  names any more. Then the node leaves the
+  names any more (a launch that finds that folder missing, its disk unplugged, keeps the
+  entry for the next one). Then the node leaves the
   list, which is saved, and the Alerts task forgets it, and only then, in a task, its supervisor ends and its chain state
   is deleted with `delete_node_data`'s rules when asked, then its stored history, which the
   history recorder forgets first so it writes none of it back (`RecMsg::Forget`; also when
