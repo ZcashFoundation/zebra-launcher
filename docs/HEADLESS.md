@@ -20,6 +20,7 @@ file.
 sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --repo ZcashFoundation/zebra-launcher
 tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd zeal-headless-<version>-x86_64-unknown-linux-gnu
 ```
 
 From a checkout: `cd ui && trunk build --release`, then `cargo build --release -p zeal-headless`,
@@ -288,7 +289,7 @@ off or following another kind or network, is the website's to remove
 
 [`dist/zeal-headless.service`](../dist/zeal-headless.service) runs it as the user `zeal`, with its
 data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the file's
-webhook URLs) and the URLs in `/etc/zeal/secrets.env`:
+webhook URLs) and the URLs in `/etc/zeal/secrets.env`. From the unpacked folder:
 
 ```sh
 sudo install -m 755 zeal-headless /usr/local/bin/

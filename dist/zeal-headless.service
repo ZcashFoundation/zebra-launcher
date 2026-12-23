@@ -1,4 +1,5 @@
-# zeal-headless under systemd (docs/HEADLESS.md, "systemd"). Install:
+# zeal-headless under systemd (docs/HEADLESS.md, "systemd"). Install, from the folder the
+# release tarball unpacks to (zeal-headless-<version>-<target>):
 #   sudo install -m 755 zeal-headless /usr/local/bin/
 #   sudo install -m 644 zeal-headless.service /etc/systemd/system/
 #   sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
