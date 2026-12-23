@@ -9,7 +9,7 @@ use launcher_core::{
     settings::SettingsHandle,
     zeal::Zeal,
 };
-use launcher_types::NodeUpdate;
+use launcher_types::{NodeUpdate, Phase};
 use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
@@ -142,6 +142,7 @@ async fn apply(
                 spec,
                 update: None,
                 stopped: false,
+                runs: true,
             });
             continue;
         };
@@ -162,7 +163,15 @@ async fn apply(
         if program.is_none() && !stopped {
             continue;
         }
-        if let (true, Ok(node)) = (stopped, zeal.registry.node(&spec.id)) {
+        let node = zeal.registry.node(&spec.id).ok();
+        let runs = node.as_ref().is_some_and(|node| {
+            let phase = node.supervisor.status().phase;
+            matches!(
+                phase,
+                Phase::Starting | Phase::Running | Phase::Backoff { .. }
+            )
+        });
+        if let (true, Some(node)) = (stopped, node) {
             stops.spawn(async move { (node.supervisor.stop().await, node.id) });
         }
         let update = NodeUpdate {
@@ -174,6 +183,7 @@ async fn apply(
             spec,
             update: Some(update),
             stopped,
+            runs,
         });
     }
     while let Some(Ok((removed, node))) = removals.join_next().await {
@@ -216,16 +226,18 @@ async fn apply(
     }
 }
 
-/// A node of the file to add (no `update`) or change, and whether it was stopped for its new
-/// ports.
+/// A node of the file to add (no `update`) or change, whether it was stopped for its new
+/// ports, and whether it starts once changed: a new node, or one that ran before the reload.
 struct Change {
     spec: NodeSpec,
     update: Option<NodeUpdate>,
     stopped: bool,
+    runs: bool,
 }
 
-/// Starts the node `change` added or changed: one with only a new program is restarted, and one
-/// stopped for its new ports starts, on its old ones if the change was refused.
+/// Starts the node `change` added or changed, if it ran before: one with only a new program is
+/// restarted, and one stopped for its new ports starts, on its old ones if the change was
+/// refused. A node stopped before the reload keeps its changes and stays stopped.
 fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
     let id = &change.spec.id;
     if let Err(err) = &made {
@@ -233,6 +245,9 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
         if !change.stopped {
             return;
         }
+    }
+    if !change.runs {
+        return;
     }
     match zeal.registry.node(id) {
         Ok(node) => node.start_detached(

@@ -163,7 +163,8 @@ nodes in the same way:
 - A node whose ports changed is stopped, side by side with the removals and before any node is
   added or changed, so that another node may take its old ports in the same reload; then it
   starts on the new ones. A node whose program alone changed is restarted with it; any other
-  node runs on.
+  node runs on. A node that was stopped, or had failed, takes its new ports or program and stays
+  as it was: its next start uses them.
 - A node follow mode made that the file names becomes the file's at once, running on: follow
   mode no longer touches it, even with a removal it planned before the reload. One whose
   removal had already begun goes all the same, and the log says so.

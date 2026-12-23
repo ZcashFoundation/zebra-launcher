@@ -1028,6 +1028,81 @@ fn sighup_moves_ports_between_nodes_in_one_reload() {
     );
 }
 
+/// Sweep 5's W22: a reload that changes a stopped node's ports or program saves them, and the
+/// node stays stopped: the change restarts only a node that runs.
+#[test]
+fn sighup_leaves_a_stopped_node_stopped_when_its_ports_or_program_change() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(13);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    let (a, b) = (&ports[1..5], &ports[5..9]);
+    setup.write(&format!("{web}{}{}", node(0, a), node(1, b)));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let state = |phase: &str| {
+        let both = ["fake-0", "fake-1"].map(|id| (id.to_string(), phase.to_string()));
+        move |doc: &serde_json::Value| states(doc) == both
+    };
+    setup.status_until(state("running"));
+    let cookie = signed_in(port, &admin);
+    for id in ["fake-0", "fake-1"] {
+        let body = serde_json::json!({ "node": id }).to_string();
+        let (status, body) = invoke(port, &cookie, "stop_node", &body);
+        assert_eq!(status, "200", "{body}");
+    }
+    setup.status_until(state("stopped"));
+
+    // fake-0 moves to new ports, and fake-1 runs a copy of the program.
+    let copy = setup.dir.path().join("fake-zebrad-copy");
+    fs::copy(fake_zebrad(), &copy).expect("the program can be copied");
+    let fake1 = node(1, b).replace(&format!("{:?}", fake_zebrad()), &format!("{copy:?}"));
+    setup.write(&format!("{web}{}{fake1}", node(0, &ports[9..])));
+    sighup(&child);
+    let new_port = serde_json::json!(ports[9]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let saved = setup.saved_nodes();
+        let saved = |id: &str| saved.iter().find(|node| node["id"] == id).cloned();
+        let moved = saved("fake-0").is_some_and(|node| {
+            let ports = node["ports"].as_array().cloned().unwrap_or_default();
+            ports.iter().any(|p| p["port"] == new_port)
+        });
+        let copied = saved("fake-1")
+            .is_some_and(|node| node["program"]["path"] == *copy.to_str().expect("utf-8"));
+        if moved && copied {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{:?}\n{}",
+            setup.saved_nodes(),
+            setup.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The reload saved its changes before any start: a start would show within 2 s.
+    std::thread::sleep(Duration::from_secs(2));
+    for id in ["fake-0", "fake-1"] {
+        let body = serde_json::json!({ "node": id }).to_string();
+        let (status, body) = invoke(port, &cookie, "get_status", &body);
+        let doc: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let phase = &doc["phase"]["phase"];
+        assert_eq!(
+            (status.as_str(), phase),
+            ("200", &"stopped".into()),
+            "{id}: {body}"
+        );
+    }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
 /// A node's stop grace, as the website may raise it in launcher.json, and the website's drain
 /// lengthen the stop that `check`'s TimeoutStopSec must cover.
 #[test]
