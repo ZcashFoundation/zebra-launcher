@@ -124,7 +124,8 @@ comes from `log_history` every second, and the node list, statuses, herds and a 
 `web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
 the network dropped, or the proxy answers an error) the page says it lost contact since its
 last answer, and holds its clock there, so no node reads "RPC not answering" for the server's
-silence, until an answer comes.
+silence, until an answer comes. A page shown again, or signed in again, holds its clock from the
+show until its first answer, and counts its 15 s from the show.
 
 | Role | Commands |
 |---|---|

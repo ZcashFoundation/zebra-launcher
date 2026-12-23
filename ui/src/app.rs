@@ -1197,7 +1197,7 @@ pub fn App() -> impl IntoView {
             }
             // The page's values are as old as the server's last answer: its clock waits with
             // them, so no node reads "RPC not answering" for the server's silence.
-            if gone.is_none() {
+            if !(backend::is_web() && web::holds_clock()) {
                 page_clock.second(now);
             }
         },

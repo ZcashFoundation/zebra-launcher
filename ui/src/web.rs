@@ -46,21 +46,39 @@ type Part = (&'static str, String);
 /// with the server: three polls' time.
 const LOST_AFTER: Duration = Duration::from_secs(15);
 
-/// When the page last heard from the server, by the page's monotonic clock and by the wall
-/// clock: the last `web_poll` answer, or the start of the polls since.
+/// When the page last heard from the server: the last `web_poll` answer by the wall clock, and
+/// by the page's monotonic clock the time its wait for one counts from, that answer or the
+/// polls' last start since.
 #[derive(Default)]
 struct Contact {
     mono: Duration,
     wall: Option<SystemTime>,
+    /// An answer came since the polls' last start.
+    answered: bool,
 }
 
 impl Contact {
-    /// A `web_poll` answer, or the start of the polls, at `mono` and `wall`.
+    /// A `web_poll` answer at `mono` and `wall`.
     fn heard(&mut self, mono: Duration, wall: SystemTime) {
-        (self.mono, self.wall) = (mono, Some(wall));
+        (self.mono, self.wall, self.answered) = (mono, Some(wall), true);
     }
 
-    /// Since when the page has heard nothing, once that is [`LOST_AFTER`] or more at `mono`.
+    /// The polls start at `mono` and `wall`: the page is shown again, or signed in again. The
+    /// wait counts from now, but the values are still the last answer's, as old as its time;
+    /// with no answer yet, the start is that time.
+    fn shown(&mut self, mono: Duration, wall: SystemTime) {
+        self.mono = mono;
+        self.wall.get_or_insert(wall);
+        self.answered = false;
+    }
+
+    /// Whether the page's clock waits at `mono`: no answer came since the polls' start, or
+    /// none for [`LOST_AFTER`]. Moved on, it would read the values as that old.
+    fn holds(&self, mono: Duration) -> bool {
+        !self.answered || self.lost(mono).is_some()
+    }
+
+    /// Since when the page has heard nothing, once its wait is [`LOST_AFTER`] or more at `mono`.
     fn lost(&self, mono: Duration) -> Option<SystemTime> {
         self.wall
             .filter(|_| mono.saturating_sub(self.mono) >= LOST_AFTER)
@@ -268,7 +286,7 @@ fn next_loops(feed: &mut Feed) -> (u32, u32) {
 /// Starts the polls' loops of generations `polls` and `logs`, with one poll at once.
 fn spawn_loops((polls, logs): (u32, u32)) {
     // A page shown again, or signed in again, counts its wait for an answer from now.
-    with(|feed| feed.contact.heard(clock::mono(), clock::now()));
+    with(|feed| feed.contact.shown(clock::mono(), clock::now()));
     spawn_local(poll_loop(polls));
     spawn_local(log_loop(logs));
 }
@@ -299,6 +317,14 @@ pub fn lost_contact() -> Option<SystemTime> {
             .then(|| feed.contact.lost(mono))
             .flatten()
     })
+}
+
+/// Whether the shown page's clock waits for the server: no `web_poll` answer came since the
+/// page was shown or signed in again, or none for a while ([`lost_contact`]). Its values are
+/// as old as the last answer.
+pub fn holds_clock() -> bool {
+    let mono = clock::mono();
+    with(|feed| feed.shown && !feed.signed_out && feed.contact.holds(mono))
 }
 
 /// Asks for `web_poll` and feeds what changed. A refusal or a failure waits for the next poll;
@@ -544,6 +570,32 @@ mod tests {
         assert_eq!(contact.lost(mono(400)), Some(wall(1_000)));
         contact.heard(mono(401), wall(1_301));
         assert_eq!(contact.lost(mono(402)), None);
+    }
+
+    /// W24 (bug sweep 5, review): a page shown again with the server down said "no answer
+    /// since" the show, and its clock ran on from 2 s after the show over values from before
+    /// the hide, so every running node read "RPC not answering" until the banner came. A show
+    /// counts the wait from then but keeps the last answer's time, and holds the clock until an
+    /// answer comes. A first start, with no answer yet, counts from the start.
+    #[test]
+    fn a_page_shown_again_waits_for_an_answer() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.shown(mono(0), wall(900));
+        assert!(contact.holds(mono(1)), "no answer yet");
+        assert_eq!(contact.lost(mono(15)), Some(wall(900)));
+        contact.heard(mono(16), wall(1_000));
+        assert!(!contact.holds(mono(17)));
+        // Hidden, then shown again 10 minutes on, with the server down.
+        contact.shown(mono(616), wall(1_600));
+        assert!(contact.holds(mono(620)), "the clock waits for an answer");
+        assert_eq!(contact.lost(mono(630)), None);
+        assert_eq!(contact.lost(mono(631)), Some(wall(1_000)), "since the last answer");
+        assert!(contact.holds(mono(700)));
+        contact.heard(mono(701), wall(1_685));
+        assert!(!contact.holds(mono(702)));
+        assert_eq!(contact.lost(mono(702)), None);
     }
 
     /// W26 (bug sweep 5): a sign-in after the session ended mid-use (its 8 h passed, a newer
