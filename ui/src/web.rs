@@ -591,7 +591,11 @@ mod tests {
         contact.shown(mono(616), wall(1_600));
         assert!(contact.holds(mono(620)), "the clock waits for an answer");
         assert_eq!(contact.lost(mono(630)), None);
-        assert_eq!(contact.lost(mono(631)), Some(wall(1_000)), "since the last answer");
+        assert_eq!(
+            contact.lost(mono(631)),
+            Some(wall(1_000)),
+            "since the last answer"
+        );
         assert!(contact.holds(mono(700)));
         contact.heard(mono(701), wall(1_685));
         assert!(!contact.holds(mono(702)));
