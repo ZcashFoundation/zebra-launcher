@@ -1,180 +1,10 @@
 # The herd: nodes that check each other
 
-## Status
-
-> **Proposal, 2026-11-03; first slice built, 2026-11-16.** H0 (independent nodes) and the
-> agreement core of H1 and H2 (the engine, the live actors for zebrad herds, the overview's
-> sentence and the sidebar's marks) are built; [Built so far](#built-so-far) says what landed
-> and where the code differs from this design. The rest is still a proposal. It builds on
-> [MULTI-NODE.md](MULTI-NODE.md) (the node registry, kinds, ports and phases) and describes
-> the launcher's current shape where needed. [ARCHITECTURE.md](ARCHITECTURE.md) stays the
-> description of what is built and is updated phase by phase as this lands. Facts marked
-> "unconfirmed" are to be checked before the phase that relies on them.
-
-The maintainer described the product as a private node wallet with a whole zeal of nodes
-behind it: tooling to manage the nodes and watch their resource use and behaviour, and the
-assurance of being connected to the network several times over, probably through mostly
-pruned nodes and one or a handful of full archive nodes. They
-added: "an optional DNS seeder, pull in zeeder".
-
 MULTI-NODE.md lets Zeal run several nodes. This document is about what they do together,
 the herd: which role each node plays, which herds to recommend for a laptop, a desktop and a
 small server, how Zeal checks that the nodes are on one chain and reach the network through
 different peers, and how zeeder fits in as an optional seeder. Per-node resource monitoring
 has a design of its own (RESOURCES.md); this one says what it takes from the herd.
-
-### Built so far
-
-**H0, independent nodes.**
-
-- `network.listen_addr` was already managed per node by MULTI-NODE phase 2a: the port is the
-  node's, written as `[::]:<port>` when the key is missing and the port is not the network's
-  default, and an address the user wrote stays. A v2 node's custom listen address already became its stored P2P port on migration.
-  Neither changed.
-- `network.cache_dir` is now managed: the node's own folder (`NodePaths::data_dir`), so its
-  peer file is `<folder>/network/<net>.peers` (`herd::peers::peer_file`, pinned by a test).
-  For the first node that folder is the launcher's data directory. `NodeSpec.peer_cache`
-  records who sets the key (`own` or `kept`). The decision is made when the node list loads,
-  for every node saved without the field, a v2 node or a phase 2a node alike: `false` or a
-  folder stays the user's and is left alone; no key or `true` becomes the node's own folder
-  with a copy of the shared peer file, made once and never over an existing file. `zeal::start`
-  gives `SettingsStore::open_in` zebrad's default cache folder for the copy. A node whose
-  configuration change a launcher exit interrupted is decided at the next launch, from the
-  file the rollback restores. Reset config gives a node that kept its value its own folder,
-  since the minimal file has none of the user's. The configuration form shows the key as
-  managed for every node, since the UI is not told which nodes kept their value; its note
-  says that a node that had `false` or a folder keeps it, and that the text editor changes
-  it.
-- `assign_ports` never moves a port onto 8233 or 18233, never gives those to another role,
-  and never gives a P2P port one of the ports zebra-network refuses to dial
-  (`RESERVED_PORTS`, `REFUSED_P2P_PORTS` in launcher-types). `ports_move_out_of_each_others_way`
-  expects `[28233, 18232, 19999, 18080, 8234]` for the raw function (P2P, RPC, metrics, health
-  and QUIC of a Mainnet Zakura after a Mainnet zebrad); `node_ports`, which already skipped
-  the other network's defaults, still gives a second Mainnet zebrad 28233 and 28232 (and 28080
-  for its health port).
-- Not yet: the peer target of 12 for archives after the primary, Reset peers, and Zakura's
-  `identity_dir` (with Zakura).
-
-**H1 and H2, the agreement core.**
-
-- The move-only commit for `Level`, `STALE_AFTER`, `NO_PEERS_FOR` and `SYNCED_PROGRESS`, then
-  Level's serde derives (and an order by gravity), as planned.
-- The types are in `launcher_types::herd`. `NodeStats.best` is a `BlockRef` from
-  `getblockchaininfo`, as planned; no extra call. Heights are `u32`; a fork's or a race's
-  height (`Relation::Forked.at`, `Branch.fork_at`) is the first block that differs, the one
-  the sentences name ("since block H"). A fork the search finds only 1,000 blocks below the
-  lower top can be only a bound (`Forked.bound`), so every sentence and word for one reads
-  "since block H or earlier". The herd's sentence names the lowest fork, and reads "or
-  earlier" when any fork in the split is a bound, since that one may start below it. A deep
-  fork's bound stays while the pair still differs there and one block below, so it does not
-  rise with every block; an engine started again finds a new one. A `Family` is a build: the
-  implementation (`Zebra` or `Zakura`) with a `BuildTag`, the first 64 bits of the sha256 of
-  the binary its run executed (`Status.build`, hashed by the supervisor after each spawn: on
-  Linux through `/proc/<pid>/exe`, so a binary replaced after the spawn keeps the run's hash).
-  Two releases, two channels, or two picked files of one name but other contents are two
-  families, so a split between them reads as builds that disagree; two nodes on one binary
-  are one. A node not hashed yet has the unknown tag, so its kind alone tells its family
-  until then. The split's sentence names a kind the nodes run one build of by its kind
-  ("Zebra and Zakura disagree"), and the builds of a kind with several by each node's
-  program ("Zebra 8.0.0 (bundled) and v7.3.0 (verified release) disagree"), with the first 8
-  hex digits of the tag where two builds share a program's name. That is the program its run
-  executes (`Status.program`, set at the spawn), so a program saved while the node runs
-  names it only from its next spawn; a node that never ran is named by its spec's.
-  `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`; `OtherNetwork` is a node whose
-  zebrad names another network (`NodeStats.chain`) than its spec, so its tips never set the
-  top or the 1,000-block rule. `HerdView` carries the sentence (`headline`) and the
-  branches; no checks, diversity, census, validator line, alerts or events yet.
-- The engine is the module `launcher_herd::herd` (`roles`, `spacing`, `search`, `engine`,
-  `verdict`, `upgrades`, zebrad's network upgrade activation heights for the target spacing,
-  and `sim`, a simulated chain behind the feature of that name for other crates' tests), not
-  the `agreement/` folder the layout above shows. Its
-  API is `begin`, `answer` and `finish` as designed, plus `round` for the mock and the tests;
-  there is no `RoundId`: answers to probes the current round did not ask are ignored. Probes
-  are `getblockhash` only (`Probe { node, height }`).
-- Placement asks the largest branch's top node first and stops at the first match. The main
-  branch is the branch with the most nodes (then the higher top, then the smaller id); a
-  branch's support counts its nodes through probation above the fork. A node whose probes
-  failed in two rounds reads "not answering" and is set aside for 30 s, so the nodes below it
-  are placed without it, then asked again; the design has no such rule. A node's probation
-  runs against the top of its own branch, so a node first seen on a fork of its own is judged
-  forked, not catching up. A change of state waits for the 10 s, two-round debounce, except
-  entering or leaving Excluded, entering Unknown, and leaving probation, which apply at once.
-  A round with no node placed forgets the top, so time with every node stopped is no herd
-  stall.
-- Not yet: the stall of one family ("Your Zebra nodes stopped at block H while Zakura moved
-  on", in Support and splits and Example 5; each node stuck there reads as stuck on its
-  own), the herd stall's sentence about peers ("Your nodes stopped hearing from their
-  peers…" or "Your nodes still hear from 58 peers…"; the stall reads "No new block on your
-  Mainnet nodes for 6 min" alone), and the note on a fork within one block of an activation
-  height ("at NU7's activation: this node may not know NU7").
-- S_eff is measured as designed once 30 top blocks arrived; until then it is S (no
-  `getblockheader` reads). Wake detection restarts the timers and the herd's grace; the
-  nodes' "catching up after sleep" word is not there.
-- The actors are as designed, without `HerdCmd`, the `broadcast<ChainEvent>`, `herd_event`,
-  `herd_events`, `herd_report`, Restart one by one, Reset peers, staggered starts, the
-  heavy-job gate or the local counts of conditions. Both networks' actors start at launch and
-  follow the registry's node list as a `watch<Vec<MemberInput>>`, not `MemberAdded`,
-  `MemberChanged` and `MemberRemoved` on an mpsc. A panicked actor is started again with a
-  fresh engine, and the launcher log line "herd checks restarted", by a task beside it that holds
-  the view's sender, not by the registry; the restart adds to Zeal's restart count, which raises
-  ZEAL ERROR. The view is published when more than its time
-  changed; the `herd` event is throttled to once a second per network. Rounds run only while
-  two or more of the network's nodes with a vote are Running, every 10 s (the monitor's tip
-  poll) and when a tip or phase changes; with fewer the actor runs one last round,
-  unpublished, publishes Off, drops its sources, and waits with no timer for a member or
-  phase change ([A round](#a-round)). The tests drive the actors with a scripted `TipSource` over the simulated chain under a
-  paused clock, and pin that one running node gets no probes and an Off view, that a second
-  one starts the rounds, that they come every 10 s, that a quick restart of one node
-  finds the herd where it left it, and that a node stopped and started while the herd was
-  Off is checked again; fake-zebrad has no `getblockhash` yet, and the Regtest
-  contract test is not written.
-- The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
-  overview, each witness's word in its row of the overview's table ("agrees"), a check, warning or cross
-  mark on the network's tab with the sentence in its tooltip, and a node's state in its sidebar
-  item's title. Not yet: the panel's three checks, the herd page, the alert bar, the sidebar
-  word replacing "at tip", the tray line, the node page's card and the health verdict rules.
-- The mock runs the engine every 5 s per network over its nodes and answers from a scripted
-  chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. As in
-  the backend, a network with fewer than two running nodes with a vote is Off. Its
-  scenarios are `?herd&agree` and `&agree=behind` (`lag` too), `stall`, `fork`, `race`,
-  `split`, `impl`, `channels` (the bundled Stable build against the Beta one), `restart`, `deepfork`,
-  `silent`, `herdstall`, `replaced` (stuck on a block the others replaced), `pair` (zebrad and
-  Zakura alone, split) and `otherchain` (catching up on another chain); the others of the
-  list in [Testing](#testing), `?fast` and the herd presets come with the phases that need
-  them.
-
-**M5, the split check** ([Splits](#splits)).
-
-- Each round, once the engine's own probes are answered, the engine runs the split check and
-  publishes what it finds as `HerdView.splits`, a `Split` for each pair of chains its nodes
-  are on that differs more than 3 blocks below the lower top: both sides' nodes and tips, the
-  last common block, both hashes at the first height that differs, and whether the lower
-  side's own blocks are past the 1,000-block rollback window.
-- `fork_search` takes its floor as a parameter: the engine passes `hi − 1000`, so the
-  agreement is what it was, and the split check passes 0, genesis.
-- The engine tests pin a split's blocks and hashes, a node syncing on a branch of its own
-  2,000 blocks behind (the path of seed 24, which the engine reads only as catching up on
-  another chain), races and a node behind on the same chain (no split), chains apart from
-  genesis on, and the cost of a split with a syncing node: after its first search, ten
-  minutes ask the top node twice, the engine's own checks, and the syncing node nothing, also
-  within 1,000 blocks of a top that takes a block in every round; and a split whose check
-  can't finish (a failed probe, a node set aside or restarting) stays in the view. The actor
-  tests run the same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
-
-**M6, the split lines.**
-
-- Under the herd's sentence, the overview shows a line per split: "Zakura · A, Zakura · C
-  (tip 3,651,210 0000…3c4d) and Zebra · B (tip 3,651,190 0000…7d6c) split after block
-  3,651,100 0000…a1b2; first divergent block 3,651,101: 0000…5c6d against 0000…7e8f". It
-  says "have no common block" when even the genesis blocks differ, and ends "; past the
-  1,000-block rollback window" when neither side can switch to the other by itself.
-- Each side names all its nodes, the one at its top first. Each hash is cut to its ends
-  (`format::short_hash`), as Mainnet hashes start with about 8 zeros; the line's tooltip has
-  them whole, and its Copy button copies the line with them whole. A new tip changes a
-  line's text in place, so its Copy note and an open tooltip stay.
-- The lines come from `HerdView.splits`, which the `herd` event already carries, as will the
-  herds the website's `web_poll` returns (M8). Nothing new is asked. The mock shows them with
-  `?herd&agree=deepfork` and `otherchain`.
 
 ## Goals and non-goals
 
@@ -324,7 +154,7 @@ path checks it again:
 
 ### Ports: a fix first
 
-Built in H0 (see [Built so far](#built-so-far)). Before it, `assign_ports` moved a second
+Built. Before it, `assign_ports` moved a second
 Mainnet node's 8233 up to 18233 (the test
 `ports_move_out_of_each_others_way` then expected `[18233, 18232, 19999]`), which takes Testnet's
 default port and leaves no default port for a later Testnet primary listener. Port
@@ -1009,8 +839,7 @@ node's own peer cache already do that. It gives the user three things:
   Mainnet NU7 nodes refuse zeeder 1.7.0 and older.
 - **The binary.** A file the user provides, as MULTI-NODE.md prescribes for every kind but
   zebrad. Later, a verified download through the same cosign check Zeal's release pipeline
-  runs on zebrad's Linux tarball, or bundling it on Linux as a second pinned sidecar ([Open
-  questions](#open-questions-for-the-maintainer)).
+  runs on zebrad's Linux tarball, or bundling it on Linux as a second pinned sidecar.
 - **The kind.** `NodeKind::Zeeder` (slug `zeeder`, program `zeeder`), the seeder role,
   on Linux only; elsewhere its card stays visible, greyed out: "no zeeder builds for this
   system". `PortRole` gains `Dns` and `Health`. One census node per network; a public node may
@@ -1553,67 +1382,6 @@ public.
   `rolemismatch` or `queued` (the heavy-job gate).
 - `?seeder=census`, `public` or `portclash`; `?setup&machine=laptop`, `desktop`, `server`,
   `mac`, `win`, `smalldisk` or `nobmi2`; `?fast` sets S to 2.5 s for demos.
-
-## Phases
-
-Each phase is one pull request, or a short series, with its tests, its mock scenarios and
-screenshots, and ARCHITECTURE.md updated for what landed.
-
-| Phase | Ships | Needs (MULTI-NODE.md phases) | Screenshots from |
-| --- | --- | --- | --- |
-| **H0 Independent nodes** (built, but the peer target and Zakura's identity) | a per-node `network.cache_dir`, with the shared file copied once on migration; a managed per-node `network.listen_addr`; a v2 node keeping its own `network.cache_dir` (`false` or a custom path) and listen address on migration; `assign_ports` keeping 8233 and 18233 for primary listeners, in every port role, and skipping refused ports; a peer target of 12 for every zebrad archive after the primary, written when it is added; Zakura's `identity_dir` when Zakura lands | rides with phase 2, so a second zebrad never shares the first one's peer cache | the add-node dialog's port line showing 28233 for a second Mainnet node, in the mock without `?herd` (opened from Settings → Nodes, phase 2's single-node entry point; with `?herd`, Zakura · Mainnet already holds 28233 and a new Mainnet node gets 38233 before and after H0); `ports_move_out_of_each_others_way` expects P2P 28233 for a second Mainnet node |
-| **H1 The herd in the mock** (the agreement core built: the move, the engine, the overview's sentence and the sidebar's marks, the `agree=` scenarios) | first a move-only commit that moves `Level` and its `impl` from `ui/src/health.rs` to `launcher-types` (re-exported from `ui::health`), with `STALE_AFTER` and `NO_PEERS_FOR` from the same file and `SYNCED_PROGRESS` from `ui/src/format.rs`, then a commit that adds the serde derives the herd types need; `launcher-herd` (roles, spacing, the engine, diversity, alerts, plans, the report); the panel, the herd page, the alert bar, the sidebar words and the setup flow, all against the mock. Users see nothing new | phase 1 (merged); can run beside phase 2 | `?herd=desktop&agree=fork`, `?herd=desktop&agree=impl`, `?setup&machine=mac` |
-| **H2 Live agreement for zebrad herds** (the core built: `NodeStats.best`, the actor, the `herd` event, `get_herd`, S_eff, wake detection) | `NodeStats.best`; the agreement actor; the `herd` and `herd_event` events; the commands `get_herd`, `herd_events`, `herd_report`, `restart_one_by_one` and `reset_peers`; Reset peers without a census (`use_census` stays false until H5); the panel and page go live; the node states in the health verdict; time rules from S_eff, `STALL_AT_TIP` included; staggered starts and Restart one by one; wake detection; the Regtest contract test; the local counts of conditions that fired | phase 2 | a release zebrad beside a development build on every OS, with `?herd=mac` |
-| **H3 Pruned nodes and recommended herds (Linux)** | storage, origin and roles in the spec, with `validate_spec`; Zakura archive and pruned, with their managed keys and their peer targets (16, or 25 for a primary archive), written when each is added; the snapshot flow with its trust wording and recorded origin, and the download (below the table); the runtime role check (the monitor decodes `pruned` and `pruneheight`); `getchaintips` corroboration; the heavy-job gate and `start_now`; disk estimates per role; `MachineProfile` and the setup flow with a zakurad the user picks, with `machine_profile`, `recommend_herd` and `apply_herd_plan` | phase 3 (Zakura) | `?herd=laptop`, `?setup&machine=laptop`, `&agree=queued` |
-| **H4 Peer diversity** | the flags and "may be cut off"; spreading the seeders; the 24-hour inbound record; the Reach section and its events | H2 | `&agree=eclipse`, `&agree=thin` |
-| **H5 The census** | the zeeder kind in census mode; fixed port claims and the 8233 dialog; census runs and the census card, with `run_census`; peer slices for Reset peers (`use_census`) and new nodes; the upstream asks filed | phase 4 (the adapter machinery) and H4 | `?seeder=census`, `?seeder=portclash` |
-| **H6 Validator hooks** | the compatibility build's Rejected | phase 5 (zcashd; dropped 2026-12-08) | `?herd=desktop&agree=reject` |
-| **H7 Later** | verified downloads of zakurad and zeeder; zeeder's public mode on the server preset; bootstrap from my archive; a backend alerts actor (acknowledge, snooze, the tray icon, opt-in OS notifications); an opt-in automatic restart of a stuck pruned node | phase 6 | `?seeder=public` |
-
-H6 can run beside H3 to H5 once H2 has landed; H5 needs H4 but neither H6 nor H7.
-
-**The snapshot download (H3).** Zeal downloads a snapshot in launcher-core over HTTPS, with a
-client and TLS stack chosen against the reqwest 0.12 hold, and unpacks the `.tar.zst` itself
-(zstd and tar are new dependencies). It reads the expected SHA-256 from the publisher's
-manifest: Zakura's `latest.json`, or the Zcash Foundation's `snapshots.json` and the archive's
-`.sha256`. It streams the archive into the node's folder, the Zebra book's way to avoid holding
-both copies, hashing as it goes and deleting what it unpacked on a mismatch; staging instead
-means the bill counts both copies (about 560 GB at the peak for the archive snapshot). Until
-this lands, the user downloads the archive and Zeal checks and unpacks it.
-
-## Open questions for the maintainer
-
-1. **A new crate**, `launcher-herd` (pure, builds to wasm), shared by the backend and the
-   mock. Agreed?
-2. **Pruned retention**: 10,000 blocks (Zakura's floor and its snapshot's, about 3 days after
-   NU7), as proposed, or about 30,000 (about 9 days)?
-3. **zeeder's binary**: a file the user provides (H5), a verified download, or bundled on
-   Linux as a second pinned sidecar (about 4 MB, the same cosign check as zebrad, one more pin
-   to bump before every network upgrade)? Which did "pull in" mean?
-4. **zeeder's crawler port**: ship the census with the 8233 dialog and file the upstream ask
-   (proposed), or wait for a configurable crawler listener before offering zeeder next to an
-   archive?
-5. **Public seeding at home**: offer it at all, or only on the server preset, suggesting a
-   VPS?
-6. **Automatic restarts**: should Zeal ever restart a stuck pruned node by itself (opt-in, at
-   most once every 6 h, never during a herd stall), or always only propose it? zebrad
-   resolves its DNS seeds again at every start, so a restart mostly helps; the design leaves it
-   off until the alert counts say it is needed.
-7. **An `indexer` archive for Zallet**: should Zeal bundle that build (MULTI-NODE
-   question 2)?
-8. **A wallet backend from a snapshot**: allowed behind a typed confirmation, or never?
-9. **macOS**: accept a zakurad the user built, as a pruned node, with a caveat?
-10. **Once zebrad ships pruning**, should it replace Zakura as the default pruned kind? It
-    runs everywhere, but its database moves to format 30, which matters for Zallet and for
-    the Zcash Foundation's snapshots.
-11. **Words**: "pruned node", or a friendlier name such as "Lookout", for the role in the UI;
-    "Herd" as the page's name with "your nodes" in sentences; names for the recommended herds
-    (for example "Pair" and "Trio").
-12. **Spreading the seeders**: 3 of the 5 public seeders for each node after the first
-    (proposed), or all five everywhere?
-13. **Peer targets**: until a census measures the reachable Mainnet after zcashd's end of
-    support, are 25 for the primary archive, 12 for other zebrads and 16 for Zakura nodes the
-    right budget, and should the primary archive come down in a big herd?
 
 ## Sources
 

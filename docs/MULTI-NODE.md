@@ -1,10 +1,8 @@
 # Running several nodes
 
-> **Status: phase 1, phase 2a, three-channel sidecars and offline node docs built,
-> 2026-11-03; the rest is a proposal.** Zeal runs up to eight nodes: zebrad, and Zakura, the
-> one other kind (below), from a zakurad the user picks. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
-> built, and [Built differently](#built-differently) lists where the code went another
-> way than this document.
+> Zeal runs up to eight nodes: zebrad, and Zakura, the one other kind (below), from a
+> zakurad the user picks. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is built;
+> where the two differ, it describes the code.
 
 Zeal runs several bundled `zebrad` nodes on Stable, Beta or Nightly. The maintainer asked
 for "great UX and support for running multiple node implementations at once". Zeal runs two:
@@ -576,111 +574,3 @@ A dialog in three steps, each validated as it is filled in:
 Unchanged for one Stable zebrad node: the steps end by creating `zebrad-mainnet` (or
 Testnet). The last step mentions that other nodes and channels can be added later from
 Settings → Nodes.
-
-## Phases
-
-1. **Overview and node pages in the UI, against the mock.** The sidebar, overview, node
-   header and add-node dialog, built on a node list that the real backend reports as one
-   node until phase 2 lands, so nothing changes for users in between. The mock's `?herd`
-   flag adds three nodes, including a Nightly Zebra on Testnet, and covers channel and docs
-   states. Screenshotted for review. Mainnet and Testnet tabs at the top of the sidebar
-   scope the whole window to one network, with Testnet marked in the warning tone.
-2. **Several zebrad nodes**, in two parts.
-   - **2a, built**: the registry, per-node runtimes, port assignment and the port check at
-     every start, settings v3 and its migration, node-scoped commands and events, the
-     add-node dialog on the real backend (zebrad on Mainnet or Testnet, with an immutable
-     Stable, or an available Beta or Nightly, bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
-     network), offline Book/Config/Changes docs for the selected channel, Node settings
-     with the name, the start at launch and Remove, Settings → Nodes as the single-node
-     entry point to the dialog, an update that stops and starts every node and checks each
-     running node's channel version, Quit that stops every node, and the tray's node counts
-     with Start all and Stop all.
-   - **2b**: a tray submenu per node and "Add a node…" in the tray, the stop grace and data
-     folder in Node settings, and the first run's pointer to Settings → Nodes. Its ports and
-     program are edited there since M4.
-3. **Zakura**, as a variant of the zebrad adapter: its binary, `zakura.toml`, pruning and
-   start from a snapshot.
-4. **The generic adapter**: dropped on 2026-12-08.
-5. **Zaino, Zallet and the zcashd sidecar**: dropped on 2026-12-08.
-6. **Verified downloads** of Zebra's and Zakura's releases, on Linux: built (M4).
-7. **Later**: a tailored dashboard for Zakura, containers.
-
-## Open questions
-
-Decided on 2026-11-03, for phase 2:
-
-1. Zeal bundles only zebrad. Zakura comes through a program the user picks; its signed
-   release sums make it a candidate for a verified download later.
-2. **Decided:** every zebrad node in phase 2 uses one of the three bundled channels,
-   Stable (default), Beta (only when semver-newer than Stable) or Nightly. The choice is
-   made at creation and is immutable so Stable never reopens a newer Zebra database;
-   trying another channel requires another node and data folder. A zebrad binary the user
-   picks comes with Zakura's programs. (M4 lets Node settings switch the channel, with
-   this warning.)
-3. No Regtest yet.
-4. At most eight nodes (`MAX_NODES`).
-
-## Built differently
-
-Where phase 2a's code differs from the design above:
-
-- **Commands are not routed through the registry.** The registry publishes the node handles
-  in a `watch`; a command looks its node up by id and goes straight to that node's actors.
-  Only changes to the list (add, update, data folder, remove) go through the registry actor.
-- **The node summary is the node's info and phase.** `NodeSummary` carries no height, tip,
-  peers or disk: the UI has those from each node's own events, and the tray needs only the
-  phase, and whether a start downloads the node's release (`downloading`), which it shows
-  as starting.
-- **Events are `{node, value}`, or a tick.** A node-scoped event carries a `NodeEvent { node,
-  value }` (`status`, `stale_process`), and `nodes` carries the list as `NodeInfo`s. Each
-  node's statistics, details, metrics and resources, and the last sample of its newest run
-  that ended, go out every 5 s in one `tick` with
-  every node's changes, each `NodeTick` with its node's id (see
-  [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)).
-- **No kind adapter or `LaunchSpec` yet.** With zebrad the only kind, the supervisor still
-  takes zebrad's command line; the adapter comes with the second kind.
-- **`add_node` fills in the draft.** A draft may leave out the id (the first free one for the
-  kind and network, skipping removed nodes' kept folders; the first node's files are in the
-  launcher's own folders, so its id is free again once it is removed, even with its data
-  kept), the ports (the kind's defaults moved around every other node's, off the other
-  network's defaults and around ports in use) and the data folder (a folder of its own).
-  There is no `inspect_binary` or `suggest_ports`: `check_program` checks a picked file
-  against the kind chosen first instead of guessing the kind, and the dialog shows the ports
-  `node_ports` gives around the known nodes, with a note that the backend checks them again.
-- **`update_node` also takes the network, the stop grace, the ports and the program.** The
-  single-node Settings page and the first run edit the first two. A node's own Node settings
-  edits its name, its start at launch, its program (the add dialog's picker, showing the one
-  it runs, which it keeps without a new check: that file is not run again, and that release
-  is not refused for failing verification or not running here since) and its ports, and
-  sends only what changed. The page stays mounted, so the picker reads the release list
-  each time the page comes on screen, and while it is, as a start of the node begins and
-  ends the download of its release. A
-  refusal that names a port shows under the ports, one of a program-only change under the
-  program; a picked file's check answers under it as it is picked. It offers "Restart now"
-  (`restart_node`) while the node runs another program than its own (`Status.program`: a
-  release saved while it runs waits for the next start, past crash restarts) or the run
-  during which its ports were changed goes on, kept for each node apart.
-- **Files.** The first node keeps the launcher's own locations (the `zebrad.toml` in the
-  config folder, and so on); only nodes added later have `<app data>/nodes/<id>/`, which
-  holds their config, pid file, cookie, log and, unless another folder is chosen, `state/`.
-- **The P2P port is kept, and added only when it has to be.** The node's P2P port is always
-  kept: an edit of `network.listen_addr` keeps its address and gets the node's port back.
-  The key is added to a file only when the port differs from the network's default, so an
-  upgraded node's `zebrad.toml` stays as it is.
-- **The port check names the port, not its owner.** A port held by another program fails
-  the start as `PortInUse` with the address; the owning process is not looked up.
-- **Removing.** The last node cannot be removed, but in `zeal-headless`. The node leaves the list before anything is
-  deleted, so a quit during a long deletion leaves no listed node with part of its state
-  gone; what cannot be deleted is named in the error. Deleting a node's data removes its
-  chain state with `delete_node_data`'s rules and then the rest of its own folder; for the
-  first node, the launcher's own files (its `zebrad.toml` in the config folder) stay.
-- **The first node's id during the first run** follows the network chosen there
-  (`zebrad-testnet`), as nothing depends on it yet; afterwards ids never change.
-- **Node settings** is a tab with one node too, between Docs and Settings, so a single node's
-  program and ports can be edited; Settings also keeps that node's start at launch, stop
-  grace and network, as before.
-- **The updater treats the nodes as one**: an update stops every node that runs, the marker
-  lists them, and the health gate retains its launcher-version check and checks each of
-  them after the update. A running node's RPC stats must match its own channel's expected
-  base zebrad version, and any commit hash reported in build metadata must match the
-  channel pin. A base-version or reported-commit mismatch fails promptly.

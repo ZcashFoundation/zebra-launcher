@@ -7,8 +7,8 @@ documentation offline. A small Rust team must be able to maintain it for years, 
 rules are: Rust only (no Node toolchain), a thin Tauri layer over testable crates, and
 no mutexes.
 
-This document describes the launcher as built. The plan it grew from is [PLAN.md](PLAN.md),
-kept as the historical design record; where the two differ, this file describes the code.
+This document describes the launcher as built; where a design doc differs, this file
+describes the code.
 
 ## Overview
 
@@ -1465,8 +1465,7 @@ loop.
 
 ## The herd
 
-The nodes Zeal runs check each other ([HERD.md](HERD.md); the agreement core of its phases
-H1 and H2 is built, and its "Built so far" section lists where the code differs). For each
+The nodes Zeal runs check each other ([HERD.md](HERD.md); its agreement core is built). For each
 network, from every witness node's best block, Zeal says in one sentence whether the nodes are
 on one chain, and which are behind, stuck or on another branch.
 
@@ -1816,5 +1815,3 @@ Nightly have manual bump scripts, not a new automatic bumping bot.
 Routine choices: minimal managed `zebrad.toml`; an app-owned state dir chosen at first
 run, never reusing a CLI zebrad's state; `zcashd_compat` unsupported; a GitHub App token
 for the existing Stable watcher PRs.
-
-The full plan these decisions come from is [PLAN.md](PLAN.md).
