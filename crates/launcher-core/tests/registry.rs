@@ -3773,6 +3773,48 @@ async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
     within(fx.registry.shutdown()).await;
 }
 
+/// While an update installs, no start (the tray's, the UI's) runs a node: on Windows the
+/// installer could not replace a bundled zebrad that runs. A failed install lets starts again,
+/// whether it brings nodes back or none ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_refuses_starts_until_its_install_ended() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("first");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    let refused = within(node.start(&done(), StartOptions::default())).await;
+    assert!(
+        matches!(refused, Err(StartError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    // The failed install brings the node back.
+    within(fx.registry.take_stopped_for_update()).await;
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start after the failed install");
+
+    // No node ran: the failed install only lets starts again.
+    within(node.supervisor.stop()).await.expect("stop");
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    let refused = within(node.start(&done(), StartOptions::default())).await;
+    assert!(
+        matches!(refused, Err(StartError::Refused(_))),
+        "{refused:?}"
+    );
+    within(fx.registry.allow_starts()).await;
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start after the failed install");
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_stops_the_running_nodes_and_remembers_them_once() {
     let fx = fixture().await;

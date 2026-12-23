@@ -1600,7 +1600,10 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
   -> note the nodes that run or will without the user (RegistryHandle::running_nodes: active,
      or stopping on the way to a start, as in a restart or a config apply)
   -> stop every node (graceful, kill after its grace period), capped at the longest
-     supervisor::shutdown_cap = max(grace + 10 s, 70 s), the exit flow's cap
+     supervisor::shutdown_cap = max(grace + 10 s, 70 s), the exit flow's cap; from the
+     stop until the install failed, every node's start is refused (the herd holds each
+     node's NodeGates::block_starts), so no Start in the tray or the UI runs a node
+     the installer must replace
   -> NodeControl::before_install, outside that cap: the history recorder closes the runs that
      stopped and writes and syncs its files (RecorderHandle::checkpoint, at most 10 s), which
      the Windows installer's exit skips
@@ -1610,7 +1613,7 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
 stop fails -> start the nodes again that ran, Error
 stop exceeds the cap -> keep waiting for it (up to the cap again), then start the nodes
                         again that ran (never on top of a stop in flight), Error
-install fails -> remove the marker, start the nodes again that ran, Error
+install fails -> remove the marker, let starts again, start the nodes again that ran, Error
 (Error once the nodes run again, or after the cap while they are still starting)
 Zeal quits before the install began -> no install and no marker; the quit stops the nodes
 Zeal quits during the install -> the quit waits for it (up to 120 s; 5 s for Cmd+Q on

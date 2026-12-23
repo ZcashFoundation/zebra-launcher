@@ -742,6 +742,12 @@ enum Cmd {
     TakeStoppedForUpdate {
         reply: oneshot::Sender<Vec<NodeId>>,
     },
+    HoldStarts {
+        blocks: Vec<OwnedSemaphorePermit>,
+    },
+    AllowStarts {
+        reply: oneshot::Sender<()>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -944,6 +950,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         next_trash: 1,
         next_serial: 1,
         stopped_for_update: Vec::new(),
+        update_blocks: Vec::new(),
         closed: false,
         cmd_rx,
         events_tx,
@@ -1410,7 +1417,10 @@ impl RegistryHandle {
 
     /// Stops every node that is not stopped, side by side, and remembers the
     /// ones that were running, for [`Self::take_stopped_for_update`]. Each
-    /// stop waits for its node's exit (a kill after its grace period).
+    /// stop waits for its node's exit (a kill after its grace period). From
+    /// then on, until [`Self::take_stopped_for_update`] or [`Self::allow_starts`],
+    /// every start is refused ([`NodeGates::block_starts`]), so none runs a node
+    /// while the update installs: a start under way when the stop came ends first.
     pub async fn stop_for_update(&self) -> Result<(), NodeError> {
         let (reply, response) = oneshot::channel();
         self.cmd
@@ -1418,11 +1428,32 @@ impl RegistryHandle {
             .await
             .map_err(|_| NodeError::Closed)?;
         let nodes = response.await.map_err(|_| NodeError::Closed)?;
-        stop_each(nodes).await
+        // The stops are chosen first: a start under way is one to stop.
+        let stops = begin_stops(nodes.clone());
+        let mut blocks = Vec::new();
+        let mut waits = JoinSet::new();
+        for node in nodes {
+            match node.gates.block_starts() {
+                Ok(block) => blocks.push(block),
+                Err(_) => {
+                    waits.spawn(async move { node.gates.wait_block_starts().await });
+                }
+            }
+        }
+        let (stopped, ()) = tokio::join!(join_stops(stops), async {
+            while let Some(waited) = waits.join_next().await {
+                blocks.extend(waited.ok().flatten());
+            }
+        });
+        self.cmd
+            .send(Cmd::HoldStarts { blocks })
+            .await
+            .map_err(|_| NodeError::Closed)?;
+        stopped
     }
 
     /// The nodes the last [`Self::stop_for_update`] found running, once: a
-    /// second call returns none.
+    /// second call returns none. Lets the nodes start again ([`Self::allow_starts`]).
     pub async fn take_stopped_for_update(&self) -> Vec<NodeId> {
         let (reply, response) = oneshot::channel();
         if self
@@ -1434,6 +1465,15 @@ impl RegistryHandle {
             return Vec::new();
         }
         response.await.unwrap_or_default()
+    }
+
+    /// Lets the nodes start again after [`Self::stop_for_update`]: an install that failed, or
+    /// never began, while no node ran. [`Self::take_stopped_for_update`] does it too.
+    pub async fn allow_starts(&self) {
+        let (reply, response) = oneshot::channel();
+        if self.cmd.send(Cmd::AllowStarts { reply }).await.is_ok() {
+            let _ = response.await;
+        }
     }
 
     /// Stops every node that is not stopped, side by side.
@@ -1598,12 +1638,24 @@ impl RegistryHandle {
 /// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to come
 /// counts) or has an in-flight start, side by side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
+    join_stops(begin_stops(nodes)).await
+}
+
+/// Stops, each in a task of the set, every node that is not stopped or has a start under way.
+fn begin_stops(nodes: Vec<NodeHandle>) -> JoinSet<Result<(), supervisor::SupervisorError>> {
     let mut stops = JoinSet::new();
     for node in nodes {
         if !node.supervisor.status().is_settled() || node.gates.start_in_flight() {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }
+    stops
+}
+
+/// Waits for the stops of [`begin_stops`]: the error of a failed one.
+async fn join_stops(
+    mut stops: JoinSet<Result<(), supervisor::SupervisorError>>,
+) -> Result<(), NodeError> {
     let mut result = Ok(());
     while let Some(stopped) = stops.join_next().await {
         if let Err(err) = stopped
@@ -1638,6 +1690,8 @@ struct Actor {
     next_trash: u64,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
+    /// Every node's start permits, held from an update's stop until its install failed.
+    update_blocks: Vec<OwnedSemaphorePermit>,
     /// A shutdown was asked for: no more changes.
     closed: bool,
     cmd_rx: mpsc::Receiver<Cmd>,
@@ -1936,7 +1990,13 @@ impl Actor {
                 let _ = reply.send(self.nodes.iter().map(|r| r.handle.clone()).collect());
             }
             Cmd::TakeStoppedForUpdate { reply } => {
+                self.update_blocks.clear();
                 let _ = reply.send(std::mem::take(&mut self.stopped_for_update));
+            }
+            Cmd::HoldStarts { blocks } => self.update_blocks = blocks,
+            Cmd::AllowStarts { reply } => {
+                self.update_blocks.clear();
+                let _ = reply.send(());
             }
             Cmd::Shutdown { reply } => self.shutdown_all(Some(reply)),
         }

@@ -1031,6 +1031,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     // A start waits until zebrad runs, which a node may never do: the
     // failure is not held back for longer than a stop may take.
     let start_again = async |was_running: bool| {
+        node.allow_starts().await;
         if was_running {
             tracing::info!("starting zebrad again after the failed update");
             let node = node.clone();
@@ -1322,6 +1323,8 @@ mod tests {
         running: Arc<watch::Sender<Option<Vec<NodeId>>>>,
         /// `start` never returns: zebrad never logs that it runs.
         start_hangs: Arc<AtomicBool>,
+        /// How many times `allow_starts` was called.
+        allowed: Arc<AtomicUsize>,
     }
 
     fn running() -> Status {
@@ -1345,6 +1348,7 @@ mod tests {
                 started_while_stopping: Arc::default(),
                 running: Arc::new(watch::channel(None).0),
                 start_hangs: Arc::default(),
+                allowed: Arc::default(),
             }
         }
     }
@@ -1365,6 +1369,9 @@ mod tests {
             self.status.send_replace(Status::default());
             self.stopping.store(false, Ordering::SeqCst);
             Ok(())
+        }
+        async fn allow_starts(&self) {
+            self.allowed.fetch_add(1, Ordering::SeqCst);
         }
         async fn before_install(&self) {
             let delay = self.checkpoint_delay_secs.load(Ordering::SeqCst) as u64;
@@ -1883,6 +1890,23 @@ mod tests {
         assert_eq!(h.node.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.backend.count(|i| &i.restarts), 0);
         assert_eq!(read_marker(&h.marker).expect("read"), None);
+    }
+
+    /// A stop for an update may refuse starts until the install ends: a failed one lets them
+    /// again, also when no node ran to bring back.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_install_lets_starts_again_with_no_node_to_bring_back() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.install_fails.store(true, Ordering::SeqCst);
+        let h = harness(UpdateMode::Notify, backend);
+        h.node.status.send_replace(Status::default());
+        check_and_install(&h).await;
+        wait_for(&h.handle, "error", |i| {
+            matches!(i.state, UpdateState::Error { .. })
+        })
+        .await;
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 0, "nothing ran");
+        assert_eq!(h.node.allowed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
