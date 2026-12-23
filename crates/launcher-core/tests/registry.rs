@@ -1068,7 +1068,7 @@ async fn a_data_folder_reached_through_a_link_is_the_folder_it_leads_to() {
         matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
         "{err}"
     );
-    let err = refused(zcash.join("zebra-b").join("state").join("x"), "A").await;
+    let err = refused(zcash.join("zebra-b").join("state").join("state"), "A").await;
     assert!(
         matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
         "{err}"
@@ -2894,7 +2894,7 @@ async fn a_data_folder_stays_out_of_reach_while_a_removal_deletes_it() {
     .await
     .expect("add");
     let node = fx.registry.node(&added.id).expect("lookup");
-    let chain = big.join("state").join("v29").join("testnet");
+    let chain = big.join("state").join("state").join("v29").join("testnet");
     fs::create_dir_all(&chain).expect("a chain");
     fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
     // The deletion takes a while: the node's own folder holds a folder whose files
