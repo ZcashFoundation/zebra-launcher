@@ -118,7 +118,10 @@ out.
 The interface runs the desktop's commands as `POST /api/v1/invoke/<command>`, with the
 argument object the desktop's interface sends (camelCase keys; others are ignored). Its log
 comes from `log_history` every second, and the node list, statuses, herds and a full tick from
-`web_poll` every 5 s, only while its page is shown.
+`web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
+the network dropped, or the proxy answers an error) the page says it lost contact since its
+last answer, and holds its clock there, so no node reads "RPC not answering" for the server's
+silence, until an answer comes.
 
 | Role | Commands |
 |---|---|

@@ -8,6 +8,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
@@ -41,6 +42,31 @@ const FED: [(&str, &str, bool); 4] = [
 /// An event and its value's JSON: one part of a `web_poll` answer.
 type Part = (&'static str, String);
 
+/// How long the shown page goes without a `web_poll` answer before it says it lost contact
+/// with the server: three polls' time.
+const LOST_AFTER: Duration = Duration::from_secs(15);
+
+/// When the page last heard from the server, by the page's monotonic clock and by the wall
+/// clock: the last `web_poll` answer, or the start of the polls since.
+#[derive(Default)]
+struct Contact {
+    mono: Duration,
+    wall: Option<SystemTime>,
+}
+
+impl Contact {
+    /// A `web_poll` answer, or the start of the polls, at `mono` and `wall`.
+    fn heard(&mut self, mono: Duration, wall: SystemTime) {
+        (self.mono, self.wall) = (mono, Some(wall));
+    }
+
+    /// Since when the page has heard nothing, once that is [`LOST_AFTER`] or more at `mono`.
+    fn lost(&self, mono: Duration) -> Option<SystemTime> {
+        self.wall
+            .filter(|_| mono.saturating_sub(self.mono) >= LOST_AFTER)
+    }
+}
+
 /// The page's polls. `polls` and `logs` are bumped at each start: a loop of an older one ends.
 #[derive(Default)]
 struct Feed {
@@ -57,6 +83,8 @@ struct Feed {
     last: HashSet<Part>,
     /// The server's clock less the browser's at the last 12 answers, in ms.
     offsets: VecDeque<i64>,
+    /// When the page last heard from the server ([`lost_contact`]).
+    contact: Contact,
     /// The sign-in page is up: nothing more is asked.
     signed_out: bool,
     /// `GET /api/v1/session`'s answer, once the app is mounted.
@@ -186,6 +214,8 @@ pub fn set_shown(shown: bool) {
         start.then_some((feed.polls, feed.logs))
     });
     if let Some((polls, logs)) = start {
+        // A page shown again counts its wait for an answer from now.
+        with(|feed| feed.contact.heard(clock::mono(), clock::now()));
         spawn_local(poll_loop(polls));
         spawn_local(log_loop(logs));
     }
@@ -207,7 +237,20 @@ async fn poll_loop(generation: u32) {
     }
 }
 
-/// Asks for `web_poll` and feeds what changed. A refusal or a failure waits for the next poll.
+/// Since when the shown page has heard nothing from the server, once that is [`LOST_AFTER`] or
+/// more: Zeal on the server stopped, the network dropped, or the proxy answers an error. `None`
+/// while the page is hidden or signed out, which asks nothing.
+pub fn lost_contact() -> Option<SystemTime> {
+    let mono = clock::mono();
+    with(|feed| {
+        (feed.shown && !feed.signed_out)
+            .then(|| feed.contact.lost(mono))
+            .flatten()
+    })
+}
+
+/// Asks for `web_poll` and feeds what changed. A refusal or a failure waits for the next poll;
+/// with none answered for a while the page has lost contact ([`lost_contact`]).
 async fn poll(generation: u32) {
     let text = call("web_poll", &js_sys::Object::new()).await;
     let Some(answer) = text.ok().and_then(|text| js_sys::JSON::parse(&text).ok()) else {
@@ -230,6 +273,7 @@ async fn poll(generation: u32) {
         if !running(feed, generation, feed.polls) {
             return Vec::new();
         }
+        feed.contact.heard(clock::mono(), clock::now());
         for server in [get(&answer, "server_now_ms"), get(&tick, "at_ms")] {
             if let Some(server) = server.as_f64() {
                 // The difference of two times in ms is far inside i64; a float saturates anyway.
@@ -429,6 +473,25 @@ mod tests {
             assert!(matches!(outcome(status), Outcome::Refused(_)), "{status}");
         }
         assert_ne!(outcome(403), outcome(503));
+    }
+
+    /// W24 (bug sweep 5): a `web_poll` that failed (Zeal on the server stopped, the network
+    /// dropped, the proxy answered 502) or never answered went unnoticed: the page showed its
+    /// last poll as live while its clock ran on, so every running node read "RPC not answering",
+    /// then a Problem with a Restart that could not reach the server. Three polls' time with no
+    /// answer is now lost contact, since the last answer, until the next.
+    #[test]
+    fn a_page_that_hears_nothing_says_since_when() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.heard(mono(100), wall(1_000));
+        assert_eq!(contact.lost(mono(105)), None);
+        assert_eq!(contact.lost(mono(114)), None);
+        assert_eq!(contact.lost(mono(115)), Some(wall(1_000)));
+        assert_eq!(contact.lost(mono(400)), Some(wall(1_000)));
+        contact.heard(mono(401), wall(1_301));
+        assert_eq!(contact.lost(mono(402)), None);
     }
 
     /// W27 (bug sweep 5): a proxy that stopped waiting (504) for a Start that downloads its
