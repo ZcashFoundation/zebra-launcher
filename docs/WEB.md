@@ -193,6 +193,10 @@ owner of their own.
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
 `0.0.0.0` or `[::]` (422): one of the two could not listen there.
 
+Settings' Save reads the settings again first and sends the fields changed on the page over
+them, so a Save from a tab opened earlier does not undo another admin's change or the reloaded
+file's keys.
+
 ### What an admin token can do
 
 Everything the desktop can, which includes running programs as the `zeal` user: a node may run

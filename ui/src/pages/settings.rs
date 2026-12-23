@@ -1,7 +1,7 @@
 //! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
-//! Save sends `set_settings` the settings stored now with the launcher fields the user changed
-//! since the form was filled, so it does not undo a change made elsewhere meanwhile (the Grafana
-//! tab's URL). With one node the form also holds that node's start at launch, stop grace period
+//! Save reads the settings again and sends `set_settings` them with the launcher fields the user
+//! changed since the form was filled, so it does not undo a change made elsewhere meanwhile (the
+//! Grafana tab's URL, another website tab). With one node the form also holds that node's start at launch, stop grace period
 //! and network, as it did when they were the launcher's, and Save sends those the user changed
 //! to `update_node`; its data folder changes through `choose_data_dir` right away. With several
 //! nodes those fields are each node's and leave this page.
@@ -19,7 +19,7 @@ use launcher_types::{
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
-    api,
+    api::{self, ApiResult},
     app::{AppState, Tab},
     backend,
     clipboard::copy_to_clipboard,
@@ -214,6 +214,31 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
         ..stored.clone()
     };
     (send != *stored).then_some(send)
+}
+
+/// Saves the form's launcher fields `edited`, filled from `base`, over the settings stored now,
+/// read again first (`get`), and returns them as stored (`set`'s answer). The copy the page
+/// holds is older: a website tab is not told of another tab's Save, a Performance baseline or a
+/// reload's headless.toml, and sending that copy's untouched fields would undo them, or be
+/// refused as headless.toml's keys. Without a `base`, `edited` is sent whole.
+async fn save_settings<G, S>(
+    base: Option<Settings>,
+    edited: Settings,
+    get: impl FnOnce() -> G,
+    set: impl FnOnce(Settings) -> S,
+) -> ApiResult<Settings>
+where
+    G: Future<Output = ApiResult<Settings>>,
+    S: Future<Output = ApiResult<Settings>>,
+{
+    let Some(base) = base else {
+        return set(edited).await;
+    };
+    let stored = get().await?;
+    match settings_to_send(&base, &edited, &stored) {
+        Some(send) => set(send).await,
+        None => Ok(stored),
+    }
 }
 
 /// The node the form's node fields are for (the selected one) and whether they are shown (one
@@ -502,13 +527,7 @@ pub fn SettingsPage() -> impl IntoView {
             stop_grace_secs,
             ..node_choices
         };
-        let settings_update = match (
-            settings_base.get_untracked(),
-            state.settings.get_untracked(),
-        ) {
-            (Some(base), Some(stored)) => settings_to_send(&base, &settings, &stored),
-            _ => Some(settings),
-        };
+        let base = settings_base.get_untracked();
         let node = state.node_untracked();
         let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
         let node_update = stored_node.get_untracked().and_then(|stored_node| {
@@ -519,13 +538,8 @@ pub fn SettingsPage() -> impl IntoView {
         busy.set(Some(Mutation::Save));
         outcome.clear();
         spawn_local(async move {
-            let mut saved = Ok(());
-            if let Some(settings) = settings_update {
-                match api::set_settings(settings).await {
-                    Ok(stored) => state.settings.set(Some(stored)),
-                    Err(error) => saved = Err(error),
-                }
-            }
+            let saved = save_settings(base, settings, api::get_settings, api::set_settings).await;
+            let mut saved = saved.map(|stored| state.settings.set(Some(stored)));
             if saved.is_ok()
                 && let Some(update) = node_update
             {
@@ -1619,6 +1633,60 @@ mod tests {
         let mut sent = elsewhere.clone();
         (sent.alerts.webhook_url, sent.status_addr) = (hook, addr);
         assert_eq!(settings_to_send(&base, &typed, &elsewhere), Some(sent));
+    }
+
+    /// Sweep 5's W35: the website loads the settings once, so tab A's Save sent its old copy's
+    /// untouched fields, and crawling that tab B had turned on since was turned off again.
+    #[test]
+    fn save_reads_the_stored_settings_again_so_an_older_tab_keeps_newer_changes() {
+        use std::{
+            cell::RefCell,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let tab_a = Settings::default();
+        let tab_b = Settings {
+            crawl_network: true,
+            ..tab_a.clone()
+        };
+        let dark = Settings {
+            theme: Theme::Dark,
+            ..tab_a.clone()
+        };
+        // What Save sent before: tab A's copy as what is stored, which undoes tab B's change.
+        let stale = settings_to_send(&tab_a, &dark, &tab_a).expect("the theme changed");
+        assert!(!stale.crawl_network);
+
+        let sent = RefCell::new(None);
+        let get = || async { Ok(tab_b.clone()) };
+        let set = |settings: Settings| {
+            sent.replace(Some(settings.clone()));
+            async { Ok(settings) }
+        };
+        let save = pin!(save_settings(Some(tab_a.clone()), dark, get, set));
+        let Poll::Ready(stored) = save.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the answers are ready at once");
+        };
+        let want = Settings {
+            theme: Theme::Dark,
+            ..tab_b.clone()
+        };
+        assert_eq!(stored, Ok(want.clone()));
+        assert_eq!(sent.take(), Some(want));
+
+        // Nothing changed here: nothing is sent, and the stored settings come back.
+        let sent = RefCell::new(None);
+        let set = |settings: Settings| {
+            sent.replace(Some(settings.clone()));
+            async { Ok(settings) }
+        };
+        let save = pin!(save_settings(Some(tab_a.clone()), tab_a, get, set));
+        let Poll::Ready(stored) = save.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the answers are ready at once");
+        };
+        assert_eq!(stored, Ok(tab_b.clone()));
+        assert_eq!(sent.take(), None);
     }
 
     #[test]
