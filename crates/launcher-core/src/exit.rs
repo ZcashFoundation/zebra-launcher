@@ -164,9 +164,70 @@ impl ExitGuard {
     }
 }
 
+/// SIGTERM (a logout, a shutdown, `kill`), SIGINT and SIGHUP, which end a process at once
+/// unless it handles them: the desktop app quits through its exit flow at each instead, so its
+/// nodes stop gracefully and the history is written. Must be made inside a Tokio runtime.
+/// Nothing on Windows.
+pub struct QuitSignals {
+    #[cfg(unix)]
+    signals: [(tokio::signal::unix::Signal, &'static str); 3],
+}
+
+impl QuitSignals {
+    /// Handles the signals from now on.
+    pub fn new() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                signals: [
+                    (signal(SignalKind::terminate())?, "SIGTERM"),
+                    (signal(SignalKind::interrupt())?, "SIGINT"),
+                    (signal(SignalKind::hangup())?, "SIGHUP"),
+                ],
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    /// The name of the next signal; None when none can come.
+    pub async fn next(&mut self) -> Option<&'static str> {
+        #[cfg(unix)]
+        {
+            let [(term, a), (int, b), (hup, c)] = &mut self.signals;
+            tokio::select! {
+                Some(()) = term.recv() => Some(*a),
+                Some(()) = int.recv() => Some(*b),
+                Some(()) = hup.recv() => Some(*c),
+                else => None,
+            }
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_quit_signal_is_named_instead_of_ending_the_process() {
+        use nix::sys::signal::{Signal, raise};
+
+        let mut signals = QuitSignals::new().expect("handled");
+        for (signal, name) in [
+            (Signal::SIGHUP, "SIGHUP"),
+            (Signal::SIGTERM, "SIGTERM"),
+            (Signal::SIGINT, "SIGINT"),
+        ] {
+            raise(signal).expect("raised");
+            let next = tokio::time::timeout(std::time::Duration::from_secs(10), signals.next());
+            assert_eq!(next.await.expect("in time"), Some(name));
+        }
+    }
 
     #[test]
     fn launching_again_while_quitting_restarts_after_the_exit() {
