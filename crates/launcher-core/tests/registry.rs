@@ -37,9 +37,9 @@ use launcher_core::{
     updates::EosStats,
 };
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ExitClass, LogLevel, LogLine, LogStream, MAX_NODES,
-    Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, PortRole,
-    Settings, ZebradChannel,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ExitClass, LogLevel, LogLine, MAX_NODES, Network,
+    NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, PortRole, Settings,
+    ZebradChannel,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
@@ -99,11 +99,6 @@ fn configure_fake(
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
             ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
         ];
-        // A stop on Windows ends zebrad's job at once, and the run with it, unless it closes
-        // zebrad's stdin, which `hang-on-signal` ignores as it ignores SIGTERM: so a node that
-        // ignores its stop stays Stopping until the grace ends in a kill on every platform.
-        supervisor.command.shutdown_on_stdin_close =
-            cfg!(windows) && mode(spec) == "hang-on-signal";
         supervisor.stop_grace = Duration::from_secs(3);
         supervisor.exit_drain = Duration::from_millis(500);
         supervisor.restart = RestartPolicy {
@@ -510,6 +505,8 @@ async fn a_start_whose_rpc_never_answers_returns_and_frees_the_permit() {
 /// not as a failure: the stop is the last command, and the status shows it. Before, the start
 /// waited out the whole stop (here zebrad ignores it until the 3 s grace ends in a kill), then
 /// failed as "zebrad exited while starting (Clean)", which the UI showed as an error.
+// Unix: a stop on Windows ends zebrad's job at once, so no node ignores it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_during_a_start_ends_the_start_without_an_error() {
     let fx = fixture_from(true, |paths| {
@@ -537,7 +534,9 @@ async fn a_stop_during_a_start_ends_the_start_without_an_error() {
     // The stop waits for the fake's first line, as its signal handlers are up before it: a
     // SIGTERM sent sooner ends it at once, and the stop could then end before the start's return
     // is seen here.
-    while within(logs.live.recv()).await.expect("a live line").stream == LogStream::Launcher {}
+    while within(logs.live.recv()).await.expect("a live line").stream
+        == launcher_types::LogStream::Launcher
+    {}
     assert_eq!(node.supervisor.status().phase, Phase::Starting);
     let stop = tokio::spawn({
         let node = node.clone();
@@ -3294,6 +3293,8 @@ async fn another_nodes_zebrad_on_a_recorded_pid_is_not_a_leftover() {
     within(fx.registry.shutdown()).await;
 }
 
+// Unix: a stop on Windows ends zebrad's job at once, so no node ignores it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_being_removed_does_not_count_as_the_one_that_stays() {
     // The node called "Slow" ignores the stop request: its removal waits out
@@ -3766,6 +3767,8 @@ async fn a_node_saved_without_a_health_port_gets_a_probed_one_saved_once() {
 /// A node stopping on its way to a start (a restart, a config apply) runs
 /// again without the user: an update that stops it must bring it back. A
 /// node the user stops is left stopped.
+// Unix: a stop on Windows ends zebrad's job at once, so no node ignores it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
     // zebrad ignores the stop request, so the node stays Stopping until the
@@ -4088,6 +4091,8 @@ async fn a_new_subscription_ends_the_previous_one_for_another_node() {
     within(fx.registry.shutdown()).await;
 }
 
+// Unix: a stop on Windows ends zebrad's job at once, so no node ignores it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_end_of_support_follower_waits_once_the_mainnet_nodes_runtime_ended() {
     // The Testnet node ignores the stop request, so the shutdown waits out

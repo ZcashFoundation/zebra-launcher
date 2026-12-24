@@ -32,7 +32,7 @@ use std::{
 };
 
 use tokio::{
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdout, Command},
     runtime::Handle,
     sync::{mpsc, oneshot},
 };
@@ -165,11 +165,6 @@ pub(crate) fn executable_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// The argument that asks zebrad to shut down when its stdin closes.
-///
-/// Proposed upstream; fake-zebrad implements it already.
-pub const SHUTDOWN_ON_STDIN_CLOSE_ARG: &str = "--shutdown-on-stdin-close";
-
 /// How to run zebrad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZebradCommand {
@@ -185,24 +180,10 @@ pub struct ZebradCommand {
     pub env: Vec<(OsString, OsString)>,
     /// The implementation it runs: its environment, and how its lines are read.
     pub imp: &'static Impl,
-    /// Pass [`SHUTDOWN_ON_STDIN_CLOSE_ARG`] and keep a pipe to zebrad's stdin,
-    /// so dropping the pipe is a graceful stop on every platform, also when
-    /// the launcher dies. Needs a zebrad that understands the flag.
-    pub shutdown_on_stdin_close: bool,
-    /// Windows only: kill zebrad when the launcher exits for any reason,
-    /// including a crash (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-    ///
-    /// Paired with [`Self::shutdown_on_stdin_close`]: while that is off this
-    /// stays on, or a launcher crash would leave zebrad running with nothing
-    /// to stop it; once the bundled zebrad has the flag the closing pipe does
-    /// the job gracefully and this can be turned off. Nothing turns it off
-    /// yet. [`Spawner::spawn`] asserts the pairing in debug builds.
-    pub kill_on_launcher_exit: bool,
 }
 
 impl ZebradCommand {
-    /// `binary -c config start` as zebrad, with the stdin-close mode off and the Windows
-    /// kill-on-exit job limit on.
+    /// `binary -c config start` as zebrad.
     pub fn new(binary: impl Into<PathBuf>, config: impl Into<PathBuf>) -> Self {
         Self {
             binary: binary.into(),
@@ -210,24 +191,14 @@ impl ZebradCommand {
             extra_args: Vec::new(),
             env: Vec::new(),
             imp: &ZEBRAD,
-            shutdown_on_stdin_close: false,
-            kill_on_launcher_exit: true,
         }
     }
 
-    /// Whether zebrad still stops when the launcher dies: its stdin pipe
-    /// closes, or (Windows) its job is closed.
-    fn stops_when_launcher_dies(&self) -> bool {
-        self.shutdown_on_stdin_close || self.kill_on_launcher_exit
-    }
-
-    /// Whether a requested stop lets zebrad run its shutdown: the stdin
-    /// pipe closes ([`Self::shutdown_on_stdin_close`]), or `SIGTERM` is sent
-    /// on Unix. Without the stdin mode a stop on Windows terminates the
-    /// process instead ([`StopMethod::Terminated`]); `Status::stop_is_graceful`
-    /// tells the UI.
+    /// Whether a requested stop lets zebrad run its shutdown: `SIGTERM` on Unix. A stop on
+    /// Windows terminates the process instead ([`StopMethod::Terminated`]);
+    /// `Status::stop_is_graceful` tells the UI.
     pub fn stop_is_graceful(&self) -> bool {
-        self.shutdown_on_stdin_close || cfg!(unix)
+        cfg!(unix)
     }
 }
 
@@ -249,11 +220,9 @@ pub struct SpawnedChild {
 /// How a stop was requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopMethod {
-    /// The stdin pipe was closed; zebrad shuts down gracefully.
-    StdinClosed,
     /// `SIGTERM` was sent; zebrad shuts down gracefully.
     Signal,
-    /// The process was terminated outright (Windows without the stdin mode).
+    /// The process was terminated outright (Windows).
     Terminated,
 }
 
@@ -283,7 +252,6 @@ pub struct ChildHandle {
     pid: u32,
     /// Marks `pid` as this launcher's ([`launched_here`]) while the handle lives.
     _launched: Launched,
-    stdin: Option<ChildStdin>,
     /// The only stored strong reference to the job: a read holds another while it runs.
     #[cfg(windows)]
     job: Arc<windows::Job>,
@@ -323,10 +291,6 @@ impl ChildHandle {
 
     /// Asks zebrad to stop, as gracefully as the platform and the zebrad allow.
     pub fn request_stop(&mut self) -> io::Result<StopMethod> {
-        if let Some(stdin) = self.stdin.take() {
-            drop(stdin);
-            return Ok(StopMethod::StdinClosed);
-        }
         #[cfg(unix)]
         {
             unix::terminate(self.pid)?;
@@ -341,7 +305,6 @@ impl ChildHandle {
 
     /// Kills zebrad and, where the platform allows, everything it started.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.stdin.take();
         #[cfg(unix)]
         {
             unix::kill_group(self.pid)
@@ -600,7 +563,7 @@ pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChil
     #[cfg(unix)]
     let pid = child.id();
     #[cfg(windows)]
-    let job = match windows::attach_job(&child, true) {
+    let job = match windows::attach_job(&child) {
         Ok(job) => job,
         Err(err) => {
             let _ = child.start_kill();
@@ -618,18 +581,9 @@ pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChil
 
 /// Spawns on the calling thread. See the module docs for why that matters.
 fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
-    debug_assert!(
-        command.stops_when_launcher_dies(),
-        "kill_on_launcher_exit must stay on until shutdown_on_stdin_close is on"
-    );
     let mut cmd = Command::new(&command.binary);
     cmd.arg("-c").arg(&command.config).arg("start");
-    if command.shutdown_on_stdin_close {
-        cmd.arg(SHUTDOWN_ON_STDIN_CLOSE_ARG);
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
+    cmd.stdin(Stdio::null());
     cmd.args(&command.extra_args);
     set_env(&mut cmd, command.imp);
     cmd.envs(
@@ -680,7 +634,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     };
 
     #[cfg(windows)]
-    let job = match windows::attach_job(&child, command.kill_on_launcher_exit) {
+    let job = match windows::attach_job(&child) {
         Ok(job) => job,
         Err(err) => {
             // The child is still suspended; kill_on_drop finishes it off.
@@ -697,13 +651,11 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("zebrad stderr was not piped"))?;
-    let stdin = child.stdin.take();
 
     Ok(SpawnedChild {
         handle: ChildHandle {
             pid,
             _launched: launched,
-            stdin,
             #[cfg(windows)]
             job: Arc::new(job),
         },
@@ -719,7 +671,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{Launched, ZebradCommand, impls, is_scrubbed, launched_here};
+    use super::{Launched, impls, is_scrubbed, launched_here};
 
     /// The spawner counts the processes its thread spawned, for every clone, and not a
     /// spawn that failed.
@@ -728,14 +680,14 @@ mod tests {
     async fn the_spawner_counts_the_processes_its_thread_spawned() {
         let spawner = super::Spawner::new(tokio::runtime::Handle::current())
             .expect("the spawner thread starts");
-        let missing = ZebradCommand::new("/nonexistent/zebrad", "zebrad.toml");
+        let missing = super::ZebradCommand::new("/nonexistent/zebrad", "zebrad.toml");
         assert!(spawner.spawn(missing).await.is_err());
         assert_eq!(spawner.spawned(), 0, "a spawn that failed is not counted");
 
         // `true` ignores `-c zebrad.toml start` and exits.
         let mut spawned = spawner
             .clone()
-            .spawn(ZebradCommand::new("true", "zebrad.toml"))
+            .spawn(super::ZebradCommand::new("true", "zebrad.toml"))
             .await
             .expect("true spawns");
         spawned.child.wait().await.expect("true exits");
@@ -752,27 +704,6 @@ mod tests {
         drop(launched);
         assert!(!launched_here(pid), "the slot is free again");
         assert!(!launched_here(0), "0 marks a free slot, never a pid");
-    }
-
-    #[test]
-    fn zebrad_stays_stoppable_when_the_launcher_dies() {
-        let mut command = ZebradCommand::new("zebrad", "zebrad.toml");
-        assert!(command.stops_when_launcher_dies(), "the default pairing");
-        command.kill_on_launcher_exit = false;
-        assert!(
-            !command.stops_when_launcher_dies(),
-            "turning the job limit off needs the stdin-close mode"
-        );
-        command.shutdown_on_stdin_close = true;
-        assert!(command.stops_when_launcher_dies());
-    }
-
-    #[test]
-    fn a_stop_is_graceful_with_stdin_close_or_a_signal() {
-        let mut command = ZebradCommand::new("zebrad", "zebrad.toml");
-        assert_eq!(command.stop_is_graceful(), cfg!(unix));
-        command.shutdown_on_stdin_close = true;
-        assert!(command.stop_is_graceful());
     }
 
     /// Zakura reads `ZAKURA_*` as well as `ZEBRA_*`, and fails on a key it does not know:
@@ -821,7 +752,6 @@ mod tests {
             let handle = ChildHandle {
                 pid: ping.id(),
                 _launched: Launched::register(ping.id()),
-                stdin: None,
                 job: Arc::new(job),
             };
             (ping, handle)

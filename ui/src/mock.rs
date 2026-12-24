@@ -50,7 +50,7 @@
 //! | `?herd&agree` | The herd's agreement ([`agreement`], docs/HERD.md): Zebra · Mainnet 2 joins, zebrad and Zakura · Mainnet are at the tip, and the three agree. Implies `?herd` and `?attip`. |
 //! | `&agree=behind`, `stall`, `fork`, `race`, `split`, `impl`, `channels`, `restart`, `deepfork`, `silent`, `herdstall`, `replaced`, `pair`, `otherchain` | A scenario: a node lagging, stuck, on a chain of its own, racing; a split without a majority; Zakura on its own chain (implementations disagree); Zebra · Mainnet 3 on Beta on its own chain (channels disagree); a node restarting; a fork past the rollback window; a node that does not answer probes; no new block on any node (the herd stalls); a node stuck on a block the others replaced; zebrad and Zakura alone, each on a chain of its own; Zakura catching up on another chain ([`agreement`]). |
 //!
-//! The launcher's own notes (`zebrad started (pid N)`, `stop requested (stdin closed)`,
+//! The launcher's own notes (`zebrad started (pid N)`, `stop requested (SIGTERM)`,
 //! `zebrad exited (exit code 0, Clean, stop requested)`, `restarting zebrad in 5s`) join the
 //! log stream as they do in the real backend, so the dashboard's "This run" has content.
 
@@ -766,9 +766,9 @@ impl Mock {
             return;
         }
         self.status.update(|status| status.phase = Phase::Stopping);
-        self.note("stop requested (stdin closed)");
+        self.note("stop requested (SIGTERM)");
         self.after(Duration::from_millis(1500), move |mock| {
-            mock.stdout("zebrad::signal", "stdin closed, starting shutdown");
+            mock.stdout("zebrad::signal", "received SIGTERM, starting shutdown");
             mock.stdout("zebrad::components::tokio", "shutting down Zebra");
             mock.stdout("zebrad::commands::start", "stopping zebrad");
             mock.note("zebrad exited (exit code 0, Clean, stop requested)");

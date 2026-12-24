@@ -65,18 +65,18 @@ async fn a_reaped_child_does_not_count_in_zeals_row() {
     let written_before = before.written_bytes.expect("Zeal's own I/O is read");
 
     // A plain child, as Zeal's nodes are, on a disk that counts written bytes (a tmpfs `/tmp`
-    // would not). It spins 1.5 s and writes 64 MiB, then runs until its stdin closes.
+    // would not). It spins 1.5 s and writes 64 MiB, then runs until it gets SIGTERM.
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let config = dir.path().join("zebrad.toml");
     std::fs::write(&config, "[network]\nnetwork = \"Regtest\"\n").expect("write config");
     let mut child = Command::new(fake_zebrad())
         .arg("-c")
         .arg(&config)
-        .args(["start", "--shutdown-on-stdin-close"])
+        .arg("start")
         .env("FAKE_ZEBRAD_MODE", "ok")
         .env("FAKE_ZEBRAD_BURN_MS", "1500")
         .env("FAKE_ZEBRAD_WRITE_MB", "64")
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .inherit_none()
@@ -100,7 +100,9 @@ async fn a_reaped_child_does_not_count_in_zeals_row() {
     })
     .await;
 
-    drop(child.stdin.take());
+    let pid =
+        nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("SIGTERM the child");
     let status = within_limit(
         LIMIT,
         "the child's exit",

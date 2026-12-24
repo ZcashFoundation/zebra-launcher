@@ -319,9 +319,10 @@ pub(crate) fn image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
 }
 
-/// Puts the suspended `child` in a new job and resumes it.
-pub(super) fn attach_job(child: &tokio::process::Child, kill_on_close: bool) -> io::Result<Job> {
-    let job = Job::new(kill_on_close)?;
+/// Puts the suspended `child` in a new kill-on-close job and resumes it, so zebrad dies with
+/// the launcher, also when it crashes.
+pub(super) fn attach_job(child: &tokio::process::Child) -> io::Result<Job> {
+    let job = Job::new(true)?;
     let process = child
         .raw_handle()
         .ok_or_else(|| io::Error::other("the spawned zebrad has no process handle"))?;

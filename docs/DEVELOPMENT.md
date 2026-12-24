@@ -96,7 +96,6 @@ it, rebuilding on changes. Useful environment variables:
 | `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>`, `FAKE_ZEBRAD_FAIL_METHOD=<method>` | fake-zebrad answers every call of that RPC method that much later, or fails it with the JSON-RPC error `-32000`; several methods are separated by commas. A call is counted as it arrives. |
 | `FAKE_ZEBRAD_RPC_DELAY_MS=N`, `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N` | fake-zebrad answers every counted RPC call `N` ms later, and `getblock` `N` ms more, for the perf prober's round trips ([PERF.md](PERF.md)). `fakegetcallcounts` counts `getbestblockheightandhash` and `getblock` too. |
 | `FAKE_ZEBRAD_PEERS=<file>` | fake-zebrad's peers, from a JSON file it reads again at each request: `getpeerinfo`'s list, the address book `getnodeaddresses` lists with and without `verbose`, a switch that makes the method refuse `verbose` (`-8`), ignore it or be absent, and the `candidate_set_*` and `zakura_p2p_conn_active` gauges on `/metrics`. Without it fake-zebrad has no `getnodeaddresses`, as zebrad 7.3.0; as Zakura it never has. The keys are in the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs); `tests/peers.rs` writes such files. |
-| `LAUNCHER_STDIN_CLOSE=1` | Spawn zebrad with `--shutdown-on-stdin-close` and stop it by closing its stdin (fake-zebrad, or a zebrad with the proposed upstream flag; the pinned zebrad does not have it yet). |
 
 The launcher keeps its files in the per-user directories for the identifier
 `org.zfnd.zeal` (`zebrad.toml` and `launcher.json` in the config directory,

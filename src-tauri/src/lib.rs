@@ -42,10 +42,6 @@ use tracing::Instrument;
 
 use crate::app_state::AppState;
 
-/// Set to `1` to run zebrad with `--shutdown-on-stdin-close`, for testing
-/// with a zebrad that has the upstream change.
-const STDIN_CLOSE_ENV: &str = "LAUNCHER_STDIN_CLOSE";
-
 /// Startup failed before the supervisor was running.
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -331,16 +327,13 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         }
     };
 
-    let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
     let started = launcher_core::zeal::start(ZealConfig {
         paths: paths.clone(),
         resolver: Arc::new(move |spec| {
             registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
         }),
-        customize: Some(Arc::new(move |_node, supervisor| {
-            supervisor.command.shutdown_on_stdin_close = stdin_close;
-        })),
+        customize: None,
         zebra_cache_dir: LegacyLocations::current().zebra_cache_dir,
         notes,
         // The desktop waits for the user after a node gave up.

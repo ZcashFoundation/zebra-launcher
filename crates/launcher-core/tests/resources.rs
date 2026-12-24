@@ -17,7 +17,6 @@ use launcher_core::{
     firstrun,
     nodes::NodeSpec,
     resources::{self, platform_reader},
-    supervisor,
 };
 use launcher_types::{Network, NodeResources, Platform, ProcessUsage};
 use tokio::sync::watch;
@@ -60,15 +59,6 @@ impl Live {
     /// would not count written bytes), sampled by a hub of its own every `interval`, which
     /// takes each run's final reading as a node's runtime has it do.
     async fn start(env: &[(&str, &str)], interval: Duration) -> Live {
-        Self::start_with(env, interval, |_| {}).await
-    }
-
-    /// Like [`Live::start`], with the supervisor's configuration changed by `configure`.
-    async fn start_with(
-        env: &[(&str, &str)],
-        interval: Duration,
-        configure: impl FnOnce(&mut supervisor::SupervisorConfig),
-    ) -> Live {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
         let config = dir.path().join("zebrad.toml");
         let cookie_dir = dir.path().join("rpc");
@@ -85,7 +75,6 @@ impl Live {
         let mut config = fast_supervisor_config(command);
         config.final_readings = Some(finals);
         config.before_spawn = support::listening(vec![rpc]);
-        configure(&mut config);
         let handle = spawn_monitored(config, cookie_dir.join(".cookie"));
         let (samples, ended) = hub.track(spec, handle.watch_probe(), Some(requests));
         #[cfg(not(target_os = "linux"))]
@@ -441,21 +430,12 @@ async fn a_raised_open_file_limit_shows() {
 }
 
 /// Windows: the hub holds the run's job only while it reads, and what is left in the job
-/// dies when the supervisor finalizes the run (`KILL_ON_JOB_CLOSE`, and the handle's drop).
+/// dies when the supervisor stops the run (`KILL_ON_JOB_CLOSE`, and the handle's drop).
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_job_closes_when_the_run_is_finalized() {
-    // A graceful stop: fake-zebrad exits and leaves a grandchild that holds its pipes for 30 s,
-    // so the supervisor waits out its exit drain and then finalizes the run.
-    let mut live = Live::start_with(
-        &[("FAKE_ZEBRAD_LINGER_MS", "30000")],
-        Duration::from_millis(50),
-        |config| {
-            config.command.shutdown_on_stdin_close = true;
-            config.exit_drain = Duration::from_millis(1500);
-        },
-    )
-    .await;
+    // fake-zebrad starts a child that lives 10 s: the stop ends the job, and the child with it.
+    let mut live = Live::start(&[("FAKE_ZEBRAD_CHILD", "busy")], Duration::from_millis(50)).await;
     let first = live.until(LIMIT, "a sample", |_| {}, |_| true).await;
     let root = first.members[0].pid;
     let probe = live
@@ -464,28 +444,23 @@ async fn the_job_closes_when_the_run_is_finalized() {
         .borrow()
         .clone()
         .expect("the run's probe");
-    let stop = tokio::spawn({
-        let handle = live.handle.clone();
-        async move { handle.stop().await }
-    });
-    // During the exit drain the job holds the grandchild alone.
-    let lingering = live
+    let with_child = live
         .until(
             LIMIT,
-            "the grandchild",
+            "the child",
             |_| {},
             |sample| tree(sample).iter().any(|member| member.pid != root),
         )
         .await;
-    let grandchild = tree(&lingering)
+    let child = tree(&with_child)
         .into_iter()
         .find(|member| member.pid != root)
-        .expect("the grandchild")
+        .expect("the child")
         .pid;
-    within(stop).await.expect("the stop's task").expect("stop");
-    // Finalized: closing the job killed the grandchild, long before its 30 s were up.
-    within_limit(Duration::from_secs(5), "the grandchild's end", async {
-        while pidfile::is_alive(grandchild) {
+    within(live.handle.stop()).await.expect("stop");
+    // Closing the job killed the child, long before its 10 s were up.
+    within_limit(Duration::from_secs(5), "the child's end", async {
+        while pidfile::is_alive(child) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

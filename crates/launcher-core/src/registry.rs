@@ -81,8 +81,8 @@ pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> Option<Refusal> + Send + Sync>
 /// there is none.
 pub type ProgramResolver = Arc<dyn Fn(&NodeSpec) -> io::Result<PathBuf> + Send + Sync>;
 
-/// A last word on each node's supervisor configuration before it starts: the
-/// app sets the stdin-close mode, tests a fake zebrad's mode and fast timings.
+/// A last word on each node's supervisor configuration before it starts: tests set a fake
+/// zebrad's mode and fast timings.
 pub type Customize = Arc<dyn Fn(&NodeSpec, &mut SupervisorConfig) + Send + Sync>;
 
 /// A path with its links resolved, for the data folder checks

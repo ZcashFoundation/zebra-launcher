@@ -55,9 +55,7 @@
 //! `FAKE_ZEBRAD_LINGER_MS` makes the fake leave a grandchild behind when it
 //! exits (except by a panic) that inherits stdout and stderr and lives that
 //! long, the way a zebrad subprocess could keep the pipes open: the
-//! supervisor then sits in its exit drain. `start --shutdown-on-stdin-close`
-//! also shuts down when stdin reaches EOF, mirroring the flag proposed for
-//! zebrad.
+//! supervisor then sits in its exit drain.
 //!
 //! These give the process tree something for the ResourceHub to measure,
 //! right after `Starting zebrad`:
@@ -200,7 +198,7 @@
 use std::{
     borrow::Cow,
     hash::{BuildHasher, Hasher, RandomState},
-    io::{Read, Write},
+    io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
@@ -218,7 +216,6 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
 };
 
 #[path = "fake/chain.rs"]
@@ -278,7 +275,6 @@ fn reported_version() -> String {
 /// Why the fake is shutting down, worded like zebrad's `zebrad::signal` lines.
 enum Shutdown {
     Signal { kind: i32, name: &'static str },
-    StdinClosed,
 }
 
 fn main() -> ExitCode {
@@ -319,7 +315,7 @@ fn main() -> ExitCode {
     }
 
     match rest.first().map(String::as_str) {
-        Some("start") | None => start(config, rest.get(1..).unwrap_or(&[])),
+        Some("start") | None => start(config),
         // The grandchild of `FAKE_ZEBRAD_LINGER_MS`: holds the inherited
         // pipes open for the given number of milliseconds.
         Some("linger") => {
@@ -350,8 +346,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
-    let shutdown_on_stdin_close = args.iter().any(|a| a == "--shutdown-on-stdin-close");
+fn start(config: Option<PathBuf>) -> ExitCode {
     let mode = std::env::var("FAKE_ZEBRAD_MODE").unwrap_or_else(|_| "ok".to_string());
     let startup_delay = env_millis("FAKE_ZEBRAD_STARTUP_DELAY_MS", 0);
     let heartbeat = env_millis("FAKE_ZEBRAD_HEARTBEAT_MS", 500);
@@ -391,13 +386,7 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
         .enable_all()
         .build()
         .expect("a current-thread runtime can always be built");
-    let code = runtime.block_on(run(
-        config,
-        mode,
-        startup_delay,
-        heartbeat,
-        shutdown_on_stdin_close,
-    ));
+    let code = runtime.block_on(run(config, mode, startup_delay, heartbeat));
     spawn_lingerer();
     code
 }
@@ -426,13 +415,12 @@ async fn run(
     mode: String,
     startup_delay: Duration,
     heartbeat: Duration,
-    shutdown_on_stdin_close: bool,
 ) -> ExitCode {
     // Handle shutdown requests from the very start, so a stop during start-up
     // takes the graceful `zebrad::signal` path. zebrad itself handles them
     // only from just after `Starting zebrad`; `FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS`
     // plays the time before.
-    let mut shutdown = shutdown_requests(shutdown_on_stdin_close);
+    let mut shutdown = shutdown_requests();
     log(
         "INFO",
         None,
@@ -908,9 +896,7 @@ fn shutdown_exit_code(mode: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-type ShutdownFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Shutdown, oneshot::error::RecvError>>>,
->;
+type ShutdownFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Shutdown>>>;
 
 /// Sleeps for `duration` unless a shutdown request arrives first. On a request
 /// prints zebrad's shutdown lines, waits `FAKE_ZEBRAD_STOP_DELAY_MS` with its listeners
@@ -931,7 +917,7 @@ async fn sleep_unless_shutdown(
                     *shutdown = pending_forever();
                     continue;
                 }
-                log_shutdown(request.unwrap_or(Shutdown::StdinClosed));
+                log_shutdown(request);
                 tokio::time::sleep(env_millis("FAKE_ZEBRAD_STOP_DELAY_MS", 0)).await;
                 return true;
             }
@@ -948,12 +934,6 @@ fn log_shutdown(request: Shutdown) {
             Some(&format!("sig{{kind=SignalKind({kind}) name=\"{name}\"}}")),
             "zebrad::signal",
             &format!("received {name}, starting shutdown"),
-        ),
-        Shutdown::StdinClosed => log(
-            "INFO",
-            None,
-            "zebrad::signal",
-            "stdin closed, starting shutdown",
         ),
     }
     log(
@@ -1705,40 +1685,12 @@ fn canned(method: &str) -> Value {
     }
 }
 
-/// Resolves on the first shutdown request: a signal, or stdin EOF when enabled.
+/// Resolves on the first shutdown signal.
 ///
 /// The signal handlers are installed before this returns, so a signal sent
 /// any time afterwards is caught rather than taking the default action.
-fn shutdown_requests(shutdown_on_stdin_close: bool) -> ShutdownFuture {
-    let (tx, rx) = oneshot::channel();
-    let signal = wait_for_signal();
-    tokio::spawn(async move {
-        let request = signal.await;
-        let _ = tx.send(request);
-    });
-    if shutdown_on_stdin_close {
-        let (stdin_tx, stdin_rx) = oneshot::channel();
-        // A plain thread, as zebrad will do it: a blocking read must not hold a
-        // runtime worker, and read errors count as EOF.
-        std::thread::spawn(move || {
-            let mut sink = [0u8; 1024];
-            let mut stdin = std::io::stdin().lock();
-            loop {
-                match stdin.read(&mut sink) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            let _ = stdin_tx.send(Shutdown::StdinClosed);
-        });
-        return Box::pin(async move {
-            tokio::select! {
-                signal = rx => signal,
-                stdin = stdin_rx => stdin,
-            }
-        });
-    }
-    Box::pin(rx)
+fn shutdown_requests() -> ShutdownFuture {
+    Box::pin(wait_for_signal())
 }
 
 fn pending_forever() -> ShutdownFuture {

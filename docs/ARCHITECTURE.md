@@ -562,7 +562,7 @@ the UI's error banner (the first one per event or channel), not only logged.
 **Launcher lines in the log stream.** The launcher's own decisions appear in the same
 stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
-(`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
+(`zebrad started (pid N)`, `stop requested (SIGTERM)`, `restarting zebrad in 4s`,
 `not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
 `Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
@@ -658,29 +658,22 @@ and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Graceful stop with `LAUNCHER_STDIN_CLOSE=1` (zebrad started with `--shutdown-on-stdin-close`: fake-zebrad, or a zebrad with the proposed upstream flag) | close stdin | close stdin | close stdin |
-| Graceful stop otherwise (the pinned zebrad today) | `SIGTERM` | `SIGTERM` | none: the Job Object is terminated at once |
+| Graceful stop | `SIGTERM` | `SIGTERM` | none: the Job Object is terminated at once |
 | Escalation after the grace period (default 60 s) | `SIGKILL` to the process group, `wait()` | `SIGKILL` to the process group, `wait()` | `TerminateJobObject`, wait |
 | Launcher exits | the exit flow stops zebrad first; `PR_SET_PDEATHSIG(SIGTERM)` covers a crash | the exit flow stops zebrad first; after a crash zebrad runs on until the next launch finds it through the pidfile | `KILL_ON_JOB_CLOSE` on the per-zebrad Job Object |
 | Stale zebrad on start | pidfile | pidfile | pidfile |
 | Process tree for resource monitoring ([RESOURCES.md](RESOURCES.md)) | from a `/proc` scan every 5 s: the root (checked once against the spawn time), its process group, children of members by parent link (started no earlier than the parent) and members seen before; read parent first | the same rules through libproc: the root, its process group (`proc_listpgrppids`), children of members by parent link (`proc_listchildpids`) and members seen before; `proc_pidinfo(PROC_PIDTASKALLINFO)` for the parent, group and start time, `PROC_PIDTBSDINFO` for a zombie | the job: its process list (`JobObjectBasicProcessIdList`, nested jobs included), each pid checked with `IsProcessInJob` and a zero wait; no parent links. The probe holds the job through a `Weak` for one read at a time, and dropping the run's handle terminates a kill-on-close job, so what is left in it dies at `finalize` even while a read holds the job |
 | CPU, memory, disk I/O and counts of the tree | `stat` (utime + stime, and cutime + cstime of the reaped children), `status` (VmRSS, VmHWM), `io` (read_bytes, and write_bytes less cancelled_write_bytes, floored at 0: see [Disk I/O](RESOURCES.md#disk-io)), the entries of `fd`; the computer from `/proc/stat` and `/proc/meminfo` | `proc_pid_rusage(RUSAGE_INFO_V4)`: user + system time and the reaped children's (Mach ticks × `mach_timebase_info`; not read under Rosetta), the physical footprint and its lifetime peak, disk bytes (a departed member's are lost with it, as XNU rolls up none); threads from `PROC_PIDTASKALLINFO`, open files from `PROC_PIDLISTFDS`; the computer from `HOST_CPU_LOAD_INFO`, `HOST_VM_INFO64`, `hw.memsize`, `vm.swapusage` and `kern.memorystatus_vm_pressure_level` | CPU and all I/O from the job's `JobObjectBasicAndIoAccountingInformation`, exited processes included; per process `GetProcessTimes`, `K32GetProcessMemoryInfo` (working set, its peak, `PrivateUsage`), `GetProcessIoCounters` and `GetProcessHandleCount`, no threads; the computer from `GetSystemTimes` (one processor group only: above one, the computer's CPU is not read), `GetActiveProcessorCount` and `K32GetPerformanceInfo` (memory and commit) |
 
-- **Stdin-close shutdown** is a proposed upstream, opt-in zebrad flag: zebrad shuts down
-  when its stdin reaches EOF and logs `stdin closed, starting shutdown` (target
-  `zebrad::signal`). It is one mechanism on every OS, and a launcher crash closes the
-  pipe too. Windows needs it because zebrad there only handles Ctrl-C, which a
-  console-less GUI parent cannot deliver reliably. The pinned zebrad does not have the
-  flag yet, so the launcher passes it only when `LAUNCHER_STDIN_CLOSE=1` is set
-  ([DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)); fake-zebrad implements it. Until then a
-  stop on Windows is a hard stop: zebrad is terminated without running its shutdown (no
-  `stopping zebrad` lines), and the UI does not label it differently.
+- **No graceful stop on Windows:** zebrad there only handles Ctrl-C, which a
+  console-less GUI parent cannot deliver reliably, so a stop is a hard stop: zebrad is
+  terminated without running its shutdown (no `stopping zebrad` lines), and the UI does
+  not label it differently.
 - **Windows Job Object:** one per zebrad, created with `CREATE_SUSPENDED` → assign →
   resume, as `zebra-test`'s `process_group/windows.rs` does. The launcher itself is never
   in a job (that would kill the NSIS updater and browsers it opened). `KILL_ON_JOB_CLOSE`
-  is always set today (`ZebradCommand::kill_on_launcher_exit`); once the pinned zebrad has
-  stdin-close it can be dropped, so a launcher crash lets zebrad shut down through stdin
-  EOF while the job stays for escalation. `CREATE_NO_WINDOW` is kept.
+  is always set, so zebrad dies with the launcher, also after a crash. `CREATE_NO_WINDOW`
+  is kept.
 - **Stale process:** an orphan cannot be adopted, because its pipes are gone. On startup
   the user chooses "wait for it to exit" or "kill". While `Status.stale` shows it, the
   supervisor checks every second whether it is still alive and clears the field once it

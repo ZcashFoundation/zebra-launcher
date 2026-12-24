@@ -474,10 +474,8 @@ pub struct Status {
     /// A zebrad from an earlier launcher run that is still alive, if detected.
     pub stale: Option<StaleProcessInfo>,
     /// Whether a requested stop lets zebrad run its shutdown: the supervisor
-    /// closes its stdin (zebrad started with `--shutdown-on-stdin-close`) or
     /// sends `SIGTERM`. False when a stop terminates the process instead,
-    /// which is the case on Windows while the bundled zebrad lacks the
-    /// stdin-close flag: a hard stop, with no `stopping zebrad` lines. Fixed
+    /// which is the case on Windows: a hard stop, with no `stopping zebrad` lines. Fixed
     /// for the supervisor's lifetime, set from its configuration. A status
     /// from a backend without the field reads as graceful.
     #[serde(default = "default_true")]
