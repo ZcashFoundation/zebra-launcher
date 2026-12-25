@@ -97,7 +97,8 @@ fresh crawl.
 `mainnet.seeder.zfnd.org` and `seeder.zec.rocks`, port 8233), asked through the system's resolver
 when crawling starts and every 6 h, 30 s at most and 64 addresses at most from each; the `addr`
 answers to Zeal's `getaddr`; and the own nodes' outbound peers, which count as reachable without
-a probe since an own node completed a handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
+a probe since an own node completed a handshake with them, unless one rests (an own node's
+connection does not end its rest). The table holds at most 10,000 entries, one per IPv4 address. When it is
 full, a new entry replaces the untried entry with the oldest claimed time that never failed, or is
 not added; a reachable, failed or resting entry is never replaced, so a full table keeps every
 failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):

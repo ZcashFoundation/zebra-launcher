@@ -245,7 +245,8 @@ impl<S: BuildHasher> Crawl<S> {
 
     /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, their
     /// outbound peers with each one's implementation, reachable without a probe on any port but
-    /// the other coins', and the fewest outbound peers one of them lists, for the first pass.
+    /// the other coins' (one resting keeps its rest), and the fewest outbound peers one of them
+    /// lists, for the first pass.
     pub fn own(
         &mut self,
         tip: u32,
@@ -262,7 +263,9 @@ impl<S: BuildHasher> Crawl<S> {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
             self.own.extend(ipv4(at));
             let ip = ipv4(at).filter(|_| self.dialable(at) && !OTHER_COINS.contains(&port));
-            if let Some(entry) = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now))) {
+            let entry = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now)));
+            // A resting entry keeps its rest: a remote that misbehaved with Zeal rests its day.
+            if let Some(entry) = entry.filter(|entry| entry.state != State::Resting) {
                 entry.reached(entry.reachable(now).unwrap_or(true), now);
                 entry.implementation = kind;
             }
@@ -973,6 +976,19 @@ mod tests {
             (State::Resting, now + 2 * DAY + SECOND),
             "at once"
         );
+    }
+
+    /// A misbehaving remote rests its day even when an own node then connects out to it: before,
+    /// the own node's connection wiped its failures and Zeal dialled it again within hours.
+    #[test]
+    fn an_own_nodes_connection_does_not_end_a_rest() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        assert!(matches!(crawl.next(T0), Some(Dial::Probe { .. })));
+        crawl.done(nth(1), Err(Fault::Misbehaved), T0);
+        crawl.own(0, [], [(nth(1), 0)], BUILT, T0 + MINUTE);
+        let entry = &crawl.table[&ip("11.1.0.1")];
+        assert_eq!((entry.state, entry.due), (State::Resting, T0 + DAY));
     }
 
     /// A remote that turned Zeal away before its first byte (its inbound slots full, or this IP
