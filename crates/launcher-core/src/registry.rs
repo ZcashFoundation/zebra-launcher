@@ -1348,46 +1348,19 @@ impl RegistryHandle {
         // node is stopped, so a live zebrad there is one an earlier launcher
         // run left. The deletion would free none of the space it holds open,
         // and leave it running on a deleted chain.
-        let pidfile = handle.paths.pidfile();
-        if let Some(stale) = blocking(move || pidfile::check(&pidfile))
-            .await
-            .map_err(|err| NodeError::Failed(format!("could not read the pid file: {err}")))?
-        {
-            let program = handle.spec().kind.program();
-            return Err(NodeError::Failed(format!(
-                "a {program} from an earlier launcher run is still running (pid {}) with the chain \
-                 open: stop it (or start the node and let Zeal stop it, then stop the node), then \
-                 delete the node data",
-                stale.pid
-            )));
-        }
-        let roots = handle.data_roots();
-        let forbidden = handle.forbidden_data_roots();
-        let other_states: Vec<PathBuf> = self
-            .nodes()
-            .iter()
-            .filter(|other| other.serial != handle.serial)
-            .flat_map(|other| {
-                let mut paths = vec![other.state_dir()];
-                if other.spec().layout == NodeLayout::Folder {
-                    paths.push(other.paths.data_dir().to_path_buf());
-                }
-                paths
-            })
-            .collect();
-        let state = handle.state_dir();
-        let dir = state.clone();
-        let deleted = blocking(move || {
-            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
-            let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
-            firstrun::delete_node_data_excluding(&dir, &roots, &forbidden, &other_states)
-        })
-        .await;
-        let freed = match deleted {
+        refuse_if_stale(
+            &handle,
+            " with the chain open: stop it (or start the node and let Zeal stop it, then stop the \
+             node), then delete the node data",
+        )
+        .await?;
+        let other_states = other_states(self.nodes().iter(), Some(handle.serial));
+        let freed = match delete_state(&handle, other_states).await {
             Ok(freed) => freed,
             Err(err) => {
-                if forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await {
+                if forget_if_moved_aside(&handle.state_dir(), self.recorder.as_ref(), &handle.paths)
+                    .await
+                {
                     forget_alerts(self.alerts.as_ref(), Forget::Data(id.clone()));
                 }
                 return Err(NodeError::Failed(err.to_string()));
@@ -2529,17 +2502,7 @@ impl Actor {
         self.publish();
         let recorder = self.config.recorder.clone();
         let nodes_dir = self.config.paths.nodes_dir();
-        let other_states: Vec<PathBuf> = self
-            .nodes
-            .iter()
-            .flat_map(|other| {
-                let mut paths = vec![other.handle.state_dir()];
-                if other.spec.borrow().layout == NodeLayout::Folder {
-                    paths.push(other.handle.paths.data_dir().to_path_buf());
-                }
-                paths
-            })
-            .collect();
+        let other_states = other_states(self.nodes.iter().map(|other| &other.handle), None);
         let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
@@ -2553,7 +2516,7 @@ impl Actor {
                         &runtime.handle,
                         &spec,
                         &nodes_dir,
-                        &other_states,
+                        other_states,
                         recorder.as_ref(),
                     )
                     .await;
@@ -2605,6 +2568,17 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
     // zebrad there is one an earlier launcher run left behind, which only a
     // start would have met. Removing the node would leave it running on the
     // node's ports and files, with nothing left to find it again.
+    refuse_if_stale(
+        node,
+        ": stop it, or start the node and let Zeal stop it, then remove the node",
+    )
+    .await
+}
+
+/// Fails with a "still running" error that ends in `then` (right after the
+/// pid) when the pid file of
+/// `node` names a live zebrad, one an earlier launcher run left.
+async fn refuse_if_stale(node: &NodeHandle, then: &str) -> Result<(), NodeError> {
     let pidfile = node.paths.pidfile();
     if let Some(stale) = blocking(move || pidfile::check(&pidfile))
         .await
@@ -2612,12 +2586,45 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
     {
         let program = node.spec().kind.program();
         return Err(NodeError::Failed(format!(
-            "a {program} from an earlier launcher run is still running (pid {}): stop it, or start \
-             the node and let Zeal stop it, then remove the node",
+            "a {program} from an earlier launcher run is still running (pid {}){then}",
             stale.pid
         )));
     }
     Ok(())
+}
+
+/// The chain-state folders of `nodes` other than the one with
+/// `except_serial`, plus the data folder of each that has a folder of its
+/// own: what deleting one node's state must never touch.
+fn other_states<'a>(
+    nodes: impl Iterator<Item = &'a NodeHandle>,
+    except_serial: Option<u64>,
+) -> Vec<PathBuf> {
+    nodes
+        .filter(|other| Some(other.serial) != except_serial)
+        .flat_map(|other| {
+            let mut paths = vec![other.state_dir()];
+            if other.spec.borrow().layout == NodeLayout::Folder {
+                paths.push(other.paths.data_dir().to_path_buf());
+            }
+            paths
+        })
+        .collect()
+}
+
+/// Deletes the chain state of `node` with
+/// [`firstrun::delete_node_data_excluding`]'s rules, keeping `other_states`.
+async fn delete_state(node: &NodeHandle, other_states: Vec<PathBuf>) -> io::Result<u64> {
+    let state = node.state_dir();
+    let roots = node.data_roots();
+    let forbidden = node.forbidden_data_roots();
+    blocking(move || {
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+        let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
+        firstrun::delete_node_data_excluding(&state, &roots, &forbidden, &other_states)
+    })
+    .await
 }
 
 /// Deletes the files of `node`, which has left the list: its chain state
@@ -2635,7 +2642,7 @@ async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
     nodes_dir: &Path,
-    other_states: &[PathBuf],
+    other_states: Vec<PathBuf>,
     recorder: Option<&RecorderSender>,
 ) -> Result<u64, NodeError> {
     let left_behind = |path: &Path, err: io::Error| {
@@ -2647,18 +2654,7 @@ async fn delete_files(
         }
     };
     let state = node.state_dir();
-    let roots = node.data_roots();
-    let forbidden = node.forbidden_data_roots();
-    let other_states = other_states.to_vec();
-    let target = state.clone();
-    let deleted = blocking(move || {
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
-        let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
-        firstrun::delete_node_data_excluding(&target, &roots, &forbidden, &other_states)
-    })
-    .await;
-    let freed = match deleted {
+    let freed = match delete_state(node, other_states).await {
         Ok(freed) => freed,
         Err(err) => {
             // Once the state was moved aside, the rest is in the trash. Until
