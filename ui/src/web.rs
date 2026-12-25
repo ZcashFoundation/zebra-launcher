@@ -13,7 +13,8 @@ use std::{
 
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
 use launcher_types::{
-    FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState, web::WebSession,
+    FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState,
+    web::{WRITES, WebSession},
 };
 use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
@@ -28,10 +29,6 @@ use crate::{
     tauri,
 };
 
-/// The page's writes: while one runs, `web_poll` comes every second, and once more after.
-const WRITES: &str = "add_node update_node remove_node start_node start_node_killing_stale \
-    stop_node restart_node apply_config reset_config set_settings choose_data_dir \
-    delete_node_data fetch_release refresh_releases geoip";
 /// A `log_history` answer this long was cut at the server's 256 KiB: the next comes at once.
 const CUT: usize = 192 * 1024;
 const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
@@ -277,7 +274,8 @@ async fn call(cmd: &str, args: &JsValue) -> Result<String, JsValue> {
 
 /// Invokes `cmd` with Tauri's argument object, and returns its value or its error.
 pub async fn invoke(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue> {
-    let write = WRITES.split_whitespace().any(|write| write == cmd);
+    // While a write runs, `web_poll` comes every second, and once more after.
+    let write = WRITES.contains(&cmd);
     with(|feed| feed.writes += u32::from(write));
     let text = call(cmd, args).await;
     with(|feed| {

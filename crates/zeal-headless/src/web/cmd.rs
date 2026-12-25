@@ -28,7 +28,7 @@ use launcher_types::{
     history::Span,
     map::GeoCmd,
     peers::{MAX_COMPARED, PeersQuery},
-    web::{Role, WebPoll},
+    web::{Role, WRITES, WebPoll},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking, time::timeout};
@@ -46,7 +46,7 @@ const LISTENS: &str = "the website listens there: give the status server another
 const FREE_SPACE_LIMIT: Duration = Duration::from_secs(5);
 
 macro_rules! commands {
-    ($($name:ident $variant:ident $role:ident $writes:literal,)*) => {
+    ($($name:ident $variant:ident $role:ident,)*) => {
         /// A command the website routes.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum WebCmd {
@@ -65,11 +65,11 @@ macro_rules! commands {
                 }
             }
 
-            /// The role it needs, and whether it changes something: a write, whose pool the
-            /// stop drains.
+            /// The role it needs, and whether it changes something: a write ([`WRITES`], which
+            /// the page reads too), whose pool the stop drains.
             pub fn need(self) -> (Role, bool) {
                 match self {
-                    $(Self::$variant => (Role::$role, $writes),)*
+                    $(Self::$variant => (Role::$role, WRITES.contains(&stringify!($name))),)*
                 }
             }
         }
@@ -77,40 +77,40 @@ macro_rules! commands {
 }
 
 commands! {
-    list_nodes ListNodes Viewer false,
-    get_status GetStatus Viewer false,
-    log_history LogHistory Viewer false,
-    read_config ReadConfig Viewer false,
-    get_settings GetSettings Viewer false,
-    get_node_peers GetNodePeers Viewer false,
-    get_peers GetPeers Viewer false,
-    get_origins GetOrigins Viewer false,
-    get_series GetSeries Viewer false,
-    compare_nodes CompareNodes Viewer false,
-    get_peer_history GetPeerHistory Viewer false,
-    get_herd GetHerd Viewer false,
-    get_status_doc GetStatusDoc Viewer false,
-    get_perf_view GetPerfView Viewer false,
-    list_releases ListReleases Viewer false,
-    node_ids_with_files NodeIdsWithFiles Viewer false,
-    web_poll WebPoll Viewer false,
-    add_node AddNode Admin true,
-    update_node UpdateNode Admin true,
-    remove_node RemoveNode Admin true,
-    start_node StartNode Admin true,
-    start_node_killing_stale StartNodeKillingStale Admin true,
-    stop_node StopNode Admin true,
-    restart_node RestartNode Admin true,
-    apply_config ApplyConfig Admin true,
-    reset_config ResetConfig Admin true,
-    set_settings SetSettings Admin true,
-    choose_data_dir ChooseDataDir Admin true,
-    delete_node_data DeleteNodeData Admin true,
-    fetch_release FetchRelease Admin true,
-    refresh_releases RefreshReleases Admin true,
-    geoip Geoip Admin true,
-    check_program CheckProgram Admin false,
-    free_space FreeSpace Admin false,
+    list_nodes ListNodes Viewer,
+    get_status GetStatus Viewer,
+    log_history LogHistory Viewer,
+    read_config ReadConfig Viewer,
+    get_settings GetSettings Viewer,
+    get_node_peers GetNodePeers Viewer,
+    get_peers GetPeers Viewer,
+    get_origins GetOrigins Viewer,
+    get_series GetSeries Viewer,
+    compare_nodes CompareNodes Viewer,
+    get_peer_history GetPeerHistory Viewer,
+    get_herd GetHerd Viewer,
+    get_status_doc GetStatusDoc Viewer,
+    get_perf_view GetPerfView Viewer,
+    list_releases ListReleases Viewer,
+    node_ids_with_files NodeIdsWithFiles Viewer,
+    web_poll WebPoll Viewer,
+    add_node AddNode Admin,
+    update_node UpdateNode Admin,
+    remove_node RemoveNode Admin,
+    start_node StartNode Admin,
+    start_node_killing_stale StartNodeKillingStale Admin,
+    stop_node StopNode Admin,
+    restart_node RestartNode Admin,
+    apply_config ApplyConfig Admin,
+    reset_config ResetConfig Admin,
+    set_settings SetSettings Admin,
+    choose_data_dir ChooseDataDir Admin,
+    delete_node_data DeleteNodeData Admin,
+    fetch_release FetchRelease Admin,
+    refresh_releases RefreshReleases Admin,
+    geoip Geoip Admin,
+    check_program CheckProgram Admin,
+    free_space FreeSpace Admin,
 }
 
 impl WebCmd {
