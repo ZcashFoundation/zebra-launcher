@@ -15,6 +15,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Line tables keep file:line in panics and backtraces but drop the rest of the
+  # DWARF, which is most of every test binary (docs/DEVELOPMENT.md). Cargo.toml
+  # keeps full debuginfo for local debugging.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   lint-test:
@@ -29,6 +33,10 @@ jobs:
           # The toolchain comes from rust-toolchain.toml.
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Only main saves: PRs restore main's cache instead of each saving its own
+        # and evicting the others under the repository's 10 GB limit.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The one Linux package list, shared with the bundle jobs and DEVELOPMENT.md.
       - name: Install the Linux packages Tauri builds against (LINUX_PACKAGES)
         run: |
@@ -213,6 +221,8 @@ jobs:
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.gate.outputs.run == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The contract tests are `#[ignore]` so plain `cargo test` stays hermetic;
       # --include-ignored runs them here, and they fail loudly without ZEBRAD_BIN.
       - name: Run the contract tests
@@ -234,6 +244,8 @@ jobs:
         with:
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # tauri-build requires every sidecar named in bundle.externalBin.
       - name: Install fake-zebrad as all channel sidecars (Windows)
         if: runner.os == 'Windows'

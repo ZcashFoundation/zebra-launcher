@@ -210,6 +210,18 @@ Windows and macOS CI run clippy and tests too, so `cfg(windows)` and
 `cfg(target_os = "macos")` code is checked; when you change it, run
 `scripts/check-windows.sh` or clippy for that target, or rely on CI.
 
+Two CI settings keep its builds smaller than local ones:
+
+- CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. Panics and backtraces
+  keep file and line, but the test binaries lose the rest of their DWARF: the
+  `alerts` test binary shrinks from about 270 MB to about 90 MB. `Cargo.toml` leaves
+  the dev profile alone, so local builds keep full debuginfo for a debugger. To build
+  as CI does, set the same variable locally.
+- The Rust cache (`Swatinem/rust-cache`) is saved only from `main`
+  (`save-if`). Pull requests restore `main`'s cache and save none, so they no longer
+  evict each other under the repository's 10 GB cache limit. A PR that changes
+  `Cargo.lock` builds its new dependencies from scratch until it merges.
+
 Tests in `launcher-core` drive the `fake-zebrad` binary (`CARGO_BIN_EXE_fake-zebrad`)
 and put a timeout on every await, so a hang fails the test instead of stalling CI.
 
