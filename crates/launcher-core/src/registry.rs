@@ -304,7 +304,7 @@ fn earliest_eos(sources: &[watch::Receiver<Option<NodeStats>>]) -> Option<NodeSt
 
 /// One node's runtime: cheap to clone, every part a handle to the node's own
 /// actors or a channel.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeHandle {
     /// The node's id when this handle was published. A node's id changes only
     /// while the first run is not done (its network then gives it its id),
@@ -352,19 +352,18 @@ pub struct NodeHandle {
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
     /// Resolves the node's program at every start.
-    pub(crate) resolver: Resolver,
+    pub(crate) resolver: ProgramResolver,
     /// [`RegistryConfig::releases`].
     #[cfg(target_os = "linux")]
     pub(crate) releases: Option<ReleasesHandle>,
 }
 
-/// [`RegistryConfig`]'s program resolver, as a node's handle keeps it.
-#[derive(Clone)]
-pub(crate) struct Resolver(pub(crate) ProgramResolver);
-
-impl std::fmt::Debug for Resolver {
+impl std::fmt::Debug for NodeHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Resolver")
+        f.debug_struct("NodeHandle")
+            .field("id", &self.id)
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
     }
 }
 
@@ -539,7 +538,7 @@ impl NodeHandle {
                 Some(Ok((binary, lease))) => (Ok(binary), Some(lease)),
                 Some(Err(why)) => (Err(why), None),
                 None => {
-                    let resolver = self.resolver.0.clone();
+                    let resolver = self.resolver.clone();
                     let resolved = spec.clone();
                     let resolved =
                         blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
@@ -551,7 +550,7 @@ impl NodeHandle {
             let unresolved = match binary.map(|binary| (binary, spec.program.clone())) {
                 Err(why) if keep => Some(why),
                 program => {
-                    self.supervisor.set_command_leased(program, lease).await?;
+                    self.supervisor.set_command(program, lease).await?;
                     None
                 }
             };
@@ -673,7 +672,7 @@ impl NodeHandle {
             stops_seen: Some(seen),
             ..StartOptions::default()
         };
-        unless_cancelled(self.supervisor.restart_with(options).await)
+        unless_cancelled(self.supervisor.restart(options).await)
     }
 
     /// Starts the node, or restarts it, in a task, logging a failure: a start waits for the
@@ -844,7 +843,7 @@ impl LogTurn {
 }
 
 /// The check that a data folder the user chose is no other node's with links
-/// resolved ([`nodes::check_data_dir_with`]), as [`RegistryConfig`] sets it.
+/// resolved ([`nodes::check_data_dir`]), as [`RegistryConfig`] sets it.
 #[derive(Clone)]
 struct LinkCheck {
     resolve: LinkResolver,
@@ -922,7 +921,7 @@ impl LinkCheck {
                 reading_tx.send_replace(path.to_path_buf());
                 resolve(path)
             };
-            let checked = nodes::check_data_dir_with(&node, &others, &paths, &read);
+            let checked = nodes::check_data_dir(&node, &others, &paths, &read);
             Ok(checked.and_then(|()| {
                 reading_tx.send_replace(node.state_dir(&paths));
                 nodes::check_zakura_state(&node, &paths)
@@ -1257,7 +1256,7 @@ impl RegistryHandle {
     /// `<path>/state`. `path` is taken as given, not trimmed: a folder's name
     /// may end in whitespace. The folder is created if needed and must be
     /// writable, and may not be another node's, also with links resolved
-    /// ([`nodes::check_data_dir_with`], giving up on a folder that does not
+    /// ([`nodes::check_data_dir`], giving up on a folder that does not
     /// answer within [`RegistryConfig::folder_read_limit`]); choosing the
     /// node's default folder restores the default. Only while the node is
     /// stopped or failed: it holds the node's data and config permits, and
@@ -1464,10 +1463,10 @@ impl RegistryHandle {
         }
     }
 
-    /// Stops every node that is not stopped, side by side.
+    /// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to
+    /// come counts) or has an in-flight start, side by side.
     pub async fn stop_all(&self) -> Result<(), NodeError> {
-        let nodes = self.nodes().iter().cloned().collect();
-        stop_each(nodes).await
+        join_stops(begin_stops(self.nodes().iter().cloned().collect())).await
     }
 
     /// Stops every node and ends every runtime, side by side, each within its
@@ -1602,12 +1601,6 @@ impl RegistryHandle {
             .map_err(|_| NodeError::Closed)?;
         response.await.map_err(|_| NodeError::Closed)?
     }
-}
-
-/// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to come
-/// counts) or has an in-flight start, side by side.
-async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
-    join_stops(begin_stops(nodes)).await
 }
 
 /// Stops, each in a task of the set, every node that is not stopped or has a start under way.
@@ -2158,7 +2151,7 @@ impl Actor {
         };
         let in_use = &*self.config.port_in_use;
         let probe = |role: PortRole, port: u16| in_use(role, port).is_some();
-        let next = nodes::plan_update_holding(&current, &update, &others, rename, &held, &probe)
+        let next = nodes::plan_update(&current, &update, &others, rename, &held, &probe)
             .map_err(|err| self.port_cause(err))?;
         if next == current {
             return Ok(runtime.handle.info());
@@ -2273,7 +2266,12 @@ impl Actor {
             data_dir: dir,
             ..current.clone()
         };
-        nodes::check_data_dir(&next, &self.planned(), &self.config.paths)?;
+        nodes::check_data_dir(
+            &next,
+            &self.planned(),
+            &self.config.paths,
+            &Path::to_path_buf,
+        )?;
         self.check_not_deleting(&next)?;
         let specs = self.specs();
         let files = next.paths(&self.config.paths);

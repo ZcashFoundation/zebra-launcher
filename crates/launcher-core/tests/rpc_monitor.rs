@@ -426,10 +426,13 @@ async fn the_request_counter_matches_what_the_fake_received() {
     .expect("the node's actors");
     // Started on the supervisor, not through a node: the program a node would resolve.
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"));
-    timeout(T, supervisor.set_command(Ok((fake, NodeProgram::Bundled))))
-        .await
-        .expect("in time")
-        .expect("the program is set");
+    timeout(
+        T,
+        supervisor.set_command(Ok((fake, NodeProgram::Bundled)), None),
+    )
+    .await
+    .expect("in time")
+    .expect("the program is set");
     timeout(T, supervisor.start())
         .await
         .expect("in time")

@@ -1093,7 +1093,9 @@ async fn a_node_on_a_release_starts_after_its_download_and_runs_it() {
     record.commit = Some("9dbdddd6".into());
     let json = serde_json::to_vec(&record).expect("json");
     std::fs::write(folder.join("verified.json"), json).expect("written");
-    within(node.supervisor.restart()).await.expect("restarted");
+    within(node.supervisor.restart(Default::default()))
+        .await
+        .expect("restarted");
     let commit = node.supervisor.status().commit;
     assert_eq!(commit.as_deref(), Some("9dbdddd6"));
     within(registry.shutdown()).await;
@@ -1194,7 +1196,7 @@ async fn a_release_changed_since_its_verification_never_runs() {
     std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").expect("changed");
 
     // The config editor's restart: a stop, then the supervisor's start with the program it has.
-    let restarted = within(node.supervisor.restart()).await;
+    let restarted = within(node.supervisor.restart(Default::default())).await;
     assert!(restarted.is_err(), "{restarted:?}");
     let exit = node.supervisor.status().last_exit.expect("the refusal");
     assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
@@ -1249,7 +1251,7 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
     let status = node.supervisor.status();
     assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     // The supervisor kept the program it runs.
-    within(node.supervisor.restart())
+    within(node.supervisor.restart(Default::default()))
         .await
         .expect("restarted on v1.9.1");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
@@ -1370,7 +1372,9 @@ async fn a_config_apply_restarts_into_the_release_saved_while_the_node_ran() {
     within(node.program_for_restart())
         .await
         .expect("downloaded");
-    within(node.supervisor.restart()).await.expect("restarted");
+    within(node.supervisor.restart(Default::default()))
+        .await
+        .expect("restarted");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
     let log = within(node.supervisor.history_since(0)).await.expect("log");
     assert!(

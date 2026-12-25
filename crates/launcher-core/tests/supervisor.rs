@@ -808,7 +808,7 @@ async fn a_node_that_gave_up_is_revived_with_backoff() {
         assert_eq!((&status.phase, status.run), (&crash, run + 3));
     }
     assert_eq!(status.restarts, 2 + 3 * 3);
-    within(handle.set_command(Err("the program is gone".into())))
+    within(handle.set_command(Err("the program is gone".into()), None))
         .await
         .expect("the supervisor runs");
     for hours in [8, 16, 24, 24] {
@@ -966,12 +966,14 @@ async fn an_hour_of_running_starts_the_revives_over() {
     // The next revive finds the program, and it runs for an hour.
     let path = binary.to_str().expect("a UTF-8 path").to_owned();
     let program = Ok((binary, launcher_types::NodeProgram::File { path }));
-    within(handle.set_command(program)).await.expect("set");
+    within(handle.set_command(program, None))
+        .await
+        .expect("set");
     jump(HOUR * 2).await;
     let running = wait_phase(&handle, |p| *p == Phase::Running).await;
     jump(HOUR).await;
     // Then it is killed, and its crash restart cannot start.
-    within(handle.set_command(Err("the program is gone".into())))
+    within(handle.set_command(Err("the program is gone".into()), None))
         .await
         .expect("set");
     let pid = running.pid.expect("zebrad runs");
@@ -2081,7 +2083,9 @@ async fn stop_during_startup_and_restart() {
         "{start_result:?}"
     );
 
-    within(handle.restart()).await.expect("restart");
+    within(handle.restart(StartOptions::default()))
+        .await
+        .expect("restart");
     assert_eq!(handle.status().phase, Phase::Running);
     within(handle.shutdown()).await.expect("shutdown");
 }

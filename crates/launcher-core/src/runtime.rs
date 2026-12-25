@@ -23,7 +23,7 @@ use crate::{
     nodes::{NodeLayout, NodeSpec},
     paths::{NodePaths, Paths},
     process::{Spawner, ZebradCommand},
-    registry::{self, NodeHandle, RegistryConfig, Resolver},
+    registry::{self, NodeHandle, RegistryConfig},
     resources::{FinalReadings, HubHandle},
     supervisor::{self, BeforeSpawn, Listener, StartOptions, SupervisorConfig},
 };
@@ -227,7 +227,7 @@ pub fn spawn(
         launcher: config.paths.clone(),
         paths: node,
         gates: NodeGates::new(supervisor.watch_status(), config_writer),
-        resolver: Resolver(config.resolver.clone()),
+        resolver: config.resolver.clone(),
         #[cfg(target_os = "linux")]
         releases: config.releases.clone(),
         log_counts: supervisor.watch_log_counts(),

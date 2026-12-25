@@ -156,7 +156,7 @@ files are brought up to date and its actors started in
   data deletes the folder whole), and that Zeal can write to when the user chose it
   (`check_chosen_dir`, as for `choose_data_dir`; the node's own folder chosen by hand
   counts as its default). A folder the user chose is compared with links resolved too
-  (`check_data_dir_with`), so a path through a symbolic link, junction or substituted
+  (`check_data_dir`), so a path through a symbolic link, junction or substituted
   drive cannot hand another node's chain to a second node; a folder that does not answer
   within `FOLDER_READ_LIMIT` (10 s), such as another node's on a network mount that
   dropped, refuses the choice by name instead of holding the add, or the node's permits

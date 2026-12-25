@@ -3479,7 +3479,7 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
     // Started on the supervisor, not through the node: the program the node would resolve.
     within(
         node.supervisor
-            .set_command(Ok((fake_zebrad(), NodeProgram::Bundled))),
+            .set_command(Ok((fake_zebrad(), NodeProgram::Bundled)), None),
     )
     .await
     .expect("the program is set");
