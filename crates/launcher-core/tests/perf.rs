@@ -21,8 +21,8 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig},
     nodes::NodeSpec,
     perf::{
-        self, PerfLink, PerfPlan, ProbeSet, ProbeTip, Prober, ProberConfig, RpcFail, SIGHTINGS,
-        Sighting,
+        self, Grid, PerfLink, PerfPlan, ProbeSet, ProbeTip, Prober, ProberConfig, RpcFail,
+        SIGHTINGS, Sighting,
     },
     rpc::{BestBlock, BlockSummary, RpcError},
 };
@@ -177,9 +177,11 @@ fn prober(
         rpc: script.clone(),
         node: NodeId::new(node).expect("a valid id"),
         run: 1,
-        tick: TICK,
-        epoch: script.0.epoch,
         link: PerfLink {
+            grid: Grid {
+                tick: TICK,
+                epoch: script.0.epoch,
+            },
             plans: no_plans(),
             sightings: sightings.clone(),
             dropped: Arc::default(),
@@ -461,9 +463,11 @@ async fn probes_that_keep_failing_wake_the_monitor() {
         rpc: script.clone(),
         node: NodeId::new("a").expect("a valid id"),
         run: 1,
-        tick: Duration::from_millis(100),
-        epoch,
         link: PerfLink {
+            grid: Grid {
+                tick: Duration::from_millis(100),
+                epoch,
+            },
             plans: no_plans(),
             sightings: tx,
             dropped: Arc::default(),
@@ -511,8 +515,6 @@ async fn a_failing_probe_leaves_the_usual_polls_alone() {
     let probed = PerfPlan {
         measure: true,
         probe: Arc::new(BTreeSet::from([node])),
-        tick: Duration::from_millis(100),
-        ..PerfPlan::off()
     };
     let (_plan, plan_rx) = watch::channel(probed);
     let (_status, output, _received) = probed_monitor(&fake, plan_rx);
@@ -601,7 +603,7 @@ fn count(counts: &Value, method: &str) -> u64 {
 }
 
 /// A monitor of `fake` on M3's tiers every 100 ms, linked to Mainnet's plan, which `plan` sets,
-/// and the sightings its probers send.
+/// on a 100 ms grid, and the sightings its probers send.
 fn probed_monitor(
     fake: &RunningFake,
     plan: watch::Receiver<PerfPlan>,
@@ -612,6 +614,7 @@ fn probed_monitor(
 ) {
     let (sightings, received) = mpsc::channel(SIGHTINGS);
     let link = PerfLink {
+        grid: Grid::new(Duration::from_millis(100)),
         plans: [plan, watch::channel(PerfPlan::off()).1],
         sightings,
         dropped: Arc::default(),
@@ -647,7 +650,6 @@ async fn the_monitor_probes_only_while_the_plan_says_so() {
     let node = NodeSpec::first(Network::Mainnet).id;
     let off = PerfPlan {
         probe: Arc::new(BTreeSet::from([node])),
-        tick: Duration::from_millis(100),
         ..PerfPlan::off()
     };
     let (plan, plan_rx) = watch::channel(off.clone());
@@ -700,9 +702,11 @@ async fn a_sighting_that_finds_the_queue_full_is_counted() {
         rpc: script.clone(),
         node: NodeId::new("a").expect("a valid id"),
         run: 1,
-        tick: TICK,
-        epoch: script.0.epoch,
         link: PerfLink {
+            grid: Grid {
+                tick: TICK,
+                epoch: script.0.epoch,
+            },
             plans: no_plans(),
             sightings,
             dropped: dropped.clone(),

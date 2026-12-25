@@ -252,7 +252,7 @@ async fn supervise(
             stepped: Instant::now(),
             recorder_seen: (sources.latest.borrow().clone(), Instant::now()),
             tracker: perf.as_ref().map(|(ends, _)| {
-                let (tick, th) = (ends.plans[0].borrow().tick, &config.thresholds);
+                let (tick, th) = (ends.grid.tick, &config.thresholds);
                 PerfTracker::new(Timing::of(tick, th.perf_warmup, th.perf_close))
             }),
             perf: perf.as_mut(),
@@ -418,7 +418,7 @@ impl Actor<'_> {
         else {
             return;
         };
-        let tick = ends.plans[0].borrow().tick_at(Instant::now());
+        let tick = ends.grid.tick_at(Instant::now());
         let enabled = self.sources.settings.borrow().perf.enabled;
         let (mut members, mut outside, mut measuring) = (Vec::new(), Vec::new(), [false; 2]);
         let probed = |tells: fn(&ProbeTip) -> bool| -> BTreeSet<NodeId> {
@@ -500,7 +500,7 @@ impl Actor<'_> {
                 .map(|n| (n.id.clone(), n.probe.borrow().counts));
             self.health.take(counts.collect());
         }
-        let tick_ms = u32::try_from(ends.plans[0].borrow().tick.as_millis()).unwrap_or(u32::MAX);
+        let tick_ms = u32::try_from(ends.grid.tick.as_millis()).unwrap_or(u32::MAX);
         let dropped = ends.dropped.load(Ordering::Relaxed);
         self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped), &silent);
         // The Testnet members whose run's config was not read yet.

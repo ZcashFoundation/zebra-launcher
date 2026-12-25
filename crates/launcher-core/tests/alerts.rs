@@ -291,10 +291,8 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
     config.recorder = Some(recorder_tx.clone());
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx);
-    let (link, ends) = launcher_core::perf::link();
-    for plan in &ends.plans {
-        plan.send_modify(|plan| plan.tick = perf.map_or(PERF.tick, |perf| perf.tick));
-    }
+    let tick = perf.map_or(PERF.tick, |perf| perf.tick);
+    let (link, ends) = launcher_core::perf::link_on(launcher_core::perf::Grid::new(tick));
     config.perf = perf.is_some().then_some(link);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     for (i, id) in ids.iter().enumerate().skip(1) {

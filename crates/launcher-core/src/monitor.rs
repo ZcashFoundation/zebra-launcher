@@ -485,13 +485,11 @@ impl Run {
     ) {
         match plan.filter(|_| !self.unsupported) {
             Some(_) if self.prober.is_some() => {}
-            Some((plan, node, link)) => {
+            Some((_, node, link)) => {
                 self.prober = Some(perf::spawn(ProberConfig {
                     rpc: self.client.clone(),
                     node,
                     run: self.id,
-                    tick: plan.tick,
-                    epoch: plan.epoch,
                     link: link.clone(),
                     tip: Arc::clone(tip),
                 }));
@@ -1658,7 +1656,6 @@ mod tests {
         let plan = PerfPlan {
             measure: true,
             probe: Arc::new([node.clone()].into()),
-            ..PerfPlan::off()
         };
         let probed = || Some((plan.clone(), node.clone(), &link));
         run.probe(probed(), &out.probe);

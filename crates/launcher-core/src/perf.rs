@@ -63,21 +63,15 @@ const MAX_MESSAGE: usize = 200;
 pub struct PerfPlan {
     /// Whether the network is measured.
     pub measure: bool,
-    /// The time between two probes of a node.
-    pub tick: Duration,
-    /// The start of the grid every prober of this Zeal shares.
-    pub epoch: Instant,
     /// The nodes probed.
     pub probe: Arc<BTreeSet<NodeId>>,
 }
 
 impl PerfPlan {
-    /// Measuring nothing, on a 1 s grid from now.
+    /// Measuring nothing.
     pub fn off() -> Self {
         PerfPlan {
             measure: false,
-            tick: Duration::from_secs(1),
-            epoch: Instant::now(),
             probe: Arc::default(),
         }
     }
@@ -86,6 +80,26 @@ impl PerfPlan {
     pub fn probes(&self, node: &NodeId) -> bool {
         self.measure && self.probe.contains(node)
     }
+}
+
+/// The grid every prober of this Zeal probes on, and the Alerts task numbers the sightings by:
+/// one for both networks, fixed while Zeal runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    /// The time between two probes of a node.
+    pub tick: Duration,
+    /// The grid's start.
+    pub epoch: Instant,
+}
+
+impl Grid {
+    /// A grid of `tick` from now.
+    pub fn new(tick: Duration) -> Self {
+        Grid {
+            tick,
+            epoch: Instant::now(),
+        }
+    }
 
     /// The tick of the grid `at` falls in.
     pub fn tick_at(&self, at: Instant) -> u64 {
@@ -93,10 +107,12 @@ impl PerfPlan {
     }
 }
 
-/// What every node's Monitor needs to probe it: each network's plan ([`tracker::index`]), the
-/// Alerts task's queue, its drop counter and the wall clock in Unix ms.
+/// What every node's Monitor needs to probe it: the grid, each network's plan
+/// ([`tracker::index`]), the Alerts task's queue, its drop counter and the wall clock in Unix
+/// ms.
 #[derive(Clone, Debug)]
 pub struct PerfLink {
+    pub grid: Grid,
     pub plans: [watch::Receiver<PerfPlan>; 2],
     pub sightings: mpsc::Sender<Sighting>,
     pub dropped: Arc<AtomicU64>,
@@ -106,25 +122,32 @@ pub struct PerfLink {
 /// The Alerts task's end of [`PerfLink`].
 #[derive(Debug)]
 pub struct PerfEnds {
+    pub grid: Grid,
     pub plans: [watch::Sender<PerfPlan>; 2],
     pub sightings: mpsc::Receiver<Sighting>,
     pub dropped: Arc<AtomicU64>,
 }
 
-/// Both ends, the plans measuring nothing on one 1 s grid from now.
+/// Both ends, the plans measuring nothing, on a 1 s grid from now.
 pub fn link() -> (PerfLink, PerfEnds) {
-    let plan = PerfPlan::off();
-    let (mainnet, mainnet_rx) = watch::channel(plan.clone());
-    let (testnet, testnet_rx) = watch::channel(plan);
+    link_on(Grid::new(Duration::from_secs(1)))
+}
+
+/// Both ends on `grid`, the plans measuring nothing.
+pub fn link_on(grid: Grid) -> (PerfLink, PerfEnds) {
+    let (mainnet, mainnet_rx) = watch::channel(PerfPlan::off());
+    let (testnet, testnet_rx) = watch::channel(PerfPlan::off());
     let (sightings, received) = mpsc::channel(SIGHTINGS);
     let dropped = Arc::<AtomicU64>::default();
     let link = PerfLink {
+        grid,
         plans: [mainnet_rx, testnet_rx],
         sightings,
         dropped: dropped.clone(),
         wall: wall_ms,
     };
     let ends = PerfEnds {
+        grid,
         plans: [mainnet, testnet],
         sightings: received,
         dropped,
@@ -310,14 +333,12 @@ impl Probe for RpcClient {
     }
 }
 
-/// One prober's node, run and plan, and where it reports.
+/// One prober's node and run, and where it reports, on its link's grid.
 #[derive(Debug)]
 pub struct ProberConfig<P> {
     pub rpc: P,
     pub node: NodeId,
     pub run: u64,
-    pub tick: Duration,
-    pub epoch: Instant,
     pub link: PerfLink,
     pub tip: Arc<watch::Sender<ProbeTip>>,
 }
@@ -345,8 +366,8 @@ pub fn spawn<P: Probe>(config: ProberConfig<P>) -> Prober {
 /// The prober: one probe a tick, awaited before the next tick, until the node answers that it
 /// has no such method. After failed probes it waits longer ([`backoff`]).
 async fn probe<P: Probe>(config: ProberConfig<P>) {
-    let tick = config.tick.max(MIN_TICK);
-    let epoch = config.epoch;
+    let tick = config.link.grid.tick.max(MIN_TICK);
+    let epoch = config.link.grid.epoch;
     let mut ticks = tokio::time::interval_at(first_tick(epoch, tick, Instant::now()), tick);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let getblocks = Arc::new(Semaphore::new(GETBLOCKS));

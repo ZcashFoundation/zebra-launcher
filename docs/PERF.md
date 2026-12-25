@@ -33,9 +33,11 @@ only writer:
 | Field | Meaning |
 |---|---|
 | `measure` | the network is measured |
-| `tick` | the time between two probes of a node: 1 s |
-| `epoch` | the start of the grid: one per Zeal, so every node is probed at the same instants |
 | `probe` | the nodes probed, by id |
+
+Both networks share one `Grid`, fixed while Zeal runs, which every node's monitor and the
+Alerts task get with the link: its `tick`, the time between two probes of a node (1 s), and its
+`epoch`, the grid's start, so every node is probed at the same instants.
 
 Every node's monitor follows its network's plan. While `measure` holds, the node is in
 `probe` and it is `Running`, the monitor runs a prober for it; it stops the prober as soon as
