@@ -110,6 +110,11 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 - no IP that an own node is connected to, and not this computer's public IP, as the last 2
   remotes named it in their `version`.
 
+"Connected to" means listed in the node's `getpeerinfo`. A Zakura node leaves its P2P v2
+(QUIC) peers out of that list, and no RPC of Zakura's names their addresses
+(`getminermeshinfo` gives v2 node IDs only), so Zeal may probe such a peer, or hold a
+listener connection to it, from the same IP as the Zakura node.
+
 **Politeness.**
 
 | Rule | Value |
