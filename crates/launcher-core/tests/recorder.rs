@@ -1189,7 +1189,10 @@ async fn a_forget_waits_for_room_in_a_full_channel() {
     let node = FakeNode::new(&Paths::under(dir.path()));
     let (tx, rx) = recorder::channel();
     for _ in 0..recorder::QUEUE {
-        assert!(recorder::offer(&tx, RecMsg::Memory(Vec::new())), "room left");
+        assert!(
+            recorder::offer(&tx, RecMsg::Memory(Vec::new())),
+            "room left"
+        );
     }
     let reader = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
