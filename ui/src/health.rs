@@ -1160,14 +1160,13 @@ pub fn rpc_kind_text(kind: RpcProblemKind) -> String {
     }
 }
 
-/// An RPC problem in one line: its kind, the newest error's text (left out where it was
-/// withheld, as from a web viewer) and how many calls failed:
+/// An RPC problem in one line: its kind, the newest error's text and how many calls failed:
 /// `Connection refused · RPC request failed: … · 3 failed calls`.
 pub fn rpc_problem_text(problem: &RpcProblem) -> String {
-    let mut parts = vec![sentence(&rpc_kind_text(problem.kind))];
-    if !problem.message.is_empty() {
-        parts.push(problem.message.clone());
-    }
+    let mut parts = vec![
+        sentence(&rpc_kind_text(problem.kind)),
+        problem.message.clone(),
+    ];
     if problem.failures > 1 {
         parts.push(format!(
             "{} failed calls",
@@ -4252,15 +4251,6 @@ This run:
         assert_eq!(
             verdict.reason,
             "Cannot read the RPC cookie · no answer for 1 min · zebrad is still running (pid 4242)"
-        );
-        // A problem whose text was withheld, as a web viewer gets it: its kind alone.
-        scene.rpc_error.as_mut().unwrap().message.clear();
-        assert_eq!(
-            strip_error(&scene.status, scene.rpc_error.as_ref()),
-            Some((
-                "RPC error",
-                "Cannot read the RPC cookie · 4 failed calls".to_owned()
-            ))
         );
     }
 }
