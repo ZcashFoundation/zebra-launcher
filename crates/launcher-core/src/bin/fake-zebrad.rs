@@ -1367,12 +1367,8 @@ async fn handle_rpc(body: &[u8]) -> Value {
             };
             let result = match result {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
-                mut info
-                    if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 =>
-                {
-                    info["estimatedheight"] = json!(chain::TIP);
-                    info["verificationprogress"] = json!(1.0);
-                    info
+                info if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 => {
+                    synced(info)
                 }
                 result => result,
             };
@@ -1387,6 +1383,13 @@ async fn handle_rpc(body: &[u8]) -> Value {
             })
         }
     }
+}
+
+/// `getblockchaininfo`'s answer `info` of a synced node (`FAKE_ZEBRAD_SYNCED`).
+fn synced(mut info: Value) -> Value {
+    info["estimatedheight"] = json!(chain::TIP);
+    info["verificationprogress"] = json!(1.0);
+    info
 }
 
 /// How long a call of `method` waits before its answer: the `<ms>` of a
