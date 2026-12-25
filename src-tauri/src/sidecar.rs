@@ -30,20 +30,36 @@ pub const SIDECAR_NAME: &str = "zeal-zebrad";
 /// does not compare the sidecar with its copy again. Callers that ask at once
 /// wait for the first one's answer.
 pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
-    static RESOLVED: [OnceLock<PathBuf>; ZebradChannel::ALL.len()] =
-        [const { OnceLock::new() }; ZebradChannel::ALL.len()];
-    let index = ZebradChannel::ALL
-        .iter()
-        .position(|listed| *listed == channel)
-        .expect("ZebradChannel::ALL lists every channel");
-    if let Some(cached) = RESOLVED[index].get() {
+    let resolved = &RESOLVED[index(channel)];
+    if let Some(cached) = resolved.get() {
         return cached.clone();
     }
     let (found, cacheable) = find(paths, channel);
     if cacheable {
-        let _ = RESOLVED[index].set(found.clone());
+        let _ = resolved.set(found.clone());
     }
     found
+}
+
+/// What [`resolve`] answered for each channel, once it may be kept.
+static RESOLVED: [OnceLock<PathBuf>; ZebradChannel::ALL.len()] =
+    [const { OnceLock::new() }; ZebradChannel::ALL.len()];
+
+fn index(channel: ZebradChannel) -> usize {
+    ZebradChannel::ALL
+        .iter()
+        .position(|listed| *listed == channel)
+        .expect("ZebradChannel::ALL lists every channel")
+}
+
+/// The zebrad binary `channel` runs, for a report: what [`resolve`] answered, or before any
+/// start on that channel the bundled file's path. Unlike [`resolve`] it copies nothing out of
+/// an AppImage and removes no older copy, so copying the diagnostics writes no file.
+pub fn located(channel: ZebradChannel) -> PathBuf {
+    if let Some(cached) = RESOLVED[index(channel)].get() {
+        return cached.clone();
+    }
+    bundled_path(&channel).unwrap_or_else(|_| PathBuf::from(sidecar_file_name(&channel)))
 }
 
 /// What [`resolve`] answers for `channel`, found now, and whether it should be
@@ -246,6 +262,16 @@ mod tests {
             1,
             "no temporary file is left"
         );
+    }
+
+    /// Copy diagnostics resolved every channel's sidecar to name it, which in an AppImage
+    /// copied each one (about 100 MB) out of the mount and removed the older copies.
+    #[test]
+    fn a_report_locates_a_sidecar_without_resolving_it() {
+        let channel = ZebradChannel::Nightly;
+        let bundled = bundled_path(&channel).expect("the test binary has a folder");
+        assert_eq!(located(channel), bundled);
+        assert!(RESOLVED[index(channel)].get().is_none(), "nothing kept");
     }
 
     #[test]

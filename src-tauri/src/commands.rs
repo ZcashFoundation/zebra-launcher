@@ -709,7 +709,8 @@ pub async fn delete_node_data(state: State<'_, AppState>, node: NodeId) -> Resul
 
 /// The diagnostics text for a bug report ([`diagnostics::bundle`]): versions,
 /// OS, the stable zebrad binary, the settings, the updater's records and the
-/// launcher log, then for each node its spec, resolved channel binary, stop grace, status,
+/// launcher log, then for each node its spec, channel binary ([`sidecar::located`], which
+/// copies nothing out of an AppImage), stop grace, status,
 /// statistics, RPC problem, newest process tree sample, `zebrad.toml` and the last lines
 /// of its log, and the computer's newest sample ([`diagnostics::machine_section`]).
 /// The UI copies it to the clipboard.
@@ -735,7 +736,7 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
         .collect();
     let machine = state.machine.borrow().clone();
     blocking(move || {
-        let sidecar = sidecar::resolve(&paths, ZebradChannel::Stable);
+        let sidecar = sidecar::located(ZebradChannel::Stable);
         let reports: Vec<diagnostics::NodeReport<'_>> = nodes
             .iter()
             .map(
@@ -746,7 +747,7 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                         sidecar: info
                             .program
                             .channel()
-                            .map(|channel| sidecar::resolve(&paths, channel)),
+                            .map(sidecar::located),
                         status,
                         stats: stats.as_ref(),
                         rpc_error: rpc_error.as_ref(),
