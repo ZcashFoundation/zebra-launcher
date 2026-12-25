@@ -134,7 +134,7 @@ enum ChildEvent {
 /// How a launch's preparation and spawn ended, off the actor loop.
 enum Launched {
     Spawned {
-        spawned: SpawnedChild,
+        spawned: Box<SpawnedChild>,
         listeners: Vec<Listener>,
         commit: Option<String>,
         expected_sha256: Option<String>,
@@ -963,7 +963,7 @@ impl Actor {
                     commit,
                     expected_sha256,
                 } => {
-                    self.install_run(spawned, &listeners, commit, expected_sha256, start_replies);
+                    self.install_run(*spawned, &listeners, commit, expected_sha256, start_replies);
                     if let Some(replies) = stop {
                         self.on_stop(replies);
                     }
@@ -1853,7 +1853,7 @@ async fn prepare_and_spawn(
     }
     match spawner.spawn(command).await {
         Ok(spawned) => Launched::Spawned {
-            spawned,
+            spawned: Box::new(spawned),
             listeners,
             commit,
             expected_sha256,
