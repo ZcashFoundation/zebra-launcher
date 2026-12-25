@@ -53,14 +53,6 @@ enum StartupError {
     Zeal(#[from] launcher_core::zeal::StartupError),
 }
 
-impl StartupError {
-    /// Whether the launcher log was opened before the error: the
-    /// directories come first, so a path error is in no log.
-    fn after_the_log_opened(&self) -> bool {
-        !matches!(self, Self::Paths(_))
-    }
-}
-
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
     // Whether the window is shown, for the ticks and the herd events. Managed
@@ -257,12 +249,10 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         let _ = window.hide();
         window_shown(app, false);
     }
-    let log_hint = match app.path().app_log_dir() {
-        Ok(dir) if err.after_the_log_opened() => {
-            format!("\n\nThe launcher log is in {}.", dir.display())
-        }
-        _ => String::new(),
-    };
+    let log_hint = log_hint(
+        app.path().app_log_dir().ok().as_deref(),
+        logging::launcher_log_written().is_some(),
+    );
     let (answered, answer) = std::sync::mpsc::channel::<()>();
     let handle = app.clone();
     let watchdog = std::thread::Builder::new()
@@ -297,6 +287,16 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         .show(move |_| {
             let _ = answered.send(());
         });
+}
+
+/// The startup error dialog's pointer to the launcher log in `dir`, only once the log
+/// opened (`log_opened`): a path error comes before it, and a log that could not be opened
+/// leaves startup going without one.
+fn log_hint(dir: Option<&std::path::Path>, log_opened: bool) -> String {
+    match dir {
+        Some(dir) if log_opened => format!("\n\nThe launcher log is in {}.", dir.display()),
+        _ => String::new(),
+    }
 }
 
 /// The startup sequence up to a running registry, whose actors
@@ -429,19 +429,19 @@ mod tests {
     use launcher_core::{nodes::NodeSpec, paths::Paths};
     use launcher_types::{Network, Settings};
 
-    use super::{StartupError, launch_plan, paths::PathsError};
+    use super::{launch_plan, log_hint};
 
+    /// R84: a startup error points at the launcher log only once the log opened, whatever the
+    /// error: a log that could not be opened leaves startup going without one.
     #[test]
     fn a_startup_error_points_at_the_log_only_once_it_was_opened() {
-        let paths = StartupError::Paths(PathsError::Create {
-            dir: "/home/me/.config/org.zfnd.zeal".into(),
-            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        });
-        assert!(!paths.after_the_log_opened());
-        let supervisor = StartupError::Zeal(launcher_core::zeal::StartupError::Supervisor(
-            std::io::Error::other("no"),
-        ));
-        assert!(supervisor.after_the_log_opened());
+        let dir = std::path::Path::new("/home/me/.local/share/org.zfnd.zeal/logs");
+        assert_eq!(
+            log_hint(Some(dir), true),
+            format!("\n\nThe launcher log is in {}.", dir.display())
+        );
+        assert_eq!(log_hint(Some(dir), false), "");
+        assert_eq!(log_hint(None, true), "");
     }
 
     #[test]
