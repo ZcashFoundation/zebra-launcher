@@ -9,13 +9,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{MachineResources, MemoryPressure, NodeId, VolumeUsage};
+use launcher_types::{
+    MachineResources, MemoryPressure, NodeId, VOLUME_GAP, VOLUME_INTERVAL, VolumeUsage,
+};
 
 use crate::resource_history::GAP;
-
-/// More than this between two readings of a volume is a gap in them, and a newest reading
-/// older than this is stale: three of the sampler's 60 s intervals.
-pub const VOLUME_GAP: Duration = Duration::from_secs(180);
 
 /// A condition with a sustain time and a leave margin: it begins once the readings have stayed
 /// past an entry threshold for the sustain time, and ends only at a reading past a leave
@@ -269,9 +267,6 @@ fn level(pressure: MemoryPressure) -> f64 {
 pub fn volume_fresh(volume: &VolumeUsage, now: SystemTime) -> bool {
     now.duration_since(volume.measured_at).unwrap_or_default() <= VOLUME_GAP
 }
-
-/// How often the backend reads each data folder's volume (`VOLUME_INTERVAL` in launcher-core).
-const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Whether a volume reading taken at `next`, in a sample after one whose reading was taken at
 /// `last`, is that reading again. The samples carry a reading until the next one, with its

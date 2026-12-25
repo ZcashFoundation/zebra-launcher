@@ -29,7 +29,7 @@ mod tick;
 pub mod web;
 mod zebrad;
 
-pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
+pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS, VOLUME_GAP, VOLUME_INTERVAL};
 pub use nodes::{
     LogDialect, MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
     NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, ReleaseInfo, ReleaseState,
