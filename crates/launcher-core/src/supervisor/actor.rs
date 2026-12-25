@@ -1802,10 +1802,6 @@ impl Actor {
     }
 }
 
-/// The first of `listeners` whose address another program holds or the system refuses, by
-/// `refusal` ([`super::refusal`] outside tests), and why. While one is in use and `wait` has not
-/// passed, they are probed again every [`PORT_RETRY_INTERVAL`]; a port the system refuses is
-/// not waited for.
 /// A launch's work off the actor loop ([`Actor::launch`]): checks a release's program
 /// (`release`, its binary and tag) is still the one Zeal verified and runs the pre-spawn `step`,
 /// both on a blocking thread; fails when a port it gives is taken, probed again for up to
@@ -1862,6 +1858,10 @@ async fn prepare_and_spawn(
     }
 }
 
+/// The first of `listeners` whose address another program holds or the system refuses, by
+/// `refusal` ([`super::refusal`] outside tests), and why. While one is in use and `wait` has not
+/// passed, they are probed again every [`PORT_RETRY_INTERVAL`]; a port the system refuses is
+/// not waited for.
 async fn first_taken(
     listeners: &[Listener],
     wait: Duration,
