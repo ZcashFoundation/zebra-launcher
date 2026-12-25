@@ -21,6 +21,8 @@ All platforms:
   binaries, checked against recorded sha256 hashes; `tauri-cli` must match the minor
   version of the `tauri` crate. See [Bumping the pinned tools](#bumping-the-pinned-tools).
 - `cargo install --locked cargo-deny` to run the license and advisory checks locally.
+- `cargo install --locked cargo-nextest` to run the tests as CI does
+  ([Running the tests](#running-the-tests)).
 
 No Node, npm or pnpm is needed.
 
@@ -182,7 +184,8 @@ run them before pushing:
 ```sh
 cargo fmt --all --check
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc   # nextest runs no doctests
 cargo deny check
 scripts/check-versions.sh
 RUSTFLAGS="-D warnings" cargo clippy -p ui --target wasm32-unknown-unknown --locked
@@ -209,6 +212,37 @@ Windows and macOS CI run clippy and tests too, so `cfg(windows)` and
 
 Tests in `launcher-core` drive the `fake-zebrad` binary (`CARGO_BIN_EXE_fake-zebrad`)
 and put a timeout on every await, so a hang fails the test instead of stalling CI.
+
+### Running the tests
+
+[cargo-nextest](https://nexte.st/) runs the tests, in CI and locally
+(`cargo install cargo-nextest --locked`). It runs each test in its own process, so no
+test sees another's statics, and a test that hangs or crashes takes no other test
+with it. It runs no doctests: `cargo test --doc` runs them after. To run one test:
+
+```sh
+cargo nextest run -p launcher-core --test alerts <name>
+```
+
+[`.config/nextest.toml`](../.config/nextest.toml) sets:
+
+- `retries = 0`: a flaky test fails the run, rather than passing on a rerun and
+  staying flaky. Fix the test (wait on what it observes, not on a time window) rather
+  than adding a retry or a longer timeout.
+- a slow-test report at 30 s, and a stop at 3 minutes.
+- two test groups. `fake-heavy` (all CPUs but one) holds the binaries whose tests
+  each start several `fake-zebrad` processes and wait on them: `launcher-core`'s
+  `alerts`, `footprint`, `registry` and `supervisor`, and `zeal-headless`'s `headless`.
+  On a small runner one test slot always stays free for the light tests while these
+  wait on their fakes. A smaller fixed cap makes these tests the whole run's critical
+  path: together they take about 750 s.
+  `perf` (one at a time) holds `alerts_perf`, whose tests measure the fakes' CPU and
+  memory, which other perf tests' fakes would disturb.
+- a `ci` profile: it runs every test after a failure, and writes
+  `target/nextest/ci/junit.xml`, which CI uploads.
+
+A local run without the WebKitGTK packages excludes the `zeal` crate
+(`--exclude zeal`, above), so the app crate's tests then run only in CI.
 
 ### The wasm budget
 

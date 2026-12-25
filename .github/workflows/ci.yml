@@ -51,9 +51,22 @@ jobs:
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      # --no-fail-fast: one failing test binary must not hide the others. zeal-headless's tests
-      # (Linux only) run launcher-core's fake-zebrad, which --workspace builds beside them.
-      - run: cargo test --workspace --locked --no-fail-fast
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-nextest
+      # One process per test, the groups and limits of .config/nextest.toml; the ci profile
+      # runs every test after a failure, so one failing test must not hide the others.
+      # zeal-headless's tests (Linux only) run launcher-core's fake-zebrad, which --workspace
+      # builds beside them. nextest runs no doctests: cargo test runs them after.
+      - run: cargo nextest run --workspace --locked --profile ci
+      - run: cargo test --workspace --locked --doc
+      - name: Upload the test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
       # The UI as it ships: compiled for wasm32 (rust-toolchain.toml installs the
       # target), then built by trunk with the pinned wasm-bindgen and wasm-opt.
       # setup-tauri without its bundler half: no tauri-cli, no second toolchain.
@@ -230,5 +243,16 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      # --no-fail-fast: one failing test binary must not hide the others.
-      - run: cargo test --workspace --locked --no-fail-fast
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-nextest
+      # As on Linux: nextest's ci profile, then the doctests.
+      - run: cargo nextest run --workspace --locked --profile ci
+      - run: cargo test --workspace --locked --doc
+      - name: Upload the test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
