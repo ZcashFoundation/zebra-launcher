@@ -324,9 +324,14 @@ pub fn render_minimal(keys: &ManagedKeys) -> Result<String, ConfigError> {
     Ok(doc.to_string())
 }
 
-/// Sets every managed key, returning whether anything changed.
+/// Sets every managed key, and turns `zcashd_compat` off where the file turns it on (the
+/// launcher does not support it; a file without it gains no section), returning whether
+/// anything changed.
 fn set_managed(doc: &mut DocumentMut, keys: &ManagedKeys) -> Result<bool, ConfigError> {
     let mut changed = false;
+    if lookup(doc, "zcashd_compat", "enabled").is_some_and(|item| item.as_bool() != Some(false)) {
+        changed |= set_key(doc, "zcashd_compat", "enabled", Value::from(false))?;
+    }
     for (section, key, value) in keys.entries()? {
         changed |= set_key(doc, section, key, value)?;
         if (section, key) == ("network", "network") {
@@ -1007,6 +1012,28 @@ cache_dir = \"/chain/state\"
                 .all(|(s, k, _)| (*s, *k) != (section, key));
             assert_eq!(zebrad.contains(&name), !zakura_only, "{name} in:\n{zebrad}");
         }
+    }
+
+    /// R74: `zcashd_compat` is forced off: a file that turned it on outside the editor gets
+    /// it turned off before the next spawn, and one that never set it gains no section.
+    #[test]
+    fn ensure_turns_zcashd_compat_off() {
+        let (_dir, paths, keys) = setup();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        for on in [
+            "[zcashd_compat]\nenabled = true\nmanage_zcashd = true\n",
+            "zcashd_compat = { enabled = true }\n",
+        ] {
+            fs::write(paths.zebrad_config(), on).expect("edit");
+            assert!(ensure(&paths, &keys).expect("ensure"), "{on}");
+            let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+            validate(&text).expect("the file passes validation");
+            assert!(!ensure(&paths, &keys).expect("ensure"), "already off");
+        }
+        fs::remove_file(paths.zebrad_config()).expect("remove");
+        ensure(&paths, &keys).expect("ensure");
+        let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+        assert!(!text.contains("zcashd_compat"), "{text}");
     }
 
     /// Zakura's own keys, one in a dotted section (`network.zakura`), are written, left alone

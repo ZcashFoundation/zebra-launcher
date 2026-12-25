@@ -730,7 +730,7 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `health.listen_addr` | `127.0.0.1:<the node's health port>`: `8080` (`18080` on Testnet) for a single node; the monitor reads `/ready` there |
 | `health.enforce_on_test_networks` | `true`, so `/ready` on Testnet says whether the node is synced too |
 | `state.cache_dir` | `<the node's data folder>/state` |
-| `zcashd_compat` | forced off (unsupported) |
+| `zcashd_compat.enabled` | forced off (unsupported): an edit that turns it on is refused, and a file that turns it on is set back to `false` before each start; a file without it gets none |
 | `network.identity_dir` | Zakura only: `<the node's folder>/identity`, so nodes do not share an iroh key |
 | `network.zakura.listen_addr` | Zakura only: `0.0.0.0:<the node's QUIC port>` |
 | `state.storage_mode` | Zakura only: `"pruned"` for a node pruned when it was added, `"archive"` otherwise, so an edit cannot prune a node whose status says it keeps every block |
