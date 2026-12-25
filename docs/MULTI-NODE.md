@@ -257,8 +257,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   verification: <why>", and a program changed on disk since its verification as
   "<tag> does not match its verification"; nothing was spawned, so the run shows as never
   ran. When Zeal opens, every release a node uses is fetched in the
-  background. A node that halts at its end of support retires its release: it leaves the
-  window for good, as `releases.json` records.
+  background. A node that halts at its end of support (zebrad does so on Mainnet only) retires its
+  release and every older one for good, as `releases.json` records: they stay in the window,
+  marked retired, but are not picked for a new node, kept downloaded unused, or followed on
+  Mainnet, and no older release takes their place.
 
 - **List.** Every 6 hours and on demand, Zeal asks GitHub for each kind's 100 newest releases
   (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
@@ -273,7 +275,7 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   within a minute of waking.
 - **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
   that are not drafts or prereleases and were published in the last 120 days
-  (`releases::window`), and not retired. A tag outside it, such as a Zebra beta, can still be
+  (`releases::window`). A tag outside it, such as a Zebra beta, can still be
   fetched, and runs if it verifies.
 - **Download.** The signed checksums come first and are verified
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
@@ -298,7 +300,7 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   run here, in its own words: a newer C library than this computer's, say).
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
-  uses and that is outside its kind's window is deleted. A release a node uses, or a run of
+  uses and that is outside its kind's window, or retired, is deleted. A release a node uses, or a run of
   it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
   as a kept release, so a node's data folder chosen in `programs/<kind>/` stays. A release
   folder that holds anything besides its program and `verified.json` (a node's data folder

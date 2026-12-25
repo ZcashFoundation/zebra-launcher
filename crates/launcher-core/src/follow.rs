@@ -134,6 +134,8 @@ pub fn plan(
         if window.is_empty() {
             continue;
         }
+        // A retired release halts on Mainnet only, and an older one never takes its place.
+        window.retain(|r| !r.retired || network != Network::Mainnet);
         // Newest first, by semver, as `window` gives them: the list is by publication time. A
         // window tag is `vX.Y.Z`. Not `releases::version`: that module is Linux only.
         let numbers = |r: &&ReleaseInfo| -> Vec<u64> {

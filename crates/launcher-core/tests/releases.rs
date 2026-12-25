@@ -1522,7 +1522,7 @@ async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
+async fn a_release_halted_at_its_end_of_support_is_retired() {
     let (addr, _) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
@@ -1536,7 +1536,8 @@ async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
     };
     wait_status(&node.supervisor, LIMIT, "halted", |s| s.phase == halted).await;
     let mut watch = releases.watch();
-    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && !r.in_window)))
+    // R1 review: it stays in the window, for the test networks, and is marked retired.
+    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && r.in_window && r.retired)))
         .await
         .expect("the task runs");
     let stored = std::fs::read(Paths::under(root.path()).releases_file()).expect("stored");
@@ -1600,18 +1601,13 @@ fn the_window_holds_only_the_newest_stable_releases() {
                 (release, days)
             })
             .collect();
-        let retired: BTreeSet<String> = (rels.iter())
-            .filter(|_| rng.below(6) == 0)
-            .map(|(release, _)| release.tag_name.clone())
-            .collect();
         let keep = usize::try_from(rng.below(4)).expect("below 4");
         let list: Vec<GhRelease> = rels.iter().map(|(release, _)| release.clone()).collect();
-        let window = releases::window(&list, now, keep, 120, &retired);
+        let window = releases::window(&list, now, keep, 120);
 
         let eligible = |(release, days): &(GhRelease, u64)| {
             !release.draft
                 && !release.prerelease
-                && !retired.contains(&release.tag_name)
                 && *days <= 120
                 && semver(&release.tag_name).is_some()
         };
@@ -1619,7 +1615,7 @@ fn the_window_holds_only_the_newest_stable_releases() {
         for tag in &window {
             assert!(
                 rels.iter().any(|r| &r.0.tag_name == tag && eligible(r)),
-                "{tag} in {rels:?}, retired {retired:?}"
+                "{tag} in {rels:?}"
             );
         }
         let versions: Vec<_> = window.iter().filter_map(|tag| semver(tag)).collect();
@@ -1632,6 +1628,6 @@ fn the_window_holds_only_the_newest_stable_releases() {
             .filter_map(|(release, _)| semver(&release.tag_name))
             .collect();
         let expected: Vec<_> = all.iter().rev().take(keep).copied().collect();
-        assert_eq!(versions, expected, "{rels:?}, retired {retired:?}");
+        assert_eq!(versions, expected, "{rels:?}");
     }
 }

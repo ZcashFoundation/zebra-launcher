@@ -403,6 +403,10 @@ pub struct ReleaseInfo {
     pub published_at: u64,
     /// Whether it is one of the newest stable releases Zeal offers.
     pub in_window: bool,
+    /// Whether a Mainnet node halted at its end of support or a newer release's: it does not
+    /// run on Mainnet, though it still does on the test networks.
+    #[serde(default)]
+    pub retired: bool,
     pub state: ReleaseState,
 }
 

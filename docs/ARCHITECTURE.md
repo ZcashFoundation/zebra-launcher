@@ -322,8 +322,8 @@ checks its size and sha256 against `verified.json` on the blocking thread of its
 not match its verification"). The registry tells the task which releases are in use (each
 node's program, and the program of a run that has not ended) whenever its summaries change, so
 a removal deletes an unused release outside the window at once; it fetches every release in use
-in the background when it starts, and retires a release whose run halted with `EosHalt`
-(`ReleasesHandle::retire`, kept in `releases.json`). All three channels are bundled for offline
+in the background when it starts, and retires a release whose run halted with `EosHalt`, and every older one
+(`ReleasesHandle::retire`, kept in `releases.json`, `releases::is_retired`). All three channels are bundled for offline
 use despite the installer-size cost.
 
 The Docs tab's Book, Config and Changes sections call

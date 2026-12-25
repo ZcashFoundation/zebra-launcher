@@ -165,19 +165,13 @@ impl GhRelease {
 
 /// The tags of the newest `keep` stable releases in `rels`, newest first by semver: a
 /// `vX.Y.Z` tag, not a draft or a prerelease, published at most `max_age_days` before `now`
-/// (seconds since the Unix epoch), and not `retired`. Pure: the download list and the follow
-/// mode share it.
-pub fn window(
-    rels: &[GhRelease],
-    now: u64,
-    keep: usize,
-    max_age_days: u64,
-    retired: &BTreeSet<String>,
-) -> Vec<String> {
+/// (seconds since the Unix epoch). Pure: the download list and the follow mode share it.
+/// Retired releases stay in it ([`is_retired`]): they still run on the test networks.
+pub fn window(rels: &[GhRelease], now: u64, keep: usize, max_age_days: u64) -> Vec<String> {
     let oldest = now.saturating_sub(max_age_days.saturating_mul(DAY_SECS));
     let mut stable: Vec<_> = rels
         .iter()
-        .filter(|r| !r.draft && !r.prerelease && !retired.contains(&r.tag_name))
+        .filter(|r| !r.draft && !r.prerelease)
         .filter(|r| r.published().is_some_and(|at| at >= oldest))
         .filter_map(|r| Some((version(&r.tag_name)?, &r.tag_name)))
         .collect();
@@ -188,6 +182,17 @@ pub fn window(
         .take(keep)
         .map(|(_, tag)| tag.clone())
         .collect()
+}
+
+/// Whether `tag` is retired on Mainnet, `retired` holding the tags a Mainnet node of its kind
+/// halted on at their end of support (zebrad halts there on Mainnet only). An older `vX.Y.Z`
+/// release is retired too: its end of support comes no later.
+pub fn is_retired(tag: &str, retired: &BTreeSet<String>) -> bool {
+    let newest = retired.iter().filter_map(|tag| version(tag)).max();
+    retired.contains(tag)
+        || version(tag)
+            .zip(newest)
+            .is_some_and(|(v, newest)| v <= newest)
 }
 
 /// The numbers of a `vX.Y.Z` tag.
@@ -587,8 +592,8 @@ impl ReleasesHandle {
         });
     }
 
-    /// `kind`'s release `tag` reached its end of support: it leaves the window for good, as
-    /// `releases.json` keeps.
+    /// `kind`'s release `tag` halted a Mainnet node at its end of support: it and every older
+    /// release are retired for good ([`is_retired`]), as `releases.json` keeps.
     pub async fn retire(&self, kind: NodeKind, tag: &str) {
         let _ = self.cmd.send(Cmd::Retire((kind, tag.to_owned()))).await;
     }
@@ -801,15 +806,15 @@ impl Task {
         self.publish();
     }
 
-    /// Whether a node uses `key` or it is in its kind's window: only those are downloaded again
-    /// by themselves.
+    /// Whether a node uses `key` or it is in its kind's window and not retired: only those are
+    /// downloaded again by themselves.
     fn wanted(&self, key: &Key) -> bool {
         let used = self
             .in_use
             .borrow()
             .as_ref()
             .is_some_and(|in_use| in_use.contains(key));
-        used || self.window(key.0).contains(&key.1)
+        used || self.kept(key.0).contains(&key.1)
     }
 
     fn list(&self, kind: NodeKind) -> Option<&KindList> {
@@ -1091,17 +1096,24 @@ impl Task {
         let Some(list) = self.list(kind) else {
             return Vec::new();
         };
-        let retired = (self.stored.retired.iter())
+        window(&list.releases, unix_now(), self.config.keep, MAX_AGE_DAYS)
+    }
+
+    /// The tags of `kind` a Mainnet node halted on at their end of support.
+    fn retired(&self, kind: NodeKind) -> BTreeSet<String> {
+        (self.stored.retired.iter())
             .filter(|key| key.0 == kind)
             .map(|(_, tag)| tag.clone())
-            .collect();
-        window(
-            &list.releases,
-            unix_now(),
-            self.config.keep,
-            MAX_AGE_DAYS,
-            &retired,
-        )
+            .collect()
+    }
+
+    /// `kind`'s window less its retired releases: the ones kept downloaded with no node using
+    /// them.
+    fn kept(&self, kind: NodeKind) -> Vec<String> {
+        let retired = self.retired(kind);
+        let mut window = self.window(kind);
+        window.retain(|tag| !is_retired(tag, &retired));
+        window
     }
 
     /// The releases of `repo`, with their ETag, or `None` when they did not change since
@@ -1170,7 +1182,7 @@ impl Task {
             self.failures.remove(&key);
         }
         for list in &self.stored.lists {
-            let window = self.window(list.kind);
+            let window = self.kept(list.kind);
             let dir = self.config.programs.join(list.kind.slug());
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let key = (list.kind, entry.file_name().to_string_lossy().into_owned());
@@ -1199,7 +1211,7 @@ impl Task {
     fn publish(&self) {
         let mut releases = Vec::new();
         for (kind, source) in &self.config.sources {
-            let window = self.window(*kind);
+            let (window, retired) = (self.window(*kind), self.retired(*kind));
             let with_state = self.states.keys().filter(|key| key.0 == *kind);
             let tags: BTreeSet<&String> = (window.iter())
                 .chain(with_state.map(|(_, tag)| tag))
@@ -1218,6 +1230,7 @@ impl Task {
                     tag: tag.clone(),
                     published_at: listed.and_then(GhRelease::published).unwrap_or(0),
                     in_window: window.contains(tag),
+                    retired: is_retired(tag, &retired),
                     state,
                 });
             }

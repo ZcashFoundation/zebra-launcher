@@ -279,9 +279,10 @@ start:
   minutes, a node made since or a state too large to size as empty); otherwise VERSIONS says
   "not started: low disk" once, with the free space left after that, and the node is made once
   there is room.
-- A node follow mode made whose release left the window (superseded, published over 120 days
-  ago, or halted at its end of support) is stopped and removed **with its data**: two archives
-  take about 600 GB. One still starting is removed at a later minute.
+- A node follow mode made whose release left the window (superseded, or published over 120 days
+  ago), or on Mainnet is retired (a Mainnet node halted at its end of support, or at a newer
+  release's), is stopped and removed **with its data**: two archives take about 600 GB. No
+  older release takes a retired one's place, and the test networks keep running it. One still starting is removed at a later minute.
 - A release of the window whose download or verification has failed for 2 days is unavailable:
   VERSIONS says so, its node is removed as above, and none is made for it until a download of it
   verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`, read up to

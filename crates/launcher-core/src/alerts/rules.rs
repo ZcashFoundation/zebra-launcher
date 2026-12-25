@@ -1853,6 +1853,7 @@ mod tests {
             tag: tag.into(),
             published_at: 0,
             in_window: true,
+            retired: false,
             state,
         };
         let rejected = |tag: &str| {
