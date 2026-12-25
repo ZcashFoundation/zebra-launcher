@@ -109,6 +109,12 @@ fn asked_since(want: &Ask, held: &Option<(Ask, Kind)>) -> Option<u64> {
         .and_then(|(_, lines)| lines.since(step))
 }
 
+/// The lines `held` to draw while `wanted` is asked for: only an answer to that ask, so lines of
+/// another kind, range or set of nodes never show under its title, unit and names.
+fn drawn<'a>(held: &'a Option<(Ask, Kind)>, wanted: Option<&Ask>) -> Option<&'a (Ask, Kind)> {
+    held.as_ref().filter(|(ask, _)| Some(ask) == wanted)
+}
+
 /// Takes `result`, the answer to `want` asked from `since`, into `held`, and keeps `failing`.
 /// The text for the banner, for the first failure of a streak only; nothing once the overlay
 /// went.
@@ -187,8 +193,9 @@ pub fn Overlay() -> impl IntoView {
             Some(place) => (nodes[place].info.with(|info| info.name.clone()), place),
             None => ("Zeal".to_owned(), 0),
         };
+        let wanted = wanted.get();
         held.with(|held| {
-            let ((kind, range, _), lines) = held.as_ref()?;
+            let ((kind, range, _), lines) = drawn(held, wanted.as_ref())?;
             Some(overlay(*kind, *range, lines, label))
         })
         .unwrap_or_default()
@@ -333,6 +340,21 @@ mod tests {
                 None
             );
         });
+    }
+
+    /// R37 (review wave): after a switch of kind, range or nodes, the lines held for the last
+    /// ask were drawn under the new kind's title and unit (CPU cores as "2 B" of memory) until
+    /// the answer landed, and for as long as it failed; after a network switch every line was
+    /// labelled Zeal. Only the lines of the ask wanted are drawn.
+    #[test]
+    fn only_the_lines_of_the_ask_wanted_are_drawn() {
+        let want = |kind| (kind, Range::Hour1, vec!["zebrad-a".to_owned()]);
+        let held = Some((want(SeriesKind::CpuCores), Kind::default()));
+        assert!(drawn(&held, Some(&want(SeriesKind::CpuCores))).is_some());
+        assert!(drawn(&held, Some(&want(SeriesKind::Memory))).is_none());
+        let other = (SeriesKind::CpuCores, Range::Hour1, vec!["zebrad-b".to_owned()]);
+        assert!(drawn(&held, Some(&other)).is_none());
+        assert!(drawn(&held, None).is_none());
     }
 
     /// Sweep 5, W8: by height a point's x is a height, not a time. Taking an answer cut every
