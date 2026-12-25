@@ -435,8 +435,10 @@ pub struct Recent {
     /// minutes, so within 10 minutes of that.
     pub day: Option<Row>,
     /// When the rows of the node's chain start, in Unix seconds: the first row with a height
-    /// taken after its network last changed (`store::OnNetwork::since`). 0 for Zeal's and the
-    /// computer's series, and for a node whose network has not changed.
+    /// taken after its network last changed (`store::OnNetwork::since`), or after this row
+    /// while its spec names another network than its rows were taken on
+    /// (`NodeSeries::chain_since`). 0 for Zeal's and the computer's series, and for a node
+    /// whose network has not changed.
     pub chain_since: u64,
 }
 
@@ -825,7 +827,10 @@ impl Recorder {
                 continue;
             }
             if let Some(row) = node.tick(view, closed, now) {
-                let recent = node.series.push(row);
+                let recent = Recent {
+                    chain_since: node.chain_since(t),
+                    ..node.series.push(row)
+                };
                 latest.series.insert(node.series.name.clone(), recent);
             }
         }
@@ -852,7 +857,7 @@ impl Recorder {
             for node in &mut self.nodes {
                 let mut rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
                 // Its time at the tip of the chain it is on: another chain's blocks are not.
-                let since = node.series.chain_since();
+                let since = node.chain_since(t);
                 rows.retain(|row| row.t >= since);
                 node.window = Some(ready_window(&rows, DAY_SECS));
             }
@@ -1041,7 +1046,7 @@ impl Recorder {
             (self.nodes.iter())
                 .filter(|_| reads_the_chain(kind))
                 .find(|node| node.feed.id.as_str() == name)
-                .map_or(0, |node| node.series.chain_since())
+                .map_or(0, |node| node.chain_since(now))
         };
         let since = SeriesReply::follows(since, at)
             .filter(|since| names.iter().all(|name| start(name) <= *since));
@@ -1110,7 +1115,7 @@ impl Recorder {
         let nodes: Vec<(&NodeSeries, Vec<Row>, Option<u32>)> = named
             .filter(|node| Some(node.feed.network) == network)
             .map(|node| {
-                let mut rows = node.series.finest_rows(node.series.chain_since(), now);
+                let mut rows = node.series.finest_rows(node.chain_since(now), now);
                 rows.retain(|row| row.height.is_some());
                 if let Some(at) = rows.windows(2).rposition(fell) {
                     rows.drain(..=at);

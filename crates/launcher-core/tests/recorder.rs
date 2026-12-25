@@ -2572,15 +2572,18 @@ fn latest_says_when_the_nodes_chain_starts_after_a_network_change() {
         recorder.tick_at(at(t));
     }
     assert_eq!(node_row(&recorder).chain_since, 0, "no change seen");
-    // Stopped for a minute, moved to Testnet meanwhile, and started on its synced state.
+    // Stopped for a minute, moved to Testnet after its first tick, and started on its synced
+    // state.
     node.stop();
     node.stats.send_replace(None);
-    network.send_replace(Network::Testnet);
-    for _ in 0..6 {
+    for i in 0..6 {
+        if i == 1 {
+            network.send_replace(Network::Testnet);
+        }
         t += 10;
         recorder.tick_at(at(t));
     }
-    // The ready window taken at tick 61, the first of the stop.
+    // The ready window taken at tick 61, the first of the stop, still on Mainnet.
     let window = |recorder: &Recorder| recorder.latest().borrow().ready[NODE];
     let mainnet = window(&recorder);
     assert!(mainnet.secs >= 480 && mainnet.blocks >= 8, "{mainnet:?}");
@@ -2613,6 +2616,59 @@ fn latest_says_when_the_nodes_chain_starts_after_a_network_change() {
     assert!(
         (1..=540).contains(&testnet.secs) && testnet.blocks <= 9,
         "{testnet:?} after {mainnet:?}"
+    );
+}
+
+/// Settings > Network moved a stopped, ready Mainnet node to Testnet. Until its first Testnet
+/// row with a height, its rows of a chain were still read as its chain's: the Testnet compare
+/// and the ready window took Mainnet's heights, and `Latest` gave Mainnet's rows as its
+/// chain's. While the network its rows were taken on differs from its spec's, none is
+/// (review wave R48). Its CPU still reaches back.
+#[test]
+fn a_network_changed_while_stopped_reads_no_rows_of_the_old_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    let ready = |height, t| NodeStats {
+        ready: Some(true),
+        updated_at: at(t),
+        ..stats(height, 8)
+    };
+    // 10 minutes of a ready Mainnet run at the tip, a block a minute.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(ready(3_150_000 + u64::from(i / 6), t)));
+        recorder.tick_at(at(t));
+    }
+    // Stopped and moved to Testnet before the next tick, which takes the ready window.
+    node.stop();
+    node.stats.send_replace(None);
+    network.send_replace(Network::Testnet);
+    for _ in 0..6 {
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!(recent.of_chain(recent.min1), None, "{recent:?}");
+    assert_eq!(recent.of_chain(recent.min10), None, "{recent:?}");
+    let window = recorder.latest().borrow().ready[NODE];
+    assert_eq!(window.secs, 0, "Mainnet's ready time: {window:?}");
+    let heights = node_series(&recorder, SeriesKind::Height, Span::H1, None);
+    assert!(
+        heights.points.iter().all(|&(_, y)| y.is_none()),
+        "Mainnet's heights: {:?}",
+        heights.points
+    );
+    let cpu = node_series(&recorder, SeriesKind::CpuCores, Span::H1, None);
+    assert!(
+        cpu.points.iter().any(|&(_, y)| y.is_some()),
+        "the CPU before the change"
     );
 }
 
@@ -3160,10 +3216,12 @@ fn a_comparison_asked_again_within_a_minute_is_answered_as_it_was() {
 fn compare_reads_each_chain_now_and_needs_10_000_blocks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
-    let (a, b) = (
-        quiet_feed(&paths, "zebrad-a"),
-        quiet_feed(&paths, "zakura-b"),
-    );
+    // Both on Testnet now, as `zebrad-a`'s history notes.
+    let on = |id| NodeFeed {
+        network: Network::Testnet,
+        ..quiet_feed(&paths, id)
+    };
+    let (a, b) = (on("zebrad-a"), on("zakura-b"));
     let moved = T0 - 86_400;
     let on_testnet = NodeJson {
         network: Some(OnNetwork {

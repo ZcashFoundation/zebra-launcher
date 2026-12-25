@@ -447,7 +447,9 @@ refreshes passes the last answer's `at` as `since` and gets only the points of r
 after it, which it adds to its own; a `since` past `at` (the clock stepped back) gets the
 whole span, which replaces them, and the answer's `since` is then empty. A node's height,
 blocks behind and by-height series hold only the rows taken since its network last changed
-(`node.json`'s `network`), and a `since` from before that change also gets the whole span,
+(`node.json`'s `network`), and none while its spec names another network than the one
+noted there (a stopped node moved to another network, until its first row with a height on
+it); a `since` from before that change also gets the whole span,
 with the answer's `since` empty. For a span read
 from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
 row stood for the step while it was open, and replaces its points from there. The mock

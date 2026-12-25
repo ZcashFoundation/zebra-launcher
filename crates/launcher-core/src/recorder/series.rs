@@ -660,6 +660,19 @@ impl NodeSeries {
         }
     }
 
+    /// When the rows of the node's chain start, as of `now` (Unix seconds): as
+    /// [`Series::chain_since`], or after `now`, so none, while the network its rows were
+    /// taken on is not its spec's network. Its first row with a height on the new network
+    /// notes the change ([`SeriesStore::note_network`]); a change saved back before then reads
+    /// the rows as before.
+    pub fn chain_since(&self, now: u64) -> u64 {
+        let noted = self.series.store.as_ref().and_then(SeriesStore::network);
+        match noted {
+            Some(noted) if noted.network != self.feed.network => now.saturating_add(1),
+            _ => self.series.chain_since(),
+        }
+    }
+
     /// Forgets the node's history with no write: its rows, rings, base, failures and size, as
     /// a new series has them. The run open now is not counted again, nor are the requests Zeal
     /// sent so far: the next row counts from 0, and the next tick opens new files.
