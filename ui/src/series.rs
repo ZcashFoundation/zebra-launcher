@@ -428,6 +428,28 @@ pub fn value_at(points: &[Point], x: f64) -> f64 {
     }
 }
 
+/// The most blocks a by-height line may fall between two drawn points and still be one sync;
+/// the Recorder's `compare_nodes` reads a node's rows from its last larger fall too.
+const MAX_FALL: f64 = 1_000.0;
+
+/// A by-height line's `points` from its last fall of more than [`MAX_FALL`] blocks between two
+/// drawn points (its state deleted, or a new state version, synced again from there): before
+/// it, its heights are of another sync, and the line would not rise.
+pub fn since_last_fall(points: &[Point]) -> &[Point] {
+    let mut highest = None;
+    let mut start = 0;
+    for (index, &(x, y)) in points.iter().enumerate() {
+        if y.is_none() {
+            continue;
+        }
+        if highest.is_some_and(|h: f64| x + MAX_FALL < h) {
+            start = index;
+        }
+        highest = Some(x);
+    }
+    &points[start..]
+}
+
 /// The most x values [`one_grid`] reads the lines of several nodes at.
 pub const GRID_POINTS: usize = 720;
 

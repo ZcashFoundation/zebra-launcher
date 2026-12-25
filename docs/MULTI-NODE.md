@@ -516,7 +516,9 @@ history of one kind on one chart, each in its colour, with Zeal's own line, mute
 for its CPU, memory, disk and P2P bytes: CPU, memory, height, blocks behind, writes, reads,
 network in and out, data size and peers by time, over the Dashboard's ranges (15 min, 1 h, 4 h,
 All); or the CPU-seconds and bytes written against the height, each line from 0 at the height
-all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
+all of them have reached, so the cursor reads each node's cost over the same blocks (a node
+whose height fell more than 1,000 blocks, synced again, from that fall on, as "Over the same
+blocks" reads it). The lines
 are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
 differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
 and every 30 s, each time only for the rows after those it holds, as the Dashboard does; by

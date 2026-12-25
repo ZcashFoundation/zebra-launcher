@@ -17,7 +17,7 @@ use crate::{
         widgets::RangeControl,
     },
     pages::dashboard::ask_while,
-    series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, span_of},
+    series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, since_last_fall, span_of},
 };
 
 /// The kinds the overlay offers, each with its name and unit. Every one but the height starts
@@ -73,9 +73,10 @@ pub fn overlay(
     // Unix seconds are below 2^53, exact in an f64.
     let cutoff =
         (range.span().zip(lines.at)).map(|(span, at)| at.saturating_sub(span.as_secs()) as f64);
-    // Where a line's points in the range start.
-    let start = |points: &[Point]| {
-        (cutoff.filter(|_| !by_height)).map_or(0, |c| points.partition_point(|(x, _)| *x <= c))
+    // A line's points in the range: by height, from its last new sync.
+    let start = |points: &[Point]| match by_height {
+        true => points.len() - since_last_fall(points).len(),
+        false => cutoff.map_or(0, |c| points.partition_point(|(x, _)| *x <= c)),
     };
     let named: Vec<(String, &'static str, &[Point])> = (lines.lines.iter())
         .map(|(name, points)| {
@@ -340,6 +341,29 @@ mod tests {
                 None
             );
         });
+    }
+
+    /// R38 (review wave): a node whose state version changed syncs again from 0 on the same
+    /// network, so its by-height points fall back. Read as if heights only rose, its line came
+    /// out mixed, or empty (it ended below where it began). Only its points from its last fall
+    /// of more than 1,000 blocks are drawn, as `compare_nodes` reads them.
+    #[test]
+    fn a_node_that_synced_again_draws_its_line_from_its_last_fall() {
+        let height = |from: u32, to: u32| (from..=to).map(|h| (f64::from(h), Some(f64::from(h))));
+        let points: Vec<Point> = height(1_000, 1_100)
+            .chain([(550.0, None)])
+            .chain(height(0, 50))
+            .collect();
+        let lines = Kind {
+            at: Some(1_765_000_000),
+            lines: vec![("zebrad-a".to_owned(), points)],
+        };
+        let label = |_: &str| ("Zebra".to_owned(), 0);
+        let data = overlay(SeriesKind::CpuByHeight, Range::All, &lines, label);
+        assert_eq!((data.xs.first(), data.xs.last()), (Some(&0.0), Some(&50.0)));
+        // A fall of 1,000 blocks or fewer is no new sync.
+        let points: Vec<Point> = height(1_000, 1_100).chain(height(990, 1_200)).collect();
+        assert_eq!(since_last_fall(&points).len(), points.len());
     }
 
     /// R37 (review wave): after a switch of kind, range or nodes, the lines held for the last
