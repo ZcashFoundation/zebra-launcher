@@ -4,7 +4,8 @@ Zeal compares how soon each of its synced nodes shows a new block, and how fast 
 `getblock` for it, in the manner of [perf.zfnd.org](https://perf.zfnd.org/). This page
 describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and plans the
 Alerts task keeps, and the records it makes of what the probers see, one per block
-(`perf/tracker.rs`), which the Recorder stores for 31 days, the statistics over them
+(`perf/tracker.rs`), which the Recorder stores for the 7 days the statistics read, the
+statistics over them
 (`perf/stats.rs`), and the figures the status document and the digest show, with the
 Performance page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
@@ -178,7 +179,8 @@ Records still open when Zeal quits are dropped, as are those with no eligible no
 The Recorder appends each record, a JSON line, to `<data>/zeal/perf/<network>-YYYY-MM-DD.jsonl`
 (the UTC day of its `at`) with its rows' buffered flush, every 5 minutes and at exit; a write
 that fails drops those records with a warning, so a retry never writes one twice. Every 10
-minutes it deletes the files over 31 days old, and the files kept count against the history's
+minutes it deletes the files over 7 days old (`summary::KEEP_MS`, the window the statistics
+read), and the files kept count against the history's
 1 GiB cap ([RESOURCES.md](RESOURCES.md#history-on-disk)). A torn last line is skipped on read.
 `RecorderHandle::perf_blocks` reads a network's records from a time on, the records not
 written yet included; the Alerts task reads the last 7 days of each network with it when it
