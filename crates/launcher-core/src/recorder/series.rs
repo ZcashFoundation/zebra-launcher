@@ -1002,6 +1002,7 @@ impl NodeSeries {
             .resources
             .as_ref()
             .filter(|sample| view.live(sample.run));
+        let unsampled = sample.is_none() && view.probe.is_some();
         let rss = sample.map_or(0, |sample| sample.memory_bytes);
         let net_seen =
             self.live.is_some_and(|live| live.net_seen) || base.net_in > 0 || base.net_out > 0;
@@ -1018,12 +1019,13 @@ impl NodeSeries {
             cpu_secs: total.cpu_secs,
             // A sample without a CPU figure (Rosetta) or I/O counters (the OS refused them) left
             // those counters where they stood: the rates to and from the row are unknown, not 0.
-            cpu_unknown: sample.is_some_and(|sample| sample.cpu_cores.is_none()),
+            // So did a live run without a sample, as after the resource reader panicked.
+            cpu_unknown: sample.map_or(unsampled, |sample| sample.cpu_cores.is_none()),
             rss,
             rss_max: self.series.take_memory(rss),
             read: total.read,
             written: total.written,
-            io_unknown: sample.is_some_and(|sample| {
+            io_unknown: sample.map_or(unsampled, |sample| {
                 sample.read_bytes.is_none() || sample.written_bytes.is_none()
             }),
             net_in: net_seen.then_some(total.net_in),

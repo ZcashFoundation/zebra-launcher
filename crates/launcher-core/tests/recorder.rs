@@ -1037,6 +1037,30 @@ fn the_ready_window_does_not_know_the_cpu_or_bytes_a_row_did_not_measure() {
     );
 }
 
+/// Review wave R22: after the resource reader panicked, the hub published no sample for the
+/// run while its probe still named it, and the node's rows read as measured: up, with the CPU
+/// and I/O counters standing still and not marked, so the rates to and from them read 0 cores
+/// and 0 B/s. Such a row now marks the CPU and I/O as unknown.
+#[test]
+fn a_live_run_without_a_sample_does_not_record_its_cpu_or_bytes_as_measured() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    let measured = tick(&mut recorder, &mut rows);
+    assert!(measured.up && !measured.cpu_unknown && !measured.io_unknown);
+    // The reader panicked: the hub publishes None, and the probe still names run 1.
+    node.resources.send_replace(None);
+    let unmeasured = tick(&mut recorder, &mut rows);
+    assert!(unmeasured.up);
+    assert!(
+        unmeasured.cpu_unknown && unmeasured.io_unknown,
+        "{unmeasured:?}"
+    );
+}
+
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
 /// version stays out of `runs.jsonl`, which keeps a line per run for 2 years and is read
 /// whole at every start.

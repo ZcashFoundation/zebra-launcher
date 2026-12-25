@@ -928,7 +928,9 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
      updater's restart), the exit's row is in reach, and the rate to it would read 0 cores.
      A row whose sample has no CPU figure (a node's under Rosetta, the computer's on Windows
      with more than one processor group) is marked `cu`, and a node's row whose sample has no
-     I/O counters (the OS refused them) `iu`. The counter stood still there, so the CPU rate,
+     I/O counters (the OS refused them) `iu`; a node's row whose probe names a run but that
+     has no sample of it (before its first, or after the resource reader panicked) is marked
+     both, and its `m` and `mx` read 0. The counter stood still there, so the CPU rate,
      or the read and write rates, to and from that row are gaps, not 0: in a chart, and in
      the rates the status document, the digest and perf's busy cores take from `Recent`
      (`Recent::cpu_cores`, `Recent::io_rate`), which also take none to or from a row that is

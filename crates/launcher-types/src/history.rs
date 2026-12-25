@@ -49,8 +49,9 @@ pub struct Row {
     #[serde(rename = "c", serialize_with = "hundredths")]
     pub cpu_secs: f64,
     /// The row's sample had no CPU figure: the computer's on Windows with more than one
-    /// processor group, a node's under Rosetta. `c` did not move, and a CPU rate to or from
-    /// the row is a gap, not 0 cores. Left out of the line when false.
+    /// processor group, a node's under Rosetta; or a live node's row had no sample. `c` did
+    /// not move, and a CPU rate to or from the row is a gap, not 0 cores. Left out of the line
+    /// when false.
     #[serde(rename = "cu", default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_unknown: bool,
     /// Memory in use. The computer's row: the computer's memory in use.
@@ -65,7 +66,8 @@ pub struct Row {
     /// Bytes written to disk; a node's net of its cancelled writes.
     #[serde(rename = "w")]
     pub written: u64,
-    /// The row's sample had no I/O counters, which the OS refused: `r` and `w` did not move,
+    /// The row's sample had no I/O counters, which the OS refused, or a live node's row had no
+    /// sample: `r` and `w` did not move,
     /// and a read or write rate to or from the row is a gap, not 0 B/s. Left out of the line
     /// when false.
     #[serde(rename = "iu", default, skip_serializing_if = "std::ops::Not::not")]
