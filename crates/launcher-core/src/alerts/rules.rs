@@ -216,10 +216,15 @@ impl RuleState {
         chains.for_each(|(_, timer)| timer.rebase = true);
     }
 
-    /// Drops all the rules know of `node`, when it is removed.
+    /// Drops all the rules know of `node`, when it is removed, but for the splits it is in:
+    /// their other nodes may still be on the fork, and [`watched`] passes over a node that is
+    /// gone.
     pub fn forget(&mut self, node: &NodeId) {
         // A key's first part is its rule, never a node; node ids have no `/` or `,`.
-        let ours = |key: &String| key.split(['/', ',']).skip(1).any(|id| id == node.as_str());
+        let split = |key: &String| key.starts_with("split/") || key.starts_with("since:split/");
+        let ours = |key: &String| {
+            !split(key) && key.split(['/', ',']).skip(1).any(|id| id == node.as_str())
+        };
         self.open.retain(|key| !ours(key));
         self.streaks.retain(|key, _| !ours(key));
         self.once.retain(|key, _| !ours(key));
@@ -898,12 +903,12 @@ fn sides_key(split: &Split) -> String {
 }
 
 /// Whether every node split `key` names is Running with fresh statistics, so that the herd's
-/// split check sees them all.
+/// split check sees them all; a node no longer in Zeal (removed) is passed over.
 fn watched(obs: &Observation, key: &str, wall: u64) -> bool {
     let ids = key.splitn(4, '/').nth(3).unwrap_or_default();
     let up = |n: &NodeObs| n.phase == Phase::Running && fresh(n, wall).is_some();
-    ids.split(['/', ','])
-        .all(|id| obs.nodes.iter().any(|n| n.id.as_str() == id && up(n)))
+    let known = |id: &str| obs.nodes.iter().find(|n| n.id.as_str() == id);
+    ids.split(['/', ',']).all(|id| known(id).is_none_or(up))
 }
 
 /// "Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b (tip …): last common block …".
@@ -1682,12 +1687,50 @@ mod tests {
             ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
         );
         assert_eq!(since(&fake, &forked), None);
-        // Raised again, then one of its nodes forgotten.
-        fake.step(30, herd(vec![forked.clone()]));
-        fake.step(30, herd(vec![forked.clone()]));
-        assert_eq!(since(&fake, &forked), Some(fake.wall));
-        fake.rules.state.forget(&id("zebrad-c"));
-        assert_eq!(since(&fake, &forked), None);
+    }
+
+    #[test]
+    fn a_split_outlives_the_removal_of_one_of_its_nodes() {
+        let mut fake = Fake::new();
+        let herd = |names: &'static [&'static str], splits: Vec<Split>| {
+            move |wall| Observation {
+                nodes: names
+                    .iter()
+                    .map(|name| running(name, 3_551_204, 3_551_204, wall))
+                    .collect(),
+                splits: splits
+                    .iter()
+                    .map(|s| (Network::Mainnet, s.clone()))
+                    .collect(),
+                ..Observation::default()
+            }
+        };
+        let splits = |alerts: Vec<Alert>| {
+            let kept = alerts
+                .into_iter()
+                .filter(|a| matches!(a.kind, AlertKind::ChainSplit | AlertKind::SplitResolved));
+            kept.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        let all = &["alpha", "bravo", "charlie"];
+        let forked = split(&["alpha", "bravo"], &["charlie"]);
+        fake.step(30, herd(all, vec![forked.clone()]));
+        assert_eq!(splits(fake.step(30, herd(all, vec![forked.clone()]))).len(), 1);
+        let raised = fake.wall;
+        // alpha is removed: the same fork, now bravo vs charlie, is the same split.
+        fake.rules.state.forget(&id("alpha"));
+        let left = &["bravo", "charlie"];
+        let fewer = split(&["bravo"], &["charlie"]);
+        assert_eq!(splits(fake.run(5 * MIN, herd(left, vec![fewer.clone()]))), [""; 0]);
+        let since = fake.rules.state.split_since(Network::Mainnet, &fewer);
+        assert_eq!(since, Some(raised));
+        // Then bravo is removed too, and the split ends: its nodes that are left resolve it.
+        fake.rules.state.forget(&id("bravo"));
+        let alone = &["charlie"];
+        fake.step(30, herd(alone, Vec::new()));
+        assert_eq!(
+            splits(fake.step(30, herd(alone, Vec::new()))),
+            ["SPLIT RESOLVED Mainnet: alpha, bravo vs charlie"]
+        );
     }
 
     #[test]
