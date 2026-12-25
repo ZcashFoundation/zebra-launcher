@@ -471,17 +471,6 @@ pub fn bundle(
         section(&mut out, &format!("{name}: status"));
         out.push_str(&to_json(node.status));
 
-        section(
-            &mut out,
-            &format!("{name}: stale zebrad from an earlier launcher run"),
-        );
-        match &node.status.stale {
-            Some(stale) => {
-                let _ = writeln!(out, "pid {} ({})", stale.pid, stale.binary);
-            }
-            None => out.push_str("(none)\n"),
-        }
-
         section(&mut out, &format!("{name}: node stats"));
         match node.stats {
             Some(stats) => out.push_str(&to_json(stats)),
@@ -495,7 +484,11 @@ pub fn bundle(
         }
 
         section(&mut out, &format!("{name}: resources"));
-        push_tree(&mut out, node.resources);
+        match node.resources {
+            Some(resources) => out.push_str(&to_json(resources)),
+            None => out
+                .push_str("(none: zebrad is not running, or this platform is not measured yet)\n"),
+        }
 
         section(&mut out, &format!("{name}: zebrad.toml"));
         let config = node.paths.zebrad_config();
@@ -516,137 +509,12 @@ pub fn bundle(
     out
 }
 
-/// `bytes` as GiB with two decimals, beside the exact count.
-fn gib(bytes: u64) -> String {
-    format!("{:.2} GiB", bytes as f64 / f64::from(1u32 << 30))
-}
-
-/// A byte count that may be missing.
-fn byte_count(bytes: Option<u64>) -> String {
-    bytes.map_or_else(|| "unknown".to_owned(), |bytes| format!("{bytes} bytes"))
-}
-
-/// The newest sample of a node's process tree, one line per process; `None` while there is
-/// none.
-fn push_tree(out: &mut String, node: Option<&NodeResources>) {
-    match node {
-        Some(node) => {
-            let _ = writeln!(
-                out,
-                "Process tree ({:?}): run {}, read {}, {:.1} s after the spawn",
-                node.platform,
-                node.run,
-                clock::rfc3339(node.at),
-                node.run_secs
-            );
-            let rate = node
-                .cpu_cores
-                .map_or_else(|| "unknown".to_owned(), |cores| format!("{cores:.2}"));
-            let _ = writeln!(
-                out,
-                "CPU: {:.2} s in total, {rate} cores over the last interval",
-                node.cpu_secs
-            );
-            let _ = writeln!(
-                out,
-                "Memory: {} bytes ({}), peak {} bytes ({}){}",
-                node.memory_bytes,
-                gib(node.memory_bytes),
-                node.peak_memory_bytes,
-                gib(node.peak_memory_bytes),
-                node.committed_bytes
-                    .map(|committed| format!(", committed {committed} bytes"))
-                    .unwrap_or_default()
-            );
-            let _ = writeln!(
-                out,
-                "{}: {} read, {} written",
-                node.platform.io_label(),
-                byte_count(node.read_bytes),
-                byte_count(node.written_bytes)
-            );
-            let count =
-                |value: Option<u32>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
-            let _ = writeln!(
-                out,
-                "Processes: {}, threads {}, {} {}",
-                node.processes,
-                count(node.threads),
-                node.platform.descriptors_label(),
-                count(node.descriptors)
-            );
-            for member in &node.members {
-                let parent = member
-                    .parent
-                    .map(|parent| format!(" (parent {parent})"))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "  pid {}{parent} {}: started {}, CPU {:.2} s, memory {}, read {}, written {}, threads {}",
-                    member.pid,
-                    member.name,
-                    clock::rfc3339(member.started_at),
-                    member.cpu_secs,
-                    byte_count(member.memory_bytes),
-                    byte_count(member.read_bytes),
-                    byte_count(member.written_bytes),
-                    count(member.threads)
-                );
-            }
-            let listed = u32::try_from(node.members.len()).unwrap_or(u32::MAX);
-            if node.processes > listed {
-                let _ = writeln!(out, "  and {} more", node.processes - listed);
-            }
-        }
-        None => {
-            out.push_str("(none: zebrad is not running, or this platform is not measured yet)\n")
-        }
-    }
-}
-
 /// The "Computer" section that `copy_diagnostics` appends after the nodes' parts: the
-/// computer's newest sample, `None` while there is none, with a line per volume that holds a
-/// node's data folder.
+/// computer's newest sample as JSON, `None` while there is none.
 pub fn machine_section(machine: Option<&MachineResources>) -> String {
     let mut out = String::from("\n== Computer ==\n");
     match machine {
-        Some(machine) => {
-            let busy = machine
-                .cpu_busy_cores
-                .map_or_else(|| "unknown".to_owned(), |busy| format!("{busy:.2}"));
-            let available = machine
-                .memory_available_bytes
-                .map_or_else(|| "unknown".to_owned(), gib);
-            let _ = write!(
-                out,
-                "{} logical CPUs, {busy} busy over the last interval; memory {}, {available} available",
-                machine.logical_cpus,
-                gib(machine.memory_total_bytes)
-            );
-            if let (Some(used), Some(total)) = (machine.swap_used_bytes, machine.swap_total_bytes) {
-                let _ = write!(out, "; swap {} of {}", gib(used), gib(total));
-            }
-            if let (Some(commit), Some(limit)) = (machine.commit_bytes, machine.commit_limit_bytes)
-            {
-                let _ = write!(out, "; committed {} of {}", gib(commit), gib(limit));
-            }
-            if let Some(pressure) = machine.pressure {
-                let _ = write!(out, "; memory pressure {}", pressure.as_str());
-            }
-            out.push('\n');
-            for volume in &machine.volumes {
-                let nodes: Vec<String> = volume.nodes.iter().map(ToString::to_string).collect();
-                let _ = writeln!(
-                    out,
-                    "volume {}: {} bytes free of {} bytes, read {}; data folders of {}",
-                    volume.label,
-                    volume.free_bytes,
-                    volume.total_bytes,
-                    clock::rfc3339(volume.measured_at),
-                    nodes.join(", ")
-                );
-            }
-        }
+        Some(machine) => out.push_str(&to_json(machine)),
         None => out.push_str("(none: this platform is not measured yet)\n"),
     }
     out
@@ -1070,7 +938,7 @@ mod tests {
             "== Zebra · Mainnet (zebrad-mainnet) ==",
             "Stop grace: 60 s in effect, 90 s in the node's settings",
             "\"phase\": \"stopped\"",
-            "pid 4242 (/old/zebrad)",
+            "\"stale\": {\n    \"pid\": 4242,\n    \"binary\": \"/old/zebrad\"\n  }",
             "\"height\": 2500000",
             "http://[redacted]@127.0.0.1:3000/d/zebra",
             "\"last_successful_check\": {",
@@ -1082,8 +950,8 @@ mod tests {
             "network = \"Testnet\"",
             "testnet line",
             "== Zebra · Testnet (zebrad-testnet): node stats ==\n(none: zebrad is not running",
-            "== Zebra · Mainnet (zebrad-mainnet): resources ==\nProcess tree (Linux): run 2,",
-            "  pid 4300 (parent 4242) sh: started",
+            "== Zebra · Mainnet (zebrad-mainnet): resources ==\n{\n  \"run\": 2,",
+            "\"name\": \"sh\"",
             "== Zebra · Testnet (zebrad-testnet): resources ==\n(none: zebrad is not running",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
@@ -1207,24 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn the_process_tree_lists_each_process_and_the_computer_has_a_section() {
-        let mut text = String::new();
-        push_tree(&mut text, Some(&sample()));
-        assert_eq!(
-            text,
-            "Process tree (Linux): run 2, read 2027-01-15T08:00:00.000000Z, 3600.0 s after the spawn\n\
-             CPU: 7200.00 s in total, 2.00 cores over the last interval\n\
-             Memory: 3221225472 bytes (3.00 GiB), peak 4294967296 bytes (4.00 GiB)\n\
-             Disk: 5000 bytes read, 6000 bytes written\n\
-             Processes: 3, threads 70, open files 412\n  \
-             pid 4242 zebrad: started 2027-01-15T07:00:00.000000Z, CPU 12.50 s, memory 1073741824 bytes, read 1000 bytes, written unknown, threads 68\n  \
-             pid 4300 (parent 4242) sh: started 2027-01-15T07:00:00.000000Z, CPU 12.50 s, memory 1073741824 bytes, read 1000 bytes, written unknown, threads 68\n  \
-             and 1 more\n"
-        );
-        let mut empty = String::new();
-        push_tree(&mut empty, None);
-        assert!(empty.starts_with("(none: "), "{empty}");
-
+    fn the_computer_section_is_its_sample_as_json() {
         let machine = MachineResources {
             at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
             logical_cpus: 8,
@@ -1238,11 +1089,15 @@ mod tests {
             pressure: None,
             volumes: Vec::new(),
         };
-        assert_eq!(
-            machine_section(Some(&machine)),
-            "\n== Computer ==\n\
-             8 logical CPUs, 2.50 busy over the last interval; memory 16.00 GiB, 4.00 GiB available; swap 0.00 GiB of 2.00 GiB\n"
-        );
+        let text = machine_section(Some(&machine));
+        assert!(text.starts_with("\n== Computer ==\n{\n"), "{text}");
+        for needle in [
+            "\"logical_cpus\": 8",
+            "\"cpu_busy_cores\": 2.5",
+            "\"swap_used_bytes\": 0",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
         assert_eq!(
             machine_section(None),
             "\n== Computer ==\n(none: this platform is not measured yet)\n"
@@ -1260,13 +1115,14 @@ mod tests {
             }],
             ..machine
         };
-        assert!(
-            machine_section(Some(&with_volume)).ends_with(
-                "\nvolume /mnt/zcash: 1834500000000 bytes free of 4000800000000 bytes, read 2027-01-15T08:00:00.000000Z; data folders of zebrad-mainnet, zebrad-testnet\n"
-            ),
-            "{}",
-            machine_section(Some(&with_volume))
-        );
+        let text = machine_section(Some(&with_volume));
+        for needle in [
+            "\"label\": \"/mnt/zcash\"",
+            "\"free_bytes\": 1834500000000",
+            "\"zebrad-testnet\"",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
     }
 
     /// Zeal's failing calls to a node are named apart from zebrad's own warning, which stays
@@ -1440,7 +1296,7 @@ mod tests {
                 "Resolved zebrad binary: {} (missing)",
                 missing_sidecar.display()
             ),
-            "== Zebra · Mainnet (zebrad-mainnet): stale zebrad from an earlier launcher run ==\n(none)",
+            "\"stale\": null",
             "== Zebra · Mainnet (zebrad-mainnet): node stats ==\n(none: zebrad is not running or has not answered yet)",
             "== Zebra · Mainnet (zebrad-mainnet): resources ==\n(none: zebrad is not running, or this platform is not measured yet)",
             "\"last_successful_check\": null",
@@ -1458,11 +1314,7 @@ mod tests {
             )),
             "{text}"
         );
-        assert_eq!(
-            text.matches("(none)\n").count(),
-            2,
-            "stale and marker: {text}"
-        );
+        assert_eq!(text.matches("(none)\n").count(), 1, "marker: {text}");
         assert!(
             text.contains("== Zebra · Mainnet (zebrad-mainnet): zebrad.toml ==\n#"),
             "{text}"
