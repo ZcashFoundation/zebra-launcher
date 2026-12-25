@@ -60,18 +60,50 @@ pub const MAINNET_HEALTH_PORT: u16 = 8080;
 /// The default Testnet health port.
 pub const TESTNET_HEALTH_PORT: u16 = 18080;
 
-/// The comment at the top of a newly created `zebrad.toml`.
-const HEADER: &str = "\
-# zebrad configuration managed by Zeal.
-#
-# The launcher keeps network.network, the port of network.listen_addr,
-# network.cache_dir, rpc.listen_addr, rpc.enable_cookie_auth,
-# rpc.cookie_dir, metrics.endpoint_addr, health.listen_addr,
-# health.enforce_on_test_networks and state.cache_dir up to date.
-# Add your own settings below; the reference shows every option with its
-# default. Keys you do not set use zebrad's defaults.
-
-";
+/// The comment at the top of a newly created config file: the program it configures (Zakura
+/// when `keys` has Zakura's identity folder) and the keys the launcher keeps there
+/// ([`ManagedKeys::entries`]), wrapped at 72 columns.
+fn header(keys: &ManagedKeys) -> Result<String, ConfigError> {
+    let program = if keys.identity_dir.is_some() {
+        "Zakura"
+    } else {
+        "zebrad"
+    };
+    let mut names = vec![
+        "network.network".to_string(),
+        "the port of network.listen_addr".to_string(),
+    ];
+    if keys.peer_cache_dir.is_some() {
+        names.push("network.cache_dir".to_string());
+    }
+    names.extend(
+        keys.entries()?
+            .into_iter()
+            .skip(1)
+            .map(|(section, key, _)| format!("{section}.{key}")),
+    );
+    let last = names.pop().expect("the entries are never empty");
+    let text = format!(
+        "The launcher keeps {} and {last} up to date. Add your own settings below; the \
+         reference shows every option with its default. Keys you do not set use {program}'s \
+         defaults.",
+        names.join(", ")
+    );
+    let mut lines = vec![
+        format!("# {program} configuration managed by Zeal."),
+        "#".into(),
+    ];
+    let mut line = String::from("#");
+    for word in text.split(' ') {
+        if line.len() + 1 + word.len() > 72 {
+            lines.push(std::mem::replace(&mut line, String::from("#")));
+        }
+        line.push(' ');
+        line.push_str(word);
+    }
+    lines.push(line);
+    Ok(lines.join("\n") + "\n\n")
+}
 
 /// The values the launcher owns in `zebrad.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,12 +311,13 @@ fn with_line_endings_of(original: &str, doc: &DocumentMut) -> String {
 pub fn render_minimal(keys: &ManagedKeys) -> Result<String, ConfigError> {
     let mut doc = DocumentMut::new();
     set_managed(&mut doc, keys)?;
+    let header = header(keys)?;
     let mut first = true;
     for (_, item) in doc.as_table_mut().iter_mut() {
         if let Some(table) = item.as_table_mut() {
             table
                 .decor_mut()
-                .set_prefix(if first { HEADER } else { "\n" });
+                .set_prefix(if first { header.as_str() } else { "\n" });
             first = false;
         }
     }
@@ -916,7 +949,7 @@ mod tests {
         let text = fs::read_to_string(paths.zebrad_config()).expect("read");
         let cookie_dir = Paths::under("/launcher").launcher_node().rpc_cookie_dir();
         let expected = format!(
-            "{HEADER}[network]
+            "{header}[network]
 network = \"Mainnet\"
 
 [rpc]
@@ -935,10 +968,45 @@ enforce_on_test_networks = true
 cache_dir = \"/chain/state\"
 ",
             cookie = Value::from(cookie_dir.to_str().expect("utf-8")),
+            header = header(&keys).expect("header"),
         );
         assert_eq!(text, expected);
         validate(&text).expect("the managed file passes validation");
         assert_eq!(files(paths.config_dir()), ["zebrad.toml"]);
+    }
+
+    /// R74: the header of a new file names the program it configures and every key the
+    /// launcher keeps there, Zakura's own keys included, so a hand edit to one is not reverted
+    /// without notice.
+    #[test]
+    fn the_header_names_the_program_and_its_managed_keys() {
+        let (_dir, _paths, keys) = setup();
+        let header = |keys: &ManagedKeys| {
+            let text = render_minimal(keys).expect("render");
+            let end = text.find("\n[").expect("a table");
+            text[..end].replace("\n# ", " ")
+        };
+        let zebrad = header(&keys);
+        assert!(zebrad.starts_with("# zebrad configuration"), "{zebrad}");
+        let mut zakura_keys = keys.clone();
+        crate::impls::of(launcher_types::NodeKind::Zakura).own_keys(
+            &mut zakura_keys,
+            Path::new("/node"),
+            Some(8234),
+            true,
+        );
+        let zakura = header(&zakura_keys);
+        assert!(zakura.starts_with("# Zakura configuration"), "{zakura}");
+        for (section, key, _) in zakura_keys.entries().expect("entries") {
+            let name = format!("{section}.{key}");
+            assert!(zakura.contains(&name), "{name} missing from:\n{zakura}");
+            let zakura_only = keys
+                .entries()
+                .expect("entries")
+                .iter()
+                .all(|(s, k, _)| (*s, *k) != (section, key));
+            assert_eq!(zebrad.contains(&name), !zakura_only, "{name} in:\n{zebrad}");
+        }
     }
 
     /// Zakura's own keys, one in a dotted section (`network.zakura`), are written, left alone
