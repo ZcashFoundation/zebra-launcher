@@ -29,13 +29,12 @@ use std::{sync::Arc, time::Duration};
 use launcher_core::{
     firstrun,
     instance::{self, ClaimError},
-    pidfile::StaleProcess,
     registry::{self, NodeHandle, StartError},
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
     zeal::ZealConfig,
 };
-use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
+use launcher_types::{NodeId, NodeInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::Instrument;
@@ -195,11 +194,7 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
             tray::install(app, &state);
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
-                    tauri::async_runtime::spawn(start_in_background(
-                        app.clone(),
-                        state.clone(),
-                        node,
-                    ));
+                    tauri::async_runtime::spawn(start_in_background(state.clone(), node));
                 }
             }
         }
@@ -377,14 +372,10 @@ pub(crate) fn launch_plan(settings: &launcher_types::Settings, nodes: &[NodeInfo
 /// result does: not before the first run is done
 /// ([`firstrun::start_allowed`]), not while the node's data is being changed
 /// ([`NodeGates::start_permit`](launcher_core::gates::NodeGates::start_permit)),
-/// and with a zebrad left by an earlier run reported to the UI with
-/// [`events::STALE_PROCESS`]. The error is the message for the log or the
-/// caller.
-pub(crate) async fn start_node<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    node: &NodeHandle,
-) -> Result<(), String> {
+/// and with a zebrad left by an earlier run logged (the UI sees it in
+/// [`Status::stale`](launcher_types::Status::stale)). The error is the message
+/// for the log or the caller.
+pub(crate) async fn start_node(state: &AppState, node: &NodeHandle) -> Result<(), String> {
     let settings = state.settings.current();
     let started = node
         .start(&settings, StartOptions::default())
@@ -393,7 +384,11 @@ pub(crate) async fn start_node<R: tauri::Runtime>(
     match started {
         Ok(()) => Ok(()),
         Err(StartError::Supervisor(SupervisorError::StaleProcess(stale))) => {
-            report_stale_process(app, &node.id, &stale);
+            tracing::warn!(
+                node = %node.id,
+                pid = stale.pid,
+                "a zebrad from an earlier launcher run is still running"
+            );
             Err(SupervisorError::StaleProcess(stale).to_string())
         }
         Err(err) => Err(err.to_string()),
@@ -402,30 +397,9 @@ pub(crate) async fn start_node<R: tauri::Runtime>(
 
 /// [`start_node`] for the places that only log a failure: at launch for
 /// the nodes in [`LaunchPlan::start_now`], and from the tray.
-pub(crate) async fn start_in_background(app: AppHandle, state: AppState, node: NodeHandle) {
-    if let Err(err) = start_node(&app, &state, &node).await {
+pub(crate) async fn start_in_background(state: AppState, node: NodeHandle) {
+    if let Err(err) = start_node(&state, &node).await {
         tracing::warn!(node = %node.id, %err, "zebrad was not started");
-    }
-}
-
-/// Tells the UI with [`events::STALE_PROCESS`] that a zebrad from an earlier
-/// launcher run of `node` is still alive.
-pub(crate) fn report_stale_process<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    node: &NodeId,
-    stale: &StaleProcess,
-) {
-    tracing::warn!(
-        node = %node,
-        pid = stale.pid,
-        "a zebrad from an earlier launcher run is still running"
-    );
-    let info = NodeEvent {
-        node: node.clone(),
-        value: StaleProcessInfo::from(stale),
-    };
-    if let Err(err) = app.emit(events::STALE_PROCESS, info) {
-        tracing::warn!(%err, "could not emit stale_process");
     }
 }
 

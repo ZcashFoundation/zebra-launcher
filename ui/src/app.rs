@@ -1252,18 +1252,6 @@ pub fn App() -> impl IntoView {
                 )
                 .await;
                 state.report("Listening for status", result);
-                // `stale_process` may have been emitted before this listener existed; the
-                // status snapshot's `stale` covers that case.
-                let result = api::on_stale_process(
-                    move |event| {
-                        if let Some(node) = state.find(&event.node) {
-                            node.record_stale(event.value);
-                        }
-                    },
-                    state.payload_error(),
-                )
-                .await;
-                state.report("Listening for stale processes", result);
                 let result = api::on_tick(
                     move |tick| {
                         state.apply_tick(tick);

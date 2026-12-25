@@ -61,10 +61,6 @@ pub mod events {
     /// [`Tick`](crate::Tick). Not sent when nothing changed. Not about one node: each
     /// [`NodeTick`](crate::NodeTick) carries its node's id.
     pub const TICK: &str = "tick";
-    /// A node was to start at launch, but a zebrad from an earlier launcher
-    /// run is still alive: a [`StaleProcessInfo`](crate::StaleProcessInfo).
-    /// The UI offers `start_node_killing_stale`.
-    pub const STALE_PROCESS: &str = "stale_process";
     /// Every [`UpdateState`](crate::UpdateState) change.
     pub const UPDATE_STATE: &str = "update_state";
     /// Every [`UpdateInfo`](crate::UpdateInfo) change.

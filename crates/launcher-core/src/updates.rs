@@ -567,7 +567,7 @@ async fn health_gate(
                 _ => running_with_rpc = false,
             }
             // A zebrad from an earlier launcher run blocks the start. That is
-            // not the update's fault: the user was told (`stale_process`) and
+            // not the update's fault: the user was told (`Status.stale`) and
             // decides. Once a start goes ahead, zebrad gets the full time
             // again. The status also stops showing it when it exits by itself,
             // and then the node stays stopped until the user starts it.

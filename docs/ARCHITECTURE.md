@@ -467,8 +467,7 @@ Events carry changes the UI did not ask for:
 | Event | Payload | When |
 |---|---|---|
 | `nodes` | the list, a `Vec<NodeInfo>` | whenever a node's info changes |
-| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons |
-| `stale_process` | `NodeEvent {node, value: StaleProcessInfo}` | a zebrad from an earlier launcher run blocked the start at launch |
+| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons, and `Status.stale` names a zebrad from an earlier launcher run that blocked a start |
 | `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s while the page is shown, with what changed since the previous tick, and none when nothing did; with every value at once each time the page is said to be shown |
 | `herd` | one network's `HerdView` | whenever it changes, at most once a second per network; a change while the page is hidden waits, and the latest goes out at once on show |
 | `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
@@ -554,9 +553,8 @@ snapshot request is in flight is newer than the snapshot, so the UI drops a node
 read once a `status` event has come for that node, and the list snapshot once a `nodes`
 event has (for the updater: `update_info`; an `update_state` that arrives before any `update_info`
 replaces the snapshot's state). Log batches are merged by `seq`, so their order does not matter.
-`stale_process` may be emitted before the UI listens, so the stale-process banner is
-driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`
-is also in `UpdateInfo.health_failure`. A payload that does not deserialize is shown in
+`update_health_failed` may be emitted before the UI listens, so it is also in
+`UpdateInfo.health_failure`, which the snapshot carries. A payload that does not deserialize is shown in
 the UI's error banner (the first one per event or channel), not only logged.
 
 **Launcher lines in the log stream.** The launcher's own decisions appear in the same
@@ -1650,7 +1648,7 @@ when the update did not complete), and recovery hints:
 | a stale zebrad (`Status.stale`) still blocks the start at the limit, or blocked it and exited while the node stayed stopped; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
-(and the restart after a failed install) emits `stale_process` like the start at launch,
+(and the restart after a failed install) shows it in `Status.stale` like the start at launch,
 the gate waits for the user to resolve it, and the 5 minutes start again once a start goes
 ahead. One that exits by itself (or is ended outside Zeal) leaves the node stopped: nothing
 starts it again, so the gate keeps its time limit and then says the node was not started.

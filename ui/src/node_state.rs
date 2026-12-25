@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, LogCounts, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId,
     NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, PeerInfo, Phase,
-    RpcProblem, StaleProcessInfo, Status,
+    RpcProblem, Status,
 };
 use leptos::prelude::*;
 
@@ -278,15 +278,6 @@ impl NodeState {
         self.log_counts_seen.set(LogCounts::default());
         self.replaced
             .update(|replaced| *replaced = replaced.wrapping_add(1));
-    }
-
-    /// The backend found a zebrad from an earlier launcher run: a status change too.
-    pub fn record_stale(&self, stale: StaleProcessInfo) {
-        let status = Status {
-            stale: Some(stale),
-            ..self.status.get_untracked()
-        };
-        self.record_status(status);
     }
 
     /// Keeps an event the UI observed, for the dashboard's timeline ([`Insights::events`]

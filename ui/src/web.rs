@@ -711,7 +711,6 @@ mod tests {
     #[test]
     fn every_event_is_fed_from_web_poll_or_listed_as_not_fed() {
         let not_fed = [
-            events::STALE_PROCESS,
             events::UPDATE_STATE,
             events::UPDATE_INFO,
             events::UPDATE_HEALTH_FAILED,
@@ -732,7 +731,7 @@ mod tests {
             .filter_map(|line| line.trim().strip_prefix("pub const "))
             .filter_map(|line| line.split('"').nth(1))
             .collect();
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(names.len(), 8, "{names:?}");
         for name in names {
             assert!(
                 polled.contains(name) != not_fed.contains(&name),

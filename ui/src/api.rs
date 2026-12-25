@@ -9,8 +9,8 @@ use std::{cell::Cell, fmt};
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, LogLine, Network,
     NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
-    OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
-    UpdateHealthFailure, UpdateInfo, UpdateState, events,
+    OpenTarget, PeerInfo, ReleaseInfo, Settings, Status, Tick, UpdateHealthFailure, UpdateInfo,
+    UpdateState, events,
     herd::HerdView,
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
@@ -234,20 +234,6 @@ pub async fn on_status(
         return Ok(());
     }
     Ok(tauri::listen(events::STATUS, on_status, on_error).await?)
-}
-
-/// Calls `on_stale` when the backend reports, at launch, that a zebrad from an earlier launcher
-/// run of a node is still alive. It may fire before the UI listens, so `get_status().stale` is
-/// read too.
-pub async fn on_stale_process(
-    on_stale: impl Fn(NodeEvent<StaleProcessInfo>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if is_mock() {
-        // The mock reports a stale process through `status.stale` only.
-        return Ok(());
-    }
-    Ok(tauri::listen(events::STALE_PROCESS, on_stale, on_error).await?)
 }
 
 /// Calls `on_tick` with every `tick` event for the rest of the page's life: every 5 s, what
