@@ -346,7 +346,7 @@ network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
 errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
 `launcher_types::perf::stats`' tests check perf.zfnd.org's own test vectors and the golden fixture
-([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
+([Statistics](#statistics)). `tests/alerts_perf.rs` checks that a syncing fake gets no probe and no
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 
 `perf/summary.rs`'s tests check the comparisons with the baseline, a build change, the flagged
@@ -355,7 +355,7 @@ time, with their trends equal to the statistics' rolling ones; the points' value
 0.01 ms, and their JSON size; `since`; `rev`, which a new record leaves and the baseline, a
 build, a pruned point or a new store change; the bins over the week without the empty ones, and
 built again only after 1 % of new records or a new `rev`; the latest 10 with their flags; the
-headline in the digest's words; and no new page while the figures did not change. In `tests/alerts.rs`, three synced fakes on one
+headline in the digest's words; and no new page while the figures did not change. In `tests/alerts_perf.rs`, three synced fakes on one
 schedule, a block every 3 s, and a syncing one run on a 250 ms grid with no warm-up for 2
 minutes: the baseline reads about 1,500 ms sooner than the fake 1,500 ms late, "× faster" than
 the one whose `getblock` is 20 ms slow, which then stalls and misses blocks, the syncing one is
