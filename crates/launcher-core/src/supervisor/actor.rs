@@ -625,12 +625,10 @@ impl Actor {
         }
         if let Some(run) = self.run.as_mut() {
             match &run.state {
+                // zebrad has exited, its exit not in yet: served once the run is finalized,
+                // as a start after the exit is, which a clean exit starts zebrad for.
                 RunState::Starting | RunState::Running if run.exit_seen => {
-                    if run.late_stop.is_some() {
-                        self.pending_start.push((options, reply));
-                    } else {
-                        run.start_replies.push(reply);
-                    }
+                    self.pending_start.push((options, reply));
                 }
                 RunState::Starting => {
                     let elapsed = run
@@ -1508,7 +1506,7 @@ impl Actor {
         // reply sees the final phase.
         let mut stop_replies = stop.map(|stop| stop.replies).unwrap_or_default();
         stop_replies.extend(late_stop.unwrap_or_default());
-        let replies = RunReplies {
+        let mut replies = RunReplies {
             start: run.start_replies,
             stop: stop_replies,
             info,
@@ -1545,6 +1543,11 @@ impl Actor {
         {
             revives.reset();
         }
+        // Starts sent while the exit was held: zebrad did not exit cleanly, so they learn
+        // that it exited, as a start sent after the exit does.
+        replies
+            .start
+            .extend(self.pending_start.drain(..).map(|(_, reply)| reply));
         match self.restarts.on_exit(class, now.into_std()) {
             Decision::GiveUp => {
                 let program = self.program();

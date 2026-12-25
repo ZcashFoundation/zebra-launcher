@@ -1124,6 +1124,46 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// R19, Linux: a start sent while the exit waiter holds a zebrad that exited 0 by itself for
+/// the hub's final reading failed with `ExitedDuringStart(Clean)`, and nothing started, though
+/// the same start a moment later, once the exit was in, started zebrad. It now waits for the
+/// exit and starts zebrad, as a start sent after it does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_during_the_final_reading_hold_starts_zebrad() {
+    use launcher_core::resources::FinalReadings;
+
+    let mut fx = fixture("ok");
+    let (finals, mut requests) = FinalReadings::channel();
+    fx.config.final_readings = Some(finals);
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    let pid = handle.status().pid.expect("zebrad runs");
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    // Signalled from outside the launcher, it exits 0, which no restart follows.
+    let zebrad = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(zebrad, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
+    // Kept and never answered: the exit is held for 2 s.
+    let _request = within(requests.recv()).await.expect("the final request");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handle.status().last_exit, None, "the exit is held");
+
+    within(handle.start())
+        .await
+        .expect("the start waits for the exit, then starts zebrad");
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Running);
+    assert_ne!(status.pid, Some(pid), "a new zebrad");
+    let exit = status.last_exit.expect("the first run's exit");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// Linux: a stop whose grace period ends while the exit waiter holds the exited zebrad for the
 /// hub's final reading is not escalated. zebrad stopped in time, so nothing is killed, the stop
 /// is not forced, and an exit during the stop keeps its class: a crash is not made clean.
