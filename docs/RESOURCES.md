@@ -368,7 +368,7 @@ Windows needs none of this: the job keeps the totals.
 | `process/windows.rs` | `Job::accounting`, `Job::process_ids` and `Job::contains`, next to `Job::terminate`. |
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
-| `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
+| `diagnostics.rs` | A `<node>: resources` section for every node (its newest sample) and `machine_section(machine) -> String` (the computer's), as pretty JSON, for Copy diagnostics. |
 | `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`, `MAX_NAMES`), and the common range (`Recorder::compare`, `RecorderHandle::compare`). `series.rs`: each series' rows, rings and runs, the rows a span reads (`Series::rows`) and those of the finest tier at each time (`Series::finest_rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `note_network`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
@@ -702,7 +702,9 @@ impl MachineSampler {
 
   `watch_data_dirs` follows the node list: each node's id and its chain's folder, so a node
   added, removed, renamed or given another folder needs no extra call.
-- **Diagnostics.** `copy_diagnostics` appends `diagnostics::resources_section(..)`.
+- **Diagnostics.** `copy_diagnostics` gives every node a `<node>: resources` section with its
+  newest sample, after its RPC problem and before its `zebrad.toml`, and ends with the
+  computer's (`diagnostics::machine_section`), both as pretty JSON.
 
 ### Several nodes
 
@@ -1428,8 +1430,8 @@ Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 · 1 process · 35 MB/s re
 This computer: 8 CPUs · 16 GiB, 4.7 GiB available · 212.4 GB free on the data disk
 ```
 
-`copy_diagnostics` adds the same facts through `diagnostics::resources_section`, with one
-line per process.
+`copy_diagnostics` adds the same facts as JSON: every node's newest sample, with the processes it
+lists, and the computer's (`diagnostics::machine_section`).
 
 ### Mock data (`ui/src/mock/resources.rs`)
 
@@ -1674,7 +1676,7 @@ timebase path runs) and windows-2025 (`ci.yml`).
     `FAKE_ZEBRAD_LINGER_MS` grandchild dies promptly (kill-on-close is not delayed).
 - **launcher-types:** serde round trips, `Platform`'s wire names, and samples missing
   their optional fields still deserialize.
-- **`diagnostics.rs`:** the text of the resources section.
+- **`diagnostics.rs`:** the resources and computer sections.
 
 ### Live tests (`crates/launcher-core/tests/resources.rs`)
 
