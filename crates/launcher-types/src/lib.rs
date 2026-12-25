@@ -78,18 +78,20 @@ pub mod events {
 }
 
 /// A location the `open_path` command opens with the system's default
-/// handler. On the wire it is the snake_case name (`config_dir`, ...).
+/// handler. On the wire it is the snake_case name (`config_dir`, ...). The
+/// node's targets are those of the command's `node`, or of the first node
+/// in the list when it names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenTarget {
-    /// The launcher's configuration directory, with `zebrad.toml`.
+    /// The folder with the node's config file (`zebrad.toml`, or
+    /// `zakura.toml` for a Zakura node).
     ConfigDir,
-    /// The chosen chain data directory, or the launcher's data directory
-    /// when none was chosen.
+    /// The node's data folder: the one chosen for it, or its layout's.
     DataDir,
-    /// The directory with the node's `zebrad.log`; without a node, the
-    /// launcher's log directory, which also holds the `zebrad.log` of the
-    /// node set up at first run.
+    /// The folder with the node's `zebrad.log`; without a node, the
+    /// launcher's log directory (not the first node's), which also holds the
+    /// `zebrad.log` of the node set up at first run.
     LogDir,
     /// The launcher's releases page, in the browser.
     ReleasesPage,
@@ -98,8 +100,8 @@ pub enum OpenTarget {
     /// The Grafana URL from the settings, in the browser. Fails when none is
     /// set.
     Grafana,
-    /// zebrad's Prometheus metrics page, `http://<metrics_addr>/metrics`, in
-    /// the browser. Fails while zebrad is not running.
+    /// The node's Prometheus metrics page, `http://<metrics_addr>/metrics`,
+    /// in the browser. Fails while the node is not running.
     MetricsEndpoint,
     /// DB-IP's site, which the map credits for its GeoIP, in the browser.
     DbIp,
