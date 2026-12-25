@@ -2876,19 +2876,27 @@ async fn a_launch_keeps_a_removal_whose_chosen_folder_is_missing() {
     )
     .expect("deleting.json");
     let saved = || fs::read_to_string(fx.paths.deleting_file()).expect("deleting.json reads");
+    // Compares parsed paths: JSON doubles every backslash of a Windows path.
+    let noted = |folder: &Path| {
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&saved()).expect("deleting.json parses");
+        entries
+            .iter()
+            .any(|e| e["state"] == serde_json::json!(state(folder)))
+    };
 
     let settings = SettingsStore::open(&fx.paths).expect("reopen");
     let registry =
         registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
     // The sweep took out the entry it emptied.
     within(async {
-        while saved().contains(&*here.display().to_string()) {
+        while noted(&here) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
     assert!(
-        saved().contains(&*away.display().to_string()),
+        noted(&away),
         "the removal on the missing disk stays noted: {}",
         saved()
     );
