@@ -1,6 +1,8 @@
 //! Perf records (docs/PERF.md): one per block a network's probed nodes showed, as Zeal stores
 //! them, a JSON line each. Short keys keep a line near 500 B with 4 nodes.
 
+pub mod stats;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

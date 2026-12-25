@@ -2,9 +2,10 @@
 //! [`ProbeSet`]s, the prober each probed node's Monitor runs, and what it sees ([`ProbeTip`],
 //! [`Sighting`]). [`tracker`] turns the sightings into records, which [`summary`] sums.
 
-pub mod stats;
 pub mod summary;
 pub mod tracker;
+
+pub use launcher_types::perf::stats;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

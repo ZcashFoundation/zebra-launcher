@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 
-pub use launcher_types::perf::{Distribution, MeanDiff, Paired};
+use crate::thousands;
+
+pub use super::{Distribution, MeanDiff, Paired};
 
 /// The points a rolling statistic spans.
 pub const WINDOW: usize = 15;
@@ -180,6 +182,30 @@ pub fn lag_shares(lags: impl IntoIterator<Item = (u32, u32)>) -> Option<[f64; 4]
     (total > 0).then(|| counts.map(|count| count as f64 / total as f64))
 }
 
+/// perf's arrival headline (docs/PERF.md, "Figures"): how much sooner on average the baseline
+/// shows a block than a comparator (`diff` is the comparator's lag less the baseline's), with
+/// its 95 % interval, once `min_n` blocks have both lags.
+pub fn arrival_text(diff: Option<&MeanDiff>, min_n: usize) -> String {
+    let count = |n: usize| thousands(u64::try_from(n).unwrap_or(u64::MAX));
+    let n = diff.map_or(0, |d| d.n);
+    let Some(d) = diff.filter(|_| n >= min_n) else {
+        return format!("Needs {} blocks ({} so far)", count(min_n), count(n));
+    };
+    if d.lo <= 0.0 && d.hi >= 0.0 {
+        let (lo, hi, n) = (d.lo, d.hi, count(n));
+        return format!("No clear difference ({lo:.0} to {hi:.0} ms, {n} blocks)");
+    }
+    // Finite: `as` saturates, and the rounded magnitude is not negative.
+    let ms = |v: f64| thousands(v.abs().round() as u64);
+    let (word, near, far) = if d.mean > 0.0 {
+        ("sooner", d.lo, d.hi)
+    } else {
+        ("later", d.hi, d.lo)
+    };
+    let (mean, near, far, n) = (ms(d.mean), ms(near), ms(far), count(n));
+    format!("{mean} ms {word} on average (95 % interval {near}–{far} ms, {n} blocks)")
+}
+
 fn sorted(values: &[f64]) -> Vec<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -268,7 +294,7 @@ mod tests {
 
     use super::*;
 
-    const GOLDEN: &str = include_str!("../../tests/fixtures/perf-golden.json");
+    const GOLDEN: &str = include_str!("../../../launcher-core/tests/fixtures/perf-golden.json");
 
     /// Whether `got` is `want`, a JSON number or null, to 1e-9.
     fn near(got: Option<f64>, want: &Value) -> bool {
@@ -604,5 +630,28 @@ mod tests {
             Some([0.25, 0.75, 0.0, 0.0])
         );
         assert_eq!(lag_shares([]), None);
+    }
+
+    /// The arrival headline waits for its blocks, says when the interval spans 0, and reads
+    /// "later" when the baseline shows blocks after the comparator.
+    #[test]
+    fn the_arrival_text_needs_its_blocks_and_a_clear_difference() {
+        let diff = |n, mean, lo, hi| MeanDiff { n, mean, lo, hi };
+        assert_eq!(arrival_text(None, 100), "Needs 100 blocks (0 so far)");
+        let few = diff(99, 240.0, 200.0, 280.0);
+        assert_eq!(
+            arrival_text(Some(&few), 100),
+            "Needs 100 blocks (99 so far)"
+        );
+        let unclear = diff(1_500, 4.0, -6.4, 14.4);
+        assert_eq!(
+            arrival_text(Some(&unclear), 100),
+            "No clear difference (-6 to 14 ms, 1,500 blocks)"
+        );
+        let later = diff(20, -1_500.0, -1_750.0, -1_250.0);
+        assert_eq!(
+            arrival_text(Some(&later), 20),
+            "1,500 ms later on average (95 % interval 1,250–1,750 ms, 20 blocks)"
+        );
     }
 }
