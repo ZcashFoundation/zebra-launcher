@@ -106,8 +106,9 @@
 //! `FAKE_ZEBRAD_ESTIMATED_HEIGHT=N` makes `getblockchaininfo`'s estimated
 //! height `N` (default 2,510,000, 10,000 blocks above the tip) and its
 //! verification progress the tip's share of it, as zebrad computes it.
-//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` estimates the tip at its
-//! own height, with a progress of 1.0, where by default it is still syncing (99.60 %).
+//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` gives its headers and
+//! estimates the tip at its own height (a scripted chain's too), with a progress of 1.0, where
+//! by default it is still syncing (99.60 %).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -1385,9 +1386,12 @@ async fn handle_rpc(body: &[u8]) -> Value {
     }
 }
 
-/// `getblockchaininfo`'s answer `info` of a synced node (`FAKE_ZEBRAD_SYNCED`).
+/// `getblockchaininfo`'s answer `info` of a synced node (`FAKE_ZEBRAD_SYNCED`): its headers and
+/// estimated tip at its own blocks, a scripted chain's included.
 fn synced(mut info: Value) -> Value {
-    info["estimatedheight"] = json!(chain::TIP);
+    let blocks = info["blocks"].clone();
+    info["headers"] = blocks.clone();
+    info["estimatedheight"] = blocks;
     info["verificationprogress"] = json!(1.0);
     info
 }
@@ -1815,6 +1819,18 @@ fn env_u64(name: &str, default: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R41 (review wave): with a scripted chain at block 100, a synced node estimated the tip at
+    /// 2,500,000, which contradicts its own progress of 1.0. It is at its own blocks now.
+    #[test]
+    fn a_synced_node_estimates_the_tip_at_its_own_blocks() {
+        let info = synced(json!({"blocks": 100, "headers": 112, "estimatedheight": 112}));
+        assert_eq!(
+            (&info["estimatedheight"], &info["headers"]),
+            (&json!(100), &json!(100))
+        );
+        assert_eq!(info["verificationprogress"], json!(1.0));
+    }
 
     #[test]
     fn file_name_selects_the_channel_pin() {
