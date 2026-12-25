@@ -517,7 +517,7 @@ impl RecorderHandle {
     }
 
     /// Asks the Recorder for its last rows and to write every file and sync those of the last
-    /// minute, then stop; waits at most [`FLUSH_WAIT`]. For the exit path, once the nodes
+    /// flush interval (5 minutes, [`FLUSH_TICKS`]), then stop; waits at most [`FLUSH_WAIT`]. For the exit path, once the nodes
     /// stopped.
     ///
     /// Whether the Recorder has flushed: it answered in time, or it had flushed already for

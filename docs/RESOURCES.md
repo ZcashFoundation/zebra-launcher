@@ -1021,7 +1021,7 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
 - **Exit.** Once the nodes stopped, the exit flow calls `RecorderHandle::flush`, which sends
   `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
   every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
-  open, appends every file and syncs those of the last minute (`close` above), answers and
+  open, appends every file and syncs those of the last flush interval (5 minutes, `FLUSH_TICKS`; `close` above), answers and
   ends. `flush` is true once the Recorder has flushed (`Recorder::finish` sets a shared
   flag before it answers), so a second shutdown, which the end of the event loop runs
   beside the exit flow's, finds the flush done even though the thread ended and dropped
