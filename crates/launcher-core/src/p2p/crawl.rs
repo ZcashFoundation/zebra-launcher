@@ -8,7 +8,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
 
-use launcher_types::map::{CrawlLayer, P2pCost, Place};
+use launcher_types::map::{CrawlLayer, CrawlWait, P2pCost, Place};
 
 use super::conn::Probe;
 use crate::net::{PeerAddr, public};
@@ -602,6 +602,7 @@ impl<S: BuildHasher> Crawl<S> {
             implementations: kinds,
             sample: [self.open.len(), k, eligible].map(count),
             cost,
+            waiting: (now < self.hold.unwrap_or(0)).then_some(CrawlWait::PeerSetsBuilding),
         }
     }
 }

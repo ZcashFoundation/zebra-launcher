@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 
-use launcher_types::map::{CrawlLayer, P2pCost};
+use launcher_types::map::{CrawlLayer, CrawlWait, P2pCost};
 use launcher_types::{Settings, peers::PEERS_EVERY};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
@@ -389,7 +389,11 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     let open = u16::try_from(io.counters.open.load(Relaxed)).unwrap_or(u16::MAX);
                     let cost =
                         P2pCost { since, cpu_ms, bytes_in, bytes_out, dials, open, asked, paused };
-                    view.send_replace(Arc::new(Some(crawl.view(now, cost))));
+                    let mut layer = crawl.view(now, cost);
+                    if mainnet.is_none() {
+                        layer.waiting = Some(CrawlWait::NoOwnPeers);
+                    }
+                    view.send_replace(Arc::new(Some(layer)));
                 }
             }
         }

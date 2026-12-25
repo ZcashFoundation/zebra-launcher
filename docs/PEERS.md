@@ -140,7 +140,9 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
   installed before stays in use under it. Once a newer month is out, **Update** offers it.
 - **The crawl.** "Crawling: first pass, n found" until the first reprobes, 6 hours after
-  crawling started; "Paused: daily budget, resumes at 00:00 UTC"; and "Listening to k of E
+  crawling started; "Paused: daily budget, resumes at 00:00 UTC"; "Paused: waiting for a
+  running Mainnet node's peer list" (no own Mainnet node runs with a peer list); "Waiting: the
+  own nodes are building their peer sets" (the first pass's hold); and "Listening to k of E
   eligible". A table with nothing to place says "No peers to place yet".
 - **Footer.** The attribution, whose DB-IP and CC BY 4.0 open in the browser; the month of the
   table in use; and while crawling, its cost: today's bytes in and out against the 100 MB daily

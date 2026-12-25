@@ -201,6 +201,7 @@ fn crawl_layer(at: u64, placed: bool) -> CrawlLayer {
             asked: 12,
             paused: false,
         },
+        waiting: None,
     }
 }
 

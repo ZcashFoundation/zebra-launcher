@@ -462,7 +462,7 @@ mod crawler {
     use launcher_core::resources::MachineSampler;
     use launcher_core::settings::SettingsStore;
     use launcher_core::supervisor::StartOptions;
-    use launcher_types::map::{Country, CrawlLayer, GeoState, Place, cell};
+    use launcher_types::map::{Country, CrawlLayer, CrawlWait, GeoState, Place, cell};
     use launcher_types::peers::{PeerSetKind, PeersQuery};
     use launcher_types::{Network, NodeKind, NodePort, Phase};
     use serde_json::json;
@@ -768,6 +768,11 @@ mod crawler {
         let mut crawler = start(&[a.at], a.at.port(), OwnNet::default());
         let layer = crawler.view(|_| true).await;
         assert_eq!(layer.known, 0, "not even the seeders are asked");
+        assert_eq!(
+            layer.waiting,
+            Some(CrawlWait::NoOwnPeers),
+            "and the map says why"
+        );
         sleep(ms(300)).await;
         assert_eq!(a.accepted(), 0);
 
@@ -837,9 +842,14 @@ mod crawler {
             fewest: BUILT - 1,
             ..mainnet(fake::HEIGHT, &[])
         };
-        let crawler = start(&[a.at], a.at.port(), building);
-        sleep(ms(500)).await;
+        let mut crawler = start(&[a.at], a.at.port(), building);
+        let layer = crawler.view(|_| true).await;
         assert_eq!(a.accepted(), 0, "the seed waits");
+        assert_eq!(
+            layer.waiting,
+            Some(CrawlWait::PeerSetsBuilding),
+            "and the map says why"
+        );
         crawler
             .own
             .send_replace(Arc::new(mainnet(fake::HEIGHT, &[])));
