@@ -9,7 +9,7 @@ use launcher_core::{
     settings::SettingsHandle,
     zeal::Zeal,
 };
-use launcher_types::{NodeUpdate, Phase};
+use launcher_types::NodeUpdate;
 use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
@@ -163,14 +163,9 @@ async fn apply(
         if program.is_none() && !stopped {
             continue;
         }
+        // Before the stop below takes a scheduled revive or a restart's start.
         let node = zeal.registry.node(&spec.id).ok();
-        let runs = node.as_ref().is_some_and(|node| {
-            let phase = node.supervisor.status().phase;
-            matches!(
-                phase,
-                Phase::Starting | Phase::Running | Phase::Backoff { .. }
-            )
-        });
+        let runs = node.as_ref().is_some_and(NodeHandle::will_run);
         if let (true, Some(node)) = (stopped, node) {
             stops.spawn(async move { (node.supervisor.stop().await, node.id) });
         }
@@ -227,7 +222,8 @@ async fn apply(
 }
 
 /// A node of the file to add (no `update`) or change, whether it was stopped for its new
-/// ports, and whether it starts once changed: a new node, or one that ran before the reload.
+/// ports, and whether it starts once changed: a new node, or one that ran or would have run
+/// before the reload ([`NodeHandle::will_run`]: a revive scheduled, or a restart under way).
 struct Change {
     spec: NodeSpec,
     update: Option<NodeUpdate>,

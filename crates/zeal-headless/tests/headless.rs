@@ -1103,6 +1103,53 @@ fn sighup_leaves_a_stopped_node_stopped_when_its_ports_or_program_change() {
     );
 }
 
+/// R3 review: a reload that changed the ports of a node that gave up stopped it, which took its
+/// scheduled revive, and did not start it again, as it was not active: it stayed stopped until
+/// someone started it. Now it starts on its new ports.
+#[test]
+fn sighup_starts_a_node_that_gave_up_when_its_ports_change() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(9);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!("{web}{}", node(0, &ports[1..5])));
+    // Every run aborts as zebrad does on a metrics port in use: the node gives up at once.
+    let (mut child, notify) = setup.run("port-in-use");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let cookie = signed_in(port, &admin);
+    let status = || {
+        let body = serde_json::json!({ "node": "fake-0" }).to_string();
+        let (status, body) = invoke(port, &cookie, "get_status", &body);
+        assert_eq!(status, "200", "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()
+    };
+    let until = |done: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let doc = status();
+            if done(&doc) {
+                return doc;
+            }
+            assert!(Instant::now() < deadline, "{doc}\n{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let gave_up =
+        |doc: &serde_json::Value| doc["phase"]["phase"] == "failed" && !doc["revive_at"].is_null();
+    let run = until(&gave_up)["run"].as_u64().expect("a run");
+
+    setup.write(&format!("{web}{}", node(0, &ports[5..])));
+    sighup(&child);
+    until(&|doc| doc["run"].as_u64().is_some_and(|now| now > run) && gave_up(doc));
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
 /// A node's stop grace, as the website may raise it in launcher.json, and the website's drain
 /// lengthen the stop that `check`'s TimeoutStopSec must cover.
 #[test]
