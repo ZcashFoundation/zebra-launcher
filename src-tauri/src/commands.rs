@@ -17,18 +17,17 @@ use std::{
 use launcher_core::{
     apply::{apply_error, apply_gated},
     config, diagnostics, firstrun, impls,
-    perf::summary::page_since,
     supervisor::StartOptions,
     tick::Visibility,
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, LogLine, Network,
     NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
-    PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
+    PeerInfo, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
-    peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
+    peers::{PeerHistory, PeersQuery, PeersReport},
     perf::PerfView,
     status::StatusDoc,
 };
@@ -333,12 +332,7 @@ pub async fn get_peers(
     state: State<'_, AppState>,
     query: PeersQuery,
 ) -> Result<PeersReport, String> {
-    let mainnet = query.network == Network::Mainnet;
-    let mut report = state.peers.report(query).await.map_err(message)?;
-    if let Some(map) = report.map.as_mut().filter(|_| mainnet) {
-        map.crawl = Option::clone(&state.crawl.borrow());
-    }
-    Ok(report)
+    state.peers_report(query).await.map_err(message)
 }
 
 /// `network`'s block origins added after `since`, an earlier answer's `at` (0
@@ -429,12 +423,7 @@ pub async fn get_peer_history(
     range_secs: Option<u64>,
     since: Option<u64>,
 ) -> Result<PeerHistory, String> {
-    let nodes: Vec<NodeId> = (state.registry.watch_summaries().borrow().iter())
-        .filter(|node| node.phase == Phase::Running && node.info.network == network)
-        .take(MAX_COMPARED)
-        .map(|node| node.info.id.clone())
-        .collect();
-    (state.recorder.peer_history(nodes, range_secs, since).await)
+    (state.peer_history(network, range_secs, since).await)
         .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 
@@ -449,13 +438,7 @@ pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
 /// 10 s, as `GET /status` serves it: without its alert list unless `alerts`.
 #[tauri::command]
 pub fn get_status_doc(state: State<'_, AppState>, alerts: bool) -> StatusDoc {
-    // The Arc is cloned first, so the watch is not held while the document is.
-    let shared = state.status.borrow().clone();
-    let mut doc = StatusDoc::clone(&shared);
-    if !alerts {
-        doc.alerts.clear();
-    }
-    doc
+    state.status_doc(alerts)
 }
 
 /// `network`'s Performance page (docs/PERF.md) with only the chart points
@@ -467,9 +450,7 @@ pub fn get_perf_view(
     network: Network,
     since: Option<u64>,
 ) -> Option<PerfView> {
-    // The Arc is cloned first, so the watch is not held while the page is.
-    let pages = state.perf.borrow().clone();
-    page_since(&pages, network, since)
+    state.perf_view(network, since)
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and
@@ -628,10 +609,7 @@ pub async fn check_program(kind: NodeKind, path: String) -> Result<String, Strin
 pub fn list_releases(state: State<'_, AppState>, kind: NodeKind) -> Vec<ReleaseInfo> {
     #[cfg(target_os = "linux")]
     {
-        (state.releases.watch().borrow().iter())
-            .filter(|release| release.kind == kind)
-            .cloned()
-            .collect()
+        state.releases_of(kind)
     }
     #[cfg(not(target_os = "linux"))]
     {

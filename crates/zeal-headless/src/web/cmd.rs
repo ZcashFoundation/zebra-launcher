@@ -16,7 +16,6 @@ use launcher_core::{
     impls,
     nodes::{self, NodeSpec},
     paths::Paths,
-    perf::summary::page_since,
     settings::apply_from_ui,
     supervisor::StartOptions,
     tick::{TickBuilder, unix_ms},
@@ -24,10 +23,10 @@ use launcher_core::{
 };
 use launcher_types::{
     ApplyErrorKind, LogLine, MAX_NODES, Network, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
-    NodeKind, NodeProgram, NodeUpdate, Phase, Settings,
+    NodeKind, NodeProgram, NodeUpdate, Settings,
     history::Span,
     map::GeoCmd,
-    peers::{MAX_COMPARED, PeersQuery},
+    peers::PeersQuery,
     web::{Role, WRITES, WebPoll},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -228,15 +227,7 @@ pub async fn run(
             node()?;
             json(zeal.peers.node_peers(id()?).await?)
         }
-        GetPeers => {
-            let query = has(a.query)?;
-            let mainnet = query.network == Network::Mainnet;
-            let mut report = zeal.peers.report(query).await?;
-            if let Some(map) = report.map.as_mut().filter(|_| mainnet) {
-                map.crawl = Option::clone(&zeal.crawl.borrow());
-            }
-            json(report)
-        }
+        GetPeers => json(zeal.peers_report(has(a.query)?).await?),
         GetOrigins => {
             let (network, since) = (has(a.network)?, has(a.since)?);
             json(zeal.origins.view.borrow().origins(network, since))
@@ -248,34 +239,13 @@ pub async fn run(
         }
         CompareNodes => json(recorder.compare(names(a.nodes)?).await.ok_or(unanswered)?),
         GetPeerHistory => {
-            let network = has(a.network)?;
-            let nodes: Vec<NodeId> = (registry.watch_summaries().borrow().iter())
-                .filter(|node| node.phase == Phase::Running && node.info.network == network)
-                .take(MAX_COMPARED)
-                .map(|node| node.info.id.clone())
-                .collect();
-            let history = recorder.peer_history(nodes, a.range_secs, a.since);
+            let history = zeal.peer_history(has(a.network)?, a.range_secs, a.since);
             json(history.await.ok_or(unanswered)?)
         }
         GetHerd => json(zeal.herd.views()),
-        GetStatusDoc => {
-            // The Arc is cloned first, so the watch is not held while the document is.
-            let shared = zeal.status.borrow().clone();
-            let mut doc = Arc::unwrap_or_clone(shared);
-            if !has(a.alerts)? {
-                doc.alerts.clear();
-            }
-            json(doc)
-        }
-        GetPerfView => {
-            let pages = zeal.perf.borrow().clone();
-            json(page_since(&pages, has(a.network)?, a.since))
-        }
-        ListReleases => {
-            let (kind, all) = (kind::<NodeKind>(a.kind)?, zeal.releases.watch());
-            let all = all.borrow().clone();
-            json(all.iter().filter(|r| r.kind == kind).collect::<Vec<_>>())
-        }
+        GetStatusDoc => json(zeal.status_doc(has(a.alerts)?)),
+        GetPerfView => json(zeal.perf_view(has(a.network)?, a.since)),
+        ListReleases => json(zeal.releases_of(kind::<NodeKind>(a.kind)?)),
         NodeIdsWithFiles => {
             let paths = paths.clone();
             json(spawn_blocking(move || nodes::ids_with_files(&paths)).await?)
