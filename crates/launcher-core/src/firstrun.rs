@@ -290,7 +290,10 @@ const OS_METADATA: [&str; 4] = [".DS_Store", ".localized", "Thumbs.db", "desktop
 /// Whether `name` is an entry a node's `state` folder may hold: the node's own
 /// ([`STATE_ENTRIES`]) or the OS's ([`OS_METADATA`]).
 fn state_entry(name: &std::ffi::OsStr) -> bool {
-    STATE_ENTRIES.iter().chain(&OS_METADATA).any(|known| name == *known)
+    STATE_ENTRIES
+        .iter()
+        .chain(&OS_METADATA)
+        .any(|known| name == *known)
         || name.to_str().is_some_and(|name| name.starts_with("._"))
 }
 
@@ -973,7 +976,13 @@ mod tests {
         fs::create_dir_all(chain.join("state/lost+found")).expect("dir");
         check_chosen_dir(&chain, &default).expect("a chain state");
         // R20: with the files the OS's file browsers leave in a folder they showed.
-        for name in [".DS_Store", "._state", ".localized", "Thumbs.db", "desktop.ini"] {
+        for name in [
+            ".DS_Store",
+            "._state",
+            ".localized",
+            "Thumbs.db",
+            "desktop.ini",
+        ] {
             write_file(&chain.join("state").join(name), 1);
         }
         check_chosen_dir(&chain, &default).expect("a chain state with OS metadata");

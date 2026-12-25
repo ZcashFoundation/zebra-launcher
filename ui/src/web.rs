@@ -766,9 +766,17 @@ mod tests {
     fn a_list_from_outside_the_polls_is_corrected_by_the_next_poll() {
         let answer = parts(&[(NODES, "[a]"), (STATUS, "a1"), (TICK, "t1")]);
         let mut last: HashSet<Part> = answer.iter().cloned().collect();
-        assert_eq!(fed(&last, &answer).collect::<Vec<_>>(), [2], "only the tick");
+        assert_eq!(
+            fed(&last, &answer).collect::<Vec<_>>(),
+            [2],
+            "only the tick"
+        );
         forget_nodes(&mut last);
-        assert_eq!(fed(&last, &answer).collect::<Vec<_>>(), [0, 2], "the list again");
+        assert_eq!(
+            fed(&last, &answer).collect::<Vec<_>>(),
+            [0, 2],
+            "the list again"
+        );
     }
 
     #[test]

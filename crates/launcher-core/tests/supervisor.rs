@@ -1942,7 +1942,11 @@ impl Reaped {
 impl Drop for Reaped {
     fn drop(&mut self) {
         // Still unreaped, so the pid is still the child's.
-        if self.reaper.as_ref().is_some_and(|reaper| !reaper.is_finished()) {
+        if self
+            .reaper
+            .as_ref()
+            .is_some_and(|reaper| !reaper.is_finished())
+        {
             #[cfg(unix)]
             if let Ok(pid) = i32::try_from(self.pid) {
                 let pid = nix::unistd::Pid::from_raw(pid);
