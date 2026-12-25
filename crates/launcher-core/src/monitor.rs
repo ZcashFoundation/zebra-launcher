@@ -446,6 +446,9 @@ struct Run {
     told_failing: bool,
     /// The block whose `getblock` the tip tier last followed.
     followed: Option<[u8; 32]>,
+    /// The tip tier's last call failed: a probe's answer then neither refreshes the
+    /// statistics nor ends the RPC problem, since their height and best block are the tip's.
+    tip_failing: bool,
 }
 
 impl Run {
@@ -469,6 +472,7 @@ impl Run {
             told_unreadable: false,
             told_failing: false,
             followed: None,
+            tip_failing: false,
         }
     }
 
@@ -498,8 +502,10 @@ impl Run {
         self.polled.probing = self.prober.is_some() && self.probe_answers;
     }
 
-    /// Follows what the prober saw. An answer refreshes the statistics' `updated_at`, ends the
-    /// RPC problem and lets the probes stand in for the tip's cadence; a block whose `getblock`
+    /// Follows what the prober saw. An answer lets the probes stand in for the tip's cadence
+    /// and, while the tip tier's last call answered, refreshes the statistics' `updated_at` and
+    /// ends the RPC problem: a tip that keeps failing leaves its height frozen, which must not
+    /// read as fresh; a block whose `getblock`
     /// ended makes the tip due, so `getblockchaininfo` comes after the `getblock`, not beside it.
     /// A failure changes nothing it publishes: the tip tier goes back to its cadence, and its
     /// answers keep the statistics fresh and its failures are the RPC problem. The first answer of
@@ -544,11 +550,13 @@ impl Run {
                 return;
             }
             None => {
-                if problem.take().is_some() {
-                    out.rpc_error.send_replace(None);
-                }
-                if let Some((_, at)) = &mut self.tip {
-                    *at = SystemTime::now();
+                if !self.tip_failing {
+                    if problem.take().is_some() {
+                        out.rpc_error.send_replace(None);
+                    }
+                    if let Some((_, at)) = &mut self.tip {
+                        *at = SystemTime::now();
+                    }
                 }
                 if tip.block_done && self.followed != Some(tip.hash) {
                     self.followed = Some(tip.hash);
@@ -645,6 +653,9 @@ impl Run {
         hold_back: bool,
     ) {
         self.heard[answer.tier().index()] = true;
+        if let Answer::Tip(result) = &answer {
+            self.tip_failing = result.is_err();
+        }
         match answer {
             Answer::Tip(Ok(chain)) => {
                 self.tip = Some((chain, SystemTime::now()));
@@ -1535,6 +1546,56 @@ mod tests {
             "{last:?}"
         );
         assert!(runs.iter().all(|lines| warns(lines).len() <= 2), "{runs:?}");
+    }
+
+    /// A probe's answer does not stand in for a tip that keeps failing (review wave R7): the
+    /// statistics' height is the tip's, so `updated_at` stays and so does the RPC problem,
+    /// until the tip answers again.
+    #[test]
+    fn a_probe_answer_does_not_freshen_a_failing_tip() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, tip(), p, &out);
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, info(), p, &out);
+        come_back(&mut run, mempool(), p, &out);
+        let old = stats.borrow().clone().expect("published").updated_at - TIP_WHILE_PROBED;
+        run.tip.as_mut().expect("the tip answered").1 = old;
+
+        let t1 = t0 + cadence.info;
+        run.start_due(&cadence, t1, false);
+        let busy = RpcError::Rpc {
+            code: -32000,
+            message: "busy".into(),
+        };
+        come_back(&mut run, Answer::Tip(Err(busy)), p, &out);
+        let problem = p.clone();
+        assert!(problem.is_some(), "the tip's failure is the problem");
+        let answering = ProbeTip {
+            hash: [6; 32],
+            ..ProbeTip::default()
+        };
+        run.follow(&answering, p, &out);
+        assert_eq!(*p, problem, "a probe's answer leaves the problem");
+        assert_eq!(
+            stats.borrow().clone().expect("published").updated_at,
+            old,
+            "nor refreshes a frozen tip"
+        );
+
+        // The probes answer, so the tip is asked once a minute.
+        run.start_due(&cadence, t1 + TIP_WHILE_PROBED, false);
+        come_back(&mut run, tip(), p, &out);
+        assert_eq!(*p, None, "the tip's answer ends it");
+        run.tip.as_mut().expect("the tip answered").1 = old;
+        run.follow(&answering, p, &out);
+        assert!(
+            stats.borrow().clone().expect("published").updated_at > old,
+            "then the probes keep it fresh again"
+        );
     }
 
     /// A new run's prober forgets what its node's last prober saw: after a run without
