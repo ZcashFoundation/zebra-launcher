@@ -744,10 +744,7 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                     diagnostics::NodeReport {
                         info,
                         paths: files,
-                        sidecar: info
-                            .program
-                            .channel()
-                            .map(sidecar::located),
+                        sidecar: info.program.channel().map(sidecar::located),
                         status,
                         stats: stats.as_ref(),
                         rpc_error: rpc_error.as_ref(),
