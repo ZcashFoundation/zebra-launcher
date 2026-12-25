@@ -58,6 +58,8 @@ binary. Binaries are never committed.
 
 - **Fake sidecars:** `scripts/dev-sidecar.sh` (Windows: `scripts/dev-sidecar.ps1`) builds
   `fake-zebrad` and copies it into the channel sidecar locations. It takes no arguments.
+  Each copy reports its channel's pinned version, by its file name as bundled or as Tauri runs
+  it (`zeal-zebrad-beta`, without the triple).
   fake-zebrad starts fast, needs no chain state, and can be scripted into failure modes
   with the `FAKE_ZEBRAD_MODE` environment variable (`ok`, `crash`, `config-error`,
   `eos-warn`, `eos-halt`, `port-in-use`, `db-locked`, `hang-on-signal`, `stderr-flood`,

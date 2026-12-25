@@ -246,15 +246,17 @@ fn product() -> &'static str {
 /// When the fake printed `Starting zebrad`, which `/ready` counts from.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
+/// The pin of the channel whose sidecar `file_name` is: its name as Tauri runs it
+/// (`zeal-zebrad-beta`), or as bundled, with a target triple after a `-`; Stable otherwise.
 fn version_for_file_name(file_name: &str) -> &'static str {
-    let channel = if file_name.starts_with("zeal-zebrad-beta-") {
-        ZebradChannel::Beta
-    } else if file_name.starts_with("zeal-zebrad-nightly-") {
-        ZebradChannel::Nightly
-    } else {
-        ZebradChannel::Stable
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    let named = |channel: &ZebradChannel| {
+        let name = channel.sidecar_name();
+        let rest = stem.strip_prefix(name);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     };
-    channel.version()
+    let channel = [ZebradChannel::Beta, ZebradChannel::Nightly].into_iter().find(named);
+    channel.unwrap_or(ZebradChannel::Stable).version()
 }
 
 fn pinned_version() -> &'static str {
@@ -1822,6 +1824,11 @@ mod tests {
             ),
             ("zeal-zebrad-aarch64-apple-darwin", ZebradChannel::Stable),
             ("fake-zebrad", ZebradChannel::Stable),
+            // R40 (review wave): Tauri runs a sidecar under its name without the target triple.
+            ("zeal-zebrad-beta", ZebradChannel::Beta),
+            ("zeal-zebrad-nightly.exe", ZebradChannel::Nightly),
+            ("zeal-zebrad", ZebradChannel::Stable),
+            ("zeal-zebrad-betamax", ZebradChannel::Stable),
         ] {
             assert_eq!(version_for_file_name(file_name), channel.version());
         }
