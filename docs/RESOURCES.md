@@ -998,8 +998,9 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
   added again since the last tick runs under another runtime on the same folder, whose runs
   are numbered from 1 again: the old runtime's open run closes at once, with the totals of
   the hub's close of it when the channel holds it (the tick reads the channel before it
-  follows the list, and handles what it took after its borrow), and a close of a run the
-  old runtime spawned no later than that run is ignored, whenever it comes.
+  follows the list, and handles what it took after its borrow), the channel's other closes
+  of the node, of runs no tick saw, count under the old runtime then, and a close of a run
+  the old runtime spawned no later than those runs is ignored, whenever it comes.
 - **Zeal's series** has one run per session of Zeal, from the hub's row; the flush at exit
   closes it with `exact: true`, and after a crash the next start closes it with
   `exact: false`. **The computer's** has no runs.

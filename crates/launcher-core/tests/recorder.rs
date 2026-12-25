@@ -1637,6 +1637,64 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     );
 }
 
+/// Review wave R24: a node removed and added again within a tick of a run that no tick saw
+/// (a crash loop) left that run's close in the channel. It drained after the new runtime was
+/// followed, counted the run and marked its number closed, so the new runtime's runs up to
+/// that number never opened. The old runtime's closes now count under it as it is followed.
+#[test]
+fn a_node_added_again_within_a_tick_of_an_unseen_run_counts_its_new_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let old = Arc::new(FakeNode::new(&paths));
+    let new = Arc::new(FakeNode::new(&paths));
+    let (tx, rx) = recorder::channel();
+    let added_again = Arc::new(AtomicBool::new(false));
+    let nodes = {
+        let (old, new, added_again) =
+            (Arc::clone(&old), Arc::clone(&new), Arc::clone(&added_again));
+        move || {
+            if added_again.load(Ordering::SeqCst) {
+                vec![new.feed()]
+            } else {
+                vec![old.feed()]
+            }
+        }
+    };
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources(nodes));
+    recorder.tick_at(at(T0 + 10));
+
+    // The old runtime's run 4 starts and ends between two ticks, and the node is removed and
+    // added again on the same folder before the next.
+    tx.send(closed(
+        4,
+        T0 + 12,
+        sample(4, T0 + 12, T0 + 15, 5.0, 50, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    old.status
+        .send_replace(exited(4, T0 + 16, ExitClass::Crash, 1));
+    added_again.store(true, Ordering::SeqCst);
+    recorder.tick_at(at(T0 + 20));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 5.0, "run 4 counts once");
+
+    // The new runtime's run 1 counts on top.
+    new.probe.send_replace(Some(probe(1, T0 + 25)));
+    new.sample(sample(1, T0 + 25, T0 + 30, 2.0, 20, GIB));
+    recorder.tick_at(at(T0 + 30));
+    let row = node_row(&recorder).now;
+    assert_eq!((row.cpu_secs, row.read), (7.0, 70), "{row:?}");
+    let lines = runs(&new.files);
+    assert_eq!(
+        lines.iter().map(|line| line.started).collect::<Vec<_>>(),
+        [T0 + 12]
+    );
+}
+
 /// M3 review: the supervisor withdrew a run's probe before it published the run's exit, with
 /// a pid file to delete in between. A tick that fell in that window found the probe gone, the
 /// hub's close come and the previous run's exit, closed the run at once, and wrote its

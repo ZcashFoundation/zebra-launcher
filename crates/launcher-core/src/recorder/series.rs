@@ -674,7 +674,8 @@ impl NodeSeries {
     /// node removed with its data kept and added again) counts its runs and requests from
     /// the start. The open run of the old one is closed at once: with the totals of the hub's
     /// close of that run among the messages `pending`, which the old one sent as it stopped,
-    /// else with what was seen of it. Every close of a run of the old one is then late
+    /// else with what was seen of it; its other closes there, of runs no tick saw, are counted
+    /// under it too. Every close of a run of the old one is then late
     /// ([`Self::on_closed`]), however its run is numbered, so none counts twice.
     pub fn follow(&mut self, feed: NodeFeed, now: u64, pending: &[RecMsg]) {
         if !Arc::ptr_eq(&feed.requests, &self.feed.requests) {
@@ -708,6 +709,27 @@ impl NodeSeries {
                 // them: it stopped after the last tick borrowed them.
                 self.view = NodeView::of(&self.feed, None);
                 self.finish(now);
+            }
+            // Its other closes, of runs no tick saw: counted under it now, so none marks a
+            // number of the new one's closed.
+            for message in pending {
+                if let RecMsg::RunClosed {
+                    node,
+                    run,
+                    spawned_at,
+                    totals,
+                    exact,
+                } = message
+                    && *node == self.feed.id
+                {
+                    let close = Closed {
+                        run: *run,
+                        spawned_at: *spawned_at,
+                        totals: totals.clone(),
+                        exact: *exact,
+                    };
+                    self.on_closed(close, now);
+                }
             }
             self.live = None;
             self.last_closed = None;
