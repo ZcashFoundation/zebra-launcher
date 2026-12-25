@@ -661,9 +661,10 @@ impl SupervisorHandle {
 
     /// Stops zebrad (gracefully, then by force after the grace period) and
     /// waits until it has exited. Cancels a pending restart, a start sent
-    /// while an earlier stop was under way, and the starts waiting for the
-    /// stopped run's RPC ([`SupervisorError::Cancelled`]), and a start still being prepared
-    /// ([`StartOptions::stops_seen`]). Otherwise does nothing if zebrad is not running.
+    /// while an earlier stop was under way, a start waiting for a stale zebrad to exit, and the
+    /// starts waiting for the stopped run's RPC ([`SupervisorError::Cancelled`]), and a start
+    /// still being prepared ([`StartOptions::stops_seen`]). Otherwise does nothing if zebrad
+    /// is not running.
     pub async fn stop(&self) -> Result<(), SupervisorError> {
         self.stops
             .send_modify(|stops| *stops = stops.wrapping_add(1));

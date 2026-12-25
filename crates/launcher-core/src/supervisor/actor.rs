@@ -1254,8 +1254,8 @@ impl Actor {
             }
             return;
         }
-        // Nothing is running. A start waiting for a stale zebrad to exit
-        // (`pending_stale`) goes ahead: it was asked for explicitly.
+        // Nothing is running. A start waiting for a stale zebrad to exit (`pending_stale`) was
+        // cancelled above.
         if self.backoff_until.take().is_some() {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
             self.note("scheduled restart cancelled".to_string());
