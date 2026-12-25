@@ -350,6 +350,8 @@ impl Rules {
             return Some(alert(wall, AlertKind::Synced, node, text));
         }
         let limit = self.thresholds.sync_timeout;
+        // A start dated while the clock was ahead counts from when it was set right.
+        record.first_started_at = record.first_started_at.min(wall);
         let late = wall.saturating_sub(record.first_started_at) >= limit;
         if record.timed_out || record.start_height != Some(0) || !node.phase.is_active() || !late {
             return None;
@@ -729,7 +731,10 @@ impl Rules {
         for (kind, text) in errors {
             let key = format!("zeal_error:{kind}");
             let last = self.state.once.get(&key).copied();
-            let due = last.is_none_or(|last| now.wall.saturating_sub(last) >= t.zeal_error_every);
+            // One raised while the clock was ahead is no reason to wait.
+            let due = last.is_none_or(|last| {
+                last > now.wall || now.wall.saturating_sub(last) >= t.zeal_error_every
+            });
             let Some(text) = text.filter(|_| due) else {
                 continue;
             };
@@ -1395,6 +1400,38 @@ mod tests {
             "SYNC TIMEOUT alpha: not synced 4d0h after its first start"
         );
         assert_eq!(fake.step(30, syncing), []);
+    }
+
+    /// Review wave R28: a computer that booted with its clock a year ahead stored its times
+    /// then, and once the clock was set right, `now - then` read 0 for a year: SYNC TIMEOUT
+    /// and ZEAL ERROR were not raised again until it passed. A time after now is taken as now.
+    #[test]
+    fn a_time_stored_while_the_clock_was_ahead_does_not_silence_a_rule() {
+        const YEAR: u64 = 365 * DAY;
+        let mut fake = Fake::new();
+        let syncing = |wall| look(vec![running("alpha", 0, 3_000_000, wall)]);
+        fake.wall += YEAR;
+        assert_eq!(fake.step(0, syncing), []);
+        fake.wall -= YEAR;
+        assert_eq!(fake.step(30, syncing), []);
+        fake.wall += 96 * HOUR;
+        assert_eq!(kinds(&fake.step(30, syncing)), [AlertKind::SyncTimeout]);
+
+        let mut fake = Fake::new();
+        let zeal = |restarts| {
+            move |_| Observation {
+                zeal: ZealObs {
+                    restarts,
+                    ..ZealObs::default()
+                },
+                ..Observation::default()
+            }
+        };
+        fake.wall += YEAR;
+        assert_eq!(kinds(&fake.step(0, zeal(1))), [AlertKind::ZealError]);
+        fake.wall -= YEAR;
+        assert_eq!(fake.step(30, zeal(1)), []);
+        assert_eq!(kinds(&fake.step(30, zeal(2))), [AlertKind::ZealError]);
     }
 
     #[test]

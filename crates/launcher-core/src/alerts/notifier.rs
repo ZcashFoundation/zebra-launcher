@@ -451,10 +451,15 @@ impl Notifier<'_> {
     async fn heartbeat(&mut self) {
         let (t, settings) = (self.config.timing, self.settings());
         let ticking = self.ticked.elapsed() < t.stale;
+        let now = unix_secs(SystemTime::now());
+        // An alert queued while the clock was ahead has waited since it was set right.
+        for item in &mut self.outbox.items {
+            item.queued_at = item.queued_at.min(now);
+        }
         let front = self.outbox.items.front();
         let oldest = front.filter(|_| settings.webhook_url.is_some());
         let oldest = oldest.map(|item| item.queued_at);
-        let waited = oldest.map(|at| unix_secs(SystemTime::now()).saturating_sub(at));
+        let waited = oldest.map(|at| now.saturating_sub(at));
         let refusing = self.refusing() && settings.webhook_url.is_some();
         let stuck = refusing || waited.is_some_and(|secs| secs > t.stuck.as_secs());
         let (pending, dropped) = (self.outbox.items.len(), self.outbox.dropped);

@@ -102,7 +102,9 @@ Timers add up the **monotonic** time between evaluations, at most 2 minutes per 
 A laptop's suspend therefore never makes a node look stalled, and the timers start at 0 when
 Zeal starts. Only SYNC TIMEOUT, END OF SUPPORT and the hour between two ZEAL ERRORs of one kind
 read the wall clock: a sync's wall time counts the time Zeal or the computer was off, as
-consmon counts it.
+consmon counts it. A time they stored while the clock was ahead (a computer that booted with
+its clock wrong) is taken as now once the clock reads earlier, so neither waits for the
+clock to catch up.
 
 ## Sync record
 
@@ -216,7 +218,8 @@ that gives other users access 0600 and logs that once, with its path, not the UR
   and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s, no alert has
   waited over 30 min for the webhook and the webhook does not refuse every alert, as above: a
   monitor on the other end then hears of a Zeal that hangs or cannot deliver as well as of one
-  that stopped. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
+  that stopped. An alert queued while the clock was ahead has waited since the clock read
+  earlier. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
   `webhook_url` is removed wait for nothing, so they do not stop the GETs.
 - **After a panic**, or when no HTTP client can be built, a task beside the Notifier starts it
   again 30 s later from `outbox.json`, with the alerts that came in between, and adds the

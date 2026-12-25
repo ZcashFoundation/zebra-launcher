@@ -565,6 +565,32 @@ async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
     );
 }
 
+/// Review wave R28: an alert queued while the clock was a year ahead, kept in `outbox.json`,
+/// read as waiting 0 s once the clock was set right, so the heartbeat went on while the alert
+/// was stuck. A time queued after now counts from now.
+#[tokio::test]
+async fn an_alert_queued_while_the_clock_was_ahead_still_stops_the_heartbeat() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("outbox.json");
+    let ahead = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+        + 365 * 86_400;
+    let item = json!({"queued_at": ahead, "alert": alert("ahead", AlertKind::Stalled)});
+    let saved = json!({"items": [item], "dropped": 0});
+    std::fs::write(&path, saved.to_string()).expect("written");
+    let (url, mut got) = sink(vec![]).await;
+    let settings = AlertSettings {
+        heartbeat_url: Some(format!("{url}/beat/{SECRET}")),
+        ..webhook(dead())
+    };
+    let run = start(&path, settings, timing());
+    let _ticking = ticks(&run.status);
+    quiet(&mut got, STUCK).await;
+    run.end().await;
+}
+
 /// Changes the status document every 100 ms while the flag returned is set, as the Alerts task
 /// ticks.
 fn ticks(status: &watch::Sender<Arc<StatusDoc>>) -> Arc<AtomicBool> {
