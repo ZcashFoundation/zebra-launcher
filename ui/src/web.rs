@@ -249,6 +249,11 @@ fn outcome(status: u16) -> Outcome {
         504 => Outcome::Refused(
             "the proxy stopped waiting, but Zeal may still be at it: watch the node's status",
         ),
+        // The website's limits (docs/WEB.md, "Commands"): a retry fails the same way.
+        413 => Outcome::Refused(
+            "the request is too large for the website: a config may have at most 64 KiB",
+        ),
+        400 | 404 | 405 | 408 => Outcome::Refused("the website refused the request"),
         _ => Outcome::Refused("Zeal did not answer the request"),
     }
 }
@@ -712,6 +717,24 @@ mod tests {
         };
         assert_ne!(outcome(504), outcome(502));
         assert!(message.contains("may still be"), "{message}");
+    }
+
+    /// R36 (review wave): a config over 64 KiB (413), and a request the server refused (400,
+    /// 404, 405, 408), said Zeal "did not answer the request", which blames reachability while
+    /// every retry fails the same way. "Did not answer" is kept for other statuses.
+    #[test]
+    fn a_refused_or_too_large_request_says_so() {
+        let message = |status| match outcome(status) {
+            Outcome::Refused(message) => message,
+            other => panic!("{status}: {other:?}"),
+        };
+        assert!(message(413).contains("64 KiB"), "{}", message(413));
+        for status in [400, 404, 405, 408] {
+            assert!(message(status).contains("refused"), "{status}: {}", message(status));
+        }
+        for status in [500, 502] {
+            assert!(message(status).contains("did not answer"), "{status}");
+        }
     }
 
     fn parts(parts: &[(&'static str, &str)]) -> Vec<Part> {

@@ -165,7 +165,9 @@ They differ from the desktop's in a few ways:
 | 408, 413 | a body that does not arrive within 10 s, or over 16 KiB (64 KiB for `apply_config`) |
 | 503 with `Retry-After: 5` | no permit within 10 s, or Zeal is stopping |
 
-Every body but a 200's and a 422's is fixed per status and never repeats the request. A role's
+Every body but a 200's and a 422's is fixed per status and never repeats the request. The
+interface says a 413 is too large (a config at most 64 KiB), 400, 404, 405 and 408 that the
+website refused the request, and any other status that Zeal did not answer. A role's
 reads run 4 at a time, so a viewer never takes an admin's permits, and the writes 16, so "Start
 all" runs beside a long config save. The history (`get_series`, `compare_nodes`,
 `get_peer_history`) is read on the Recorder's one thread, which every session shares: a viewer's
