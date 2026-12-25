@@ -150,6 +150,8 @@ They differ from the desktop's in a few ways:
   at most 256 KiB of lines, but at least one; the next asks from the last `seq` + 1.
 - `get_series` and `compare_nodes` take at most 10 names (8 nodes, `zeal` and `machine`), each
   repeat counted once (400).
+- `free_space` answers null when the volume's free space is not read within 5 s, as on a
+  mount that stopped answering, so its read does not hold an admin read permit.
 
 | Answer | When |
 |---|---|

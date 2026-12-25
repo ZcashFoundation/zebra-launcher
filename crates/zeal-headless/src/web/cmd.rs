@@ -1,7 +1,13 @@
 //! The desktop's commands over HTTP (docs/WEB.md, "Commands"): which are routed, the role each
 //! needs, and each one run on Zeal's handles as src-tauri's commands.rs runs it.
 
-use std::{fmt::Display, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    fmt::Display,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
@@ -25,7 +31,7 @@ use launcher_types::{
     web::{Role, WebPoll},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking};
+use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking, time::timeout};
 
 use crate::config::{Config, clash};
 
@@ -36,6 +42,8 @@ const DECLARED: &str = "declared in headless.toml: edit the file and reload";
 const FOLLOWED: &str = "made by headless.toml's [releases] follow, which removes it when its \
                         release leaves the window";
 const LISTENS: &str = "the website listens there: give the status server another address";
+/// The longest `free_space` waits for a volume's free space.
+const FREE_SPACE_LIMIT: Duration = Duration::from_secs(5);
 
 macro_rules! commands {
     ($($name:ident $variant:ident $role:ident $writes:literal,)*) => {
@@ -350,8 +358,31 @@ pub async fn run(
         }
         FreeSpace => {
             let path = PathBuf::from(has(a.path)?);
-            let free = move || path.is_absolute().then(|| firstrun::free_space(&path).ok());
-            json(spawn_blocking(free).await?.flatten())
+            json(free_space(path, FREE_SPACE_LIMIT, firstrun::free_space).await)
+        }
+    }
+}
+
+/// The free bytes of `path`'s volume by `read`, when `path` is absolute and `read` answers within
+/// `limit`. A hung mount (an NFS server that stopped answering) keeps its blocking thread, not
+/// the command, so the command's read permit goes back.
+pub(super) async fn free_space(
+    path: PathBuf,
+    limit: Duration,
+    read: fn(&Path) -> io::Result<u64>,
+) -> Option<u64> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let shown = path.display().to_string();
+    match timeout(limit, spawn_blocking(move || read(&path).ok())).await {
+        Ok(read) => read.ok().flatten(),
+        Err(_) => {
+            tracing::warn!(
+                path = shown,
+                "free space not read within {limit:?}: its volume may hang"
+            );
+            None
         }
     }
 }
