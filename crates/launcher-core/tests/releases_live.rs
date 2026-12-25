@@ -15,10 +15,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::{
-    collections::BTreeSet,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_core::{
     paths::Paths,
@@ -75,7 +72,7 @@ async fn the_newest_releases_verify() {
     for (kind, source) in sources {
         let name = kind.label();
         let window = match list(&client, source.repo).await {
-            Ok(releases) => releases::window(&releases, now, KEEP, MAX_AGE_DAYS, &BTreeSet::new()),
+            Ok(releases) => releases::window(&releases, now, KEEP, MAX_AGE_DAYS),
             Err(why) => {
                 failures.push(format!("{name} ({}): {why}", source.repo));
                 continue;
