@@ -219,6 +219,15 @@ pub struct ProbeTip {
     pub counts: ProbeCounts,
 }
 
+impl ProbeTip {
+    /// Whether the node's probes tell nothing to compare: it has no
+    /// `getbestblockheightandhash`, or they failed [`KEPT_FAILING`] times in a row.
+    pub fn tells_nothing(&self) -> bool {
+        let kept_failing = (self.failing.as_ref()).is_some_and(|f| f.in_a_row >= KEPT_FAILING);
+        self.unsupported || kept_failing
+    }
+}
+
 /// A failed probe, which the Monitor logs and shows nowhere else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeFailure {

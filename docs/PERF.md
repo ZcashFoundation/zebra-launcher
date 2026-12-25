@@ -58,6 +58,13 @@ what the rules see of the nodes:
 So a syncing node never enters, gets no probe and no `getblock`, and keeps the monitor's usual
 polls. Each member keeps the tick of the grid it entered at, which its warm-up counts from.
 
+A network is measured, and its members probed, once two members have
+`getbestblockheightandhash` (a node that answers it `-32601` does not count). A member whose
+probes tell nothing, one without the method or whose probes failed 6 times in a row, is left
+out of the records and of the nodes whose blocks the figures share; one whose probes keep
+failing is still probed, and counts again once they answer. A new run forgets an earlier run's
+probe failures.
+
 ## The prober
 
 The prober waits for each tick of the grid (`interval_at(epoch + k·tick)`, with

@@ -114,7 +114,8 @@
 //! `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>` makes every call of that method
 //! wait that long before its answer (the connection is closed after 10 s),
 //! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
-//! the JSON-RPC error `-32000`; several methods are separated by commas. Such
+//! the JSON-RPC error `-32000`, or `FAKE_ZEBRAD_FAIL_CODE`'s, after the first
+//! `FAKE_ZEBRAD_FAIL_AFTER` calls (0 by default); several methods are separated by commas. Such
 //! a call is counted as it arrives. `FAKE_ZEBRAD_RPC_DELAY_MS=N` makes every
 //! counted call wait `N` ms before its answer, and `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N`
 //! makes `getblock` wait `N` ms more, for the perf prober's tests.
@@ -1271,11 +1272,17 @@ async fn handle_rpc(body: &[u8]) -> Value {
             };
             let delay = env_u64("FAKE_ZEBRAD_RPC_DELAY_MS", 0).saturating_add(getblock);
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
+            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method)
+                && previous >= env_u64("FAKE_ZEBRAD_FAIL_AFTER", 0)
+            {
+                let code = std::env::var("FAKE_ZEBRAD_FAIL_CODE")
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(-32000);
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": "simulated failure" },
+                    "error": { "code": code, "message": "simulated failure" },
                 });
             }
             if method == "getdeprecationinfo"

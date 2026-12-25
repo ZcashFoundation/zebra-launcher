@@ -837,6 +837,12 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
                 let requests = Arc::clone(&config.requests);
                 let client = RpcClient::counted(addr, config.cookie_file.clone(), requests);
                 out.rpc.send_replace(Some(client.clone()));
+                // An earlier run's probe failures do not hold this one out of its probe set,
+                // which may not probe it to clear them.
+                out.probe.send_if_modified(|tip| {
+                    (tip.failing, tip.unsupported) = (None, false);
+                    false
+                });
                 current.insert(Run::new(client, run_id))
             }
         };
