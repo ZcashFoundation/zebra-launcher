@@ -225,7 +225,10 @@ mod tests {
         assert_eq!(lines.lines().count(), 2);
         fs::remove_dir_all(&old).expect("removed");
         append(&path, &[alert("third")], 1).expect("appended");
-        assert_eq!(fs::read_to_string(&old).expect("rotated").lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(&old).expect("rotated").lines().count(),
+            2
+        );
         assert_eq!(fs::read_to_string(&path).expect("there").lines().count(), 1);
     }
 }

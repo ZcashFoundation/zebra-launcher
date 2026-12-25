@@ -255,7 +255,9 @@ fn version_for_file_name(file_name: &str) -> &'static str {
         let rest = stem.strip_prefix(name);
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     };
-    let channel = [ZebradChannel::Beta, ZebradChannel::Nightly].into_iter().find(named);
+    let channel = [ZebradChannel::Beta, ZebradChannel::Nightly]
+        .into_iter()
+        .find(named);
     channel.unwrap_or(ZebradChannel::Stable).version()
 }
 

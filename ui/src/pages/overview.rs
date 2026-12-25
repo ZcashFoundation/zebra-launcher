@@ -41,14 +41,23 @@ pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
         n => format!("{n} nodes"),
     };
     let counts = [
-        (count(|p| matches!(p, Phase::Starting | Phase::Running)), "running"),
+        (
+            count(|p| matches!(p, Phase::Starting | Phase::Running)),
+            "running",
+        ),
         (count(|p| matches!(p, Phase::Backoff { .. })), "restarting"),
         (count(|p| matches!(p, Phase::Failed { .. })), "failed"),
-        (count(|p| matches!(p, Phase::Stopped | Phase::Stopping)), "stopped"),
+        (
+            count(|p| matches!(p, Phase::Stopped | Phase::Stopping)),
+            "stopped",
+        ),
     ];
     let counts = counts.into_iter().filter(|(n, _)| *n > 0);
     let parts = counts.map(|(n, word)| format!("{n} {word}"));
-    std::iter::once(nodes).chain(parts).collect::<Vec<_>>().join(" · ")
+    std::iter::once(nodes)
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Starts (`starting`) or stops `nodes` through `act`, the node's start or stop call, each

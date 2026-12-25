@@ -730,7 +730,11 @@ mod tests {
         };
         assert!(message(413).contains("64 KiB"), "{}", message(413));
         for status in [400, 404, 405, 408] {
-            assert!(message(status).contains("refused"), "{status}: {}", message(status));
+            assert!(
+                message(status).contains("refused"),
+                "{status}: {}",
+                message(status)
+            );
         }
         for status in [500, 502] {
             assert!(message(status).contains("did not answer"), "{status}");

@@ -376,7 +376,11 @@ mod tests {
         let held = Some((want(SeriesKind::CpuCores), Kind::default()));
         assert!(drawn(&held, Some(&want(SeriesKind::CpuCores))).is_some());
         assert!(drawn(&held, Some(&want(SeriesKind::Memory))).is_none());
-        let other = (SeriesKind::CpuCores, Range::Hour1, vec!["zebrad-b".to_owned()]);
+        let other = (
+            SeriesKind::CpuCores,
+            Range::Hour1,
+            vec!["zebrad-b".to_owned()],
+        );
         assert!(drawn(&held, Some(&other)).is_none());
         assert!(drawn(&held, None).is_none());
     }

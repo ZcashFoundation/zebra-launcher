@@ -1714,13 +1714,19 @@ mod tests {
         let all = &["alpha", "bravo", "charlie"];
         let forked = split(&["alpha", "bravo"], &["charlie"]);
         fake.step(30, herd(all, vec![forked.clone()]));
-        assert_eq!(splits(fake.step(30, herd(all, vec![forked.clone()]))).len(), 1);
+        assert_eq!(
+            splits(fake.step(30, herd(all, vec![forked.clone()]))).len(),
+            1
+        );
         let raised = fake.wall;
         // alpha is removed: the same fork, now bravo vs charlie, is the same split.
         fake.rules.state.forget(&id("alpha"));
         let left = &["bravo", "charlie"];
         let fewer = split(&["bravo"], &["charlie"]);
-        assert_eq!(splits(fake.run(5 * MIN, herd(left, vec![fewer.clone()]))), [""; 0]);
+        assert_eq!(
+            splits(fake.run(5 * MIN, herd(left, vec![fewer.clone()]))),
+            [""; 0]
+        );
         let since = fake.rules.state.split_since(Network::Mainnet, &fewer);
         assert_eq!(since, Some(raised));
         // Then bravo is removed too, and the split ends: its nodes that are left resolve it.

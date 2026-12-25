@@ -1258,7 +1258,12 @@ mod tests {
         come_back(&mut run, tip(), p, &out);
         run.start_due(&cadence, t0, false);
         come_back(&mut run, mempool(), p, &out);
-        come_back(&mut run, Answer::Info(Err(RpcError::EmptyResponse)), p, &out);
+        come_back(
+            &mut run,
+            Answer::Info(Err(RpcError::EmptyResponse)),
+            p,
+            &out,
+        );
         assert_eq!(*stats.borrow(), None, "getinfo failed");
         run.start_due(&cadence, t0 + cadence.info, false);
         come_back(&mut run, info(), p, &out);
