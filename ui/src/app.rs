@@ -634,8 +634,9 @@ impl AppState {
 
     /// Folds a batch of `node`'s log lines into its state. A gap marker in it asks `log_history`
     /// for the lines it stands for, which take their places in the node's log as they come
-    /// (seed 30). A batch that lands once the node left the list (sent before its subscription
-    /// ended) is dropped, and so is the answer to a gap's read.
+    /// (seed 30), except on the website, where the lines are lost ([`backend::fills_log_gaps`]).
+    /// A batch that lands once the node left the list (sent before its subscription ended) is
+    /// dropped, and so is the answer to a gap's read.
     fn record_logs(&self, node: NodeState, batch: Vec<LogLine>) {
         self.record_logs_at(node, batch, clock::now());
     }
@@ -645,7 +646,8 @@ impl AppState {
         if node.is_disposed() {
             return;
         }
-        if let Some(since) = node.record_logs_at(batch, now) {
+        let gap = node.record_logs_at(batch, now);
+        if let Some(since) = gap.filter(|_| backend::fills_log_gaps(backend::get())) {
             let state = *self;
             let id = node.id();
             spawn_local(async move {

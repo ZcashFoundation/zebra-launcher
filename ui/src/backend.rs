@@ -60,6 +60,14 @@ pub fn writes(backend: Backend, admin: bool) -> bool {
     backend != Backend::Web || admin
 }
 
+/// Whether a gap marker in a log batch on `backend` is worth a `log_history` read for its lines.
+/// On the desktop the stream skipped lines the node's ring still holds. The website's page reads
+/// the log by `log_history` already, so its gap marker means the ring lost the lines: the read
+/// would bring back up to 256 KiB the page has, and nothing else.
+pub fn fills_log_gaps(backend: Backend) -> bool {
+    backend != Backend::Web
+}
+
 fn has_web_meta() -> bool {
     web_sys::window()
         .and_then(|window| window.document())
@@ -89,6 +97,13 @@ pub async fn listen_raw(event: &str, handler: &js_sys::Function) -> Result<(), J
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_websites_page_leaves_log_gaps_unfilled() {
+        assert!(fills_log_gaps(Backend::Tauri));
+        assert!(fills_log_gaps(Backend::Mock));
+        assert!(!fills_log_gaps(Backend::Web));
+    }
 
     #[test]
     fn tauri_wins_then_the_websites_page() {

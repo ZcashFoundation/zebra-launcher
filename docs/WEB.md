@@ -146,7 +146,8 @@ They differ from the desktop's in a few ways:
 - `add_node` and `update_node` refuse a bundled zebrad, which only the desktop has (422).
 - What `headless.toml` names is the file's ([What headless.toml owns](#what-headlesstoml-owns)).
 - `log_history` answers from `since` as the desktop's stream starts: a gap marker for the lines
-  the ring of 2,000 lost, and the whole ring for a `since` past its newest line. An answer holds
+  the ring of 2,000 lost (the page shows the marker and asks for nothing more), and the whole
+  ring for a `since` past its newest line. An answer holds
   at most 256 KiB of lines, but at least one; the next asks from the last `seq` + 1.
 - `get_series` and `compare_nodes` take at most 10 names (8 nodes, `zeal` and `machine`), each
   repeat counted once (400).
