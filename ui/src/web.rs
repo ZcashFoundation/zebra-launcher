@@ -279,7 +279,18 @@ pub async fn invoke(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue> {
         feed.writes -= u32::from(write);
         feed.due |= write;
     });
+    if cmd == "list_nodes" {
+        // Its caller applies this list now, with no await between: the next poll feeds its
+        // own list, so a list older than the last poll's cannot stay.
+        with(|feed| forget_nodes(&mut feed.last));
+    }
     js_sys::JSON::parse(&text?)
+}
+
+/// Forgets the last poll's node list in its parts `last`: the next poll feeds its list again,
+/// over a list applied outside the polls (`list_nodes`), which may be older.
+fn forget_nodes(last: &mut HashSet<Part>) {
+    last.retain(|part| part.0 != NODES);
 }
 
 /// Keeps `handler` for the `event`s the polls feed.
@@ -745,6 +756,19 @@ mod tests {
             .map(|index| changed[index].1.as_str())
             .collect();
         assert_eq!(feeds, ["[a,b,c]", "b2", "c1", "test1", "t1"]);
+    }
+
+    /// R17: a `list_nodes` answer applied outside the polls (after an add, or a change this
+    /// window made) can be older than the last poll's: it brought back a node removed
+    /// meanwhile, and every later poll equalled the last, so the ghost stayed. Applying such a
+    /// list forgets the last poll's node list, and the next poll feeds its own again.
+    #[test]
+    fn a_list_from_outside_the_polls_is_corrected_by_the_next_poll() {
+        let answer = parts(&[(NODES, "[a]"), (STATUS, "a1"), (TICK, "t1")]);
+        let mut last: HashSet<Part> = answer.iter().cloned().collect();
+        assert_eq!(fed(&last, &answer).collect::<Vec<_>>(), [2], "only the tick");
+        forget_nodes(&mut last);
+        assert_eq!(fed(&last, &answer).collect::<Vec<_>>(), [0, 2], "the list again");
     }
 
     #[test]
