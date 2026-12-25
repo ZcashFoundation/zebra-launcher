@@ -698,14 +698,13 @@ async fn a_taken_light_wallet_port_fails_without_restarting() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// Starts a fake in `crash` mode. It exits right after its RPC opens, so the
-/// monitor may find the run ready before the exit reaches the actor: `start`
-/// either succeeds or learns of the exit; the crash is handled the same way
-/// afterwards, which is what these tests check.
+/// Starts a fake in `crash` mode. It exits before its RPC opens, so `start`
+/// learns of the exit; the crash is then handled as any other, which is what
+/// these tests check.
 async fn start_a_crashing_fake(handle: &SupervisorHandle) {
     match within(handle.start()).await {
-        Ok(()) | Err(SupervisorError::ExitedDuringStart(_)) => {}
-        Err(err) => panic!("start: {err}"),
+        Err(SupervisorError::ExitedDuringStart(_)) => {}
+        other => panic!("start: {other:?}"),
     }
 }
 
@@ -1608,7 +1607,7 @@ async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
     fx.config.restart.max_crashes = 2;
     let handle = fx.spawn();
     let counts = handle.watch_log_counts();
-    // Run 1 crashes once its RPC opens, so the start may learn of the exit.
+    // Run 1 crashes before its RPC opens, so the start learns of the exit.
     let _start = within(handle.send_start(StartOptions::default()))
         .await
         .expect("the start is sent");

@@ -21,7 +21,7 @@ use std::{
 };
 
 use launcher_core::{
-    alerts::{self, AlertsConfig, Thresholds, digest::arrival_text},
+    alerts::{self, AlertsConfig, Thresholds, actor::RULES_EVERY, digest::arrival_text},
     geo::GeoView,
     herd::{self, HerdConfig},
     monitor::Cadence,
@@ -469,6 +469,21 @@ impl Zeal {
         found.into_iter().flatten().collect()
     }
 
+    /// The alerts raised by the time the task has published `docs` more status documents. A
+    /// tick sends its step's alerts before it publishes its document, so these are every alert
+    /// of those ticks, with no window of time to guess: `docs` of `2 * RULES_EVERY` cover at
+    /// least two steps of the rules.
+    async fn settled(&mut self, docs: u64) -> Vec<Alert> {
+        self.status.borrow_and_update();
+        within_limit(ALERT_WITHIN, &format!("{docs} status documents"), async {
+            for _ in 0..docs {
+                self.status.changed().await.expect("the task runs");
+            }
+        })
+        .await;
+        std::iter::from_fn(|| self.alerts.try_recv().ok()).collect()
+    }
+
     /// The alerts raised over `secs` seconds.
     async fn during(&mut self, secs: u64) -> Vec<Alert> {
         let mut raised = Vec::new();
@@ -655,7 +670,9 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let error = zeal.next(AlertKind::ZealError).await;
     assert!(error.text.contains("restart"), "{}", error.text);
     assert_eq!(zeal.restarts.load(Ordering::SeqCst), 1);
-    let again = zeal.during(3).await;
+    // Two steps of the restarted task's rules.
+    let steps = 2 * RULES_EVERY;
+    let again = zeal.settled(steps).await;
     let resent = |a: &&Alert| matches!(a.kind, AlertKind::Retired | AlertKind::GaveUp);
     assert_eq!(again.iter().filter(resent).count(), 0, "{again:?}");
     // The usual step at an end of support, or after a give-up: their phases stay Failed.
@@ -664,7 +681,7 @@ async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
             .await
             .expect("deleted");
     }
-    let again = zeal.during(3).await;
+    let again = zeal.settled(steps).await;
     assert_eq!(again.iter().filter(resent).count(), 0, "{again:?}");
     let doc = zeal.status.borrow().clone();
     let kinds: Vec<_> = doc.alerts.iter().map(|a| a.kind).collect();
