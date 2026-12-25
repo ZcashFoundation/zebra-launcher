@@ -639,7 +639,11 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
 ```rust
 pub struct DataDir {
     pub node: NodeId,
+    /// The folder of the node's chain database.
     pub path: PathBuf,
+    /// The node's data folder, which holds `path` and exists from the node's add: before the
+    /// chain exists its volume is read, but never a folder above it.
+    pub data_dir: PathBuf,
 }
 
 impl MachineSampler {
@@ -665,7 +669,9 @@ impl MachineSampler {
   volume listing the nodes it holds, and publishes them.
 - **macOS host port.** The reader takes the host port with `mach_host_self` once and keeps
   it, because each call adds a send right.
-- **End.** The task ends when every receiver is dropped.
+- **End.** The task ends when every receiver is dropped; when the reader answers
+  `Unsupported` (the platform has no reader), leaving the last value, `None`; or when the
+  reader panics while reading the CPU and memory, after publishing `None`.
 
 ### Publishing to the UI
 
