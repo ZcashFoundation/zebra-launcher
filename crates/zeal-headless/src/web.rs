@@ -96,15 +96,29 @@ pub async fn spawn(
     // which `config` holds before any SIGHUP: a `[releases]` or `[map] geoip` change waits for a
     // restart.
     let started = Arc::clone(&config.borrow());
-    let core = Arc::new((zeal, paths, running, started));
+    let core = Arc::new(Core {
+        zeal,
+        paths,
+        running,
+        started: Arc::clone(&started),
+    });
     let run: Run = Arc::new(move |cmd, args, role| {
         let core = Arc::clone(&core);
         Box::pin(async move {
-            let file = Arc::clone(&core.2.borrow());
-            cmd::run(cmd, args, role, &core.0, &core.1, file, &core.3).await
+            let file = Arc::clone(&core.running.borrow());
+            cmd::run(
+                cmd,
+                args,
+                role,
+                &core.zeal,
+                &core.paths,
+                file,
+                &core.started,
+            )
+            .await
         })
     });
-    let site = Arc::new(Site::new(&EMBEDDED, config, run));
+    let site = Arc::new(Site::new(&EMBEDDED, config, started, run));
     let (counted, writes) = (Arc::clone(&site), Arc::clone(&site.writes));
     let route = move |request| Arc::clone(&site).route(request);
     let task = tokio::spawn(async move {
@@ -163,6 +177,15 @@ impl Body for Held {
     }
 }
 
+/// What the website's commands run on: Zeal's handles and directories, the config applied, and
+/// the config Zeal started with.
+struct Core {
+    zeal: Zeal,
+    paths: Paths,
+    running: watch::Receiver<Arc<Config>>,
+    started: Arc<Config>,
+}
+
 /// The website, which its connections share.
 struct Site {
     assets: &'static Assets,
@@ -179,8 +202,12 @@ struct Site {
 }
 
 impl Site {
-    fn new(assets: &'static Assets, config: watch::Receiver<Arc<Config>>, run: Run) -> Self {
-        let started = Arc::clone(&config.borrow());
+    fn new(
+        assets: &'static Assets,
+        config: watch::Receiver<Arc<Config>>,
+        started: Arc<Config>,
+        run: Run,
+    ) -> Self {
         let (sessions, counts) = (Sessions::new(config), Counts::default());
         Self {
             assets,
@@ -276,8 +303,6 @@ impl Site {
                     version: env!("CARGO_PKG_VERSION").into(),
                     ui_build: self.assets.build.map(Into::into),
                     default_data_dir: self.started.data_dir.display().to_string(),
-                    // zeal-headless runs on Linux only, where Zebra and Zakura publish binaries.
-                    releases_offered: true,
                 });
                 self.json(StatusCode::OK, json)
             }

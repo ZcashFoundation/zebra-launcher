@@ -95,7 +95,13 @@ fn serve(site: &'static Assets) -> SocketAddr {
             tx.send(listener.local_addr().expect("the port is bound"))
                 .expect("the test waits for the address");
             let (_keep, config) = watch::channel(config(""));
-            let site = Arc::new(Site::new(site, config, fake(watch::channel(true).1).0));
+            let started = Arc::clone(&config.borrow());
+            let site = Arc::new(Site::new(
+                site,
+                config,
+                started,
+                fake(watch::channel(true).1).0,
+            ));
             let route = move |request| Arc::clone(&site).route(request);
             http::serve(listener, 64, route).await;
         });
@@ -418,7 +424,8 @@ impl Web {
         let (config, loaded) = watch::channel(config(&tokens(admin, viewer)));
         let (open, gate) = watch::channel(true);
         let (run, ran) = fake(gate);
-        let site = Arc::new(Site::new(site(), loaded, run));
+        let started = Arc::clone(&loaded.borrow());
+        let site = Arc::new(Site::new(site(), loaded, started, run));
         Self {
             site,
             config,

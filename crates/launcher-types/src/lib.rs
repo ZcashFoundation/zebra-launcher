@@ -9,7 +9,6 @@ use std::{
     fmt,
     net::SocketAddr,
     ops::RangeInclusive,
-    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -142,38 +141,23 @@ impl LogLevel {
             LogLevel::Error => "ERROR",
         }
     }
+
+    /// The level `s` names, as `tracing` writes it; `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "TRACE" => Some(LogLevel::Trace),
+            "DEBUG" => Some(LogLevel::Debug),
+            "INFO" => Some(LogLevel::Info),
+            "WARN" => Some(LogLevel::Warn),
+            "ERROR" => Some(LogLevel::Error),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// The error returned when a string is not one of the five `tracing` levels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownLogLevel(pub String);
-
-impl fmt::Display for UnknownLogLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown log level {:?}", self.0)
-    }
-}
-
-impl std::error::Error for UnknownLogLevel {}
-
-impl FromStr for LogLevel {
-    type Err = UnknownLogLevel;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "TRACE" => Ok(LogLevel::Trace),
-            "DEBUG" => Ok(LogLevel::Debug),
-            "INFO" => Ok(LogLevel::Info),
-            "WARN" => Ok(LogLevel::Warn),
-            "ERROR" => Ok(LogLevel::Error),
-            other => Err(UnknownLogLevel(other.to_string())),
-        }
     }
 }
 

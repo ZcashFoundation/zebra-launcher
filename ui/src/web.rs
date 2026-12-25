@@ -502,9 +502,10 @@ pub fn is_admin() -> bool {
     })
 }
 
-/// Whether the server runs the releases Zeal downloads.
+/// Whether the server runs the releases Zeal downloads: zeal-headless runs on Linux only, where
+/// Zebra and Zakura publish binaries, so once the session is read it always does.
 pub fn releases_offered() -> bool {
-    with(|feed| feed.session.as_ref().is_some_and(|s| s.releases_offered))
+    with(|feed| feed.session.is_some())
 }
 
 /// A text of the session's, `""` before it is read.
@@ -614,7 +615,6 @@ mod tests {
             version: "1.0.0".into(),
             ui_build: Some("abc".into()),
             default_data_dir: "/var/lib/zeal".into(),
-            releases_offered: true,
         };
         let renewed = WebSession {
             expires_in: 28_800,
