@@ -37,6 +37,7 @@ use launcher_core::{
 use launcher_types::{NodeId, NodeInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::app_state::AppState;
@@ -178,11 +179,14 @@ pub(crate) fn try_state<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<AppStat
 }
 
 /// Starts everything. A failure is logged, shown in an error dialog, and ends
-/// the app with exit code 1 rather than panicking inside the event loop.
+/// the app with exit code 1 rather than panicking inside the event loop. A quit signal during
+/// the start, which runs on the blocked event loop, ends a wait for another Zeal to exit, and
+/// no node is started: the exit flow runs once the loop does.
 fn setup(app: &AppHandle, visibility: &Visibility) {
-    quit_on_signals(app);
-    match tauri::async_runtime::block_on(start(app)) {
-        Ok(state) => {
+    let quit = quit_on_signals(app);
+    match tauri::async_runtime::block_on(start(app, quit.clone())) {
+        Ok(None) => tracing::info!("quit while waiting for another Zeal to exit; nothing started"),
+        Ok(Some(state)) => {
             app.manage(state.clone());
             // One snapshot of the settings and the nodes decides who starts
             // which node at launch.
@@ -192,6 +196,10 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
             bridge::forward_ticks(app.clone(), &state, visibility);
             bridge::forward_herd(app.clone(), &state.herd, visibility);
             tray::install(app, &state);
+            if *quit.borrow() {
+                tracing::info!("quit during the start; no node is started");
+                return;
+            }
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
                     tauri::async_runtime::spawn(start_in_background(state.clone(), node));
@@ -209,9 +217,12 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
 /// Quits through the exit flow ([`exit::on_run_event`]) at SIGTERM, SIGINT and SIGHUP
 /// ([`launcher_core::exit::QuitSignals`]), as the tray's Quit does: a logout, a shutdown or a
 /// `kill` would otherwise end Zeal without stopping its nodes or writing their history.
-/// SIGINT and SIGHUP that Zeal was started with ignored (`nohup zeal &`) stay ignored.
-fn quit_on_signals(app: &AppHandle) {
+/// SIGINT and SIGHUP that Zeal was started with ignored (`nohup zeal &`) stay ignored. The
+/// receiver holds true from the first signal on, for the start, which runs on the event loop
+/// and so does not see the exit until it is done.
+fn quit_on_signals(app: &AppHandle) -> watch::Receiver<bool> {
     let app = app.clone();
+    let (quit, quitting) = watch::channel(false);
     tauri::async_runtime::spawn(async move {
         let mut signals = match launcher_core::exit::QuitSignals::new() {
             Ok(signals) => signals,
@@ -222,9 +233,11 @@ fn quit_on_signals(app: &AppHandle) {
         };
         while let Some(signal) = signals.next().await {
             tracing::info!(signal, "quitting on a signal; the nodes stop first");
+            quit.send_replace(true);
             app.exit(0);
         }
     });
+    quitting
 }
 
 /// How long the startup error dialog may stay unanswered before the launcher
@@ -288,8 +301,12 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
 
 /// The startup sequence up to a running registry, whose actors
 /// [`launcher_core::zeal::start`] starts. Runs inside the Tokio runtime, which
-/// the registry, its nodes' actors and the settings actor need.
-async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
+/// the registry, its nodes' actors and the settings actor need. `None` when `quit` turned
+/// true while it waited for another Zeal to exit.
+async fn start(
+    app: &AppHandle,
+    quit: watch::Receiver<bool>,
+) -> Result<Option<AppState>, StartupError> {
     let paths = paths::resolve(app)?;
     // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
     // of the P2P threads, whose messages may hold a peer's IP.
@@ -310,7 +327,10 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     );
 
     // Before anything is read: a second Zeal would run the same nodes.
-    let instance = match instance::claim(&paths, instance::HANDOFF).await {
+    let Some(claimed) = instance::claim_unless_quit(&paths, instance::HANDOFF, quit).await else {
+        return Ok(None);
+    };
+    let instance = match claimed {
         Ok(lock) => Some(lock),
         Err(err @ ClaimError::AlreadyRunning { .. }) => {
             return Err(StartupError::AlreadyRunning(err));
@@ -334,7 +354,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         headless: None,
     })
     .await?;
-    Ok(AppState::new(paths, started, instance))
+    Ok(Some(AppState::new(paths, started, instance)))
 }
 
 /// Who starts which node at launch. Decided once, from one snapshot of the

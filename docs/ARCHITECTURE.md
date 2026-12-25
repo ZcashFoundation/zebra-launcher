@@ -956,7 +956,10 @@ second launch / macOS dock with no app state (startup running or failed) -> wind
   anyway. The next Zeal to take the lock empties the file, and a launch waiting on the
   mark stops as soon as it is gone, so of two launches while quitting the one that loses
   the race is refused once the other starts. A second shutdown (`RunEvent::Exit`) writes
-  its mark over the first, so the file is never empty meanwhile.
+  its mark over the first, so the file is never empty meanwhile. The startup runs on the
+  event loop, which sees no exit until it is done, so a quit signal (SIGTERM, SIGINT,
+  SIGHUP) meanwhile ends that wait at once (`instance::claim_unless_quit`), and one that
+  comes later in the startup keeps the nodes set to start at launch from starting.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
   hidden and a native error dialog names the error (for a directory that cannot be
   created, that directory) and the log directory, except for a paths error, which comes
