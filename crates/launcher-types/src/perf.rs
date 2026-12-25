@@ -98,7 +98,7 @@ pub enum Rtt {
     Skipped,
 }
 
-/// A node's values over a set of blocks (launcher-core's `perf::stats::distribution`).
+/// A node's values over a set of blocks ([`stats::distribution`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Distribution {
     pub n: usize,

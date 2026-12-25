@@ -6,7 +6,7 @@ describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and p
 Alerts task keeps, and the records it makes of what the probers see, one per block
 (`perf/tracker.rs`), which the Recorder stores for the 7 days the statistics read, the
 statistics over them
-(`perf/stats.rs`), and the figures the status document and the digest show, with the
+(`crates/launcher-types/src/perf/stats.rs`, which the UI's mock uses too), and the figures the status document and the digest show, with the
 Performance page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
 [zeal-headless](HEADLESS.md#config); on the desktop, Settings' "Measure block arrival while 2
@@ -206,7 +206,7 @@ starts ([Figures](#figures)). No address is stored: nodes are named by id.
 
 ## Statistics
 
-`perf/stats.rs` ports perf.zfnd.org's statistics from zebra-perf-stats' `dashboard.py` and
+`launcher_types::perf::stats` ports perf.zfnd.org's statistics from zebra-perf-stats' `dashboard.py` and
 `report.py` (at 37662c3e38, the code behind the live page), and adds two for the arrival lag.
 They are pure functions over plain values.
 
@@ -345,7 +345,7 @@ network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 `perf/tracker.rs`'s tests cover each rule of [Records](#records), and a seeded simulation of
 20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
 errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
-`perf/stats.rs`'s tests check perf.zfnd.org's own test vectors and the golden fixture
+`launcher_types::perf::stats`' tests check perf.zfnd.org's own test vectors and the golden fixture
 ([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 
