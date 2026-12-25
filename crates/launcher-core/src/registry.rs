@@ -867,6 +867,41 @@ impl LinkCheck {
         }
     }
 
+    /// Checks the data folder `node` names, chosen by the user, in a blocking
+    /// task: that Zeal can write there ([`firstrun::check_chosen_dir`]),
+    /// giving up after the limit, and, when it is not the node's default
+    /// folder, [`Self::check`]. Returns the free space there and whether it is
+    /// the default.
+    async fn check_chosen(
+        &self,
+        node: NodeSpec,
+        others: Vec<NodeSpec>,
+        paths: Paths,
+    ) -> Result<(Option<u64>, bool), NodeError> {
+        let dir = node.data_dir(&paths);
+        let own = node.paths(&paths).data_dir().to_path_buf();
+        let check_dir = dir.clone();
+        let check = blocking(move || {
+            firstrun::check_chosen_dir(&check_dir, &own).map_err(io::Error::other)
+        });
+        let limit = self.limit;
+        let (free, is_default) = tokio::time::timeout(limit, check)
+            .await
+            .map_err(|_| {
+                NodeError::Failed(format!(
+                    "{} did not answer within {limit:?}; if it is on a network drive, check that \
+                     the drive is reachable, then try again",
+                    dir.display()
+                ))
+            })?
+            .map_err(|err| NodeError::Failed(err.to_string()))?;
+        if !is_default {
+            // With links resolved, the folder may be no other node's either.
+            self.check(node, others, paths).await?;
+        }
+        Ok((free, is_default))
+    }
+
     /// Checks `node` against `others` with every folder resolved, and a Zakura
     /// node's chain state ([`nodes::check_zakura_state`]), in a
     /// blocking task. A folder that does not answer within the limit (another
@@ -1109,8 +1144,7 @@ impl RegistryHandle {
     /// exists, [`crate::firstrun::volume_within`] measures the nearest folder
     /// that does, up to the data folder.
     pub fn watch_data_dirs(&self) -> watch::Receiver<Vec<resources::DataDir>> {
-        let mut summaries = self.watch_summaries();
-        let dirs = |summaries: &[NodeSummary]| -> Vec<resources::DataDir> {
+        self.derive(|summaries| {
             summaries
                 .iter()
                 .map(|summary| {
@@ -1122,8 +1156,18 @@ impl RegistryHandle {
                     }
                 })
                 .collect()
-        };
-        let (tx, rx) = watch::channel(dirs(&summaries.borrow_and_update()));
+        })
+    }
+
+    /// `f` of the node summaries, kept up to date by a task until the
+    /// registry or every receiver is gone; the receiver hears of a change of
+    /// the value only. Must be called inside a Tokio runtime.
+    fn derive<T: PartialEq + Send + Sync + 'static>(
+        &self,
+        f: impl Fn(&[NodeSummary]) -> T + Send + 'static,
+    ) -> watch::Receiver<T> {
+        let mut summaries = self.watch_summaries();
+        let (tx, rx) = watch::channel(f(&summaries.borrow_and_update()));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1132,7 +1176,7 @@ impl RegistryHandle {
                     },
                     () = tx.closed() => return,
                 }
-                let next = dirs(&summaries.borrow_and_update());
+                let next = f(&summaries.borrow_and_update());
                 tx.send_if_modified(|current| {
                     let changed = *current != next;
                     if changed {
@@ -1227,34 +1271,15 @@ impl RegistryHandle {
         let node = self.node(id)?;
         let _data = node.gates.data_change_permit().map_err(NodeError::Failed)?;
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
-        let dir = PathBuf::from(path);
-        let check_dir = dir.clone();
-        let default = node.paths.data_dir().to_path_buf();
-        let check = tokio::task::spawn_blocking(move || {
-            firstrun::check_chosen_dir(&check_dir, &default).map_err(NodeError::Failed)
-        });
-        let limit = self.links.limit;
-        let (free, is_default) = tokio::time::timeout(limit, check)
-            .await
-            .map_err(|_| {
-                NodeError::Failed(format!(
-                    "{} did not answer within {limit:?}; if it is on a network drive, check that \
-                     the drive is reachable, then try again",
-                    dir.display()
-                ))
-            })?
-            .map_err(|err| NodeError::Failed(err.to_string()))??;
-        if !is_default {
-            // With links resolved, the folder may be no other node's either.
-            let next = NodeSpec {
-                data_dir: Some(path.to_string()),
-                ..node.spec()
-            };
-            let others = self.nodes().iter().map(NodeHandle::spec).collect();
-            self.links
-                .check(next, others, node.launcher.clone())
-                .await?;
-        }
+        let next = NodeSpec {
+            data_dir: Some(path.to_string()),
+            ..node.spec()
+        };
+        let others = self.nodes().iter().map(NodeHandle::spec).collect();
+        let (free, is_default) = self
+            .links
+            .check_chosen(next, others, node.launcher.clone())
+            .await?;
         let dir = (!is_default).then(|| path.to_string());
         let id = id.clone();
         let info = self.ask(|reply| Cmd::SetDataDir { id, dir, reply }).await?;
@@ -1458,7 +1483,7 @@ impl RegistryHandle {
     /// phases of the nodes on a bundled program, kept up to date by a task
     /// until the receiver or the registry is gone.
     pub fn watch_herd(&self) -> watch::Receiver<launcher_types::Status> {
-        let fold = |summaries: &[NodeSummary]| launcher_types::Status {
+        self.derive(|summaries| launcher_types::Status {
             phase: herd_phase(
                 summaries
                     .iter()
@@ -1466,26 +1491,7 @@ impl RegistryHandle {
                     .map(|summary| &summary.phase),
             ),
             ..launcher_types::Status::default()
-        };
-        let mut summaries = self.summaries.clone();
-        let (tx, rx) = watch::channel(fold(&summaries.borrow_and_update()));
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = summaries.changed() => if changed.is_err() {
-                        return;
-                    },
-                    () = tx.closed() => return,
-                }
-                let status = fold(&summaries.borrow_and_update());
-                tx.send_if_modified(|current| {
-                    let changed = *current != status;
-                    *current = status;
-                    changed
-                });
-            }
-        });
-        rx
+        })
     }
 
     /// The statistics the updater reads the end of support from: those of
@@ -1998,43 +2004,26 @@ impl Actor {
                 return;
             }
         };
-        let Some(dir) = spec.data_dir.clone() else {
+        if spec.data_dir.is_none() {
             let result = self.add(spec, false).await;
             let _ = reply.send(result);
             return;
-        };
+        }
         self.adding.push(spec.clone());
         self.publish_summaries();
         let id = spec.id.clone();
         let paths = self.config.paths.clone();
         let links = LinkCheck::new(&self.config);
         let events = self.events_tx.clone();
-        let limit = self.config.folder_read_limit;
         tokio::spawn(
             async move {
-                let own = spec.paths(&paths).data_dir().to_path_buf();
-                let target_dir = dir.clone();
-                let check = blocking(move || {
-                    firstrun::check_chosen_dir(Path::new(&target_dir), &own)
-                        .map_err(io::Error::other)
-                });
-                let chosen = match tokio::time::timeout(limit, check).await {
-                    Ok(res) => res,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{dir} did not answer within {limit:?}"),
-                    )),
-                };
-                let result = match chosen {
-                    Err(err) => Err(NodeError::Failed(err.to_string())),
+                let result = match links.check_chosen(spec.clone(), others, paths).await {
+                    Err(err) => Err(err),
                     Ok((_, true)) => Ok(NodeSpec {
                         data_dir: None,
                         ..spec
                     }),
-                    Ok((_, false)) => links
-                        .check(spec.clone(), others, paths)
-                        .await
-                        .map(|()| spec),
+                    Ok((_, false)) => Ok(spec),
                 };
                 let _ = events.send(Event::Checked { id, result, reply }).await;
             }
