@@ -375,9 +375,10 @@ fn data_dir_saved_text(free: Option<u64>) -> String {
     text
 }
 
-/// A change in flight on this page. Only one runs at a time: Save sends the whole settings
-/// object, so a Save racing a data folder change could store the folder it read before the
-/// change, and neither should run while node data is being deleted.
+/// A change in flight on this page. Only one runs at a time: a Save that changes the node's
+/// network, a data folder change and a node data deletion each hold the node's data permit
+/// (and the first two its config permit) in the backend, so one started beside another would
+/// be refused as busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mutation {
     Save,
