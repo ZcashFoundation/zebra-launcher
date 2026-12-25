@@ -15,6 +15,7 @@ use launcher_types::{
     is_loopback_http_url,
     map::CrawlLayer,
     peers::{PEERS_EVERY, PeerSetKind, PeersQuery},
+    status::Mode,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -77,6 +78,15 @@ fn edited(draft: &Settings, fields: &TextFields) -> Result<Settings, String> {
     settings.alerts.heartbeat_url = parse_alert_url(&fields.heartbeat_url)?;
     settings.status_addr = parse_status_addr(fields.status_on, &fields.status_addr)?;
     Ok(settings)
+}
+
+/// The UNREACHABLE box's text in `mode`, with that mode's default ([`AlertSettings::for_mode`]).
+fn unreachable_label(mode: Mode) -> &'static str {
+    if AlertSettings::for_mode(mode).unreachable {
+        "Send UNREACHABLE too: on by default on a server, which should take inbound peers"
+    } else {
+        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+    }
 }
 
 /// Checks a webhook or heartbeat URL field. Empty means none; anything else must pass the rule
@@ -875,7 +885,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <label class="check">
                         <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
                             on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
-                        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+                        {unreachable_label(if web { Mode::Headless } else { Mode::Desktop })}
                     </label>
                     <label class="check">
                         <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
@@ -1408,6 +1418,13 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The website's box, ticked by headless' default, said "off by default", the desktop's.
+    #[test]
+    fn the_unreachable_box_names_its_modes_default() {
+        assert!(unreachable_label(Mode::Desktop).contains("off by default"));
+        assert!(unreachable_label(Mode::Headless).contains("on by default"));
+    }
 
     /// The setting's text names the networks crawled now, of those own nodes run on: Mainnet,
     /// once a node runs there (Testnet is never crawled), and Zeal's agent with its version.
