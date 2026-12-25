@@ -177,9 +177,10 @@ async fn blocking<T: Send + 'static>(
 /// answers, or for [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT)
 /// with zebrad still starting. Both are [`ApplyOutcome::Applied`], since
 /// zebrad got past loading the file. If zebrad refuses the file as a
-/// configuration error, the previous file is restored, zebrad is started
-/// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
-/// message. When the launcher exits during the restart, the previous file is
+/// configuration error, or exits because a port it is set to is taken
+/// (every later start would fail the same way), the previous file is
+/// restored, zebrad is started with it, and the outcome is
+/// [`ApplyOutcome::RolledBack`] with zebrad's message. When the launcher exits during the restart, the previous file is
 /// restored, the new one is kept as `zebrad.toml.abandoned`, and the error
 /// is [`ApplyErrorKind::Closed`]. A start refused before anything ran
 /// ([`SupervisorError::PortInUse`], [`SupervisorError::StaleProcess`] or
@@ -255,10 +256,15 @@ pub async fn apply_and_restart<N: ApplyNode>(
     }
 
     match node.start(stops_seen).await {
-        Err(SupervisorError::ExitedDuringStart(exit)) if exit.class == ExitClass::ConfigError => {
-            let error = exit
-                .detail
-                .unwrap_or_else(|| "zebrad could not load the configuration".to_string());
+        // zebrad refused the file, or could not bind a port it names: every
+        // later start would fail the same way, so the file is not kept.
+        Err(SupervisorError::ExitedDuringStart(exit))
+            if matches!(exit.class, ExitClass::ConfigError | ExitClass::PortInUse) =>
+        {
+            let error = exit.detail.unwrap_or_else(|| match exit.class {
+                ExitClass::PortInUse => "zebrad could not use a port it is set to".to_string(),
+                _ => "zebrad could not load the configuration".to_string(),
+            });
             tracing::warn!(%error, "zebrad refused the new configuration; rolling back");
             blocking(move || pending.rollback())
                 .await?
@@ -389,6 +395,8 @@ mod tests {
     enum StartOutcome {
         Running,
         ConfigError,
+        /// zebrad ran and exited because a port in the new file was taken.
+        ExitPortInUse,
         Crash,
         /// The supervisor shut down before it served the start: the
         /// launcher is exiting.
@@ -491,6 +499,15 @@ mod tests {
                     Err(exit(
                         ExitClass::ConfigError,
                         Some("Configuration error: unknown field `bogus`"),
+                    ))
+                }
+                StartOutcome::ExitPortInUse => {
+                    self.phase.send_replace(Phase::Failed {
+                        class: ExitClass::PortInUse,
+                    });
+                    Err(exit(
+                        ExitClass::PortInUse,
+                        Some("Address already in use: 127.0.0.1:8230"),
                     ))
                 }
                 StartOutcome::Crash => {
@@ -681,6 +698,28 @@ mod tests {
             outcome,
             Ok(ApplyOutcome::RolledBack {
                 error: "Configuration error: unknown field `bogus`".into()
+            })
+        );
+        assert_eq!((node.stops(), node.starts()), (1, 2));
+        assert_eq!(node.phase(), Phase::Running);
+        assert_restored(&paths, &original);
+    }
+
+    /// The new file names a port another program holds: zebrad runs, cannot bind it and
+    /// exits. Every later start would fail the same way, so the file is rolled back as a
+    /// refused one is, and zebrad restarts with the previous file.
+    #[tokio::test]
+    async fn rolls_back_when_zebrad_exits_because_a_port_in_the_file_is_taken() {
+        let (_dir, paths, keys, original) = setup();
+        let node = ScriptedNode::new(
+            Phase::Running,
+            vec![StartOutcome::ExitPortInUse, StartOutcome::Running],
+        );
+        let outcome = apply(&paths, &node, &keys, &original).await;
+        assert_eq!(
+            outcome,
+            Ok(ApplyOutcome::RolledBack {
+                error: "Address already in use: 127.0.0.1:8230".into()
             })
         );
         assert_eq!((node.stops(), node.starts()), (1, 2));
