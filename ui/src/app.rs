@@ -751,7 +751,7 @@ const SHOW_HOLD: Duration = Duration::from_secs(2);
 
 /// A step of the page's clocks this much longer by the wall clock than by the monotonic one
 /// (`performance.now()`) spanned a sleep: the monotonic clock stops in one on Linux and macOS.
-const WAKE_SLACK: Duration = Duration::from_secs(30);
+pub(crate) const WAKE_SLACK: Duration = Duration::from_secs(30);
 
 /// The clocks step every second while the page is shown: a step this long, the page shown
 /// throughout, spanned a sleep where the monotonic clock counts it (Windows).
@@ -1208,7 +1208,12 @@ pub fn App() -> impl IntoView {
         move || {
             let now = clock::now();
             // No wake on the website: the server never slept, and its times say what is stale.
-            (!backend::is_web()).then(|| page_clock.wake_check(now, clock::mono()));
+            // The page's last answer is as old as a sleep of the browser's computer, though.
+            if backend::is_web() {
+                web::wake_check(now, clock::mono());
+            } else {
+                page_clock.wake_check(now, clock::mono());
+            }
             let gone = backend::is_web().then(web::lost_contact).flatten();
             if lost.get_untracked() != gone {
                 lost.set(gone);

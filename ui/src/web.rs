@@ -20,7 +20,13 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit, Response};
 
-use crate::{api::HistoryArgs, app::App, clock, pages::sign_in::SignIn, tauri};
+use crate::{
+    api::HistoryArgs,
+    app::{App, WAKE_SLACK},
+    clock,
+    pages::sign_in::SignIn,
+    tauri,
+};
 
 /// The page's writes: while one runs, `web_poll` comes every second, and once more after.
 const WRITES: &str = "add_node update_node remove_node start_node start_node_killing_stale \
@@ -53,8 +59,10 @@ const LOST_AFTER: Duration = Duration::from_secs(15);
 struct Contact {
     mono: Duration,
     wall: Option<SystemTime>,
-    /// An answer came since the polls' last start.
+    /// An answer came since the polls' last start, or since a sleep.
     answered: bool,
+    /// The clocks at the last [`Contact::step`]: monotonic, then wall.
+    read: Option<(Duration, SystemTime)>,
 }
 
 impl Contact {
@@ -70,6 +78,22 @@ impl Contact {
         self.mono = mono;
         self.wall.get_or_insert(wall);
         self.answered = false;
+    }
+
+    /// The page's step each second at `mono` and `wall`. A step much longer by the wall clock
+    /// than by the monotonic one spanned a sleep of the browser's computer, which may send no
+    /// `visibilitychange` for it: the last answer is as old as the sleep, so the clock waits
+    /// for the next one. Returns whether the step spanned a sleep.
+    fn step(&mut self, mono: Duration, wall: SystemTime) -> bool {
+        let slept = self.read.is_some_and(|(last_mono, last_wall)| {
+            let walled = wall.duration_since(last_wall).unwrap_or_default();
+            walled > mono.saturating_sub(last_mono) + WAKE_SLACK
+        });
+        self.read = Some((mono, wall));
+        if slept {
+            self.answered = false;
+        }
+        slept
     }
 
     /// Whether the page's clock waits at `mono`: no answer came since the polls' start, or
@@ -317,6 +341,16 @@ pub fn lost_contact() -> Option<SystemTime> {
             .then(|| feed.contact.lost(mono))
             .flatten()
     })
+}
+
+/// The page's step each second, at `now` and `mono`: after a sleep of the browser's computer
+/// the clock waits for an answer ([`Contact::step`]), and a poll is due at once.
+pub fn wake_check(now: SystemTime, mono: Duration) {
+    with(|feed| {
+        if feed.contact.step(mono, now) {
+            feed.due = true;
+        }
+    });
 }
 
 /// Whether the shown page's clock waits for the server: no `web_poll` answer came since the
@@ -570,6 +604,28 @@ mod tests {
         assert_eq!(contact.lost(mono(400)), Some(wall(1_000)));
         contact.heard(mono(401), wall(1_301));
         assert_eq!(contact.lost(mono(402)), None);
+    }
+
+    /// R15: a browser that sends no `visibilitychange` before a suspend kept the page shown
+    /// through an hour's sleep, its monotonic clock stood still, and its last answer still
+    /// counted: the clock jumped an hour over values from before the sleep, so healthy nodes
+    /// read "RPC not answering" until the next poll landed. A step that spanned a sleep holds
+    /// the clock until an answer comes, and asks for one at once.
+    #[test]
+    fn a_sleep_holds_the_clock_until_an_answer() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.heard(mono(100), wall(1_000));
+        assert!(!contact.step(mono(100), wall(1_000)));
+        assert!(!contact.step(mono(101), wall(1_001)));
+        assert!(!contact.holds(mono(101)));
+        // The lid closed for an hour; performance.now() did not move.
+        assert!(contact.step(mono(102), wall(1_002 + 3_600)), "a sleep");
+        assert!(contact.holds(mono(102)));
+        assert!(!contact.step(mono(103), wall(1_003 + 3_600)));
+        contact.heard(mono(104), wall(1_004 + 3_600));
+        assert!(!contact.holds(mono(105)));
     }
 
     /// W24 (bug sweep 5, review): a page shown again with the server down said "no answer
