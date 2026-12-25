@@ -169,7 +169,7 @@ name nodes by id and volumes by label: no peer list or address book enters them.
 | File | What it holds |
 |---|---|
 | `alerts.json` | `{"version":1,"rules":…,"recent":[…]}`: what the rules remember ([above](#state-across-restarts)) and the newest 50 alerts, which the status document shows after a restart. Written whole to a temporary file, then renamed over the old one. Read at the start up to 4 MiB: a file that cannot be read, is larger, is not JSON or has another version starts the alerts empty, with a warning, and is replaced at the next change |
-| `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept |
+| `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept. A move that fails, as on Windows while a reader holds the file, is logged and the alert appended; a later alert tries again |
 | `outbox.json` | The Notifier's: `{"items":[{"queued_at":…,"alert":…}],"dropped":…,"last_ok_at":…}`, the alerts the webhook has not taken, oldest first, with their `detail`, and the counts the status document shows. Replaced whole at each change, through a temporary file: once for all the alerts that come together, up to 200 ([Outbox](#webhook)), and once per alert the webhook takes or refuses. Read at the start up to 4 MiB, keeping the newest 200; a file that cannot be read, is larger or is not JSON starts the outbox empty, with a warning. It never holds a URL |
 
 ## Webhook
