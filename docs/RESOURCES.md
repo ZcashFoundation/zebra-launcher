@@ -837,14 +837,16 @@ rows.
   disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
   its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
-  (`prune`). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
+  (`prune`), or once its period starts further ahead of now than its tier keeps (it was
+  written while the clock was ahead, and would never expire). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
   10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
   270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
   day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
   row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, less
   what the perf records keep ([PERF.md](PERF.md#storage)), `prune`
   deletes the oldest files first, by the day their period starts and a coarser tier first on
-  the same day, but never the newest file of a tier, which rows go to. Only file names of a
+  the same day, but never the newest file of a tier not dated after now, which rows go to.
+  Only file names of a
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null,
@@ -878,7 +880,9 @@ rows.
 - **Torn lines.** Reading skips a line that does not parse, such as the torn last line of
   a crash. An append after a torn line starts a new line, so the next row is whole.
 - **After a crash of Zeal.** `SeriesStore::open` takes each counter's base as the larger of
-  `node.json`'s and the newest stored row's. That row already counts the run that was live,
+  `node.json`'s and the newest stored row's, read from the newest file of each tier not
+  dated after now, so a file written while the clock was ahead is not taken for the newest.
+  That row already counts the run that was live,
   so no counter goes back. A run `node.json` still holds open is closed with a line built
   from that row and marked `exact: false`, unless its line was written before the crash.
   The crash loses the rows not flushed yet, at most 5 minutes of them, and the coarse rows

@@ -831,7 +831,7 @@ fn handshake_counters_count_on_across_runs_and_a_kill_and_ride_only_the_10_minut
     fs::write(files.dir.join(Tier::TenMinutes.file_name(T0)), line).expect("an old row");
     let base = "{\"v\":1,\"base\":{\"c\":1.5,\"r\":0,\"w\":0,\"ni\":0,\"no\":0,\"us\":60,\"rq\":0,\"pc\":[1,2,3,4]},\"open_run\":null}";
     fs::write(&files.node_json, base).expect("an old node.json");
-    let row = store::newest_row(&files.dir, Tier::TenMinutes).expect("it reads");
+    let row = store::newest_row(&files.dir, Tier::TenMinutes, T0 + 60).expect("it reads");
     assert_eq!(row.map(counts), Some((None, None)));
     let (store, _) = SeriesStore::open(files, T0 + 60).expect("it opens");
     assert_eq!(
@@ -3908,7 +3908,7 @@ fn a_killed_recorder_resumes_without_lowering_counters() {
 
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
-    let before = store::newest_row(&node.files.dir, Tier::TenSeconds)
+    let before = store::newest_row(&node.files.dir, Tier::TenSeconds, now())
         .expect("the history reads")
         .expect("the child stored rows");
     assert!(before.cpu_secs >= 20.0, "{before:?}");
