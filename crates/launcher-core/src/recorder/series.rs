@@ -160,13 +160,24 @@ impl Series {
     }
 
     /// Notes how a write went: a failure starts a streak, logged once; a success ends it.
+    ///
+    /// A file or folder not found means the history was deleted behind the store (by hand, or
+    /// by a forget the Recorder never got): the store and the rings are dropped, so the next
+    /// tick opens the series again from what is left on disk instead of failing every write.
     pub fn wrote(&mut self, result: io::Result<()>, now: u64) {
         match result {
             Ok(()) => {
                 self.streak.flushed(Ok(()));
                 self.failing_since = None;
             }
-            Err(err) => self.failed(err, now),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound {
+                    self.store = None;
+                    self.ring.clear();
+                    self.day.clear();
+                }
+                self.failed(err, now);
+            }
         }
     }
 

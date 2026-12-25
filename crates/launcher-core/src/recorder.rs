@@ -257,15 +257,28 @@ pub fn offer(tx: &RecorderSender, message: RecMsg) -> bool {
 }
 
 /// Has the Recorder on `tx` forget a node's history ([`RecMsg::Forget`]): its files and the
-/// base its rows count from, so it writes none of them again. Waits at most [`FORGET_WAIT`].
-/// `None` when the Recorder did not answer: it ended, or its disk stalls.
+/// base its rows count from, so it writes none of them again. Waits at most [`FORGET_WAIT`],
+/// sending again while the channel is full, so a busy Recorder does not lose the message
+/// while the caller deletes the files behind it. `None` when the Recorder did not answer: it
+/// ended, or its disk stalls.
 pub async fn forget(
     tx: &RecorderSender,
     files: SeriesFiles,
 ) -> Option<Result<(), (PathBuf, io::Error)>> {
+    let deadline = tokio::time::Instant::now() + FORGET_WAIT;
     let (done, forgotten) = oneshot::channel();
-    offer(tx, RecMsg::Forget { files, done }).then_some(())?;
-    tokio::time::timeout(FORGET_WAIT, forgotten)
+    let mut message = RecMsg::Forget { files, done };
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(back)) if tokio::time::Instant::now() < deadline => {
+                message = back;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+    tokio::time::timeout_at(deadline, forgotten)
         .await
         .ok()?
         .ok()

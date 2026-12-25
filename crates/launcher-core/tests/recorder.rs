@@ -1155,6 +1155,58 @@ fn runs_count_while_their_lines_cannot_be_written() {
     );
 }
 
+/// A history folder deleted behind the Recorder (by hand, or by a forget it never got) is
+/// made again by the next ticks, which keep writing rows, instead of every write failing
+/// until Zeal restarts.
+#[test]
+fn a_history_folder_deleted_behind_the_recorder_is_written_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 900.0, 100, GIB));
+    tick(&mut recorder, &mut rows);
+    tick(&mut recorder, &mut rows);
+    assert!(node.files.dir.is_dir(), "the history folder is written");
+
+    fs::remove_dir_all(&node.files.dir).expect("the history folder goes");
+    for _ in 0..3 {
+        tick(&mut recorder, &mut rows);
+    }
+    let stored = fs::read_dir(&node.files.dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert!(stored > 0, "the next ticks write the history folder again");
+}
+
+/// A forget sent while the Recorder's channel is full waits for room instead of being
+/// dropped, which would leave the Recorder writing a history the caller then deletes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_forget_waits_for_room_in_a_full_channel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (tx, rx) = recorder::channel();
+    for _ in 0..recorder::QUEUE {
+        assert!(recorder::offer(&tx, RecMsg::Memory(Vec::new())), "room left");
+    }
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        while let Ok(message) = rx.recv() {
+            if let RecMsg::Forget { done, .. } = message {
+                let _ = done.send(Ok(()));
+                return;
+            }
+        }
+    });
+    let forgotten = recorder::forget(&tx, node.files.clone()).await;
+    // The reader stops at the forget, or once the channel is closed.
+    drop(tx);
+    reader.join().expect("the reader");
+    assert!(matches!(forgotten, Some(Ok(()))), "the forget got through");
+}
+
 #[test]
 fn mx_is_the_highest_five_second_sample() {
     let dir = tempfile::tempdir().expect("tempdir");
