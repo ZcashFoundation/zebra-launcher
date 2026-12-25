@@ -22,10 +22,14 @@ impl NodeId {
     pub const MAX_LEN: usize = 40;
 
     /// `id` if it is a valid slug: 1 to [`NodeId::MAX_LEN`] characters from `a-z`, `0-9` and
-    /// `-`, starting with a letter and not ending with a dash.
+    /// `-`, starting with a letter and not ending with a dash, and not one of the names of
+    /// Zeal's and the computer's history series ([`crate::history::ZEAL`],
+    /// [`crate::history::MACHINE`]), which share a namespace with the nodes'.
     pub fn new(id: impl Into<String>) -> Option<Self> {
         let id = id.into();
         let valid = !id.is_empty()
+            && id != crate::history::ZEAL
+            && id != crate::history::MACHINE
             && id.len() <= Self::MAX_LEN
             && id.starts_with(|c: char| c.is_ascii_lowercase())
             && !id.ends_with('-')
@@ -611,9 +615,13 @@ mod tests {
             "zebrad mainnet",
             "zébrad",
             "-a",
+            // Review wave R27: the names of Zeal's and the computer's history series.
+            crate::history::ZEAL,
+            crate::history::MACHINE,
         ] {
             assert_eq!(NodeId::new(bad), None, "{bad:?}");
         }
+        assert!(NodeId::new("zeal-2").is_some());
         assert!(NodeId::new("a".repeat(NodeId::MAX_LEN)).is_some());
         assert_eq!(NodeId::new("a".repeat(NodeId::MAX_LEN + 1)), None);
     }
