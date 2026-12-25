@@ -74,6 +74,7 @@ pub fn install(app: &AppHandle, state: &AppState) {
 }
 
 /// The menu items whose state follows the nodes' phases.
+#[derive(Clone)]
 struct Items {
     start: MenuItem<Wry>,
     stop: MenuItem<Wry>,
@@ -160,15 +161,26 @@ async fn follow_nodes(
             one_kind(&summaries)
         };
         let may_start = start_allowed(&settings.borrow_and_update()).is_ok();
-        if let Err(err) = tray.set_tooltip(Some(tooltip(&phases, blocked, kind))) {
-            tracing::debug!(%err, "could not update the tray tooltip");
-        }
+        let text = tooltip(&phases, blocked, kind);
         let (start, stop) = menu_state(&phases, may_start);
         let (start_text, stop_text) = menu_text(phases.len() + blocked, kind);
-        let _ = items.start.set_enabled(start);
-        let _ = items.stop.set_enabled(stop);
-        let _ = items.start.set_text(start_text);
-        let _ = items.stop.set_text(stop_text);
+        // Queued for the main thread, not waited for: during the exit flow it sits in
+        // `block_on(shutdown)`, and a setter called here would wait for it, holding this
+        // Tokio worker (on one CPU, the only one) until the shutdown it blocks ends. On the
+        // main thread the setters run at once.
+        let (shown, shown_items) = (tray.clone(), items.clone());
+        let queued = tray.app_handle().run_on_main_thread(move || {
+            if let Err(err) = shown.set_tooltip(Some(text)) {
+                tracing::debug!(%err, "could not update the tray tooltip");
+            }
+            let _ = shown_items.start.set_enabled(start);
+            let _ = shown_items.stop.set_enabled(stop);
+            let _ = shown_items.start.set_text(start_text);
+            let _ = shown_items.stop.set_text(stop_text);
+        });
+        if let Err(err) = queued {
+            tracing::debug!(%err, "could not update the tray");
+        }
         let changed = tokio::select! {
             changed = summaries.changed() => changed,
             changed = settings.changed() => changed,
