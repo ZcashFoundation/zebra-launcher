@@ -109,13 +109,18 @@ pub fn of(kind: NodeKind) -> &'static Impl {
 impl Impl {
     /// Sets the managed keys only this implementation has on `keys`, for a node whose own
     /// folder is `folder`: Zakura's iroh identity in `<folder>/identity`, so nodes do not share
-    /// one; its QUIC listener on every address at the node's `quic` port; and pruned storage
-    /// for a pruned node, which keeps Zakura's minimum of 10,000 blocks of transactions.
+    /// one; its QUIC listener on every address at the node's `quic` port; and its storage
+    /// mode: pruned for a pruned node, which keeps Zakura's minimum of 10,000 blocks of
+    /// transactions, archive otherwise.
     pub fn own_keys(&self, keys: &mut ManagedKeys, folder: &Path, quic: Option<u16>, prune: bool) {
         if self.kind == NodeKind::Zakura {
             keys.identity_dir = Some(folder.join("identity"));
             keys.quic_addr = quic.map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
-            keys.pruned = prune && self.prunable;
+            keys.storage_mode = Some(if prune && self.prunable {
+                "pruned"
+            } else {
+                "archive"
+            });
         }
     }
 }

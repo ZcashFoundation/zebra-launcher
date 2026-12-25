@@ -11,7 +11,7 @@
 //! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr`,
 //! `health.listen_addr`, `health.enforce_on_test_networks` and
 //! `state.cache_dir`, and Zakura's `network.identity_dir`,
-//! `network.zakura.listen_addr` and, when pruned, `state.storage_mode`) are
+//! `network.zakura.listen_addr` and `state.storage_mode`) are
 //! launcher-owned: the supervisor and the RPC monitor
 //! rely on their values, and two nodes must not share a port, a cookie, a
 //! state folder or a peer cache. [`ensure`] rewrites them before every spawn
@@ -103,9 +103,10 @@ pub struct ManagedKeys {
     pub identity_dir: Option<PathBuf>,
     /// Zakura's `network.zakura.listen_addr`, its QUIC listener; `None` for zebrad.
     pub quic_addr: Option<SocketAddr>,
-    /// `state.storage_mode = "pruned"` for a pruned Zakura node; otherwise the key stays as
-    /// written.
-    pub pruned: bool,
+    /// Zakura's `state.storage_mode`: `"pruned"` for a node pruned when it was added,
+    /// `"archive"` otherwise, so an edit cannot prune a node whose spec says it keeps every
+    /// block; `None` for zebrad, which has no such key, so it stays as written.
+    pub storage_mode: Option<&'static str>,
 }
 
 impl ManagedKeys {
@@ -131,7 +132,7 @@ impl ManagedKeys {
             state_dir: state_dir.into(),
             identity_dir: None,
             quic_addr: None,
-            pruned: false,
+            storage_mode: None,
         }
     }
 
@@ -175,8 +176,8 @@ impl ManagedKeys {
                 Value::from(addr.to_string()),
             ));
         }
-        if self.pruned {
-            entries.push(("state", "storage_mode", Value::from("pruned")));
+        if let Some(mode) = self.storage_mode {
+            entries.push(("state", "storage_mode", Value::from(mode)));
         }
         Ok(entries)
     }
@@ -949,7 +950,7 @@ cache_dir = \"/chain/state\"
         let keys = ManagedKeys {
             identity_dir: Some("/node/identity".into()),
             quic_addr: Some("0.0.0.0:8234".parse().expect("an address")),
-            pruned: true,
+            storage_mode: Some("pruned"),
             ..keys
         };
         assert!(ensure(&paths, &keys).expect("ensure"), "written");
@@ -981,6 +982,31 @@ cache_dir = \"/chain/state\"
             );
             assert!(zakura["bootstrap_peers"].is_array(), "{text}");
             assert_eq!(text.contains("# mine\n"), edited == table, "{text}");
+        }
+    }
+
+    /// Zakura's storage mode follows the node's spec both ways: a node added unpruned gets
+    /// `"archive"` written over a `"pruned"` an edit set, so its database is never pruned
+    /// while its status says it is not; zebrad, which has no such key, gets none.
+    #[test]
+    fn zakuras_storage_mode_follows_the_spec_both_ways() {
+        let (_dir, paths, keys) = setup();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let edited = "[state]\nstorage_mode = \"pruned\"\n";
+        for (kind, prune, kept) in [
+            (launcher_types::NodeKind::Zakura, false, "archive"),
+            (launcher_types::NodeKind::Zakura, true, "pruned"),
+            // zebrad's file keeps what the user wrote (zebrad itself refuses it).
+            (launcher_types::NodeKind::Zebrad, false, "pruned"),
+        ] {
+            let mut keys = keys.clone();
+            crate::impls::of(kind).own_keys(&mut keys, Path::new("/node"), None, prune);
+            fs::write(paths.zebrad_config(), edited).expect("edit");
+            ensure(&paths, &keys).expect("ensure");
+            let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+            let doc: DocumentMut = text.parse().expect("TOML");
+            let mode = doc["state"].get("storage_mode").and_then(|v| v.as_str());
+            assert_eq!(mode, Some(kept), "{kind:?} {prune}");
         }
     }
 
