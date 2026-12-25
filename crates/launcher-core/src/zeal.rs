@@ -443,7 +443,9 @@ mod tests {
             notes: None,
             headless: Some(headless),
         };
-        let err = start(config).await.err().expect("refused");
+        let Err(err) = start(config).await else {
+            panic!("the start was not refused");
+        };
         assert!(
             matches!(&err, StartupError::Config(said) if said.contains("names no node on mainnet")),
             "{err}"
