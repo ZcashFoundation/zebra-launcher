@@ -205,6 +205,15 @@ impl RuleState {
     pub fn forget_sync(&mut self, node: &NodeId) {
         self.sync.remove(node);
         self.streaks.remove(&format!("at_tip/{node}"));
+        self.rebase_chains();
+    }
+
+    /// Has each network's chain-stall timer take its next top as its baseline: the node that
+    /// held the highest top may be the one that syncs again or was removed.
+    fn rebase_chains(&mut self) {
+        let chains = self.timers.iter_mut();
+        let chains = chains.filter(|(key, _)| key.starts_with("chain_stalled/"));
+        chains.for_each(|(_, timer)| timer.rebase = true);
     }
 
     /// Drops all the rules know of `node`, when it is removed.
@@ -218,6 +227,7 @@ impl RuleState {
         self.held.retain(|key, _| !ours(key));
         self.sync.remove(node);
         self.reachable.remove(node);
+        self.rebase_chains();
     }
 
     /// When CHAIN SPLIT was raised for `split` on `network`, while it is open.
@@ -465,7 +475,8 @@ impl Rules {
     }
 
     /// CHAIN STALLED and CHAIN RESUMED on `network` (docs/ALERTS.md, "Rules"). A step whose top
-    /// is below the highest counts no time and acts on nothing.
+    /// is below the highest counts no time and acts on nothing, unless a node was forgotten
+    /// since ([`RuleState::rebase_chains`]).
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         // A node at the tip now, not one that synced once: a syncing node that stalls is no
@@ -487,7 +498,7 @@ impl Rules {
         };
         let key = format!("chain_stalled/{network}");
         let timer = self.state.timers.entry(key.clone()).or_default();
-        if timer.last.is_some_and(|(highest, _)| top < highest) {
+        if !timer.rebase && timer.last.is_some_and(|(highest, _)| top < highest) {
             return None;
         }
         let rose = timer.advance(Some((top, 0)), now.elapsed);
@@ -1697,6 +1708,28 @@ mod tests {
         assert_eq!(
             fake.step(30, at_height(11))[0].text,
             "CHAIN RESUMED Testnet at block 11"
+        );
+    }
+
+    #[test]
+    fn a_chain_stall_resumes_after_the_top_node_syncs_again() {
+        let mut fake = Fake::new();
+        let at_height = |height| {
+            move |wall| {
+                look(vec![NodeObs {
+                    network: Network::Testnet,
+                    ..running("alpha", height, height, wall)
+                }])
+            }
+        };
+        let alerts = fake.run(61 * MIN, at_height(10));
+        assert_eq!(kinds(&alerts), [AlertKind::ChainStalled]);
+        // Its data is deleted, and it syncs again from genesis.
+        fake.rules.state.forget_sync(&id("alpha"));
+        assert_eq!(fake.step(30, at_height(1)), []);
+        assert_eq!(
+            fake.step(30, at_height(2))[0].text,
+            "CHAIN RESUMED Testnet at block 2"
         );
     }
 
