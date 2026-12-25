@@ -181,6 +181,10 @@ pub struct TreeRequest {
     /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
+    /// The pids whose processes, and their descendants, are no member: the nodes' roots,
+    /// for Zeal's own tree (docs/RESOURCES.md, "Zeal's own row"). The Linux and macOS
+    /// readers do not read them at all; the others read them, and the hub drops them.
+    pub exclude: Vec<u32>,
 }
 
 /// Reads a node's process tree.

@@ -25,7 +25,7 @@ use launcher_types::MemoryPressure;
 
 use super::{
     Denied, Identity, MachineCpu, MachineReader, MachineReading, MemberReading, Reader,
-    TreeReading, clean_name,
+    TreeReading, TreeRequest, clean_name,
     fold::{self, ProcEntry},
 };
 use crate::process::TreeProbe;
@@ -333,6 +333,25 @@ fn own_root(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
 
 impl Reader for MacReader {
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
+        self.walk(probe, sticky, &[])
+    }
+
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+        (requests.iter())
+            .map(|request| self.walk(&request.probe, &request.sticky, &request.exclude))
+            .collect()
+    }
+}
+
+impl MacReader {
+    /// [`Reader::tree`], leaving out the processes in `exclude` and their descendants
+    /// ([`TreeRequest::exclude`]): their children are not listed.
+    fn walk(
+        &self,
+        probe: &TreeProbe,
+        sticky: &[Identity],
+        exclude: &[u32],
+    ) -> io::Result<TreeReading> {
         // The candidates, then a walk down their parent links. A child that started before
         // the process it hangs off is under a reused pid, so its children are not walked.
         let mut queued = HashSet::new();
@@ -360,7 +379,7 @@ impl Reader for MacReader {
             if parent_start.is_none_or(|start| info.entry.start >= start) {
                 // A process that has exited since it was listed has no children to list.
                 for child in list_pids(libc::proc_listchildpids, pid).unwrap_or_default() {
-                    if queued.insert(child) {
+                    if !exclude.contains(&child) && queued.insert(child) {
                         queue.push_back((child, Some(info.entry.start)));
                     }
                 }

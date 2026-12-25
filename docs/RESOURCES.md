@@ -572,10 +572,13 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   group with Zeal's pid is a shell's job, which holds the rest of a pipeline such as
   `zeal-headless run | tee log`, not Zeal's processes. Zeal's own processes are its
   descendants, and the nodes lead groups of their own.
-- **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
-  reading each node's process, and that process's descendants. It knows a node's process by
-  the pid of its run, or of the run its probe names now. The reading is in tree order, so a
-  parent comes before its children. Then the hub sets the rollup of Zeal's own process to
+- **Without the nodes.** Zeal's request names each node's process in `TreeRequest::exclude`,
+  by the pid of its run, or of the run its probe names now. The Linux and macOS readers do
+  not read those processes or their descendants, so a node's tree is read once, for its own
+  row, and a refusal or read error in it is not Zeal's. Before the fold, on every platform,
+  the hub also drops from Zeal's reading each node's process, and that process's
+  descendants (the Windows reader reads them; a node can start between the request and the
+  read). The reading is in tree order, so a parent comes before its children. Then the hub sets the rollup of Zeal's own process to
   0: Zeal reaps every node, and the kernel then adds the node's whole CPU time to Zeal's
   `cutime` and `cstime` (`ri_child_*` on macOS). A descendant that is no node's, such as a
   WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in

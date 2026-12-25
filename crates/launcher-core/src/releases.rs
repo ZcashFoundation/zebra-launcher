@@ -1345,11 +1345,13 @@ mod tests {
         let mut open = std::fs::File::create(&program).expect("create");
         open.write_all(b"#!/bin/sh\necho zebrad 1.0.0\n")
             .expect("write");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         // `open` is still open for writing, so running the file fails with ETXTBSY.
         let checked = check_version(NodeKind::Zebrad, "v1.0.0", &program).await;
-        assert!(matches!(checked, Err(ReleaseError::Failed(_))), "{checked:?}");
+        assert!(
+            matches!(checked, Err(ReleaseError::Failed(_))),
+            "{checked:?}"
+        );
         drop(open);
         let checked = check_version(NodeKind::Zebrad, "v1.0.0", &program).await;
         assert_eq!(checked, Ok(()));

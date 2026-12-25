@@ -127,6 +127,7 @@ impl LinuxReader {
             probe,
             sticky,
             descriptors,
+            exclude,
         } = request;
         // No node has Zeal's pid: nodes are its children.
         let own_process = probe.pid == std::process::id();
@@ -153,6 +154,18 @@ impl LinuxReader {
         })?;
         // Zeal's group is not its own: a shell's pipeline, such as `| tee`, shares it.
         let group = if own_process { 0 } else { probe.pid };
+        // An excluded process is no member, and its children, whose parent is then none,
+        // are not reached either.
+        let kept: Vec<ProcEntry>;
+        let entries = if exclude.is_empty() {
+            entries
+        } else {
+            kept = (entries.iter())
+                .filter(|entry| !exclude.contains(&entry.pid))
+                .copied()
+                .collect();
+            &kept
+        };
         let ids = fold::select(entries, group, root, sticky);
         let at = SystemTime::now();
         let mono = Instant::now();
@@ -395,6 +408,7 @@ impl Reader for LinuxReader {
             probe: probe.clone(),
             sticky: sticky.to_vec(),
             descriptors: true,
+            exclude: Vec::new(),
         };
         self.trees(slice::from_ref(&request))
             .pop()
@@ -736,6 +750,7 @@ mod tests {
             probe: probe.clone(),
             sticky: sticky.to_vec(),
             descriptors: true,
+            exclude: Vec::new(),
         }
     }
 
@@ -806,6 +821,29 @@ mod tests {
         assert_eq!(member(&readings[0], me.pid).id, me);
         assert_eq!(member(&readings[1], sleeper.pid()).ppid, me.pid);
         assert!(reader.trees(&[]).is_empty());
+    }
+
+    /// Zeal's own tree leaves out the nodes it names, with their descendants, without
+    /// reading them: a node's process is read once, for its own row.
+    #[test]
+    fn excluded_pids_and_their_descendants_are_not_read() {
+        let reader = LinuxReader::new();
+        let me = me();
+        let (node, other) = (Sleeper::leading_its_group(), Sleeper::leading_its_group());
+        let mine = probe(me.pid);
+        let excluding = TreeRequest {
+            exclude: vec![node.pid()],
+            ..request(&mine, &[me])
+        };
+        let readings = reader.trees(&[excluding]);
+        let pids: Vec<u32> = (readings[0].as_ref().expect("a reading").members.iter())
+            .map(|member| member.id.pid)
+            .collect();
+        assert!(!pids.contains(&node.pid()), "{pids:?}");
+        assert!(
+            pids.contains(&other.pid()) && pids.contains(&me.pid),
+            "{pids:?}"
+        );
     }
 
     #[test]

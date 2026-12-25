@@ -413,7 +413,9 @@ fn node_roots(nodes: &[Node]) -> Vec<u32> {
 ///
 /// - Each member whose pid is in `roots`, a node's process, is dropped with its descendants:
 ///   the node's tree has a row of its own. The reading is in tree order, so a parent comes
-///   before its children.
+///   before its children. The Linux and macOS readers already left them out
+///   ([`TreeRequest::exclude`]); this drops them for the others, and a node that started
+///   between the request and the read.
 /// - Zeal's own process `own` loses its rollup, which holds the CPU time of every node Zeal
 ///   reaped. A descendant of Zeal that is no node's, such as a webview helper, is counted
 ///   while it lives; when it leaves, its departure finds no growth in that rollup and settles
@@ -481,13 +483,19 @@ impl Node {
         }
     }
 
-    /// The request for its run, if it has one that is read.
-    fn request(&self, descriptors: bool) -> Option<TreeRequest> {
+    /// The request for its run, if it has one that is read. Zeal's own leaves out the
+    /// nodes' `roots` ([`TreeRequest::exclude`]).
+    fn request(&self, descriptors: bool, roots: &[u32]) -> Option<TreeRequest> {
         let run = self.run.as_ref().filter(|run| !run.stopped)?;
         Some(TreeRequest {
             probe: run.probe.clone(),
             sticky: run.fold.sticky(),
             descriptors,
+            exclude: if self.who.is_zeal() {
+                roots.to_vec()
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -660,9 +668,10 @@ impl Hub {
     /// Reads the runs of the nodes `due` that have one in one call, then folds and publishes
     /// each reading as `kind`.
     async fn read(&mut self, due: &[usize], descriptors: bool, kind: Kind) {
+        let roots = node_roots(&self.nodes);
         let (due, requests): (Vec<usize>, Vec<TreeRequest>) = due
             .iter()
-            .filter_map(|&i| Some((i, self.nodes[i].request(descriptors)?)))
+            .filter_map(|&i| Some((i, self.nodes[i].request(descriptors, &roots)?)))
             .unzip();
         if requests.is_empty() {
             return;
