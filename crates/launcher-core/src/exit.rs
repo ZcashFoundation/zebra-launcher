@@ -166,11 +166,24 @@ impl ExitGuard {
 
 /// SIGTERM (a logout, a shutdown, `kill`), SIGINT and SIGHUP, which end a process at once
 /// unless it handles them: the desktop app quits through its exit flow at each instead, so its
-/// nodes stop gracefully and the history is written. Must be made inside a Tokio runtime.
-/// Nothing on Windows.
+/// nodes stop gracefully and the history is written. SIGINT and SIGHUP that Zeal was started
+/// with ignored (`nohup zeal &`, or a shell's background job) stay ignored, so closing the
+/// terminal does not quit it. Must be made inside a Tokio runtime. Nothing on Windows.
 pub struct QuitSignals {
     #[cfg(unix)]
-    signals: [(tokio::signal::unix::Signal, &'static str); 3],
+    signals: [(Option<tokio::signal::unix::Signal>, &'static str); 3],
+}
+
+/// Whether `signal` is ignored now, as a process started with it ignored inherits it.
+#[cfg(unix)]
+fn ignored(signal: nix::libc::c_int) -> bool {
+    // SAFETY: `sigaction` with no new action only writes the current one into `old`, a
+    // plain C struct for which all zeroes is a valid value.
+    unsafe {
+        let mut old: nix::libc::sigaction = std::mem::zeroed();
+        nix::libc::sigaction(signal, std::ptr::null(), &raw mut old) == 0
+            && old.sa_sigaction == nix::libc::SIG_IGN
+    }
 }
 
 impl QuitSignals {
@@ -179,11 +192,17 @@ impl QuitSignals {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
+            // Handling a signal replaces the ignoring Zeal inherited, for good.
+            let unless_ignored = |kind: SignalKind| {
+                (!ignored(kind.as_raw_value()))
+                    .then(|| signal(kind))
+                    .transpose()
+            };
             Ok(Self {
                 signals: [
-                    (signal(SignalKind::terminate())?, "SIGTERM"),
-                    (signal(SignalKind::interrupt())?, "SIGINT"),
-                    (signal(SignalKind::hangup())?, "SIGHUP"),
+                    (Some(signal(SignalKind::terminate())?), "SIGTERM"),
+                    (unless_ignored(SignalKind::interrupt())?, "SIGINT"),
+                    (unless_ignored(SignalKind::hangup())?, "SIGHUP"),
                 ],
             })
         }
@@ -197,15 +216,21 @@ impl QuitSignals {
         {
             let [(term, a), (int, b), (hup, c)] = &mut self.signals;
             tokio::select! {
-                Some(()) = term.recv() => Some(*a),
-                Some(()) = int.recv() => Some(*b),
-                Some(()) = hup.recv() => Some(*c),
+                Some(()) = recv(term) => Some(*a),
+                Some(()) = recv(int) => Some(*b),
+                Some(()) = recv(hup) => Some(*c),
                 else => None,
             }
         }
         #[cfg(not(unix))]
         None
     }
+}
+
+/// The next of a signal that is handled, or `None` at once for one left ignored.
+#[cfg(unix)]
+async fn recv(signal: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+    signal.as_mut()?.recv().await
 }
 
 #[cfg(test)]
@@ -227,6 +252,45 @@ mod tests {
             let next = tokio::time::timeout(std::time::Duration::from_secs(10), signals.next());
             assert_eq!(next.await.expect("in time"), Some(name));
         }
+    }
+
+    /// A SIGHUP Zeal was started with ignored (`nohup zeal &`) stays ignored, so closing the
+    /// terminal does not quit it (review wave R11), while SIGTERM still asks for the exit. The
+    /// check runs in a child process, as a signal's disposition is the whole process's.
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_ignored_sighup_stays_ignored() {
+        const CHILD: &str = "ZEAL_TEST_IGNORED_SIGHUP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("the test"))
+                .args([
+                    "--exact",
+                    "exit::tests::an_inherited_ignored_sighup_stays_ignored",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .expect("the child runs");
+            assert!(status.success(), "the child's checks: {status}");
+            return;
+        }
+        use nix::sys::signal::{SigHandler, Signal, raise, signal};
+
+        // SAFETY: ignoring a signal installs no handler code; this child runs no other test.
+        unsafe { signal(Signal::SIGHUP, SigHandler::SigIgn) }.expect("ignored");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let mut signals = QuitSignals::new().expect("handled");
+            raise(Signal::SIGHUP).expect("raised");
+            let next = tokio::time::timeout(std::time::Duration::from_millis(500), signals.next());
+            assert_eq!(next.await.ok(), None, "the SIGHUP is not seen");
+            raise(Signal::SIGTERM).expect("raised");
+            let next = tokio::time::timeout(std::time::Duration::from_secs(10), signals.next());
+            assert_eq!(next.await.expect("in time"), Some("SIGTERM"));
+        });
     }
 
     #[test]

@@ -897,7 +897,8 @@ window close --(close_to_tray && tray exists && a second launch reaches Zeal)-->
   nodes keep running, and the ticks and herd events wait until the window is shown again
             '--(otherwise)--> last window closed -> ExitRequested
 SIGTERM (logout, shutdown, kill) / SIGINT / SIGHUP on Linux and macOS -> app.exit(0) ->
-  ExitRequested, as the tray's Quit
+  ExitRequested, as the tray's Quit; SIGINT and SIGHUP that Zeal started with ignored
+  (`nohup zeal &`) stay ignored
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
   every node side by side, each within its own stop grace, capped at the longest

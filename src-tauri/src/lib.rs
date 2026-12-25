@@ -209,6 +209,7 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
 /// Quits through the exit flow ([`exit::on_run_event`]) at SIGTERM, SIGINT and SIGHUP
 /// ([`launcher_core::exit::QuitSignals`]), as the tray's Quit does: a logout, a shutdown or a
 /// `kill` would otherwise end Zeal without stopping its nodes or writing their history.
+/// SIGINT and SIGHUP that Zeal was started with ignored (`nohup zeal &`) stay ignored.
 fn quit_on_signals(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
