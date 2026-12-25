@@ -486,6 +486,9 @@ stops every node, each within its own stop grace.
   | Zeal    0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes |
 ```
 
+The head line counts the network's nodes as running (starting included), restarting (in crash
+backoff), failed and stopped (stopping included), each only when there are some.
+
 The network's nodes share one table (`ui/src/pages/overview/table.rs`), a row each in the
 list's order, and Zeal's own row last, shaded. A row's swatch is the node's colour in every
 chart; its name opens its Dashboard; its state is the card's summary with a meter while it
