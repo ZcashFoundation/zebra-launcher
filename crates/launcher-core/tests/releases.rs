@@ -875,6 +875,54 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
     assert!(matches!(err, ReleaseError::Failed(_)), "{err:?}");
 }
 
+/// Review wave R21: a kept release whose program changed was downloaded again and rejected,
+/// but its old folder stayed. Cleanup then removed that folder with the Rejected state, so the
+/// next fetch downloaded the release again and `releases.json` gained a second rejection.
+#[tokio::test]
+async fn cleanup_keeps_a_rejection_and_a_rejection_is_stored_once() {
+    let mut site = site(Archive::Altered);
+    site.list = list(&[(TAG, 300)]);
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let folder = Paths::under(root.path())
+        .programs_dir()
+        .join("zakura")
+        .join(TAG);
+    let record = Verified {
+        sha256: "00".repeat(32),
+        size: 1,
+        archive_sha256: "00".repeat(32),
+        commit: None,
+        bundle_digest: "00".repeat(32),
+        verified_at: 0,
+    };
+    std::fs::create_dir_all(&folder).expect("mkdir");
+    let json = serde_json::to_vec(&record).expect("json");
+    std::fs::write(folder.join("verified.json"), json).expect("write");
+    std::fs::write(folder.join("zakurad"), "changed").expect("write");
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::from([(NodeKind::Zakura, TAG.to_owned())]));
+
+    let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    let Err(ReleaseError::Rejected(why)) = fetched else {
+        panic!("{fetched:?}");
+    };
+    handle.set_in_use(InUse::new());
+    within(handle.refresh()).await.expect("listed");
+    assert!(!folder.exists(), "the old folder is removed");
+    let state = release(&handle, TAG).map(|release| release.state);
+    assert_eq!(state, Some(ReleaseState::Rejected { why: why.clone() }));
+
+    let downloads = counts.downloads.load(Ordering::SeqCst);
+    let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert_eq!(again, Err(ReleaseError::Rejected(why)));
+    assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
+    drop(handle);
+    let file = Paths::under(root.path()).releases_file();
+    let stored = std::fs::read_to_string(&file).expect("stored");
+    assert_eq!(stored.matches("\"why\"").count(), 1, "{stored}");
+}
+
 #[tokio::test]
 async fn cleanup_keeps_a_data_folder_chosen_inside_programs() {
     let mut site = site(Archive::Good);

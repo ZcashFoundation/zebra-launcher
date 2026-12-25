@@ -1004,6 +1004,7 @@ impl Task {
             }
             Err(ReleaseError::Rejected(why)) => {
                 tracing::warn!(kind, tag, "release rejected: {why}");
+                (self.stored.rejected).retain(|r| (r.kind, &r.tag) != (key.0, &key.1));
                 self.stored.rejected.push(Rejection {
                     kind: key.0,
                     tag: key.1.clone(),
@@ -1199,7 +1200,10 @@ impl Task {
                 match remove_release(&entry.path(), list.kind) {
                     Ok(()) => {
                         tracing::info!(kind = list.kind.slug(), tag = key.1, "release removed");
-                        self.states.remove(&key);
+                        // A rejection outlives the folder of the copy Zeal verified before.
+                        if let Some(ReleaseState::Verified { .. }) = self.states.get(&key) {
+                            self.states.remove(&key);
+                        }
                     }
                     Err(err) => tracing::warn!("{} was not removed: {err}", entry.path().display()),
                 }
