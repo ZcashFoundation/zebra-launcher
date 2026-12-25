@@ -813,7 +813,8 @@ pub struct NodeStats {
     pub best: Option<herd::BlockRef>,
     /// Sync progress from 0.0 to 1.0.
     pub verification_progress: f64,
-    /// Connected peers: `getinfo.connections`, 0 until `getinfo` first answers.
+    /// Connected peers: `getinfo.connections`; the statistics wait for `getinfo`'s first
+    /// answer, so 0 only from a zebrad without the method.
     pub peers: u32,
     /// Transactions in the mempool.
     pub mempool_transactions: u64,

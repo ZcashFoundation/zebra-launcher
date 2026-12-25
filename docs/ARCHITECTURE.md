@@ -997,7 +997,9 @@ without a health port and until the first answer. A failed `/ready` keeps the la
 is no RPC problem. Only the tip is asked until it answers, and its first
 answer in a `Starting` run makes the run `Running` (**Readiness** under
 [Supervisor](#supervisor)); both appear once
-`getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
+`getinfo` has answered and `getmempoolinfo` has come back, both asked then: a failed `getinfo`
+would show 0 peers and no version, so they wait for one that answers (a zebrad without the
+method shows them without). A tier that fails keeps the
 values it last answered, and only the tip's answers refresh `updated_at`. The first failed
 call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's
 text and kind, since when, and how many calls failed), which the next answer of the tip
@@ -1629,9 +1631,9 @@ and a step of a minute or more spans a sleep, which the monotonic clock counts o
 so it counts nothing.
 
 Once a node's RPC stats carry a zebrad version, the gate checks it with that node's own
-`ZebradChannel::version_matches`. Stats published after zebrad's first `getinfo` failed
-carry none: the gate waits for the next `getinfo` (a minute later) within the 5 minutes,
-and a node that reports no version by then fails as not healthy. The base version must
+`ZebradChannel::version_matches`. Stats wait for zebrad's first `getinfo` that answers, so a failed one
+delays them to the next `getinfo` (a minute later) within the 5 minutes, and a node that
+reports no version by then fails as not healthy. The base version must
 equal the channel pin.
 Build metadata does not relax that check: when it reports a commit hash, such as
 `7.1.0-alpha.0+git.<commit>`, the hash must also match the pinned commit. A base-version

@@ -641,9 +641,9 @@ impl Run {
 
     /// Keeps what `answer` brought, or notes its failure, then publishes what changed.
     ///
-    /// The statistics and details are first published once `getinfo` and `getmempoolinfo`,
-    /// asked once the tip answered, have come back: so they do not show 0 peers for the
-    /// moment before `getinfo` answers. End of support comes when it comes. With `hold_back`, a
+    /// The statistics and details are first published once `getinfo` has answered (or has no
+    /// such method) and `getmempoolinfo`, asked once the tip answered, has come back: so they
+    /// do not show 0 peers before `getinfo` answers, or while it fails. End of support comes when it comes. With `hold_back`, a
     /// tip refused, or without a cookie yet, is no problem.
     fn apply(
         &mut self,
@@ -652,7 +652,14 @@ impl Run {
         out: &Outputs,
         hold_back: bool,
     ) {
-        self.heard[answer.tier().index()] = true;
+        // A `getinfo` that failed would publish 0 peers and no version as if zebrad said so;
+        // one without the method never answers, and its statistics go out without them.
+        let heard = match &answer {
+            Answer::Info(Err(RpcError::Rpc { code, .. })) => *code == METHOD_NOT_FOUND,
+            Answer::Info(Err(_)) => false,
+            _ => true,
+        };
+        self.heard[answer.tier().index()] |= heard;
         if let Answer::Tip(result) = &answer {
             self.tip_failing = result.is_err();
         }
@@ -1236,6 +1243,38 @@ mod tests {
         assert_eq!(first.peers, 8);
         assert_eq!(first.zebrad_version, "7.0.0");
         assert_eq!(first.mempool_transactions, 0, "the mempool failed");
+    }
+
+    /// A `getinfo` that fails publishes no statistics, which would show 0 peers and no version
+    /// as if zebrad said so; the first one that answers does. A zebrad without the method never
+    /// will: its statistics go out without them.
+    #[test]
+    fn a_failed_getinfo_publishes_no_peer_count() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, tip(), p, &out);
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, mempool(), p, &out);
+        come_back(&mut run, Answer::Info(Err(RpcError::EmptyResponse)), p, &out);
+        assert_eq!(*stats.borrow(), None, "getinfo failed");
+        run.start_due(&cadence, t0 + cadence.info, false);
+        come_back(&mut run, info(), p, &out);
+        assert_eq!(stats.borrow().as_ref().map(|s| s.peers), Some(8));
+
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, tip(), p, &out);
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, mempool(), p, &out);
+        let missing = RpcError::Rpc {
+            code: METHOD_NOT_FOUND,
+            message: "method not found".into(),
+        };
+        come_back(&mut run, Answer::Info(Err(missing)), p, &out);
+        assert_eq!(stats.borrow().as_ref().map(|s| s.height), Some(100));
     }
 
     /// Early in a start, a tip without a cookie yet (or refused) is no RPC problem: zebrad is not
