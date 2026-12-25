@@ -529,10 +529,13 @@ pub fn SettingsPage() -> impl IntoView {
         };
         let base = settings_base.get_untracked();
         let node = state.node_untracked();
+        // Read before the await: a poll can drop the node meanwhile, and reading a dropped
+        // node's state aborts the UI.
+        let id = node.id();
         let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
         let node_update = stored_node.get_untracked().and_then(|stored_node| {
             node_base.with_untracked(|base| {
-                node_update_to_send(shown, base.as_ref(), &edited_node, &node.id(), &stored_node)
+                node_update_to_send(shown, base.as_ref(), &edited_node, &id, &stored_node)
             })
         });
         busy.set(Some(Mutation::Save));
@@ -543,7 +546,7 @@ pub fn SettingsPage() -> impl IntoView {
             if saved.is_ok()
                 && let Some(update) = node_update
             {
-                match api::update_node(&node.id(), update).await {
+                match api::update_node(&id, update).await {
                     Ok(info) => {
                         node.info.set(info);
                         state.refresh_nodes();
@@ -1018,11 +1021,13 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         busy.set(Some(Mutation::DataDir));
         outcome.clear();
         let node = state.node_untracked();
+        // Read before the picker's await, for the same reason as Save.
+        let id = node.id();
         spawn_local(async move {
             // Nothing to say when the picker was cancelled.
             let saved = match api::pick_data_dir().await {
                 Ok(None) => None,
-                Ok(Some(path)) => Some(match api::choose_data_dir(&node.id(), path).await {
+                Ok(Some(path)) => Some(match api::choose_data_dir(&id, path).await {
                     Ok(choice) => {
                         node.info.set(choice.node);
                         Ok(data_dir_saved_text(choice.free_bytes))
