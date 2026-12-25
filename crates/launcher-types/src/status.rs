@@ -263,7 +263,7 @@ pub struct LogStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NowStatus {
     pub cpu_cores: Option<f64>,
-    pub rss: u64,
+    pub rss: Option<u64>,
     pub read_bps: Option<u64>,
     pub write_bps: Option<u64>,
     pub net_in_bps: Option<u64>,

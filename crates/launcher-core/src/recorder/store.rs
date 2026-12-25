@@ -1278,6 +1278,7 @@ mod tests {
             cpu_unknown: false,
             rss: 500,
             rss_max: 500,
+            memory_unknown: false,
             read: 1_000 + since,
             written: 2_000 + 3 * since,
             io_unknown: false,

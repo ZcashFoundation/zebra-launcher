@@ -1040,9 +1040,9 @@ fn the_ready_window_does_not_know_the_cpu_or_bytes_a_row_did_not_measure() {
 /// Review wave R22: after the resource reader panicked, the hub published no sample for the
 /// run while its probe still named it, and the node's rows read as measured: up, with the CPU
 /// and I/O counters standing still and not marked, so the rates to and from them read 0 cores
-/// and 0 B/s. Such a row now marks the CPU and I/O as unknown.
+/// and 0 B/s, and its memory read 0 B. Such a row now marks the CPU, I/O and memory as unknown.
 #[test]
-fn a_live_run_without_a_sample_does_not_record_its_cpu_or_bytes_as_measured() {
+fn a_live_run_without_a_sample_does_not_record_its_cpu_bytes_or_memory_as_measured() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = FakeNode::new(&Paths::under(dir.path()));
     let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
@@ -1051,14 +1051,16 @@ fn a_live_run_without_a_sample_does_not_record_its_cpu_or_bytes_as_measured() {
     node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
     let measured = tick(&mut recorder, &mut rows);
     assert!(measured.up && !measured.cpu_unknown && !measured.io_unknown);
+    assert_eq!(history::memory(&measured).map(|row| row.rss), Some(GIB));
     // The reader panicked: the hub publishes None, and the probe still names run 1.
     node.resources.send_replace(None);
     let unmeasured = tick(&mut recorder, &mut rows);
     assert!(unmeasured.up);
     assert!(
-        unmeasured.cpu_unknown && unmeasured.io_unknown,
+        unmeasured.cpu_unknown && unmeasured.io_unknown && unmeasured.memory_unknown,
         "{unmeasured:?}"
     );
+    assert!(history::memory(&unmeasured).is_none());
 }
 
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a

@@ -1068,6 +1068,7 @@ impl NodeSeries {
             cpu_unknown: sample.map_or(unsampled, |sample| sample.cpu_cores.is_none()),
             rss,
             rss_max: self.series.take_memory(rss),
+            memory_unknown: unsampled,
             read: total.read,
             written: total.written,
             io_unknown: sample.map_or(unsampled, |sample| {

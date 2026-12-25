@@ -177,7 +177,7 @@ const NOW: [Column; 8] = [
         let d = f.doc?;
         let peak = d.lifetime.and_then(|l| l.peak_rss);
         let peak = peak.map_or_else(String::new, |p| format!(" · peak {}", mem_bytes(p)));
-        let rss = d.now?.rss;
+        let rss = d.now?.rss?;
         cell(format!("{}{peak}", mem_bytes(rss)), num(rss))
     }),
     ("Disk", "Its data · written a second", Best::No, |f| {

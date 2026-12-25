@@ -947,11 +947,13 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
      with more than one processor group) is marked `cu`, and a node's row whose sample has no
      I/O counters (the OS refused them) `iu`; a node's row whose probe names a run but that
      has no sample of it (before its first, or after the resource reader panicked) is marked
-     both, and its `m` and `mx` read 0. The counter stood still there, so the CPU rate,
-     or the read and write rates, to and from that row are gaps, not 0: in a chart, and in
-     the rates the status document, the digest and perf's busy cores take from `Recent`
-     (`Recent::cpu_cores`, `Recent::io_rate`), which also take none to or from a row that is
-     not up. Both marks are left out when false.
+     both, and `mu`: its `m` is 0 and not measured, and its `mx` adds nothing. The counter
+     stood still there, so the CPU rate, or the read and write rates, to and from that row
+     are gaps, not 0: in a chart, and in the rates the status document, the digest and
+     perf's busy cores take from `Recent` (`Recent::cpu_cores`, `Recent::io_rate`), which
+     also take none to or from a row that is not up. A row marked `mu`, or not up, is a gap
+     in the memory chart, and the status document's `now.rss` from it is `null`. The marks
+     are left out when false.
      A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The

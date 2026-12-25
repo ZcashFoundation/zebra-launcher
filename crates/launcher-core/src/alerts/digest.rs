@@ -115,7 +115,8 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
         .and_then(|l| l.peak_rss)
         .map(|p| format!(", peak {}", size(p)));
     let peak = peak.unwrap_or_default();
-    parts.extend(n.now.map(|now| format!("RSS {}{peak}", size(now.rss))));
+    let rss = n.now.and_then(|now| now.rss);
+    parts.extend(rss.map(|rss| format!("RSS {}{peak}", size(rss))));
     parts.extend(n.data_bytes.map(|d| format!("data {}", size(d))));
     let measured = |row: &Row| history::io(row).is_some();
     let written = (recent.and_then(|r| Some((r.now, r.day?))))

@@ -25,7 +25,7 @@ pub(super) fn fill(doc: &mut StatusDoc) {
         node.peers = Some(8);
         node.now = Some(NowStatus {
             cpu_cores: Some(0.5),
-            rss: 4 * GIB,
+            rss: Some(4 * GIB),
             read_bps: Some(1_000_000),
             write_bps: Some(2_000_000),
             net_in_bps: Some(500_000),

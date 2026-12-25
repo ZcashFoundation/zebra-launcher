@@ -60,6 +60,10 @@ pub struct Row {
     /// The most memory in use since this tier's previous row.
     #[serde(rename = "mx")]
     pub rss_max: u64,
+    /// A live node's row had no sample: `m` is 0 and not measured, and `mx` counts nothing
+    /// from it. Left out of the line when false.
+    #[serde(rename = "mu", default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_unknown: bool,
     /// Bytes read from disk.
     #[serde(rename = "r")]
     pub read: u64,
@@ -540,7 +544,7 @@ impl SeriesKind {
             Self::WriteRate => Read::Rate(|row| io(row).map(|row| float(row.written))),
             Self::NetInRate => Read::Rate(|row| live(row)?.net_in.map(float)),
             Self::NetOutRate => Read::Rate(|row| live(row)?.net_out.map(float)),
-            Self::Memory => Read::Level(|row| live(row).map(|row| float(row.rss))),
+            Self::Memory => Read::Level(|row| memory(row).map(|row| float(row.rss))),
             Self::Height => Read::Level(|row| live(row)?.height.map(f64::from)),
             Self::Peers => Read::Level(|row| live(row)?.peers.map(f64::from)),
             Self::Behind => Read::Level(|row| {
@@ -572,6 +576,11 @@ pub fn cpu(row: &Row) -> Option<&Row> {
 /// A row that measured its I/O counters: live, and its sample had them ([`Row::io_unknown`]).
 pub fn io(row: &Row) -> Option<&Row> {
     live(row).filter(|row| !row.io_unknown)
+}
+
+/// A row that measured its memory: live, and it had a sample ([`Row::memory_unknown`]).
+pub fn memory(row: &Row) -> Option<&Row> {
+    live(row).filter(|row| !row.memory_unknown)
 }
 
 /// What `read` reads from `row`, if it is a number a chart can draw.
