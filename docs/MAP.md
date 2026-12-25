@@ -86,8 +86,9 @@ nodes, starts at most one connection, and closes the listener connections that a
 publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
 table changes. Its schedule keeps a monotonic clock, so a step of the system clock (an NTP or
 VM resync) moves no due time; the UTC day of the daily budget, the times that answers claim and
-the times shown follow the system clock. While it may not run, it dials nothing and the
-listener closes.
+the times shown follow the system clock. While it may not run, it dials nothing; the
+listener connections close only for the daily budget, since a closed one rests its IP for
+6 h and an own node restarting leaves its peer list empty for a poll or so.
 Turning crawling off stops and joins the thread, and drops everything it found; only the counts
 of Zeal's own P2P bytes, dials and requests stay. Off and on again, however quickly, starts a
 fresh crawl.
@@ -97,7 +98,8 @@ fresh crawl.
 `mainnet.seeder.zfnd.org` and `seeder.zec.rocks`, port 8233), asked through the system's resolver
 when crawling starts and every 6 h, 30 s at most and 64 addresses at most from each; the `addr`
 answers to Zeal's `getaddr`; and the own nodes' outbound peers, which count as reachable without
-a probe since an own node completed a handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
+a probe since an own node completed a handshake with them, unless one rests (an own node's
+connection does not end its rest). The table holds at most 10,000 entries, one per IPv4 address. When it is
 full, a new entry replaces the untried entry with the oldest claimed time that never failed, or is
 not added; a reachable, failed or resting entry is never replaced, so a full table keeps every
 failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):
@@ -107,6 +109,11 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 - at most 32 new entries per /16;
 - no IP that an own node is connected to, and not this computer's public IP, as the last 2
   remotes named it in their `version`.
+
+"Connected to" means listed in the node's `getpeerinfo`. A Zakura node leaves its P2P v2
+(QUIC) peers out of that list, and no RPC of Zakura's names their addresses
+(`getminermeshinfo` gives v2 node IDs only), so Zeal may probe such a peer, or hold a
+listener connection to it, from the same IP as the Zakura node.
 
 **Politeness.**
 
@@ -165,7 +172,9 @@ memory. None of them is written to disk, and turning crawling off, or quitting Z
   counts as a malformed frame, and the panic's message, which could hold the peer's bytes, goes
   nowhere. On any thread named `zeal-p2p*`, Zeal's panic hook logs only where a panic happened,
   never its message, and prints nothing
-  ([`panics.rs`](../crates/launcher-core/src/panics.rs)).
+  ([`panics.rs`](../crates/launcher-core/src/panics.rs)). A panic that ends the `zeal-p2p`
+  thread clears the view, counts as one of Zeal's restarts (ZEAL ERROR, [ALERTS.md](ALERTS.md)),
+  and the crawl starts afresh 5 minutes later while the setting is on.
 - **Core dumps (Linux).** When crawling first starts, Zeal marks its process as not dumpable
   (`prctl(PR_SET_DUMPABLE, 0)`), so the kernel writes no core file of it and systemd-coredump
   stores none. The flag stays until Zeal quits: after crawling stops, the memory it freed can

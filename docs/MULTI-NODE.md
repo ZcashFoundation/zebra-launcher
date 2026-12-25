@@ -63,7 +63,7 @@ the registry and the UI stay generic:
 | Command | `zebrad -c <node>/zebrad.toml start` | `zakurad -c <node>/zakura.toml start`; `-c` is always passed, or Zakura reads `~/.config/zebrad.toml` |
 | Environment | `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed, in any case; `ZEBRA_TRACING__USE_COLOR` and `…FORCE_USE_COLOR` false | the same removed (Zakura reads both prefixes and fails on a key it does not know); `ZAKURA_TRACING__USE_COLOR` and `…FORCE_USE_COLOR` false |
 | Ports | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet | the same, plus QUIC on UDP: 8234, 18234 on Testnet |
-| Managed keys | those in [ARCHITECTURE.md](ARCHITECTURE.md#config-protocol) | the same, plus `network.identity_dir = <node>/identity` (else nodes share one iroh key), `network.zakura.listen_addr = 0.0.0.0:<QUIC port>`, and `state.storage_mode = "pruned"` for a pruned node |
+| Managed keys | those in [ARCHITECTURE.md](ARCHITECTURE.md#config-protocol) | the same, plus `network.identity_dir = <node>/identity` (else nodes share one iroh key), `network.zakura.listen_addr = 0.0.0.0:<QUIC port>`, and `state.storage_mode`: `"pruned"` for a pruned node, `"archive"` otherwise |
 | Logs | `zebrad::` and `zebra_` targets, "Zebra" in messages | `zakurad::` and `zakura_` targets, read as zebrad's for analysis (`canonical_target`) and shown as written; "Zakura" and "zakura" in its configuration and fatal errors |
 | Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101), and one it catches and outlives by 10 s is not how its run ends. Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
 | Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_state_static_files_total_disk_size_bytes` (from 1.9.1 its finalized transactions, most of the chain, are in static files outside RocksDB) added to the database's disk size; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
@@ -257,8 +257,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   verification: <why>", and a program changed on disk since its verification as
   "<tag> does not match its verification"; nothing was spawned, so the run shows as never
   ran. When Zeal opens, every release a node uses is fetched in the
-  background. A node that halts at its end of support retires its release: it leaves the
-  window for good, as `releases.json` records.
+  background. A node that halts at its end of support (zebrad does so on Mainnet only) retires its
+  release and every older one for good, as `releases.json` records: they stay in the window,
+  marked retired, but are not picked for a new node, kept downloaded unused, or followed on
+  Mainnet, and no older release takes their place.
 
 - **List.** Every 6 hours and on demand, Zeal asks GitHub for each kind's 100 newest releases
   (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
@@ -273,7 +275,7 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   within a minute of waking.
 - **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
   that are not drafts or prereleases and were published in the last 120 days
-  (`releases::window`), and not retired. A tag outside it, such as a Zebra beta, can still be
+  (`releases::window`). A tag outside it, such as a Zebra beta, can still be
   fetched, and runs if it verifies.
 - **Download.** The signed checksums come first and are verified
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
@@ -283,7 +285,8 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   and a failed one starts again from the first byte. Only the
   program is extracted, and it must answer `--version` with the tag's version, alone or
   followed by a `-` or `+` suffix, so 1.9.10 is not taken for v1.9.1 (one that does not run
-  on this computer is Unsupported, one too slow to answer Failed). Zeal writes
+  on this computer is Unsupported; one too slow to answer, or that the system cannot run for
+  the moment (the file still open for writing, no free process slot), Failed). Zeal writes
   `verified.json` beside it, syncs both and the folder to disk, and renames the folder to
   `programs/<kind>/<tag>/`, so a power cut leaves a whole release or a temporary folder. A
   failure removes the temporary folder, and Zeal removes any a crash left when it starts.
@@ -298,7 +301,7 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   run here, in its own words: a newer C library than this computer's, say).
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
-  uses and that is outside its kind's window is deleted. A release a node uses, or a run of
+  uses and that is outside its kind's window, or retired, is deleted. A release a node uses, or a run of
   it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
   as a kept release, so a node's data folder chosen in `programs/<kind>/` stays. A release
   folder that holds anything besides its program and `verified.json` (a node's data folder
@@ -484,6 +487,9 @@ stops every node, each within its own stop grace.
   | Zeal    0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes |
 ```
 
+The head line counts the network's nodes as running (starting included), restarting (in crash
+backoff), failed and stopped (stopping included), each only when there are some.
+
 The network's nodes share one table (`ui/src/pages/overview/table.rs`), a row each in the
 list's order, and Zeal's own row last, shaded. A row's swatch is the node's colour in every
 chart; its name opens its Dashboard; its state is the card's summary with a meter while it
@@ -514,11 +520,15 @@ history of one kind on one chart, each in its colour, with Zeal's own line, mute
 for its CPU, memory, disk and P2P bytes: CPU, memory, height, blocks behind, writes, reads,
 network in and out, data size and peers by time, over the Dashboard's ranges (15 min, 1 h, 4 h,
 All); or the CPU-seconds and bytes written against the height, each line from 0 at the height
-all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
+all of them have reached, so the cursor reads each node's cost over the same blocks (a node
+whose height fell more than 1,000 blocks, synced again, from that fall on, as "Over the same
+blocks" reads it). The lines
 are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
 differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
 and every 30 s, each time only for the rows after those it holds, as the Dashboard does; by
-height, whose x is no time, it asks for the whole range each time.
+height, whose x is no time, it asks for the whole range each time. After a change of kind,
+range or nodes it draws nothing until the answer for them lands: never the last answer's lines
+under the new title and unit.
 
 "Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
 network's nodes only when its Compare button is pressed, as it reads every stored row of each

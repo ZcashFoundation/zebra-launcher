@@ -17,7 +17,7 @@ use crate::{
         widgets::RangeControl,
     },
     pages::dashboard::ask_while,
-    series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, span_of},
+    series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, since_last_fall, span_of},
 };
 
 /// The kinds the overlay offers, each with its name and unit. Every one but the height starts
@@ -73,9 +73,10 @@ pub fn overlay(
     // Unix seconds are below 2^53, exact in an f64.
     let cutoff =
         (range.span().zip(lines.at)).map(|(span, at)| at.saturating_sub(span.as_secs()) as f64);
-    // Where a line's points in the range start.
-    let start = |points: &[Point]| {
-        (cutoff.filter(|_| !by_height)).map_or(0, |c| points.partition_point(|(x, _)| *x <= c))
+    // A line's points in the range: by height, from its last new sync.
+    let start = |points: &[Point]| match by_height {
+        true => points.len() - since_last_fall(points).len(),
+        false => cutoff.map_or(0, |c| points.partition_point(|(x, _)| *x <= c)),
     };
     let named: Vec<(String, &'static str, &[Point])> = (lines.lines.iter())
         .map(|(name, points)| {
@@ -107,6 +108,12 @@ fn asked_since(want: &Ask, held: &Option<(Ask, Kind)>) -> Option<u64> {
     (held.as_ref())
         .filter(|(ask, _)| ask == want && !want.0.x_is_height())
         .and_then(|(_, lines)| lines.since(step))
+}
+
+/// The lines `held` to draw while `wanted` is asked for: only an answer to that ask, so lines of
+/// another kind, range or set of nodes never show under its title, unit and names.
+fn drawn<'a>(held: &'a Option<(Ask, Kind)>, wanted: Option<&Ask>) -> Option<&'a (Ask, Kind)> {
+    held.as_ref().filter(|(ask, _)| Some(ask) == wanted)
 }
 
 /// Takes `result`, the answer to `want` asked from `since`, into `held`, and keeps `failing`.
@@ -187,8 +194,9 @@ pub fn Overlay() -> impl IntoView {
             Some(place) => (nodes[place].info.with(|info| info.name.clone()), place),
             None => ("Zeal".to_owned(), 0),
         };
+        let wanted = wanted.get();
         held.with(|held| {
-            let ((kind, range, _), lines) = held.as_ref()?;
+            let ((kind, range, _), lines) = drawn(held, wanted.as_ref())?;
             Some(overlay(*kind, *range, lines, label))
         })
         .unwrap_or_default()
@@ -333,6 +341,48 @@ mod tests {
                 None
             );
         });
+    }
+
+    /// R38 (review wave): a node whose state version changed syncs again from 0 on the same
+    /// network, so its by-height points fall back. Read as if heights only rose, its line came
+    /// out mixed, or empty (it ended below where it began). Only its points from its last fall
+    /// of more than 1,000 blocks are drawn, as `compare_nodes` reads them.
+    #[test]
+    fn a_node_that_synced_again_draws_its_line_from_its_last_fall() {
+        let height = |from: u32, to: u32| (from..=to).map(|h| (f64::from(h), Some(f64::from(h))));
+        let points: Vec<Point> = height(1_000, 1_100)
+            .chain([(550.0, None)])
+            .chain(height(0, 50))
+            .collect();
+        let lines = Kind {
+            at: Some(1_765_000_000),
+            lines: vec![("zebrad-a".to_owned(), points)],
+        };
+        let label = |_: &str| ("Zebra".to_owned(), 0);
+        let data = overlay(SeriesKind::CpuByHeight, Range::All, &lines, label);
+        assert_eq!((data.xs.first(), data.xs.last()), (Some(&0.0), Some(&50.0)));
+        // A fall of 1,000 blocks or fewer is no new sync.
+        let points: Vec<Point> = height(1_000, 1_100).chain(height(990, 1_200)).collect();
+        assert_eq!(since_last_fall(&points).len(), points.len());
+    }
+
+    /// R37 (review wave): after a switch of kind, range or nodes, the lines held for the last
+    /// ask were drawn under the new kind's title and unit (CPU cores as "2 B" of memory) until
+    /// the answer landed, and for as long as it failed; after a network switch every line was
+    /// labelled Zeal. Only the lines of the ask wanted are drawn.
+    #[test]
+    fn only_the_lines_of_the_ask_wanted_are_drawn() {
+        let want = |kind| (kind, Range::Hour1, vec!["zebrad-a".to_owned()]);
+        let held = Some((want(SeriesKind::CpuCores), Kind::default()));
+        assert!(drawn(&held, Some(&want(SeriesKind::CpuCores))).is_some());
+        assert!(drawn(&held, Some(&want(SeriesKind::Memory))).is_none());
+        let other = (
+            SeriesKind::CpuCores,
+            Range::Hour1,
+            vec!["zebrad-b".to_owned()],
+        );
+        assert!(drawn(&held, Some(&other)).is_none());
+        assert!(drawn(&held, None).is_none());
     }
 
     /// Sweep 5, W8: by height a point's x is a height, not a time. Taking an answer cut every

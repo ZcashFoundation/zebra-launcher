@@ -41,7 +41,7 @@ pub enum NodeLayout {
 #[serde(rename_all = "snake_case")]
 pub enum PeerCache {
     /// Not decided yet: the node was saved before Zeal set the key. Loading
-    /// the list decides (`crate::herd::peers::adopt`), and until then the key
+    /// the list decides (`crate::settings::peer_cache::adopt`), and until then the key
     /// stays as written.
     #[default]
     Undecided,
@@ -687,7 +687,8 @@ pub fn ids_with_files(paths: &Paths) -> Vec<NodeId> {
 /// Refuses a data folder that is another node's, whose chain state is
 /// another node's or holds it or lies inside it, or that lies in another
 /// node's own folder, which that node's removal deletes whole (and the other
-/// way round). Every folder is mapped by `resolve` before it is compared:
+/// way round), or in the first node's history folder, which its removal or
+/// the deletion of its data deletes whole too. Every folder is mapped by `resolve` before it is compared:
 /// [`crate::firstrun::resolve`] tells two spellings of one folder (through a
 /// symbolic link, a junction or a substituted drive) apart from two folders,
 /// but reads the disk, which can hang on a dead network mount;
@@ -738,19 +739,22 @@ pub fn data_dir_clash<'a>(
 ) -> Option<&'a NodeSpec> {
     let data = resolve(&node.data_dir(paths));
     let state = resolve(&node.state_dir(paths));
-    // What removing a node with its data deletes besides its chain state.
+    // What removing a node with its data deletes whole besides its chain state: its own
+    // folder, or for the first node, whose folder is the launcher's and stays, its history.
     let own_folder = |spec: &NodeSpec| {
-        (spec.layout == NodeLayout::Folder).then(|| resolve(spec.paths(paths).data_dir()))
+        let files = spec.paths(paths);
+        resolve(&match spec.layout {
+            NodeLayout::Folder => files.data_dir().to_path_buf(),
+            NodeLayout::Launcher => files.history_dir(),
+        })
     };
     let own = own_folder(node);
     others.into_iter().find(|other| {
         let other_data = resolve(&other.data_dir(paths));
         other_data == data
             || overlaps(&resolve(&other.state_dir(paths)), &state)
-            || own_folder(other).is_some_and(|folder| data.starts_with(folder))
-            || own
-                .as_ref()
-                .is_some_and(|folder| other_data.starts_with(folder))
+            || data.starts_with(own_folder(other))
+            || other_data.starts_with(&own)
     })
 }
 
@@ -1433,6 +1437,22 @@ mod tests {
             ),
             Err(NodeError::DataDirTaken { holder, .. }) if holder == first.name
         ));
+        // The first node's history folder goes whole with that node or its chain
+        // (review wave R12), so a chain kept in it would go too.
+        let history = first.paths(&paths).history_dir();
+        taken_by(
+            plan_new_node(&with_dir(&history), &nodes, &paths, &nothing_in_use),
+            &first.name,
+        );
+        taken_by(
+            plan_new_node(
+                &with_dir(&history.join("chain")),
+                &nodes,
+                &paths,
+                &nothing_in_use,
+            ),
+            &first.name,
+        );
         // Next to it is fine.
         plan_new_node(
             &with_dir(&paths.nodes_dir().join("kept-chain")),

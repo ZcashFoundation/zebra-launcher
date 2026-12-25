@@ -25,7 +25,7 @@ use launcher_types::MemoryPressure;
 
 use super::{
     Denied, Identity, MachineCpu, MachineReader, MachineReading, MemberReading, Reader,
-    TreeReading, clean_name,
+    TreeReading, TreeRequest, clean_name,
     fold::{self, ProcEntry},
 };
 use crate::process::TreeProbe;
@@ -333,11 +333,36 @@ fn own_root(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
 
 impl Reader for MacReader {
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
+        self.walk(probe, sticky, &[])
+    }
+
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+        (requests.iter())
+            .map(|request| self.walk(&request.probe, &request.sticky, &request.exclude))
+            .collect()
+    }
+}
+
+impl MacReader {
+    /// [`Reader::tree`], leaving out the processes in `exclude` and their descendants
+    /// ([`TreeRequest::exclude`]): their children are not listed.
+    fn walk(
+        &self,
+        probe: &TreeProbe,
+        sticky: &[Identity],
+        exclude: &[u32],
+    ) -> io::Result<TreeReading> {
         // The candidates, then a walk down their parent links. A child that started before
         // the process it hangs off is under a reused pid, so its children are not walked.
         let mut queued = HashSet::new();
         let mut queue: VecDeque<(u32, Option<u64>)> = VecDeque::new();
-        let group = list_pids(libc::proc_listpgrppids, probe.pid)?;
+        // Zeal's group is not its own: a shell's pipeline, such as `| tee`, shares it.
+        let own_process = probe.pid == std::process::id();
+        let group = if own_process {
+            Vec::new()
+        } else {
+            list_pids(libc::proc_listpgrppids, probe.pid)?
+        };
         for pid in std::iter::once(probe.pid)
             .chain(group)
             .chain(sticky.iter().map(|id| id.pid))
@@ -354,7 +379,7 @@ impl Reader for MacReader {
             if parent_start.is_none_or(|start| info.entry.start >= start) {
                 // A process that has exited since it was listed has no children to list.
                 for child in list_pids(libc::proc_listchildpids, pid).unwrap_or_default() {
-                    if queued.insert(child) {
+                    if !exclude.contains(&child) && queued.insert(child) {
                         queue.push_back((child, Some(info.entry.start)));
                     }
                 }
@@ -368,7 +393,12 @@ impl Reader for MacReader {
             .copied()
             .or_else(|| own_root(&infos, probe))
             .or_else(|| root_at_spawn(&infos, probe));
-        let ids = fold::select(&entries, probe.pid, root, sticky);
+        let ids = fold::select(
+            &entries,
+            if own_process { 0 } else { probe.pid },
+            root,
+            sticky,
+        );
         let at = SystemTime::now();
         let mono = Instant::now();
         let mut denied = Denied {

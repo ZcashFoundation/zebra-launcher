@@ -282,9 +282,24 @@ pub fn check_writable_dir(dir: &Path) -> io::Result<()> {
 /// folder, besides the `lost+found` of a disk of its own mounted there.
 const STATE_ENTRIES: [&str; 3] = [STATE_DIR_NAME, "non_finalized_state", LOST_FOUND];
 
+/// What the OS's file browsers leave in a folder they showed, which a `state` folder
+/// may hold too: macOS Finder's `.DS_Store`, `.localized` and `._*` (AppleDouble) files,
+/// and Windows Explorer's `Thumbs.db` and `desktop.ini`.
+const OS_METADATA: [&str; 4] = [".DS_Store", ".localized", "Thumbs.db", "desktop.ini"];
+
+/// Whether `name` is an entry a node's `state` folder may hold: the node's own
+/// ([`STATE_ENTRIES`]) or the OS's ([`OS_METADATA`]).
+fn state_entry(name: &std::ffi::OsStr) -> bool {
+    STATE_ENTRIES
+        .iter()
+        .chain(&OS_METADATA)
+        .any(|known| name == *known)
+        || name.to_str().is_some_and(|name| name.starts_with("._"))
+}
+
 /// Checks a data directory the user chose: it is created if needed and must
 /// be writable ([`check_writable_dir`]), and a `state` in it must be a
-/// folder holding only what a node keeps there ([`STATE_ENTRIES`]), as
+/// folder holding only what a node keeps there ([`state_entry`]), as
 /// deleting the node's data deletes that folder whole: in `~/.local`, it is
 /// other programs' `XDG_STATE_HOME`. Returns the free space there, if it
 /// could be read, and whether it is `default`.
@@ -298,7 +313,7 @@ pub fn check_chosen_dir(dir: &Path, default: &Path) -> Result<(Option<u64>, bool
         Ok(entries) => {
             for entry in entries {
                 let name = entry.map_err(|err| refuse(err.to_string()))?.file_name();
-                if !STATE_ENTRIES.iter().any(|known| name == *known) {
+                if !state_entry(&name) {
                     return Err(refuse(format!(
                         "{} holds {}, which is not a node's chain state, and deleting the node's \
                          data would delete it; choose another folder",
@@ -960,6 +975,17 @@ mod tests {
         write_file(&chain.join("state/non_finalized_state/mainnet/b"), 1);
         fs::create_dir_all(chain.join("state/lost+found")).expect("dir");
         check_chosen_dir(&chain, &default).expect("a chain state");
+        // R20: with the files the OS's file browsers leave in a folder they showed.
+        for name in [
+            ".DS_Store",
+            "._state",
+            ".localized",
+            "Thumbs.db",
+            "desktop.ini",
+        ] {
+            write_file(&chain.join("state").join(name), 1);
+        }
+        check_chosen_dir(&chain, &default).expect("a chain state with OS metadata");
         let empty = dir.path().join("empty");
         fs::create_dir_all(empty.join("state")).expect("dir");
         check_chosen_dir(&empty, &default).expect("an empty state");

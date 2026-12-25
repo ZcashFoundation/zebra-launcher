@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::watch;
+
 use crate::paths::Paths;
 
 /// How long [`claim`] waits for another Zeal to let go when the app claims
@@ -166,6 +168,20 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
     }
 }
 
+/// [`claim`], given up once `quit` holds true: the user quit (a signal, say) while this Zeal
+/// waited for another one to exit, which may take up to [`QUITTING_WAIT_MAX`]. `None` then, and
+/// nothing is claimed. A `quit` whose sender is gone gives nothing up.
+pub async fn claim_unless_quit(
+    paths: &Paths,
+    wait: Duration,
+    mut quit: watch::Receiver<bool>,
+) -> Option<Result<InstanceLock, ClaimError>> {
+    tokio::select! {
+        claimed = claim(paths, wait) => Some(claimed),
+        Ok(_) = quit.wait_for(|quit| *quit) => None,
+    }
+}
+
 /// How long the Zeal holding the lock on `path` said its exit may still
 /// take, at most [`QUITTING_WAIT_MAX`], or `None` when it is not quitting.
 /// On Windows the lock keeps other handles from reading the file, so this is
@@ -273,6 +289,41 @@ mod tests {
             .await
             .expect("the old Zeal let go within the handoff");
         exiting.await.expect("the task only sleeps and drops");
+    }
+
+    /// A quit while the launch waits for a quitting Zeal ends the wait at once, with nothing
+    /// claimed: the desktop's startup ran the wait on its blocked event loop, so a Ctrl-C
+    /// then did nothing for up to 2 h, and the nodes started before the quit (review wave
+    /// R55). A quit asked before the wait ends it too.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_ends_the_wait_for_a_quitting_zeal() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = paths(&dir);
+        let old = claim(&paths, Duration::ZERO)
+            .await
+            .expect("nothing else holds the lock");
+        old.mark_quitting(QUITTING_WAIT_MAX)
+            .expect("the lock file is writable");
+        let (quit, quitting) = watch::channel(false);
+        let asked = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            quit.send_replace(true);
+            quit
+        });
+        let started = tokio::time::Instant::now();
+        let claimed = claim_unless_quit(&paths, HANDOFF, quitting.clone()).await;
+        assert!(claimed.is_none(), "{claimed:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+        let _quit = asked.await.expect("the task only sleeps and sends");
+        assert!(claim_unless_quit(&paths, HANDOFF, quitting).await.is_none());
+        // Without a quit, the wait is as long as it was.
+        let (_quit, never) = watch::channel(false);
+        drop(old);
+        claim_unless_quit(&paths, HANDOFF, never)
+            .await
+            .expect("not quit")
+            .expect("the old Zeal exited");
     }
 
     /// Linux without a session D-Bus: the single-instance plugin lets a

@@ -462,7 +462,7 @@ impl SeriesStore {
         let stored = read_node_json(&files.node_json)?;
         let mut newest = Vec::new();
         for tier in Tier::ALL {
-            newest.extend(newest_row(&files.dir, tier)?);
+            newest.extend(newest_row(&files.dir, tier, now)?);
         }
         // The newest row of the finest tier that has one is the newest the series has.
         let latest = newest.first().copied();
@@ -983,16 +983,27 @@ pub fn tier_files(dir: &Path, tier: Tier) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The newest row of a tier in `dir`: the last whole row of its newest file that has one.
-pub fn newest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
+/// The newest row of a tier in `dir`: the last whole row of its newest file that has one,
+/// among those not dated after `now`. A file dated after it was written while the clock was
+/// ahead, and its rows are not the newest.
+pub fn newest_row(dir: &Path, tier: Tier, now: u64) -> io::Result<Option<Row>> {
     let mut rows = Vec::new();
-    for path in tier_files(dir, tier)?.into_iter().rev() {
+    let now = tier.period(now);
+    let files = tier_files(dir, tier)?.into_iter().rev();
+    for path in files.filter(|path| !dated_after(path, &now)) {
         read_file_back(&path, 0, &mut rows, 1)?;
         if let Some(row) = rows.pop() {
             return Ok(Some(row));
         }
     }
     Ok(None)
+}
+
+/// Whether the tier file at `path` is of a period after `now`, a period of its tier.
+fn dated_after(path: &Path, now: &str) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.and_then(Tier::parse)
+        .is_some_and(|(_, period)| period > now)
 }
 
 /// The oldest row of a tier in `dir`: the first whole row of its oldest file that has one
@@ -1133,7 +1144,8 @@ pub struct Pruned {
 /// Deletes the tier files in `dirs`, one folder per series, that hold only rows older than
 /// their tier keeps at `now`. Then, while the tier files of all of them take more than `cap`
 /// bytes, it deletes the oldest: by the day their period starts, the coarser tier first on
-/// the same day. The newest file of each tier of each series stays, since rows go to it.
+/// the same day. The newest file of each tier of each series not dated after `now` stays,
+/// since rows go to it. A file dated after `now` by more than its tier keeps goes too.
 /// Other files are left alone.
 pub fn prune(dirs: &[PathBuf], now: u64, cap: u64) -> Pruned {
     struct Found {
@@ -1183,9 +1195,12 @@ pub fn prune(dirs: &[PathBuf], now: u64, cap: u64) -> Pruned {
         }
     }
 
+    // A file dated further ahead than its tier keeps was written while the clock was ahead:
+    // it would never expire.
     files.retain(|file| {
         let cutoff = file.tier.period(now.saturating_sub(file.tier.kept_secs()));
-        let expired = file.period < cutoff;
+        let ahead = file.tier.period(now.saturating_add(file.tier.kept_secs()));
+        let expired = file.period < cutoff || file.period > ahead;
         !(expired && remove(&file.path, &mut pruned))
     });
 
@@ -1195,8 +1210,12 @@ pub fn prune(dirs: &[PathBuf], now: u64, cap: u64) -> Pruned {
     if total <= cap {
         return pruned;
     }
+    // A file dated after now is no tier's newest: rows go to the file of now.
     let mut newest: HashMap<(usize, Tier), &str> = HashMap::new();
-    for file in &files {
+    for file in files
+        .iter()
+        .filter(|file| file.period <= file.tier.period(now))
+    {
         let period = newest.entry((file.series, file.tier)).or_default();
         *period = (*period).max(file.period.as_str());
     }
@@ -1259,6 +1278,7 @@ mod tests {
             cpu_unknown: false,
             rss: 500,
             rss_max: 500,
+            memory_unknown: false,
             read: 1_000 + since,
             written: 2_000 + 3 * since,
             io_unknown: false,
@@ -1297,6 +1317,57 @@ mod tests {
         names
     }
 
+    /// Review wave R26: tier files written while the clock was a year ahead were never
+    /// pruned once it was set right, kept as each tier's newest under the cap, and their rows
+    /// read as the series' newest at open, so a run left open by a crash closed with a future
+    /// end and no totals. A file dated after now is not read for the newest row, is not kept as
+    /// a tier's newest, and goes once it is further ahead than its tier keeps.
+    #[test]
+    fn tier_files_dated_after_now_are_not_the_newest_and_are_pruned() {
+        const YEAR: u64 = 365 * DAY_SECS;
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, DEC_9 + YEAR);
+        store
+            .start_run(OpenRun {
+                started_at: DEC_9 - 100,
+                h0: None,
+            })
+            .expect("the run opens");
+        // Rows taken a year ahead, then the clock set right.
+        store.append(&row(DEC_9 + YEAR));
+        store.flush().expect("the rows are appended");
+        let now = row(DEC_9 - 50);
+        store.append(&now);
+        store.close().expect("the rows are written");
+
+        for tier in Tier::ALL {
+            let newest = newest_row(&files.dir, tier, DEC_9).expect("the folder reads");
+            assert_eq!(newest.map(|row| row.t), Some(now.t), "{tier:?}");
+        }
+        let (_, closed) = open(&files, DEC_9);
+        let closed = closed.expect("the open run closes");
+        assert_eq!(closed.ended, now.t, "{closed:?}");
+
+        // The 10 s and 1 minute files a year ahead are further than those tiers keep; the
+        // 10 minute file of next year is within 2 years. Under no room at all, the files of
+        // now stay as each tier's newest, and the one of next year goes.
+        let dirs = [files.dir.clone()];
+        let mut expired = prune(&dirs, DEC_9, CAP_BYTES).removed;
+        expired.sort();
+        assert_eq!(
+            expired,
+            [
+                files.dir.join(Tier::TenSeconds.file_name(DEC_9 + YEAR)),
+                files.dir.join(Tier::Minute.file_name(DEC_9 + YEAR)),
+            ]
+        );
+        assert_eq!(
+            prune(&dirs, DEC_9, 0).removed,
+            [files.dir.join(Tier::TenMinutes.file_name(DEC_9 + YEAR))]
+        );
+    }
+
     #[test]
     fn a_torn_last_line_is_skipped() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1320,7 +1391,7 @@ mod tests {
 
         assert_eq!(read_rows(&path).expect("the file reads"), rows);
         assert_eq!(
-            newest_row(&files.dir, Tier::TenSeconds).expect("the folder reads"),
+            newest_row(&files.dir, Tier::TenSeconds, NEW_YEARS_EVE).expect("the folder reads"),
             Some(rows[3])
         );
 

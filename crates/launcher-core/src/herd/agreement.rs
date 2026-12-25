@@ -16,7 +16,8 @@
 //! [`HerdView::off`] and sleeps until a member or a phase changes, so a single node costs no
 //! probes and no timer. The engine keeps what it knew through the spell, and tells a node's
 //! runs apart by their start time (`Status::started_at`), so a node that stopped or restarted
-//! with no round to see it still goes through its probation again. Probes run concurrently,
+//! with no round to see it still goes through its probation again, and its cached answers
+//! are dropped. Probes run concurrently,
 //! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
 //! arrive, so a slow node does not hold up the others. Each round ends with the engine's split
 //! check (docs/HERD.md, Splits), whose probes, syncing nodes' included, go through the same

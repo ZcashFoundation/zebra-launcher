@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes launcher-core's perf golden fixture with zebra-perf-stats' own statistics.
 
-`crates/launcher-core/src/perf/stats.rs` ports the statistics of perf.zfnd.org
+`crates/launcher-types/src/perf/stats.rs` ports the statistics of perf.zfnd.org
 (ZcashFoundation/zebra-perf-stats, `dashboard.py`, `report.py` and `workload.py`). This
 script makes 3,000 seeded blocks for 2 nodes, a baseline and a comparator, with sizes and
 transaction counts in every bin (and on each bin's edges), lognormal round trips, a few zero

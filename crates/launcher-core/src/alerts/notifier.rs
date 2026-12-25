@@ -214,13 +214,15 @@ fn post_json(client: &Client, url: &str, body: Vec<u8>) -> RequestBuilder {
 }
 
 /// Runs the Notifier, and after a panic, or without an HTTP client, `retry_first` later a new
-/// one from `outbox.json`, counting the restart.
+/// one from `outbox.json`, counting the restart. Each node's restarts at the last digest
+/// outlive a Notifier, so a digest after a panic counts only the restarts since the one before.
 async fn supervise(
     config: NotifierConfig,
     mut alerts: mpsc::Receiver<Alert>,
     mut sources: Sources,
     health: watch::Sender<NotifierHealth>,
 ) {
+    let mut restarts = BTreeMap::new();
     loop {
         match client(config.timing.timeout) {
             Ok(client) => {
@@ -245,7 +247,7 @@ async fn supervise(
                     backoff: config.timing.retry_first,
                     retry_at: Due::after(Duration::ZERO, (config.wall_clock)()),
                     ticked: Instant::now(),
-                    restarts: BTreeMap::new(),
+                    restarts: &mut restarts,
                 };
                 if panics::catch_future(notifier.run(&mut alerts), false)
                     .await
@@ -286,8 +288,8 @@ struct Notifier<'a> {
     retry_at: Due,
     /// When the status document last changed: the Alerts task's last tick.
     ticked: Instant,
-    /// Each node's restarts at the last digest.
-    restarts: BTreeMap<NodeId, u32>,
+    /// Each node's restarts at the last digest, which [`supervise`] keeps.
+    restarts: &'a mut BTreeMap<NodeId, u32>,
 }
 
 impl Notifier<'_> {
@@ -451,10 +453,15 @@ impl Notifier<'_> {
     async fn heartbeat(&mut self) {
         let (t, settings) = (self.config.timing, self.settings());
         let ticking = self.ticked.elapsed() < t.stale;
+        let now = unix_secs(SystemTime::now());
+        // An alert queued while the clock was ahead has waited since it was set right.
+        for item in &mut self.outbox.items {
+            item.queued_at = item.queued_at.min(now);
+        }
         let front = self.outbox.items.front();
         let oldest = front.filter(|_| settings.webhook_url.is_some());
         let oldest = oldest.map(|item| item.queued_at);
-        let waited = oldest.map(|at| unix_secs(SystemTime::now()).saturating_sub(at));
+        let waited = oldest.map(|at| now.saturating_sub(at));
         let refusing = self.refusing() && settings.webhook_url.is_some();
         let stuck = refusing || waited.is_some_and(|secs| secs > t.stuck.as_secs());
         let (pending, dropped) = (self.outbox.items.len(), self.outbox.dropped);
@@ -482,8 +489,8 @@ impl Notifier<'_> {
             return;
         }
         let doc = self.sources.status.borrow().clone();
-        let alert = digest::build(&doc, &self.sources.latest.borrow(), &self.restarts);
-        self.restarts = doc
+        let alert = digest::build(&doc, &self.sources.latest.borrow(), self.restarts);
+        *self.restarts = doc
             .nodes
             .iter()
             .map(|n| (n.id.clone(), n.restarts))

@@ -35,7 +35,7 @@ use crate::{
     paths::Paths,
     peers::{PeerWatchHandle, Samples},
     perf::{
-        PerfEnds, ProbeSet,
+        PerfEnds, ProbeSet, ProbeTip,
         summary::{Health, KEEP_MS, PerfPages, Store, View},
         tracker::{Member, Now, PerfTracker, Timing, index},
         wall_ms,
@@ -252,7 +252,7 @@ async fn supervise(
             stepped: Instant::now(),
             recorder_seen: (sources.latest.borrow().clone(), Instant::now()),
             tracker: perf.as_ref().map(|(ends, _)| {
-                let (tick, th) = (ends.plans[0].borrow().tick, &config.thresholds);
+                let (tick, th) = (ends.grid.tick, &config.thresholds);
                 PerfTracker::new(Timing::of(tick, th.perf_warmup, th.perf_close))
             }),
             perf: perf.as_mut(),
@@ -402,7 +402,10 @@ impl Actor<'_> {
     /// Steps each network's probe set and publishes its plan, then gives the tracker the
     /// sightings that came, the members of the sets measured and the nodes Running outside
     /// their set, and sends the records it finalizes to the Recorder. A Testnet member's config is
-    /// read once a run, for its miner address, which counts from the next tick.
+    /// read once a run, for its miner address, which counts from the next tick. A network is
+    /// measured with two members that have `getbestblockheightandhash`, and a member whose
+    /// probes tell nothing ([`ProbeTip::tells_nothing`]) is not measured, though one whose
+    /// probes keep failing is still probed, so that it comes back once they answer.
     async fn measure(
         &mut self,
         obs: &Observation,
@@ -415,15 +418,23 @@ impl Actor<'_> {
         else {
             return;
         };
-        let tick = ends.plans[0].borrow().tick_at(Instant::now());
+        let tick = ends.grid.tick_at(Instant::now());
         let enabled = self.sources.settings.borrow().perf.enabled;
         let (mut members, mut outside, mut measuring) = (Vec::new(), Vec::new(), [false; 2]);
+        let probed = |tells: fn(&ProbeTip) -> bool| -> BTreeSet<NodeId> {
+            let tells = nodes.iter().filter(|n| tells(&n.probe.borrow()));
+            tells.map(|n| n.id.clone()).collect()
+        };
+        let (unsupported, silent) = (
+            probed(|tip| tip.unsupported),
+            probed(ProbeTip::tells_nothing),
+        );
         for network in NETWORKS {
             let probe = &mut self.probe[index(network)];
             let on: Vec<&NodeObs> = obs.nodes.iter().filter(|n| n.network == network).collect();
             probe.step(&on, wall, tick);
             let set: BTreeSet<NodeId> = probe.members().map(|(id, _)| id.clone()).collect();
-            let measure = enabled && set.len() >= 2;
+            let measure = enabled && set.difference(&unsupported).count() >= 2;
             measuring[index(network)] = measure;
             let running = on.iter().filter(|n| n.phase == Phase::Running);
             let out = running.filter(|n| !set.contains(&n.id));
@@ -439,7 +450,7 @@ impl Actor<'_> {
             if !measure {
                 continue;
             }
-            for (id, since) in probe.members() {
+            for (id, since) in probe.members().filter(|(id, _)| !silent.contains(*id)) {
                 let Some((node, seen)) =
                     obs.nodes.iter().zip(seen).find(|(node, _)| node.id == *id)
                 else {
@@ -489,9 +500,9 @@ impl Actor<'_> {
                 .map(|n| (n.id.clone(), n.probe.borrow().counts));
             self.health.take(counts.collect());
         }
-        let tick_ms = u32::try_from(ends.plans[0].borrow().tick.as_millis()).unwrap_or(u32::MAX);
+        let tick_ms = u32::try_from(ends.grid.tick.as_millis()).unwrap_or(u32::MAX);
         let dropped = ends.dropped.load(Ordering::Relaxed);
-        self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped));
+        self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped), &silent);
         // The Testnet members whose run's config was not read yet.
         self.miners
             .retain(|id, _| obs.nodes.iter().any(|n| n.id == *id));
@@ -525,6 +536,7 @@ impl Actor<'_> {
         seen: &[NodeIn],
         nodes: &[NodeHandle],
         (measuring, tick_ms, dropped): ([bool; 2], u32, u64),
+        silent: &BTreeSet<NodeId>,
     ) {
         let settings = self.sources.settings.borrow().perf.clone();
         let (mut pages, mut changed) = (PerfPages::clone(&self.out.pages.borrow()), false);
@@ -549,7 +561,10 @@ impl Actor<'_> {
             let view = View {
                 nodes: &builds,
                 baseline: baseline.as_ref(),
-                measured: self.probe[i].members().map(|(id, _)| id.clone()).collect(),
+                measured: (self.probe[i].members())
+                    .filter(|(id, _)| !silent.contains(*id))
+                    .map(|(id, _)| id.clone())
+                    .collect(),
                 mines: (mines.filter(|_| network == Network::Testnet))
                     .map(|(n, _)| n.id.clone())
                     .collect(),

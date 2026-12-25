@@ -68,7 +68,8 @@ pub struct MapLayer {
 
 /// The crawl at `at` (Unix seconds): reachable nodes by place; the table's size; the reachable
 /// within 1,000 blocks of the own tip, behind it, and by implementation (Zebra, Zakura, zcashd,
-/// other); the listener's connections open, its target and the nodes eligible.
+/// other); the listener's connections open, its target and the nodes eligible; and why it
+/// dials nothing for now, besides the daily budget (`cost.paused`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrawlLayer {
     pub at: u64,
@@ -79,6 +80,19 @@ pub struct CrawlLayer {
     pub implementations: [u32; 4],
     pub sample: [u16; 3],
     pub cost: P2pCost,
+    #[serde(default)]
+    pub waiting: Option<CrawlWait>,
+}
+
+/// Why the crawl dials nothing for now, other than the daily budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrawlWait {
+    /// No Running Mainnet node with a peer list: Zeal must know the own nodes' peers to leave
+    /// them alone.
+    NoOwnPeers,
+    /// The first pass waits while an own node builds its peer set.
+    PeerSetsBuilding,
 }
 
 /// What Zeal's P2P thread has cost since `since` (Unix seconds), but for the bytes in and out,

@@ -22,6 +22,26 @@ impl Role {
     }
 }
 
+/// The website's commands that change something (docs/WEB.md, "Commands"): the server runs them
+/// in the writes' pool, which a stop drains, and while one runs the page polls every second.
+pub const WRITES: [&str; 15] = [
+    "add_node",
+    "update_node",
+    "remove_node",
+    "start_node",
+    "start_node_killing_stale",
+    "stop_node",
+    "restart_node",
+    "apply_config",
+    "reset_config",
+    "set_settings",
+    "choose_data_dir",
+    "delete_node_data",
+    "fetch_release",
+    "refresh_releases",
+    "geoip",
+];
+
 /// `GET api/v1/session`: the session, and what the desktop's backend would tell the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSession {

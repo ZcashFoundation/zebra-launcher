@@ -95,7 +95,8 @@ pub async fn save_changed(path: &Path, bytes: Vec<u8>, last: &mut Vec<u8>) {
 }
 
 /// Appends `alerts` to `events.jsonl` at `path`, a JSON line each, after moving it over
-/// `<path>.1` if they would take it past `rotate_at`.
+/// `<path>.1` if they would take it past `rotate_at`; a move that fails is logged, and the
+/// alerts are appended.
 pub fn append(path: &Path, alerts: &[Alert], rotate_at: u64) -> io::Result<()> {
     if alerts.is_empty() {
         return Ok(());
@@ -111,7 +112,11 @@ pub fn append(path: &Path, alerts: &[Alert], rotate_at: u64) -> io::Result<()> {
     if size > 0 && size.saturating_add(adding) > rotate_at {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
-        fs::rename(path, old)?;
+        // On Windows a reader that holds the file without delete sharing fails the move: the
+        // alerts are appended all the same, and a later append tries again.
+        if let Err(err) = fs::rename(path, &old) {
+            tracing::warn!(path = %path.display(), %err, "could not rotate; appending anyway");
+        }
     }
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -202,5 +207,28 @@ mod tests {
         append(&path, &[alert("fourth")], 1).expect("appended");
         assert_eq!(fs::read(&old).expect("replaced"), line("third"));
         assert_eq!(fs::read(&path).expect("there"), line("fourth"));
+    }
+
+    /// A rotation that cannot move the file, as on Windows while a reader holds it without
+    /// delete sharing, still appends, and rotates at a later append.
+    #[test]
+    fn a_failed_rotation_still_appends() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("events.jsonl");
+        let old = dir.path().join("events.jsonl.1");
+        // A folder with a file in it: a file cannot be moved over it.
+        fs::create_dir(&old).expect("a folder");
+        fs::write(old.join("held"), b"").expect("written");
+        append(&path, &[alert("first")], 1).expect("appended");
+        append(&path, &[alert("second")], 1).expect("appended despite the failed rotation");
+        let lines = fs::read_to_string(&path).expect("there");
+        assert_eq!(lines.lines().count(), 2);
+        fs::remove_dir_all(&old).expect("removed");
+        append(&path, &[alert("third")], 1).expect("appended");
+        assert_eq!(
+            fs::read_to_string(&old).expect("rotated").lines().count(),
+            2
+        );
+        assert_eq!(fs::read_to_string(&path).expect("there").lines().count(), 1);
     }
 }

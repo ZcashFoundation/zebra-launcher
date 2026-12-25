@@ -30,22 +30,34 @@ pub use table::Group;
 /// How often the Overview, or a Dashboard with alerts, asks for the status document while shown.
 const DOC_EVERY: Duration = Duration::from_secs(30);
 
-/// "5 nodes · 4 running · 1 stopped": how many there are and how they are doing.
+/// "5 nodes · 2 running · 1 restarting · 1 failed · 1 stopped": how many there are and how
+/// they are doing. Running counts the ones starting; restarting, the ones in crash backoff;
+/// stopped, the ones stopping.
 pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
-    let running = phases.iter().filter(|phase| phase.is_active()).count();
-    let stopped = phases.len() - running;
+    use launcher_types::Phase;
+    let count = |of: fn(&Phase) -> bool| phases.iter().filter(|phase| of(phase)).count();
     let nodes = match phases.len() {
         1 => "1 node".to_owned(),
         n => format!("{n} nodes"),
     };
-    let mut parts = vec![nodes];
-    if running > 0 {
-        parts.push(format!("{running} running"));
-    }
-    if stopped > 0 {
-        parts.push(format!("{stopped} stopped"));
-    }
-    parts.join(" · ")
+    let counts = [
+        (
+            count(|p| matches!(p, Phase::Starting | Phase::Running)),
+            "running",
+        ),
+        (count(|p| matches!(p, Phase::Backoff { .. })), "restarting"),
+        (count(|p| matches!(p, Phase::Failed { .. })), "failed"),
+        (
+            count(|p| matches!(p, Phase::Stopped | Phase::Stopping)),
+            "stopped",
+        ),
+    ];
+    let counts = counts.into_iter().filter(|(n, _)| *n > 0);
+    let parts = counts.map(|(n, word)| format!("{n} {word}"));
+    std::iter::once(nodes)
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Starts (`starting`) or stops `nodes` through `act`, the node's start or stop call, each
@@ -596,6 +608,19 @@ mod tests {
         assert_eq!(
             herd_line(&[Phase::Stopped, Phase::Stopped]),
             "2 nodes · 2 stopped"
+        );
+        // R39 (review wave): a failed node read as stopped, and one in crash backoff as
+        // running, hiding both failures.
+        let failed = Phase::Failed {
+            class: launcher_types::ExitClass::Crash,
+        };
+        let backoff = Phase::Backoff {
+            until: UNIX_EPOCH,
+            crashes: 1,
+        };
+        assert_eq!(
+            herd_line(&[Phase::Running, failed, backoff]),
+            "3 nodes · 1 running · 1 restarting · 1 failed"
         );
     }
 }

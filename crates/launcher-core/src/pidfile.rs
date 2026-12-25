@@ -163,6 +163,18 @@ pub fn terminate(pid: u32) -> io::Result<()> {
     process::terminate_pid(pid)
 }
 
+/// Ends `pid` outright ([`process::kill_pid`]): a stale zebrad still alive after
+/// [`terminate`] and a grace period. Refuses what [`terminate`] refuses.
+pub fn kill(pid: u32) -> io::Result<()> {
+    if is_own_or_group(pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to kill pid {pid}: it is not a separate process"),
+        ));
+    }
+    process::kill_pid(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

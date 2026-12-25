@@ -11,7 +11,7 @@
 //! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr`,
 //! `health.listen_addr`, `health.enforce_on_test_networks` and
 //! `state.cache_dir`, and Zakura's `network.identity_dir`,
-//! `network.zakura.listen_addr` and, when pruned, `state.storage_mode`) are
+//! `network.zakura.listen_addr` and `state.storage_mode`) are
 //! launcher-owned: the supervisor and the RPC monitor
 //! rely on their values, and two nodes must not share a port, a cookie, a
 //! state folder or a peer cache. [`ensure`] rewrites them before every spawn
@@ -60,18 +60,50 @@ pub const MAINNET_HEALTH_PORT: u16 = 8080;
 /// The default Testnet health port.
 pub const TESTNET_HEALTH_PORT: u16 = 18080;
 
-/// The comment at the top of a newly created `zebrad.toml`.
-const HEADER: &str = "\
-# zebrad configuration managed by Zeal.
-#
-# The launcher keeps network.network, the port of network.listen_addr,
-# network.cache_dir, rpc.listen_addr, rpc.enable_cookie_auth,
-# rpc.cookie_dir, metrics.endpoint_addr, health.listen_addr,
-# health.enforce_on_test_networks and state.cache_dir up to date.
-# Add your own settings below; the reference shows every option with its
-# default. Keys you do not set use zebrad's defaults.
-
-";
+/// The comment at the top of a newly created config file: the program it configures (Zakura
+/// when `keys` has Zakura's identity folder) and the keys the launcher keeps there
+/// ([`ManagedKeys::entries`]), wrapped at 72 columns.
+fn header(keys: &ManagedKeys) -> Result<String, ConfigError> {
+    let program = if keys.identity_dir.is_some() {
+        "Zakura"
+    } else {
+        "zebrad"
+    };
+    let mut names = vec![
+        "network.network".to_string(),
+        "the port of network.listen_addr".to_string(),
+    ];
+    if keys.peer_cache_dir.is_some() {
+        names.push("network.cache_dir".to_string());
+    }
+    names.extend(
+        keys.entries()?
+            .into_iter()
+            .skip(1)
+            .map(|(section, key, _)| format!("{section}.{key}")),
+    );
+    let last = names.pop().expect("the entries are never empty");
+    let text = format!(
+        "The launcher keeps {} and {last} up to date. Add your own settings below; the \
+         reference shows every option with its default. Keys you do not set use {program}'s \
+         defaults.",
+        names.join(", ")
+    );
+    let mut lines = vec![
+        format!("# {program} configuration managed by Zeal."),
+        "#".into(),
+    ];
+    let mut line = String::from("#");
+    for word in text.split(' ') {
+        if line.len() + 1 + word.len() > 72 {
+            lines.push(std::mem::replace(&mut line, String::from("#")));
+        }
+        line.push(' ');
+        line.push_str(word);
+    }
+    lines.push(line);
+    Ok(lines.join("\n") + "\n\n")
+}
 
 /// The values the launcher owns in `zebrad.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,9 +135,10 @@ pub struct ManagedKeys {
     pub identity_dir: Option<PathBuf>,
     /// Zakura's `network.zakura.listen_addr`, its QUIC listener; `None` for zebrad.
     pub quic_addr: Option<SocketAddr>,
-    /// `state.storage_mode = "pruned"` for a pruned Zakura node; otherwise the key stays as
-    /// written.
-    pub pruned: bool,
+    /// Zakura's `state.storage_mode`: `"pruned"` for a node pruned when it was added,
+    /// `"archive"` otherwise, so an edit cannot prune a node whose spec says it keeps every
+    /// block; `None` for zebrad, which has no such key, so it stays as written.
+    pub storage_mode: Option<&'static str>,
 }
 
 impl ManagedKeys {
@@ -131,7 +164,7 @@ impl ManagedKeys {
             state_dir: state_dir.into(),
             identity_dir: None,
             quic_addr: None,
-            pruned: false,
+            storage_mode: None,
         }
     }
 
@@ -175,8 +208,8 @@ impl ManagedKeys {
                 Value::from(addr.to_string()),
             ));
         }
-        if self.pruned {
-            entries.push(("state", "storage_mode", Value::from("pruned")));
+        if let Some(mode) = self.storage_mode {
+            entries.push(("state", "storage_mode", Value::from(mode)));
         }
         Ok(entries)
     }
@@ -278,21 +311,27 @@ fn with_line_endings_of(original: &str, doc: &DocumentMut) -> String {
 pub fn render_minimal(keys: &ManagedKeys) -> Result<String, ConfigError> {
     let mut doc = DocumentMut::new();
     set_managed(&mut doc, keys)?;
+    let header = header(keys)?;
     let mut first = true;
     for (_, item) in doc.as_table_mut().iter_mut() {
         if let Some(table) = item.as_table_mut() {
             table
                 .decor_mut()
-                .set_prefix(if first { HEADER } else { "\n" });
+                .set_prefix(if first { header.as_str() } else { "\n" });
             first = false;
         }
     }
     Ok(doc.to_string())
 }
 
-/// Sets every managed key, returning whether anything changed.
+/// Sets every managed key, and turns `zcashd_compat` off where the file turns it on (the
+/// launcher does not support it; a file without it gains no section), returning whether
+/// anything changed.
 fn set_managed(doc: &mut DocumentMut, keys: &ManagedKeys) -> Result<bool, ConfigError> {
     let mut changed = false;
+    if lookup(doc, "zcashd_compat", "enabled").is_some_and(|item| item.as_bool() != Some(false)) {
+        changed |= set_key(doc, "zcashd_compat", "enabled", Value::from(false))?;
+    }
     for (section, key, value) in keys.entries()? {
         changed |= set_key(doc, section, key, value)?;
         if (section, key) == ("network", "network") {
@@ -915,7 +954,7 @@ mod tests {
         let text = fs::read_to_string(paths.zebrad_config()).expect("read");
         let cookie_dir = Paths::under("/launcher").launcher_node().rpc_cookie_dir();
         let expected = format!(
-            "{HEADER}[network]
+            "{header}[network]
 network = \"Mainnet\"
 
 [rpc]
@@ -934,10 +973,67 @@ enforce_on_test_networks = true
 cache_dir = \"/chain/state\"
 ",
             cookie = Value::from(cookie_dir.to_str().expect("utf-8")),
+            header = header(&keys).expect("header"),
         );
         assert_eq!(text, expected);
         validate(&text).expect("the managed file passes validation");
         assert_eq!(files(paths.config_dir()), ["zebrad.toml"]);
+    }
+
+    /// R74: the header of a new file names the program it configures and every key the
+    /// launcher keeps there, Zakura's own keys included, so a hand edit to one is not reverted
+    /// without notice.
+    #[test]
+    fn the_header_names_the_program_and_its_managed_keys() {
+        let (_dir, _paths, keys) = setup();
+        let header = |keys: &ManagedKeys| {
+            let text = render_minimal(keys).expect("render");
+            let end = text.find("\n[").expect("a table");
+            text[..end].replace("\n# ", " ")
+        };
+        let zebrad = header(&keys);
+        assert!(zebrad.starts_with("# zebrad configuration"), "{zebrad}");
+        let mut zakura_keys = keys.clone();
+        crate::impls::of(launcher_types::NodeKind::Zakura).own_keys(
+            &mut zakura_keys,
+            Path::new("/node"),
+            Some(8234),
+            true,
+        );
+        let zakura = header(&zakura_keys);
+        assert!(zakura.starts_with("# Zakura configuration"), "{zakura}");
+        for (section, key, _) in zakura_keys.entries().expect("entries") {
+            let name = format!("{section}.{key}");
+            assert!(zakura.contains(&name), "{name} missing from:\n{zakura}");
+            let zakura_only = keys
+                .entries()
+                .expect("entries")
+                .iter()
+                .all(|(s, k, _)| (*s, *k) != (section, key));
+            assert_eq!(zebrad.contains(&name), !zakura_only, "{name} in:\n{zebrad}");
+        }
+    }
+
+    /// R74: `zcashd_compat` is forced off: a file that turned it on outside the editor gets
+    /// it turned off before the next spawn, and one that never set it gains no section.
+    #[test]
+    fn ensure_turns_zcashd_compat_off() {
+        let (_dir, paths, keys) = setup();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        for on in [
+            "[zcashd_compat]\nenabled = true\nmanage_zcashd = true\n",
+            "zcashd_compat = { enabled = true }\n",
+        ] {
+            fs::write(paths.zebrad_config(), on).expect("edit");
+            assert!(ensure(&paths, &keys).expect("ensure"), "{on}");
+            let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+            validate(&text).expect("the file passes validation");
+            assert!(!ensure(&paths, &keys).expect("ensure"), "already off");
+        }
+        fs::remove_file(paths.zebrad_config()).expect("remove");
+        ensure(&paths, &keys).expect("ensure");
+        let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+        assert!(!text.contains("zcashd_compat"), "{text}");
     }
 
     /// Zakura's own keys, one in a dotted section (`network.zakura`), are written, left alone
@@ -949,7 +1045,7 @@ cache_dir = \"/chain/state\"
         let keys = ManagedKeys {
             identity_dir: Some("/node/identity".into()),
             quic_addr: Some("0.0.0.0:8234".parse().expect("an address")),
-            pruned: true,
+            storage_mode: Some("pruned"),
             ..keys
         };
         assert!(ensure(&paths, &keys).expect("ensure"), "written");
@@ -981,6 +1077,31 @@ cache_dir = \"/chain/state\"
             );
             assert!(zakura["bootstrap_peers"].is_array(), "{text}");
             assert_eq!(text.contains("# mine\n"), edited == table, "{text}");
+        }
+    }
+
+    /// Zakura's storage mode follows the node's spec both ways: a node added unpruned gets
+    /// `"archive"` written over a `"pruned"` an edit set, so its database is never pruned
+    /// while its status says it is not; zebrad, which has no such key, gets none.
+    #[test]
+    fn zakuras_storage_mode_follows_the_spec_both_ways() {
+        let (_dir, paths, keys) = setup();
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        let edited = "[state]\nstorage_mode = \"pruned\"\n";
+        for (kind, prune, kept) in [
+            (launcher_types::NodeKind::Zakura, false, "archive"),
+            (launcher_types::NodeKind::Zakura, true, "pruned"),
+            // zebrad's file keeps what the user wrote (zebrad itself refuses it).
+            (launcher_types::NodeKind::Zebrad, false, "pruned"),
+        ] {
+            let mut keys = keys.clone();
+            crate::impls::of(kind).own_keys(&mut keys, Path::new("/node"), None, prune);
+            fs::write(paths.zebrad_config(), edited).expect("edit");
+            ensure(&paths, &keys).expect("ensure");
+            let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+            let doc: DocumentMut = text.parse().expect("TOML");
+            let mode = doc["state"].get("storage_mode").and_then(|v| v.as_str());
+            assert_eq!(mode, Some(kept), "{kind:?} {prune}");
         }
     }
 

@@ -70,7 +70,9 @@ const ALERT_WITHIN: Duration = Duration::from_secs(30);
 const HUNG_AFTER: Duration = Duration::from_secs(600);
 
 /// One fake node: its chain (`FAKE_ZEBRAD_CHAIN`), its mode (`FAKE_ZEBRAD_MODE`) and how slowly
-/// it answers `getblock` (`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`).
+/// it answers `getblock` (`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`). The modes `probe-failing` and
+/// `probe-absent` are `ok` with the probes failing, with `-32000` after the first 60 or with
+/// `-32601` from the first.
 #[derive(Clone, Copy)]
 struct Fake {
     chain: &'static str,
@@ -238,12 +240,32 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
                 .env
                 .push(("FAKE_ZEBRAD_PEERS".into(), peers.into()));
         }
+        let probe_error = match fake.mode {
+            "probe-failing" => Some(("-32000", "60")),
+            "probe-absent" => Some(("-32601", "0")),
+            _ => None,
+        };
+        if let Some((code, after)) = probe_error {
+            supervisor.command.env.extend([
+                (
+                    "FAKE_ZEBRAD_FAIL_METHOD".into(),
+                    "getbestblockheightandhash".into(),
+                ),
+                ("FAKE_ZEBRAD_FAIL_CODE".into(), code.into()),
+                ("FAKE_ZEBRAD_FAIL_AFTER".into(), after.into()),
+            ]);
+        }
+        let mode = if probe_error.is_some() {
+            "ok"
+        } else {
+            fake.mode
+        };
         if fake.mode == "eos-halt-later" {
             let halt = ("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "5000".into());
             supervisor.command.env.push(halt);
         }
         supervisor.command.env.extend([
-            ("FAKE_ZEBRAD_MODE".into(), fake.mode.into()),
+            ("FAKE_ZEBRAD_MODE".into(), mode.into()),
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "200".into()),
             ("FAKE_ZEBRAD_CHAIN".into(), fake.chain.into()),
             ("FAKE_ZEBRAD_CONTROL".into(), OsString::from(control)),
@@ -269,10 +291,8 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
     config.recorder = Some(recorder_tx.clone());
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx);
-    let (link, ends) = launcher_core::perf::link();
-    for plan in &ends.plans {
-        plan.send_modify(|plan| plan.tick = perf.map_or(PERF.tick, |perf| perf.tick));
-    }
+    let tick = perf.map_or(PERF.tick, |perf| perf.tick);
+    let (link, ends) = launcher_core::perf::link_on(launcher_core::perf::Grid::new(tick));
     config.perf = perf.is_some().then_some(link);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     for (i, id) in ids.iter().enumerate().skip(1) {
@@ -1001,6 +1021,84 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
         status.wait_for(ready).await.expect("the task runs");
     })
     .await;
+}
+
+/// R2 review: a node whose probes kept failing stayed measured, so no record had a `getblock`
+/// time of every node measured, and the other nodes' figures stayed empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_probes_keep_failing_is_not_measured() {
+    let epoch = chain::schedule_clock().as_millis();
+    let a = fake(leak(format!("start={H},rate=0.5,epoch_ms={epoch}")));
+    let failing = Fake {
+        mode: "probe-failing",
+        ..a
+    };
+    let perf = Perf {
+        tick: Duration::from_millis(250),
+        warmup: 0,
+        close: 5,
+        min_n: 1,
+        ..PERF
+    };
+    let zeal = start_with(&[a, a, failing], Some(perf)).await;
+    let id = zeal.nodes[0].id.clone();
+    let mut status = zeal.status.clone();
+    let times = move |doc: &StatusDoc| {
+        let perf = doc.networks[0].perf.as_ref();
+        perf.and_then(|p| Some(p.nodes.get(&id)?.getblock_ms.n))
+            .unwrap_or(0)
+    };
+    within_limit(Duration::from_secs(60), "A's first getblock times", async {
+        let some = |doc: &Arc<StatusDoc>| times(doc) > 0;
+        status.wait_for(some).await.expect("the task runs");
+    })
+    .await;
+    // C's 60 good probes take 15 s, and its next 6 failures, backing off, about 16 s.
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let before = times(&zeal.status.borrow());
+    within_limit(
+        Duration::from_secs(30),
+        "A's getblock times after C failed",
+        async {
+            let more = |doc: &Arc<StatusDoc>| times(doc) > before;
+            status.wait_for(more).await.expect("the task runs");
+        },
+    )
+    .await;
+}
+
+/// R2 review: a node without `getbestblockheightandhash` counted as the second node of the
+/// probe set, so the network was measured, and probed, with nothing to compare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_the_probe_method_is_not_a_second_node() {
+    let epoch = chain::schedule_clock().as_millis();
+    let a = fake(leak(format!("start={H},rate=0.5,epoch_ms={epoch}")));
+    let absent = Fake {
+        mode: "probe-absent",
+        ..a
+    };
+    let perf = Perf {
+        tick: Duration::from_millis(250),
+        warmup: 0,
+        close: 5,
+        min_n: 1,
+        ..PERF
+    };
+    let zeal = start_with(&[a, absent], Some(perf)).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let doc = zeal.status.borrow().clone();
+    let measuring = doc.networks[0].perf.as_ref().is_some_and(|p| p.measuring);
+    assert!(!measuring, "{:?}", doc.networks[0].perf);
+    let calls = count(
+        &call_counts(&zeal.nodes[0]).await,
+        "getbestblockheightandhash",
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let later = count(
+        &call_counts(&zeal.nodes[0]).await,
+        "getbestblockheightandhash",
+    );
+    assert_eq!(calls, later, "A is not probed");
 }
 
 /// With perf off in the settings no node is probed or asked `getblock`, and a synced node gets

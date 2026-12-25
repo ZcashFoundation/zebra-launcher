@@ -7,7 +7,7 @@ use launcher_types::{
     LogCounts, Network, NodeInfo, NodeKind, NodeProgram, Phase, Status, VolumeUsage,
     alerts::Alert,
     herd::{HerdState, HerdView},
-    history::{ReadyWindow, Row, ZEAL},
+    history::{self, ReadyWindow, Row, ZEAL},
     map::P2pCost,
     status::{
         BookStatus, DayStatus, Divergent, Efficiency, EosStatus, LifetimeStatus, LogStatus,
@@ -255,7 +255,7 @@ fn now(r: &Recent, fd_limit: Option<u32>) -> NowStatus {
     let blocks = r.rate(r.of_chain(r.min10), |r| r.height.map(f64::from));
     NowStatus {
         cpu_cores: r.cpu_cores(r.min1),
-        rss: r.now.rss,
+        rss: history::memory(&r.now).map(|row| row.rss),
         read_bps: disk(|r| r.read),
         write_bps: disk(|r| r.written),
         net_in_bps: bps(|r| r.net_in),
@@ -1248,7 +1248,7 @@ mod tests {
             day.as_mut(),
         ];
         for row in rows.into_iter().flatten() {
-            (row.cpu_unknown, row.io_unknown) = (true, true);
+            (row.cpu_unknown, row.io_unknown, row.memory_unknown) = (true, true, true);
         }
         let window = world.latest.ready.get_mut(id.as_str()).expect("a window");
         (window.cpu_secs, window.written) = (None, None);
@@ -1267,8 +1267,8 @@ mod tests {
         let node = build(&world.inputs()).nodes.swap_remove(0);
         let now = node.now.expect("a row");
         assert_eq!(
-            (now.cpu_cores, now.read_bps, now.write_bps),
-            (None, None, None)
+            (now.cpu_cores, now.read_bps, now.write_bps, now.rss),
+            (None, None, None, None)
         );
         assert_eq!(
             (now.net_in_bps, now.blocks_per_min),

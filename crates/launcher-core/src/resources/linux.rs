@@ -127,6 +127,7 @@ impl LinuxReader {
             probe,
             sticky,
             descriptors,
+            exclude,
         } = request;
         // No node has Zeal's pid: nodes are its children.
         let own_process = probe.pid == std::process::id();
@@ -151,7 +152,21 @@ impl LinuxReader {
         let btime = self.btime.ok_or_else(|| {
             io::Error::other("/proc/stat's btime was unreadable when the reader was made")
         })?;
-        let ids = fold::select(entries, probe.pid, root, sticky);
+        // Zeal's group is not its own: a shell's pipeline, such as `| tee`, shares it.
+        let group = if own_process { 0 } else { probe.pid };
+        // An excluded process is no member, and its children, whose parent is then none,
+        // are not reached either.
+        let kept: Vec<ProcEntry>;
+        let entries = if exclude.is_empty() {
+            entries
+        } else {
+            kept = (entries.iter())
+                .filter(|entry| !exclude.contains(&entry.pid))
+                .copied()
+                .collect();
+            &kept
+        };
+        let ids = fold::select(entries, group, root, sticky);
         let at = SystemTime::now();
         let mono = Instant::now();
         let mut denied = Denied::default();
@@ -393,6 +408,7 @@ impl Reader for LinuxReader {
             probe: probe.clone(),
             sticky: sticky.to_vec(),
             descriptors: true,
+            exclude: Vec::new(),
         };
         self.trees(slice::from_ref(&request))
             .pop()
@@ -734,6 +750,7 @@ mod tests {
             probe: probe.clone(),
             sticky: sticky.to_vec(),
             descriptors: true,
+            exclude: Vec::new(),
         }
     }
 
@@ -804,6 +821,29 @@ mod tests {
         assert_eq!(member(&readings[0], me.pid).id, me);
         assert_eq!(member(&readings[1], sleeper.pid()).ppid, me.pid);
         assert!(reader.trees(&[]).is_empty());
+    }
+
+    /// Zeal's own tree leaves out the nodes it names, with their descendants, without
+    /// reading them: a node's process is read once, for its own row.
+    #[test]
+    fn excluded_pids_and_their_descendants_are_not_read() {
+        let reader = LinuxReader::new();
+        let me = me();
+        let (node, other) = (Sleeper::leading_its_group(), Sleeper::leading_its_group());
+        let mine = probe(me.pid);
+        let excluding = TreeRequest {
+            exclude: vec![node.pid()],
+            ..request(&mine, &[me])
+        };
+        let readings = reader.trees(&[excluding]);
+        let pids: Vec<u32> = (readings[0].as_ref().expect("a reading").members.iter())
+            .map(|member| member.id.pid)
+            .collect();
+        assert!(!pids.contains(&node.pid()), "{pids:?}");
+        assert!(
+            pids.contains(&other.pid()) && pids.contains(&me.pid),
+            "{pids:?}"
+        );
     }
 
     #[test]
@@ -936,6 +976,49 @@ mod tests {
             root.read.is_some() && root.written.is_some(),
             "our own io is readable: {root:?}"
         );
+    }
+
+    /// Review wave R23: Zeal's own tree took every process in the group with Zeal's pid, so
+    /// `zeal-headless run | tee log` from an interactive shell, which puts `tee` in that
+    /// group, counted `tee` in Zeal's row. The test runs itself again as a group leader, which
+    /// leaves an orphan in its group that is not its descendant, and reads its own tree.
+    #[test]
+    fn own_tree_leaves_out_a_process_of_its_group_that_is_not_its_descendant() {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "ZEAL_TEST_OWN_GROUP_CHILD";
+        const NAME: &str = "resources::linux::tests::own_tree_leaves_out_a_process_of_its_group_that_is_not_its_descendant";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("the test binary");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(CHILD, "1")
+                .process_group(0)
+                .output()
+                .expect("the test binary runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        // Here, the group leader: `sh` leaves `sleep` in this group and exits.
+        let me = me();
+        let orphan = std::process::Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("sh runs");
+        let orphan: u32 = String::from_utf8_lossy(&orphan.stdout)
+            .trim()
+            .parse()
+            .expect("the orphan's pid");
+        let readings = LinuxReader::new().trees(&[request(&probe(me.pid), &[me])]);
+        let members: Vec<u32> = (readings[0].as_ref().expect("a reading").members.iter())
+            .map(|member| member.id.pid)
+            .collect();
+        let _ = std::process::Command::new("kill")
+            .arg(orphan.to_string())
+            .status();
+        assert!(members.contains(&me.pid), "{members:?}");
+        assert!(!members.contains(&orphan), "{orphan} in {members:?}");
     }
 
     #[test]

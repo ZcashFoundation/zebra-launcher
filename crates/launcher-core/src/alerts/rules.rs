@@ -205,12 +205,26 @@ impl RuleState {
     pub fn forget_sync(&mut self, node: &NodeId) {
         self.sync.remove(node);
         self.streaks.remove(&format!("at_tip/{node}"));
+        self.rebase_chains();
     }
 
-    /// Drops all the rules know of `node`, when it is removed.
+    /// Has each network's chain-stall timer take its next top as its baseline: the node that
+    /// held the highest top may be the one that syncs again or was removed.
+    fn rebase_chains(&mut self) {
+        let chains = self.timers.iter_mut();
+        let chains = chains.filter(|(key, _)| key.starts_with("chain_stalled/"));
+        chains.for_each(|(_, timer)| timer.rebase = true);
+    }
+
+    /// Drops all the rules know of `node`, when it is removed, but for the splits it is in:
+    /// their other nodes may still be on the fork, and [`watched`] passes over a node that is
+    /// gone.
     pub fn forget(&mut self, node: &NodeId) {
         // A key's first part is its rule, never a node; node ids have no `/` or `,`.
-        let ours = |key: &String| key.split(['/', ',']).skip(1).any(|id| id == node.as_str());
+        let split = |key: &String| key.starts_with("split/") || key.starts_with("since:split/");
+        let ours = |key: &String| {
+            !split(key) && key.split(['/', ',']).skip(1).any(|id| id == node.as_str())
+        };
         self.open.retain(|key| !ours(key));
         self.streaks.retain(|key, _| !ours(key));
         self.once.retain(|key, _| !ours(key));
@@ -218,6 +232,7 @@ impl RuleState {
         self.held.retain(|key, _| !ours(key));
         self.sync.remove(node);
         self.reachable.remove(node);
+        self.rebase_chains();
     }
 
     /// When CHAIN SPLIT was raised for `split` on `network`, while it is open.
@@ -318,7 +333,7 @@ impl Rules {
             && let Some(s) = stats
         {
             let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
-            record.synced_before = s.ready == Some(true) || (s.height > 0 && synced);
+            record.synced_before = s.ready == Some(true) || synced;
         }
         record.start_height = record.start_height.or(stats.map(|s| s.height));
         // A starting node's first rows have no height yet: Efficiency counts blocks from the
@@ -337,7 +352,7 @@ impl Rules {
         let running = stats.filter(|_| node.phase == Phase::Running);
         let polling = running.is_some_and(|s| {
             let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
-            s.ready.is_none() && s.height > 0 && synced
+            s.ready.is_none() && synced
         });
         let polls = streak(streaks, &key, polling);
         if let Some(s) = running.filter(|s| s.ready == Some(true) || polls >= 2) {
@@ -350,6 +365,8 @@ impl Rules {
             return Some(alert(wall, AlertKind::Synced, node, text));
         }
         let limit = self.thresholds.sync_timeout;
+        // A start dated while the clock was ahead counts from when it was set right.
+        record.first_started_at = record.first_started_at.min(wall);
         let late = wall.saturating_sub(record.first_started_at) >= limit;
         if record.timed_out || record.start_height != Some(0) || !node.phase.is_active() || !late {
             return None;
@@ -420,11 +437,10 @@ impl Rules {
         }
         let stats = fresh(node, now.wall);
         let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
-        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is. At
-        // height 0 a node is never at the tip: one with no peer estimates the tip at 0 too.
+        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is.
         let behind = stats.is_none_or(|s| {
             let below = top.is_some_and(|top| top.saturating_sub(s.height) > 3);
-            let at = s.height > 0 && at_tip(s.height, s.estimated_height, s.verification_progress);
+            let at = at_tip(s.height, s.estimated_height, s.verification_progress);
             below || !at
         });
         let timer = timers.entry(key.clone()).or_default();
@@ -464,14 +480,15 @@ impl Rules {
     }
 
     /// CHAIN STALLED and CHAIN RESUMED on `network` (docs/ALERTS.md, "Rules"). A step whose top
-    /// is below the highest counts no time and acts on nothing.
+    /// is below the highest counts no time and acts on nothing, unless a node was forgotten
+    /// since ([`RuleState::rebase_chains`]).
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         // A node at the tip now, not one that synced once: a syncing node that stalls is no
         // stalled chain.
         let tip = |s: &NodeStats| {
             let at = at_tip(s.height, s.estimated_height, s.verification_progress);
-            s.height == top && (s.ready == Some(true) || (top > 0 && at))
+            s.height == top && (s.ready == Some(true) || at)
         };
         let ours = |n: &&NodeObs| n.network == network && n.phase.is_active();
         let synced = obs
@@ -486,7 +503,7 @@ impl Rules {
         };
         let key = format!("chain_stalled/{network}");
         let timer = self.state.timers.entry(key.clone()).or_default();
-        if timer.last.is_some_and(|(highest, _)| top < highest) {
+        if !timer.rebase && timer.last.is_some_and(|(highest, _)| top < highest) {
             return None;
         }
         let rose = timer.advance(Some((top, 0)), now.elapsed);
@@ -575,6 +592,8 @@ impl Rules {
                     out.push(alert(now.wall, kind, node, text));
                 }
             }
+            // [`Rules::reach`] skips it: what it knew of its reachability is not known any more.
+            self.state.reachable.remove(id);
             return;
         }
         let running = node.phase == Phase::Running;
@@ -730,7 +749,10 @@ impl Rules {
         for (kind, text) in errors {
             let key = format!("zeal_error:{kind}");
             let last = self.state.once.get(&key).copied();
-            let due = last.is_none_or(|last| now.wall.saturating_sub(last) >= t.zeal_error_every);
+            // One raised while the clock was ahead is no reason to wait.
+            let due = last.is_none_or(|last| {
+                last > now.wall || now.wall.saturating_sub(last) >= t.zeal_error_every
+            });
             let Some(text) = text.filter(|_| due) else {
                 continue;
             };
@@ -881,12 +903,12 @@ fn sides_key(split: &Split) -> String {
 }
 
 /// Whether every node split `key` names is Running with fresh statistics, so that the herd's
-/// split check sees them all.
+/// split check sees them all; a node no longer in Zeal (removed) is passed over.
 fn watched(obs: &Observation, key: &str, wall: u64) -> bool {
     let ids = key.splitn(4, '/').nth(3).unwrap_or_default();
     let up = |n: &NodeObs| n.phase == Phase::Running && fresh(n, wall).is_some();
-    ids.split(['/', ','])
-        .all(|id| obs.nodes.iter().any(|n| n.id.as_str() == id && up(n)))
+    let known = |id: &str| obs.nodes.iter().find(|n| n.id.as_str() == id);
+    ids.split(['/', ',']).all(|id| known(id).is_none_or(up))
 }
 
 /// "Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b (tip …): last common block …".
@@ -1398,6 +1420,38 @@ mod tests {
         assert_eq!(fake.step(30, syncing), []);
     }
 
+    /// Review wave R28: a computer that booted with its clock a year ahead stored its times
+    /// then, and once the clock was set right, `now - then` read 0 for a year: SYNC TIMEOUT
+    /// and ZEAL ERROR were not raised again until it passed. A time after now is taken as now.
+    #[test]
+    fn a_time_stored_while_the_clock_was_ahead_does_not_silence_a_rule() {
+        const YEAR: u64 = 365 * DAY;
+        let mut fake = Fake::new();
+        let syncing = |wall| look(vec![running("alpha", 0, 3_000_000, wall)]);
+        fake.wall += YEAR;
+        assert_eq!(fake.step(0, syncing), []);
+        fake.wall -= YEAR;
+        assert_eq!(fake.step(30, syncing), []);
+        fake.wall += 96 * HOUR;
+        assert_eq!(kinds(&fake.step(30, syncing)), [AlertKind::SyncTimeout]);
+
+        let mut fake = Fake::new();
+        let zeal = |restarts| {
+            move |_| Observation {
+                zeal: ZealObs {
+                    restarts,
+                    ..ZealObs::default()
+                },
+                ..Observation::default()
+            }
+        };
+        fake.wall += YEAR;
+        assert_eq!(kinds(&fake.step(0, zeal(1))), [AlertKind::ZealError]);
+        fake.wall -= YEAR;
+        assert_eq!(fake.step(30, zeal(1)), []);
+        assert_eq!(kinds(&fake.step(30, zeal(2))), [AlertKind::ZealError]);
+    }
+
     #[test]
     fn end_of_support_warns_once_per_node_and_height() {
         let mut fake = Fake::new();
@@ -1633,12 +1687,56 @@ mod tests {
             ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
         );
         assert_eq!(since(&fake, &forked), None);
-        // Raised again, then one of its nodes forgotten.
-        fake.step(30, herd(vec![forked.clone()]));
-        fake.step(30, herd(vec![forked.clone()]));
-        assert_eq!(since(&fake, &forked), Some(fake.wall));
-        fake.rules.state.forget(&id("zebrad-c"));
-        assert_eq!(since(&fake, &forked), None);
+    }
+
+    #[test]
+    fn a_split_outlives_the_removal_of_one_of_its_nodes() {
+        let mut fake = Fake::new();
+        let herd = |names: &'static [&'static str], splits: Vec<Split>| {
+            move |wall| Observation {
+                nodes: names
+                    .iter()
+                    .map(|name| running(name, 3_551_204, 3_551_204, wall))
+                    .collect(),
+                splits: splits
+                    .iter()
+                    .map(|s| (Network::Mainnet, s.clone()))
+                    .collect(),
+                ..Observation::default()
+            }
+        };
+        let splits = |alerts: Vec<Alert>| {
+            let kept = alerts
+                .into_iter()
+                .filter(|a| matches!(a.kind, AlertKind::ChainSplit | AlertKind::SplitResolved));
+            kept.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        let all = &["alpha", "bravo", "charlie"];
+        let forked = split(&["alpha", "bravo"], &["charlie"]);
+        fake.step(30, herd(all, vec![forked.clone()]));
+        assert_eq!(
+            splits(fake.step(30, herd(all, vec![forked.clone()]))).len(),
+            1
+        );
+        let raised = fake.wall;
+        // alpha is removed: the same fork, now bravo vs charlie, is the same split.
+        fake.rules.state.forget(&id("alpha"));
+        let left = &["bravo", "charlie"];
+        let fewer = split(&["bravo"], &["charlie"]);
+        assert_eq!(
+            splits(fake.run(5 * MIN, herd(left, vec![fewer.clone()]))),
+            [""; 0]
+        );
+        let since = fake.rules.state.split_since(Network::Mainnet, &fewer);
+        assert_eq!(since, Some(raised));
+        // Then bravo is removed too, and the split ends: its nodes that are left resolve it.
+        fake.rules.state.forget(&id("bravo"));
+        let alone = &["charlie"];
+        fake.step(30, herd(alone, Vec::new()));
+        assert_eq!(
+            splits(fake.step(30, herd(alone, Vec::new()))),
+            ["SPLIT RESOLVED Mainnet: alpha, bravo vs charlie"]
+        );
     }
 
     #[test]
@@ -1661,6 +1759,28 @@ mod tests {
         assert_eq!(
             fake.step(30, at_height(11))[0].text,
             "CHAIN RESUMED Testnet at block 11"
+        );
+    }
+
+    #[test]
+    fn a_chain_stall_resumes_after_the_top_node_syncs_again() {
+        let mut fake = Fake::new();
+        let at_height = |height| {
+            move |wall| {
+                look(vec![NodeObs {
+                    network: Network::Testnet,
+                    ..running("alpha", height, height, wall)
+                }])
+            }
+        };
+        let alerts = fake.run(61 * MIN, at_height(10));
+        assert_eq!(kinds(&alerts), [AlertKind::ChainStalled]);
+        // Its data is deleted, and it syncs again from genesis.
+        fake.rules.state.forget_sync(&id("alpha"));
+        assert_eq!(fake.step(30, at_height(1)), []);
+        assert_eq!(
+            fake.step(30, at_height(2))[0].text,
+            "CHAIN RESUMED Testnet at block 2"
         );
     }
 
@@ -1853,6 +1973,7 @@ mod tests {
             tag: tag.into(),
             published_at: 0,
             in_window: true,
+            retired: false,
             state,
         };
         let rejected = |tag: &str| {
@@ -2158,6 +2279,8 @@ mod tests {
         assert_eq!(raised, [NoOutbound, Concentrated, Unreachable, Unreachable]);
         let closed = fake.step(30, herd(true));
         assert_eq!(kinds(&closed), [PeersOk, Reachable, Spread, Reachable]);
+        // Whether they are reachable is not known any more: no old "not reachable" stays.
+        assert!(fake.rules.state.reachable.is_empty());
         assert_eq!(
             closed[0].text,
             "PEERS OK alpha: has P2P v2 connections, which Zeal does not count"
@@ -2418,8 +2541,8 @@ mod tests {
     }
 
     /// A lone zebrad with no peer never gets its genesis block: height 0 of an estimate of 0,
-    /// which `at_tip` alone reads as the tip. It stalls all the same, as SYNCED and CHAIN
-    /// STALLED read `at_tip` only above height 0 (seen in the M5 evidence run on Testnet).
+    /// which `at_tip` never reads as the tip. It stalls all the same (seen in the M5 evidence
+    /// run on Testnet).
     #[test]
     fn a_lone_node_that_never_gets_its_first_block_stalls() {
         let mut fake = Fake::new();

@@ -8,7 +8,10 @@ use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, time::Duration, time:
 
 use launcher_types::{
     Network, OpenTarget,
-    map::{Country, CrawlLayer, GeoCmd, GeoFail, GeoState, MapLayer, Origin, Origins, Seen, xy},
+    map::{
+        Country, CrawlLayer, CrawlWait, GeoCmd, GeoFail, GeoState, MapLayer, Origin, Origins, Seen,
+        xy,
+    },
     peers::PeerSetKind,
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -206,13 +209,20 @@ fn crawl_off(on: bool, network: Network) -> Option<&'static str> {
     (!on).then_some(NO_CRAWL).or(other)
 }
 
-/// The crawl's lines: paused by the daily budget, or in its first pass, then the listener.
+/// The crawl's lines: paused by the daily budget, waiting for the own nodes, or in its first
+/// pass, then the listener.
 fn crawl_lines(crawl: &CrawlLayer) -> Vec<String> {
     let found = thousands(crawl.current.saturating_add(crawl.behind));
     let first = crawl.at.saturating_sub(crawl.cost.since) < FIRST_PASS;
-    let state = match crawl.cost.paused {
-        true => Some("Paused: daily budget, resumes at 00:00 UTC".to_owned()),
-        false => first.then(|| format!("Crawling: first pass, {found} found")),
+    let state = match (crawl.cost.paused, crawl.waiting) {
+        (true, _) => Some("Paused: daily budget, resumes at 00:00 UTC".to_owned()),
+        (false, Some(CrawlWait::NoOwnPeers)) => {
+            Some("Paused: waiting for a running Mainnet node's peer list".to_owned())
+        }
+        (false, Some(CrawlWait::PeerSetsBuilding)) => {
+            Some("Waiting: the own nodes are building their peer sets".to_owned())
+        }
+        (false, None) => first.then(|| format!("Crawling: first pass, {found} found")),
     };
     let [open, _, eligible] = crawl.sample;
     let listening = format!("Listening to {open} of {eligible} eligible");
@@ -521,6 +531,7 @@ mod tests {
                 asked: 14,
                 paused,
             },
+            waiting: None,
         }
     }
 
@@ -764,6 +775,23 @@ mod tests {
         assert_eq!(later, ["Listening to 6 of 31 eligible"]);
         let paused = crawl_lines(&crawl(10_000, 9_000, true));
         assert_eq!(paused[0], "Paused: daily budget, resumes at 00:00 UTC");
+        // A crawl that waits says why, not that it crawls (review wave R52).
+        for (waiting, says) in [
+            (
+                CrawlWait::NoOwnPeers,
+                "Paused: waiting for a running Mainnet node's peer list",
+            ),
+            (
+                CrawlWait::PeerSetsBuilding,
+                "Waiting: the own nodes are building their peer sets",
+            ),
+        ] {
+            let layer = CrawlLayer {
+                waiting: Some(waiting),
+                ..crawl(10_000, 9_000, false)
+            };
+            assert_eq!(crawl_lines(&layer)[0], says);
+        }
         // 720 ms of CPU in 1,000 s: 0.072 %; 500 dials in 1,000 s: 1,800 an hour.
         assert_eq!(
             cost_line(&crawl(10_000, 9_000, false)),

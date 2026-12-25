@@ -368,7 +368,7 @@ Windows needs none of this: the job keeps the totals.
 | `process/windows.rs` | `Job::accounting`, `Job::process_ids` and `Job::contains`, next to `Job::terminate`. |
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
-| `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
+| `diagnostics.rs` | A `<node>: resources` section for every node (its newest sample) and `machine_section(machine) -> String` (the computer's), as pretty JSON, for Copy diagnostics. |
 | `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`, `MAX_NAMES`), and the common range (`Recorder::compare`, `RecorderHandle::compare`). `series.rs`: each series' rows, rings and runs, the rows a span reads (`Series::rows`) and those of the finest tier at each time (`Series::finest_rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `note_network`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
@@ -568,12 +568,17 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
   call as the nodes. No run spawned it, so its root is taken as it is: the Linux and macOS
   readers skip the spawn check for a probe that names their own pid, which no node has.
-  The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
-  their own, so none is selected by group.
-- **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
-  reading each node's process, and that process's descendants. It knows a node's process by
-  the pid of its run, or of the run its probe names now. The reading is in tree order, so a
-  parent comes before its children. Then the hub sets the rollup of Zeal's own process to
+  No group is passed to `fold::select` (group 0), and the macOS reader lists none: the
+  group with Zeal's pid is a shell's job, which holds the rest of a pipeline such as
+  `zeal-headless run | tee log`, not Zeal's processes. Zeal's own processes are its
+  descendants, and the nodes lead groups of their own.
+- **Without the nodes.** Zeal's request names each node's process in `TreeRequest::exclude`,
+  by the pid of its run, or of the run its probe names now. The Linux and macOS readers do
+  not read those processes or their descendants, so a node's tree is read once, for its own
+  row, and a refusal or read error in it is not Zeal's. Before the fold, on every platform,
+  the hub also drops from Zeal's reading each node's process, and that process's
+  descendants (the Windows reader reads them; a node can start between the request and the
+  read). The reading is in tree order, so a parent comes before its children. Then the hub sets the rollup of Zeal's own process to
   0: Zeal reaps every node, and the kernel then adds the node's whole CPU time to Zeal's
   `cutime` and `cstime` (`ri_child_*` on macOS). A descendant that is no node's, such as a
   WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in
@@ -634,7 +639,11 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
 ```rust
 pub struct DataDir {
     pub node: NodeId,
+    /// The folder of the node's chain database.
     pub path: PathBuf,
+    /// The node's data folder, which holds `path` and exists from the node's add: before the
+    /// chain exists its volume is read, but never a folder above it.
+    pub data_dir: PathBuf,
 }
 
 impl MachineSampler {
@@ -660,7 +669,9 @@ impl MachineSampler {
   volume listing the nodes it holds, and publishes them.
 - **macOS host port.** The reader takes the host port with `mach_host_self` once and keeps
   it, because each call adds a send right.
-- **End.** The task ends when every receiver is dropped.
+- **End.** The task ends when every receiver is dropped; when the reader answers
+  `Unsupported` (the platform has no reader), leaving the last value, `None`; or when the
+  reader panics while reading the CPU and memory, after publishing `None`.
 
 ### Publishing to the UI
 
@@ -691,7 +702,9 @@ impl MachineSampler {
 
   `watch_data_dirs` follows the node list: each node's id and its chain's folder, so a node
   added, removed, renamed or given another folder needs no extra call.
-- **Diagnostics.** `copy_diagnostics` appends `diagnostics::resources_section(..)`.
+- **Diagnostics.** `copy_diagnostics` gives every node a `<node>: resources` section with its
+  newest sample, after its RPC problem and before its `zebrad.toml`, and ends with the
+  computer's (`diagnostics::machine_section`), both as pretty JSON.
 
 ### Several nodes
 
@@ -835,14 +848,16 @@ rows.
   disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
   its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
-  (`prune`). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
+  (`prune`), or once its period starts further ahead of now than its tier keeps (it was
+  written while the clock was ahead, and would never expire). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
   10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
   270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
   day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
   row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, less
   what the perf records keep ([PERF.md](PERF.md#storage)), `prune`
   deletes the oldest files first, by the day their period starts and a coarser tier first on
-  the same day, but never the newest file of a tier, which rows go to. Only file names of a
+  the same day, but never the newest file of a tier not dated after now, which rows go to.
+  Only file names of a
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null,
@@ -876,7 +891,9 @@ rows.
 - **Torn lines.** Reading skips a line that does not parse, such as the torn last line of
   a crash. An append after a torn line starts a new line, so the next row is whole.
 - **After a crash of Zeal.** `SeriesStore::open` takes each counter's base as the larger of
-  `node.json`'s and the newest stored row's. That row already counts the run that was live,
+  `node.json`'s and the newest stored row's, read from the newest file of each tier not
+  dated after now, so a file written while the clock was ahead is not taken for the newest.
+  That row already counts the run that was live,
   so no counter goes back. A run `node.json` still holds open is closed with a line built
   from that row and marked `exact: false`, unless its line was written before the crash.
   The crash loses the rows not flushed yet, at most 5 minutes of them, and the coarse rows
@@ -928,11 +945,15 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
      updater's restart), the exit's row is in reach, and the rate to it would read 0 cores.
      A row whose sample has no CPU figure (a node's under Rosetta, the computer's on Windows
      with more than one processor group) is marked `cu`, and a node's row whose sample has no
-     I/O counters (the OS refused them) `iu`. The counter stood still there, so the CPU rate,
-     or the read and write rates, to and from that row are gaps, not 0: in a chart, and in
-     the rates the status document, the digest and perf's busy cores take from `Recent`
-     (`Recent::cpu_cores`, `Recent::io_rate`), which also take none to or from a row that is
-     not up. Both marks are left out when false.
+     I/O counters (the OS refused them) `iu`; a node's row whose probe names a run but that
+     has no sample of it (before its first, or after the resource reader panicked) is marked
+     both, and `mu`: its `m` is 0 and not measured, and its `mx` adds nothing. The counter
+     stood still there, so the CPU rate, or the read and write rates, to and from that row
+     are gaps, not 0: in a chart, and in the rates the status document, the digest and
+     perf's busy cores take from `Recent` (`Recent::cpu_cores`, `Recent::io_rate`), which
+     also take none to or from a row that is not up. A row marked `mu`, or not up, is a gap
+     in the memory chart, and the status document's `now.rss` from it is `null`. The marks
+     are left out when false.
      A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
@@ -943,7 +964,8 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
      day before (`Recent`), each node's ready window (`ready`, below), and `failing_since`,
-     the start of the oldest streak of failed writes, for an alert. The rows from before are picked by their times, and only among
+     the start of the oldest streak of failed writes, for an alert: only an append of a
+     series' tier files that works ends its streak, not a write of its `node.json`. The rows from before are picked by their times, and only among
      those taken since the clock last stepped back: after a step back the older rows'
      times no longer tell their age, so each is empty until the rows since reach that far.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
@@ -994,15 +1016,16 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
   added again since the last tick runs under another runtime on the same folder, whose runs
   are numbered from 1 again: the old runtime's open run closes at once, with the totals of
   the hub's close of it when the channel holds it (the tick reads the channel before it
-  follows the list, and handles what it took after its borrow), and a close of a run the
-  old runtime spawned no later than that run is ignored, whenever it comes.
+  follows the list, and handles what it took after its borrow), the channel's other closes
+  of the node, of runs no tick saw, count under the old runtime then, and a close of a run
+  the old runtime spawned no later than those runs is ignored, whenever it comes.
 - **Zeal's series** has one run per session of Zeal, from the hub's row; the flush at exit
   closes it with `exact: true`, and after a crash the next start closes it with
   `exact: false`. **The computer's** has no runs.
 - **Exit.** Once the nodes stopped, the exit flow calls `RecorderHandle::flush`, which sends
   `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
   every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
-  open, appends every file and syncs those of the last minute (`close` above), answers and
+  open, appends every file and syncs those of the last flush interval (5 minutes, `FLUSH_TICKS`; `close` above), answers and
   ends. `flush` is true once the Recorder has flushed (`Recorder::finish` sets a shared
   flag before it answers), so a second shutdown, which the end of the event loop runs
   beside the exit flow's, finds the flush done even though the thread ended and dropped
@@ -1409,8 +1432,8 @@ Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 · 1 process · 35 MB/s re
 This computer: 8 CPUs · 16 GiB, 4.7 GiB available · 212.4 GB free on the data disk
 ```
 
-`copy_diagnostics` adds the same facts through `diagnostics::resources_section`, with one
-line per process.
+`copy_diagnostics` adds the same facts as JSON: every node's newest sample, with the processes it
+lists, and the computer's (`diagnostics::machine_section`).
 
 ### Mock data (`ui/src/mock/resources.rs`)
 
@@ -1655,7 +1678,7 @@ timebase path runs) and windows-2025 (`ci.yml`).
     `FAKE_ZEBRAD_LINGER_MS` grandchild dies promptly (kill-on-close is not delayed).
 - **launcher-types:** serde round trips, `Platform`'s wire names, and samples missing
   their optional fields still deserialize.
-- **`diagnostics.rs`:** the text of the resources section.
+- **`diagnostics.rs`:** the resources and computer sections.
 
 ### Live tests (`crates/launcher-core/tests/resources.rs`)
 

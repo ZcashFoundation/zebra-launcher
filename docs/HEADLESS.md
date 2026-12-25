@@ -108,11 +108,11 @@ prune = true                         # Zakura only
 | `revive` | A node that gave up is started again an hour later, doubling to a day ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)) |
 | `[alerts]` | As in [ALERTS.md](ALERTS.md#webhook); a key left out takes headless's default, in which `unreachable` is on |
 | `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
-| `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there |
+| `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node with figures ([PERF.md](PERF.md#figures)). A key left out takes its default. `check` prints the baselines and refuses one that names no node of its network, unless follow mode makes nodes there; a start refuses it too, and a reload keeps the running config |
 | `[map]` | `crawl`: [Network crawling](MAP.md#network-crawling), as the desktop's setting, off by default. `geoip`: keep [DB-IP's GeoIP table](MAP.md#geoip) current, off by default; on, Zeal downloads it when it has none and once the month has turned, and after a failure, as before DB-IP publishes the month, tries again a day later, a day that passes while the computer sleeps included (within a minute of the wake). Setting it on is the consent to those downloads |
 | `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
 | `[web]` | The website. `listen`: an address and port, not `status_addr`'s (exit 2), nor its port where either is `0.0.0.0` or `[::]`. The website stays off until `admin_token` is set and Zeal restarts. `admin_token` and `viewer_token`: `sha256:` and 64 lowercase hex digits, as `zeal-headless token` prints them, the viewer's not the admin's (exit 2); `""` or left out is not set. `check` prints `web http://127.0.0.1:9901/, admin token set, viewer token not set`, or `web off`, and never a hash |
-| `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
+| `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`, and neither `zeal` nor `machine`, which name Zeal's and the computer's history. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
 and `launcher.json`'s while Zeal runs. They are never saved: unset one and restart, and its URL
@@ -178,8 +178,9 @@ nodes in the same way:
 - A node whose ports changed is stopped, side by side with the removals and before any node is
   added or changed, so that another node may take its old ports in the same reload; then it
   starts on the new ones. A node whose program alone changed is restarted with it; any other
-  node runs on. A node that was stopped, or had failed, takes its new ports or program and stays
-  as it was: its next start uses them.
+  node runs on. A node that had given up with a revive scheduled, or was stopping to restart,
+  starts on them too. A node that was stopped, or had failed for good, takes its new ports or
+  program and stays as it was: its next start uses them.
 - A node follow mode made that the file names becomes the file's at once, running on: follow
   mode no longer touches it, even with a removal it planned before the reload. One whose
   removal had already begun goes all the same, and the log says so.
@@ -193,7 +194,8 @@ nodes in the same way:
   soon as they apply, while the reload still stops nodes.
 - A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key,
   and an `admin_token` added or removed (the website listens only with one), waits for a
-  restart, which the log says.
+  restart, which the log says. Each reload compares these keys with what Zeal started with,
+  so it says so again while the change still waits, and not once the file is changed back.
 
 A file that cannot be read or breaks a rule is logged as an error and changes nothing: the
 running config stays. A new `data_dir` (the log names the folder that waits for a restart), or a
@@ -279,9 +281,10 @@ start:
   minutes, a node made since or a state too large to size as empty); otherwise VERSIONS says
   "not started: low disk" once, with the free space left after that, and the node is made once
   there is room.
-- A node follow mode made whose release left the window (superseded, published over 120 days
-  ago, or halted at its end of support) is stopped and removed **with its data**: two archives
-  take about 600 GB. One still starting is removed at a later minute.
+- A node follow mode made whose release left the window (superseded, or published over 120 days
+  ago), or on Mainnet is retired (a Mainnet node halted at its end of support, or at a newer
+  release's), is stopped and removed **with its data**: two archives take about 600 GB. No
+  older release takes a retired one's place, and the test networks keep running it. One still starting is removed at a later minute.
 - A release of the window whose download or verification has failed for 2 days is unavailable:
   VERSIONS says so, its node is removed as above, and none is made for it until a download of it
   verifies. How long each has failed survives a restart (`<data>/zeal/follow.json`, read up to

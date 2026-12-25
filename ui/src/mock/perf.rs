@@ -6,13 +6,14 @@
 //! comes after the one it was turned off at, and the page has another `rev`, as the backend's.
 //! Every node draws its lags and `getblock` times from one distribution, each with its own noise,
 //! and has the same reliability figures, so that no node reads as faster than another (the public
-//! PR's screenshots come from the mock); the texts follow the backend's rules for either sign.
+//! PR's screenshots come from the mock); the statistics and their texts are the backend's own
+//! ([`launcher_types::perf::stats`]).
 //! Every 97th block is stale. The tables by size and by transactions span the charted blocks, and
 //! no block is over 300 kB, so that bin is left out. Among the latest blocks, the last node
 //! showed every 7th only untimed, so its cell reads "—" there.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::atomic::Ordering,
     time::UNIX_EPOCH,
@@ -21,8 +22,11 @@ use std::{
 use launcher_types::{
     Network, NodeId, NodeKind,
     perf::{
-        BinRow, Distribution, Flag, Headline, LATEST, LatestBlock, MeanDiff, Outcome, POINTS,
-        Paired, PerfView, Point, Rtt,
+        BinRow, Flag, Headline, LATEST, LatestBlock, Outcome, POINTS, PerfView, Point, Rtt,
+        stats::{
+            arrival_text, comparison_text, distribution, mean, mean_diff, median, paired,
+            rolling_means, rolling_medians, saving_text,
+        },
     },
     status::{Fails, LagStatus, PerfComparison, PerfNode, PerfStatus, Probes},
 };
@@ -37,8 +41,8 @@ const BLOCK_MS: u64 = 25_000;
 const FIRST: u64 = 70_600_000;
 const HEIGHT: u64 = 3_400_000;
 const STALE_EVERY: u64 = 97;
-/// The trends' window, as the backend's.
-const WINDOW: usize = 15;
+/// The blocks a comparison's arrival needs, as the backend's default (`perf_min_n`).
+const MIN_N: usize = 100;
 
 /// One made-up block: its seq, time, height, size, transactions and flag, and each node's lag
 /// and `getblock` time.
@@ -84,76 +88,6 @@ fn block(seq: u64, nodes: usize) -> Block {
         flag: seq.is_multiple_of(STALE_EVERY).then_some(Flag::Stale),
         nodes: nodes.collect(),
     }
-}
-
-fn mean(values: &[f64]) -> Option<f64> {
-    // Cast: a slice's length is exact as an f64.
-    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
-}
-
-fn median(values: &[f64]) -> Option<f64> {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    match sorted.len() {
-        0 => None,
-        n if n % 2 == 1 => Some(sorted[mid]),
-        _ => Some((sorted[mid - 1] + sorted[mid]) / 2.0),
-    }
-}
-
-/// The backend's arrival words (`alerts::digest::arrival_text`) for `d`, the comparator's lag
-/// less the baseline's: the baseline is "sooner" when it is above 0.
-fn arrival(d: &MeanDiff) -> String {
-    // Cast: a length fits a u64.
-    let n = thousands(d.n as u64);
-    if d.lo <= 0.0 && d.hi >= 0.0 {
-        return format!(
-            "No clear difference ({:.0} to {:.0} ms, {n} blocks)",
-            d.lo, d.hi
-        );
-    }
-    let (word, near, far) = if d.mean > 0.0 {
-        ("sooner", d.lo, d.hi)
-    } else {
-        ("later", d.hi, d.lo)
-    };
-    let (mean, near, far) = (d.mean.abs(), near.abs(), far.abs());
-    format!("{mean:.0} ms {word} on average (95 % interval {near:.0}–{far:.0} ms, {n} blocks)")
-}
-
-/// The backend's words for a `getblock` ratio, comparator over baseline (`comparison_text`).
-fn ratio_text(ratio: Option<f64>) -> String {
-    match ratio {
-        None => "—".into(),
-        Some(r) if r >= 1.1 => format!("{r:.2}× faster"),
-        Some(r) if r > 0.0 && r <= 1.0 / 1.1 => format!("{:.2}× slower", 1.0 / r),
-        Some(_) => "Within 10%".into(),
-    }
-}
-
-/// The backend's words for a median saving, comparator less baseline (`saving_text`).
-fn saving_text(saving: f64) -> String {
-    match saving.abs() {
-        m if m < 0.05 => "Median difference < 0.05 ms per block".into(),
-        m => format!(
-            "{} {m:.2} ms per block",
-            if saving > 0.0 { "Saves" } else { "Adds" }
-        ),
-    }
-}
-
-/// The trailing [`WINDOW`]'s `stat` at each value.
-fn rolling(values: &[f64], stat: fn(&[f64]) -> Option<f64>) -> Vec<Option<f64>> {
-    let mut window = VecDeque::new();
-    let each = values.iter().map(|&value| {
-        if window.len() == WINDOW {
-            window.pop_front();
-        }
-        window.push_back(value);
-        stat(window.make_contiguous())
-    });
-    each.collect()
 }
 
 /// A page's `rev`. The blocks follow from their seq alone, so only the node list (the baseline
@@ -208,8 +142,22 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     };
     let lags: Vec<Vec<f64>> = (0..ids.len()).map(|j| col(j, |n| f64::from(n.0))).collect();
     let times: Vec<Vec<f64>> = (0..ids.len()).map(|j| col(j, |n| n.1)).collect();
+    // The backend's trends over each kept block's time. The blocks come every 25 s, with no gap
+    // that breaks a trend, so each trend has one value per kept block.
+    // The backend's trends over the kept blocks' times. A block every 25 s leaves no gap that
+    // breaks a trend, so each has a value per kept block.
+    let points = |values: &[f64]| -> Vec<(u64, f64)> {
+        let at = kept.iter().map(|b| b.at_ms);
+        at.zip(values.iter().copied()).collect()
+    };
+    let values = |trend: Vec<(u64, Option<f64>)>| -> Vec<Option<f64>> {
+        trend.into_iter().map(|(_, value)| value).collect()
+    };
     let trends: Vec<_> = (0..ids.len())
-        .map(|j| (rolling(&lags[j], mean), rolling(&times[j], median)))
+        .map(|j| {
+            let lag = values(rolling_means(&points(&lags[j])));
+            (lag, values(rolling_medians(&points(&times[j]))))
+        })
         .collect();
     let since = since.unwrap_or(0);
     let points = (kept.iter().enumerate())
@@ -228,24 +176,6 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
                 .collect(),
         });
     let n = kept.len();
-    let distribution = |values: &[f64]| {
-        let mut sorted = values.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        // Casts: a length exact as an f64, and an index into the sorted values.
-        let tail = |p: f64| {
-            sorted
-                .get((p * n.saturating_sub(1) as f64) as usize)
-                .copied()
-        };
-        Distribution {
-            n,
-            mean: mean(values),
-            median: median(values),
-            mode: median(values).map(|m| m * 0.95),
-            p95: tail(0.95),
-            p99: tail(0.99),
-        }
-    };
     let nodes = ids.iter().enumerate().map(|(j, (id, _))| {
         // Casts: counts, exact as f64s.
         let zero = lags[j].iter().filter(|&&lag| lag == 0.0).count() as f64 / n as f64;
@@ -274,28 +204,10 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     // A comparator against the baseline over `at`, the places of the blocks it spans.
     let compare = |j: usize, at: &[usize]| {
         let diffs: Vec<f64> = at.iter().map(|&k| lags[j][k] - lags[0][k]).collect();
-        let mean = mean(&diffs).unwrap_or_default();
-        let squares: f64 = diffs.iter().map(|d| (d - mean).powi(2)).sum();
-        // Casts: lengths exact as f64s.
-        let sd = (squares / (at.len().max(2) - 1) as f64).sqrt();
-        let half = 1.96 * sd / (at.len().max(1) as f64).sqrt();
-        let ratios: Vec<f64> = at.iter().map(|&k| times[j][k] / times[0][k]).collect();
-        let savings: Vec<f64> = at.iter().map(|&k| times[j][k] - times[0][k]).collect();
-        let diff = MeanDiff {
-            n: at.len(),
-            mean,
-            lo: mean - half,
-            hi: mean + half,
-        };
-        let paired = Paired {
-            ratio: median(&ratios),
-            n: at.len(),
-            saving: median(&savings),
-            saving_n: at.len(),
-        };
+        let pairs: Vec<(f64, f64)> = at.iter().map(|&k| (times[0][k], times[j][k])).collect();
         PerfComparison {
-            lag_diff_ms: (at.len() >= 2).then_some(diff),
-            getblock: paired,
+            lag_diff_ms: mean_diff(&diffs),
+            getblock: paired(&pairs),
         }
     };
     let every: Vec<usize> = (0..n).collect();
@@ -305,14 +217,12 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
     let headline: BTreeMap<NodeId, Headline> = comparisons
         .iter()
         .map(|(id, c)| {
-            let (d, p) = (c.lag_diff_ms.expect("hundreds of blocks"), c.getblock);
-            // Cast: a length fits a u64.
-            let blocks = thousands(d.n as u64);
-            let saving = saving_text(p.saving.unwrap_or_default());
+            let p = c.getblock;
+            let blocks = thousands(u64::try_from(p.saving_n).unwrap_or(u64::MAX));
             let headline = Headline {
-                arrival: arrival(&d),
-                getblock: ratio_text(p.ratio),
-                saving: format!("{saving} (median of {blocks} blocks)"),
+                arrival: arrival_text(c.lag_diff_ms.as_ref(), MIN_N),
+                getblock: comparison_text(p.ratio),
+                saving: format!("{} (median of {blocks} blocks)", saving_text(p.saving)),
             };
             (id.clone(), headline)
         })
@@ -327,7 +237,10 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         });
         let comparisons = (ids.iter().enumerate().skip(1)).map(|(j, (id, _))| {
             let c = compare(j, &at);
-            (id.clone(), (ratio_text(c.getblock.ratio), c.lag_diff_ms))
+            (
+                id.clone(),
+                (comparison_text(c.getblock.ratio), c.lag_diff_ms),
+            )
         });
         (!at.is_empty()).then(|| BinRow {
             bin: bin.to_owned(),
@@ -389,7 +302,7 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         stale: blocks.iter().filter(|b| b.flag.is_some()).count(),
         split: 0,
         dropped: 0,
-        min_n: 100,
+        min_n: MIN_N,
         nodes: nodes.collect(),
         comparisons,
     };
@@ -454,34 +367,5 @@ mod tests {
             rev(&[a, node("zakura-b", NodeKind::Zebrad)], true),
         ];
         assert!(!revs.contains(&rev(&two, true)), "{revs:?}");
-    }
-
-    /// The texts follow the backend's rules for either sign.
-    #[test]
-    fn the_texts_word_either_sign_as_the_backend() {
-        let diff = |mean: f64| MeanDiff {
-            n: 700,
-            mean,
-            lo: mean - 30.0,
-            hi: mean + 30.0,
-        };
-        assert_eq!(
-            arrival(&diff(5.0)),
-            "No clear difference (-25 to 35 ms, 700 blocks)"
-        );
-        assert_eq!(
-            arrival(&diff(90.0)),
-            "90 ms sooner on average (95 % interval 60–120 ms, 700 blocks)"
-        );
-        assert_eq!(
-            arrival(&diff(-90.0)),
-            "90 ms later on average (95 % interval 60–120 ms, 700 blocks)"
-        );
-        assert_eq!(ratio_text(Some(1.25)), "1.25× faster");
-        assert_eq!(ratio_text(Some(0.8)), "1.25× slower");
-        assert_eq!(ratio_text(Some(1.05)), "Within 10%");
-        assert_eq!(saving_text(0.5), "Saves 0.50 ms per block");
-        assert_eq!(saving_text(-0.5), "Adds 0.50 ms per block");
-        assert_eq!(saving_text(0.01), "Median difference < 0.05 ms per block");
     }
 }

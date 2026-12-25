@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 /// A statistics sample older than this, while zebrad runs, means the RPC is not answering: the
 /// monitor asks the tip every 10 s, so three answers missed and 15 s to spare.
 pub const STALE_AFTER: Duration = Duration::from_secs(45);
+/// How often the machine sampler reads the volumes that hold the nodes' data folders: free
+/// space moves slowly. The UI takes a volume reading less than this older than the one before
+/// for that reading again.
+pub const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
+/// More than this between two readings of a volume is a gap in them, and a newest reading
+/// older than this is stale: three [`VOLUME_INTERVAL`]s.
+pub const VOLUME_GAP: Duration = Duration::from_secs(3 * VOLUME_INTERVAL.as_secs());
 /// No peers this long is a problem.
 pub const NO_PEERS_FOR: Duration = Duration::from_secs(2 * 60);
 

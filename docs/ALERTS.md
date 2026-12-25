@@ -37,8 +37,8 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 
 | Alert | Raised when | Cleared, or how often |
 |---|---|---|
-| CHAIN SPLIT | The herd reports a split (two groups of nodes on chains that differ more than 3 blocks below their tips) on 2 evaluations in a row. The text names both sides with their tips, the last common block, both hashes at the first block that differs, and whether the split is past the 1,000-block rollback window | SPLIT RESOLVED once the split is missing on 2 evaluations in a row while every node it was first seen with is Running and answered within 45 s: the herd cannot check a split while one of its nodes restarts, has failed or is stopped, so such an evaluation counts for nothing. A split is known by its fork (the network, the first height where the sides differ and their two hashes there), so a node joining or leaving a side is the same split |
-| CHAIN STALLED | A network's top has not risen above its highest for 30 min on Mainnet or 60 min on Testnet, and a node with that top is at the tip now (`/ready` 200, or `at_tip` above height 0), so a syncing node that stalls alone is no stalled chain. While the top is below its highest, because the node that had it restarted, failed or went stale, the time counts for nothing: a lower node's climb, or the node's return to the block it had, is no rise | CHAIN RESUMED at the next rise above the highest |
+| CHAIN SPLIT | The herd reports a split (two groups of nodes on chains that differ more than 3 blocks below their tips) on 2 evaluations in a row. The text names both sides with their tips, the last common block, both hashes at the first block that differs, and whether the split is past the 1,000-block rollback window | SPLIT RESOLVED once the split is missing on 2 evaluations in a row while every node it was first seen with that Zeal still has is Running and answered within 45 s: the herd cannot check a split while one of its nodes restarts, has failed or is stopped, so such an evaluation counts for nothing. A split is known by its fork (the network, the first height where the sides differ and their two hashes there), so a node joining or leaving a side, or removed from Zeal, is the same split |
+| CHAIN STALLED | A network's top has not risen above its highest for 30 min on Mainnet or 60 min on Testnet, and a node with that top is at the tip now (`/ready` 200, or `at_tip` above height 0), so a syncing node that stalls alone is no stalled chain. While the top is below its highest, because the node that had it restarted, failed or went stale, the time counts for nothing: a lower node's climb, or the node's return to the block it had, is no rise. Once a node's data is deleted, its network changes or it is removed, the next top is the new highest | CHAIN RESUMED at the next rise above the highest |
 | STALLED | A node that should run has had no rise above its highest height or best header for 30 min, or 2 h while Starting (a database migration can take that long), every step of which it was stale, more than 3 blocks below the top, not at the tip by its own statistics (`at_tip` above height 0: a lone node that stops mid-sync, or one with no peer that never gets its first block), or still Starting: a step fresh at the tip, as in a Testnet lull, ends the count. A restart does not: a node that crashes at the same block every few minutes stalls, and a new run's first answer is its new baseline. The text gives the phase, the last height, the restarts and the RPC failure's kind | RECOVERED at its next rise; a new run's first answer is no rise |
 | SYNCED | The node's first `/ready` 200; without a health port, its second poll in a row at the tip (`at_tip`). The text gives the wall time since its first start, then, from its lifetime counters, the time it ran, its CPU-seconds and the bytes it wrote, its tip, and "partial from S" when it started above height 0 | Once per node, and never for a node whose first answer was already at the tip (`/ready` 200, or `at_tip` above height 0): it synced before Zeal saw it |
 | SYNC TIMEOUT | A node that started at height 0 is not synced 96 h, in wall time, after its first start | Once per node |
@@ -56,7 +56,7 @@ are about no one network.
 |---|---|---|
 | DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min. A volume that has held no node's folder for 5 min is forgotten: its DISK LOW closes with no alert, and a later one on it is raised again |
 | VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
-| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder has published no row for 6 min (1 min to count as failing, then the 5: its thread hangs, as on a folder on a mount that hangs), or it or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the network crawl, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder has published no row for 6 min (1 min to count as failing, then the 5: its thread hangs, as on a folder on a mount that hangs), or it or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
 
 ### Peer sets
 
@@ -68,7 +68,8 @@ count is never read as 0 peers: the counts stand still until the next one that d
 with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers page says so), is left
 out of these rules, as a node and as a sibling: its open NO OUTBOUND, CONCENTRATED and
 UNREACHABLE close at once with PEERS OK, SPREAD and REACHABLE ("has P2P v2 connections, which
-Zeal does not count"), and its counts start again when it has none.
+Zeal does not count"), whether it is reachable is no longer known (the status document and
+digest stop naming it), and its counts start again when it has none.
 
 | Alert | Raised when | Cleared |
 |---|---|---|
@@ -102,7 +103,9 @@ Timers add up the **monotonic** time between evaluations, at most 2 minutes per 
 A laptop's suspend therefore never makes a node look stalled, and the timers start at 0 when
 Zeal starts. Only SYNC TIMEOUT, END OF SUPPORT and the hour between two ZEAL ERRORs of one kind
 read the wall clock: a sync's wall time counts the time Zeal or the computer was off, as
-consmon counts it.
+consmon counts it. A time they stored while the clock was ahead (a computer that booted with
+its clock wrong) is taken as now once the clock reads earlier, so neither waits for the
+clock to catch up.
 
 ## Sync record
 
@@ -116,7 +119,7 @@ synced before Zeal saw it: its record says so and times no sync. Deleting a node
 the record, so its next start is a first start, and so does moving the node to another network,
 whose chain's sync is timed from its own first start (or is one before Zeal saw it, over a
 synced state of that network); what the node raised stays, so a failure or an
-end of support it is still in raises nothing again. Removing the node forgets every state about it,
+end of support it is still in raises nothing again. Removing the node forgets every state about it but the splits it is in,
 and so does a `zeal-headless` start whose config no longer names it.
 
 ## State across restarts
@@ -167,7 +170,7 @@ name nodes by id and volumes by label: no peer list or address book enters them.
 | File | What it holds |
 |---|---|
 | `alerts.json` | `{"version":1,"rules":…,"recent":[…]}`: what the rules remember ([above](#state-across-restarts)) and the newest 50 alerts, which the status document shows after a restart. Written whole to a temporary file, then renamed over the old one. Read at the start up to 4 MiB: a file that cannot be read, is larger, is not JSON or has another version starts the alerts empty, with a warning, and is replaced at the next change |
-| `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept |
+| `events.jsonl` | Every alert, a JSON line each with its `detail`. Before an alert would take it past 5 MB it becomes `events.jsonl.1`, replacing the one there: one old file is kept. A move that fails, as on Windows while a reader holds the file, is logged and the alert appended; a later alert tries again |
 | `outbox.json` | The Notifier's: `{"items":[{"queued_at":…,"alert":…}],"dropped":…,"last_ok_at":…}`, the alerts the webhook has not taken, oldest first, with their `detail`, and the counts the status document shows. Replaced whole at each change, through a temporary file: once for all the alerts that come together, up to 200 ([Outbox](#webhook)), and once per alert the webhook takes or refuses. Read at the start up to 4 MiB, keeping the newest 200; a file that cannot be read, is larger or is not JSON starts the outbox empty, with a warning. It never holds a URL |
 
 ## Webhook
@@ -216,7 +219,8 @@ that gives other users access 0600 and logs that once, with its path, not the UR
   and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s, no alert has
   waited over 30 min for the webhook and the webhook does not refuse every alert, as above: a
   monitor on the other end then hears of a Zeal that hangs or cannot deliver as well as of one
-  that stopped. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
+  that stopped. An alert queued while the clock was ahead has waited since the clock read
+  earlier. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
   `webhook_url` is removed wait for nothing, so they do not stop the GETs.
 - **After a panic**, or when no HTTP client can be built, a task beside the Notifier starts it
   again 30 s later from `outbox.json`, with the alerts that came in between, and adds the
@@ -294,7 +298,7 @@ the `version` its RPC reports, its `network`, and:
 | `rpc_error` | The kind of Zeal's failing calls to its RPC (`refused`, `{"status":401}`, …) |
 | `stalled` | STALLED is open |
 | `logs` | Its current run's `warn` and `error` lines |
-| `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10, `null` in its first 10 minutes on a network it changed to; a rate is `null` when either row did not measure it: one taken while the node was not running, one with no CPU figure (under Rosetta) for `cpu_cores`, one whose I/O counters the OS refused for `read_bps` and `write_bps`; and `fds`, its open files (handles on Windows) in its newest row, with `fd_limit`, its main process's soft limit of open files, read with them every 30 s on Linux ([RESOURCES.md](RESOURCES.md#processes-threads-and-open-files)), `null` elsewhere, between runs and for `unlimited` |
+| `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10, `null` in its first 10 minutes on a network it changed to; a rate is `null` when either row did not measure it: one taken while the node was not running, one with no CPU figure (under Rosetta) for `cpu_cores`, one whose I/O counters the OS refused for `read_bps` and `write_bps`; `rss` is `null` when its newest row did not measure memory: taken while the node was not running, or with no sample of its run (`mu`); and `fds`, its open files (handles on Windows) in its newest row, with `fd_limit`, its main process's soft limit of open files, read with them every 30 s on Linux ([RESOURCES.md](RESOURCES.md#processes-threads-and-open-files)), `null` elsewhere, between runs and for `unlimited` |
 | `lifetime`, `data_bytes` | Its lifetime counters (`cpu_secs`, `read`, `written`, `net_in`, `net_out`, `up_secs`), its current run's `peak_rss`, and its state folder's size |
 | `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written` (`null` when a row at either end has no CPU figure, or no I/O counters), and the load beside it: `sibling_cores`, the cores Zeal and the other nodes used from its first start to SYNCED, and `elsewhere_cores`, the cores the rest of the computer used then, the computer's busy CPU-seconds less every series'. Both divide by the seconds the computer's row recorded over the sync, never by the node's running time, which a stop shortens. A series that was not there at the first start counts from 0, as does one whose CPU-seconds fell (a node whose data was deleted, or that was removed and added again under its id, during the sync: what it used before counts as elsewhere), and a node removed before SYNCED counts as elsewhere. Both are `null` without the load at both ends (while it syncs, and in a record from before Zeal kept it), when the node's own `cpu_secs` is (its own CPU-seconds, not measured, would count as elsewhere), over no recorded second, and when negative. Another node whose rows have no CPU figure (under Rosetta) used no CPU-seconds by its counter: what it used counts as elsewhere. `null` for a node that synced before Zeal saw it |
 | `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: CPU-seconds per 1,000 blocks and bytes written per block over `day`, once it spans 100 blocks; each `null` while its CPU-seconds or bytes written are not known; `data_per_block` |

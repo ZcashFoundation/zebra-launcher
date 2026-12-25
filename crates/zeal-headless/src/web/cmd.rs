@@ -1,7 +1,13 @@
 //! The desktop's commands over HTTP (docs/WEB.md, "Commands"): which are routed, the role each
 //! needs, and each one run on Zeal's handles as src-tauri's commands.rs runs it.
 
-use std::{fmt::Display, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    fmt::Display,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
@@ -10,7 +16,6 @@ use launcher_core::{
     impls,
     nodes::{self, NodeSpec},
     paths::Paths,
-    perf::summary::page_since,
     settings::apply_from_ui,
     supervisor::StartOptions,
     tick::{TickBuilder, unix_ms},
@@ -18,14 +23,14 @@ use launcher_core::{
 };
 use launcher_types::{
     ApplyErrorKind, LogLine, MAX_NODES, Network, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
-    NodeKind, NodeProgram, NodeUpdate, Phase, Settings,
+    NodeKind, NodeProgram, NodeUpdate, Settings,
     history::Span,
     map::GeoCmd,
-    peers::{MAX_COMPARED, PeersQuery},
-    web::{Role, WebPoll},
+    peers::PeersQuery,
+    web::{Role, WRITES, WebPoll},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking};
+use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking, time::timeout};
 
 use crate::config::{Config, clash};
 
@@ -36,9 +41,11 @@ const DECLARED: &str = "declared in headless.toml: edit the file and reload";
 const FOLLOWED: &str = "made by headless.toml's [releases] follow, which removes it when its \
                         release leaves the window";
 const LISTENS: &str = "the website listens there: give the status server another address";
+/// The longest `free_space` waits for a volume's free space.
+const FREE_SPACE_LIMIT: Duration = Duration::from_secs(5);
 
 macro_rules! commands {
-    ($($name:ident $variant:ident $role:ident $writes:literal,)*) => {
+    ($($name:ident $variant:ident $role:ident,)*) => {
         /// A command the website routes.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum WebCmd {
@@ -57,11 +64,11 @@ macro_rules! commands {
                 }
             }
 
-            /// The role it needs, and whether it changes something: a write, whose pool the
-            /// stop drains.
+            /// The role it needs, and whether it changes something: a write ([`WRITES`], which
+            /// the page reads too), whose pool the stop drains.
             pub fn need(self) -> (Role, bool) {
                 match self {
-                    $(Self::$variant => (Role::$role, $writes),)*
+                    $(Self::$variant => (Role::$role, WRITES.contains(&stringify!($name))),)*
                 }
             }
         }
@@ -69,40 +76,40 @@ macro_rules! commands {
 }
 
 commands! {
-    list_nodes ListNodes Viewer false,
-    get_status GetStatus Viewer false,
-    log_history LogHistory Viewer false,
-    read_config ReadConfig Viewer false,
-    get_settings GetSettings Viewer false,
-    get_node_peers GetNodePeers Viewer false,
-    get_peers GetPeers Viewer false,
-    get_origins GetOrigins Viewer false,
-    get_series GetSeries Viewer false,
-    compare_nodes CompareNodes Viewer false,
-    get_peer_history GetPeerHistory Viewer false,
-    get_herd GetHerd Viewer false,
-    get_status_doc GetStatusDoc Viewer false,
-    get_perf_view GetPerfView Viewer false,
-    list_releases ListReleases Viewer false,
-    node_ids_with_files NodeIdsWithFiles Viewer false,
-    web_poll WebPoll Viewer false,
-    add_node AddNode Admin true,
-    update_node UpdateNode Admin true,
-    remove_node RemoveNode Admin true,
-    start_node StartNode Admin true,
-    start_node_killing_stale StartNodeKillingStale Admin true,
-    stop_node StopNode Admin true,
-    restart_node RestartNode Admin true,
-    apply_config ApplyConfig Admin true,
-    reset_config ResetConfig Admin true,
-    set_settings SetSettings Admin true,
-    choose_data_dir ChooseDataDir Admin true,
-    delete_node_data DeleteNodeData Admin true,
-    fetch_release FetchRelease Admin true,
-    refresh_releases RefreshReleases Admin true,
-    geoip Geoip Admin true,
-    check_program CheckProgram Admin false,
-    free_space FreeSpace Admin false,
+    list_nodes ListNodes Viewer,
+    get_status GetStatus Viewer,
+    log_history LogHistory Viewer,
+    read_config ReadConfig Viewer,
+    get_settings GetSettings Viewer,
+    get_node_peers GetNodePeers Viewer,
+    get_peers GetPeers Viewer,
+    get_origins GetOrigins Viewer,
+    get_series GetSeries Viewer,
+    compare_nodes CompareNodes Viewer,
+    get_peer_history GetPeerHistory Viewer,
+    get_herd GetHerd Viewer,
+    get_status_doc GetStatusDoc Viewer,
+    get_perf_view GetPerfView Viewer,
+    list_releases ListReleases Viewer,
+    node_ids_with_files NodeIdsWithFiles Viewer,
+    web_poll WebPoll Viewer,
+    add_node AddNode Admin,
+    update_node UpdateNode Admin,
+    remove_node RemoveNode Admin,
+    start_node StartNode Admin,
+    start_node_killing_stale StartNodeKillingStale Admin,
+    stop_node StopNode Admin,
+    restart_node RestartNode Admin,
+    apply_config ApplyConfig Admin,
+    reset_config ResetConfig Admin,
+    set_settings SetSettings Admin,
+    choose_data_dir ChooseDataDir Admin,
+    delete_node_data DeleteNodeData Admin,
+    fetch_release FetchRelease Admin,
+    refresh_releases RefreshReleases Admin,
+    geoip Geoip Admin,
+    check_program CheckProgram Admin,
+    free_space FreeSpace Admin,
 }
 
 impl WebCmd {
@@ -220,15 +227,7 @@ pub async fn run(
             node()?;
             json(zeal.peers.node_peers(id()?).await?)
         }
-        GetPeers => {
-            let query = has(a.query)?;
-            let mainnet = query.network == Network::Mainnet;
-            let mut report = zeal.peers.report(query).await?;
-            if let Some(map) = report.map.as_mut().filter(|_| mainnet) {
-                map.crawl = Option::clone(&zeal.crawl.borrow());
-            }
-            json(report)
-        }
+        GetPeers => json(zeal.peers_report(has(a.query)?).await?),
         GetOrigins => {
             let (network, since) = (has(a.network)?, has(a.since)?);
             json(zeal.origins.view.borrow().origins(network, since))
@@ -240,34 +239,13 @@ pub async fn run(
         }
         CompareNodes => json(recorder.compare(names(a.nodes)?).await.ok_or(unanswered)?),
         GetPeerHistory => {
-            let network = has(a.network)?;
-            let nodes: Vec<NodeId> = (registry.watch_summaries().borrow().iter())
-                .filter(|node| node.phase == Phase::Running && node.info.network == network)
-                .take(MAX_COMPARED)
-                .map(|node| node.info.id.clone())
-                .collect();
-            let history = recorder.peer_history(nodes, a.range_secs, a.since);
+            let history = zeal.peer_history(has(a.network)?, a.range_secs, a.since);
             json(history.await.ok_or(unanswered)?)
         }
         GetHerd => json(zeal.herd.views()),
-        GetStatusDoc => {
-            // The Arc is cloned first, so the watch is not held while the document is.
-            let shared = zeal.status.borrow().clone();
-            let mut doc = Arc::unwrap_or_clone(shared);
-            if !has(a.alerts)? {
-                doc.alerts.clear();
-            }
-            json(doc)
-        }
-        GetPerfView => {
-            let pages = zeal.perf.borrow().clone();
-            json(page_since(&pages, has(a.network)?, a.since))
-        }
-        ListReleases => {
-            let (kind, all) = (kind::<NodeKind>(a.kind)?, zeal.releases.watch());
-            let all = all.borrow().clone();
-            json(all.iter().filter(|r| r.kind == kind).collect::<Vec<_>>())
-        }
+        GetStatusDoc => json(zeal.status_doc(has(a.alerts)?)),
+        GetPerfView => json(zeal.perf_view(has(a.network)?, a.since)),
+        ListReleases => json(zeal.releases_of(kind::<NodeKind>(a.kind)?)),
         NodeIdsWithFiles => {
             let paths = paths.clone();
             json(spawn_blocking(move || nodes::ids_with_files(&paths)).await?)
@@ -350,8 +328,31 @@ pub async fn run(
         }
         FreeSpace => {
             let path = PathBuf::from(has(a.path)?);
-            let free = move || path.is_absolute().then(|| firstrun::free_space(&path).ok());
-            json(spawn_blocking(free).await?.flatten())
+            json(free_space(path, FREE_SPACE_LIMIT, firstrun::free_space).await)
+        }
+    }
+}
+
+/// The free bytes of `path`'s volume by `read`, when `path` is absolute and `read` answers within
+/// `limit`. A hung mount (an NFS server that stopped answering) keeps its blocking thread, not
+/// the command, so the command's read permit goes back.
+pub(super) async fn free_space(
+    path: PathBuf,
+    limit: Duration,
+    read: fn(&Path) -> io::Result<u64>,
+) -> Option<u64> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let shown = path.display().to_string();
+    match timeout(limit, spawn_blocking(move || read(&path).ok())).await {
+        Ok(read) => read.ok().flatten(),
+        Err(_) => {
+            tracing::warn!(
+                path = shown,
+                "free space not read within {limit:?}: its volume may hang"
+            );
+            None
         }
     }
 }

@@ -13,19 +13,22 @@ use std::{
 
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
 use launcher_types::{
-    FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState, web::WebSession,
+    FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState,
+    web::{WRITES, WebSession},
 };
 use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit, Response};
 
-use crate::{api::HistoryArgs, app::App, clock, pages::sign_in::SignIn, tauri};
+use crate::{
+    api::HistoryArgs,
+    app::{App, WAKE_SLACK},
+    clock,
+    pages::sign_in::SignIn,
+    tauri,
+};
 
-/// The page's writes: while one runs, `web_poll` comes every second, and once more after.
-const WRITES: &str = "add_node update_node remove_node start_node start_node_killing_stale \
-    stop_node restart_node apply_config reset_config set_settings choose_data_dir \
-    delete_node_data fetch_release refresh_releases geoip";
 /// A `log_history` answer this long was cut at the server's 256 KiB: the next comes at once.
 const CUT: usize = 192 * 1024;
 const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
@@ -53,8 +56,10 @@ const LOST_AFTER: Duration = Duration::from_secs(15);
 struct Contact {
     mono: Duration,
     wall: Option<SystemTime>,
-    /// An answer came since the polls' last start.
+    /// An answer came since the polls' last start, or since a sleep.
     answered: bool,
+    /// The clocks at the last [`Contact::step`]: monotonic, then wall.
+    read: Option<(Duration, SystemTime)>,
 }
 
 impl Contact {
@@ -70,6 +75,22 @@ impl Contact {
         self.mono = mono;
         self.wall.get_or_insert(wall);
         self.answered = false;
+    }
+
+    /// The page's step each second at `mono` and `wall`. A step much longer by the wall clock
+    /// than by the monotonic one spanned a sleep of the browser's computer, which may send no
+    /// `visibilitychange` for it: the last answer is as old as the sleep, so the clock waits
+    /// for the next one. Returns whether the step spanned a sleep.
+    fn step(&mut self, mono: Duration, wall: SystemTime) -> bool {
+        let slept = self.read.is_some_and(|(last_mono, last_wall)| {
+            let walled = wall.duration_since(last_wall).unwrap_or_default();
+            walled > mono.saturating_sub(last_mono) + WAKE_SLACK
+        });
+        self.read = Some((mono, wall));
+        if slept {
+            self.answered = false;
+        }
+        slept
     }
 
     /// Whether the page's clock waits at `mono`: no answer came since the polls' start, or
@@ -225,6 +246,11 @@ fn outcome(status: u16) -> Outcome {
         504 => Outcome::Refused(
             "the proxy stopped waiting, but Zeal may still be at it: watch the node's status",
         ),
+        // The website's limits (docs/WEB.md, "Commands"): a retry fails the same way.
+        413 => Outcome::Refused(
+            "the request is too large for the website: a config may have at most 64 KiB",
+        ),
+        400 | 404 | 405 | 408 => Outcome::Refused("the website refused the request"),
         _ => Outcome::Refused("Zeal did not answer the request"),
     }
 }
@@ -248,14 +274,26 @@ async fn call(cmd: &str, args: &JsValue) -> Result<String, JsValue> {
 
 /// Invokes `cmd` with Tauri's argument object, and returns its value or its error.
 pub async fn invoke(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue> {
-    let write = WRITES.split_whitespace().any(|write| write == cmd);
+    // While a write runs, `web_poll` comes every second, and once more after.
+    let write = WRITES.contains(&cmd);
     with(|feed| feed.writes += u32::from(write));
     let text = call(cmd, args).await;
     with(|feed| {
         feed.writes -= u32::from(write);
         feed.due |= write;
     });
+    if cmd == "list_nodes" {
+        // Its caller applies this list now, with no await between: the next poll feeds its
+        // own list, so a list older than the last poll's cannot stay.
+        with(|feed| forget_nodes(&mut feed.last));
+    }
     js_sys::JSON::parse(&text?)
+}
+
+/// Forgets the last poll's node list in its parts `last`: the next poll feeds its list again,
+/// over a list applied outside the polls (`list_nodes`), which may be older.
+fn forget_nodes(last: &mut HashSet<Part>) {
+    last.retain(|part| part.0 != NODES);
 }
 
 /// Keeps `handler` for the `event`s the polls feed.
@@ -317,6 +355,16 @@ pub fn lost_contact() -> Option<SystemTime> {
             .then(|| feed.contact.lost(mono))
             .flatten()
     })
+}
+
+/// The page's step each second, at `now` and `mono`: after a sleep of the browser's computer
+/// the clock waits for an answer ([`Contact::step`]), and a poll is due at once.
+pub fn wake_check(now: SystemTime, mono: Duration) {
+    with(|feed| {
+        if feed.contact.step(mono, now) {
+            feed.due = true;
+        }
+    });
 }
 
 /// Whether the shown page's clock waits for the server: no `web_poll` answer came since the
@@ -572,6 +620,28 @@ mod tests {
         assert_eq!(contact.lost(mono(402)), None);
     }
 
+    /// R15: a browser that sends no `visibilitychange` before a suspend kept the page shown
+    /// through an hour's sleep, its monotonic clock stood still, and its last answer still
+    /// counted: the clock jumped an hour over values from before the sleep, so healthy nodes
+    /// read "RPC not answering" until the next poll landed. A step that spanned a sleep holds
+    /// the clock until an answer comes, and asks for one at once.
+    #[test]
+    fn a_sleep_holds_the_clock_until_an_answer() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.heard(mono(100), wall(1_000));
+        assert!(!contact.step(mono(100), wall(1_000)));
+        assert!(!contact.step(mono(101), wall(1_001)));
+        assert!(!contact.holds(mono(101)));
+        // The lid closed for an hour; performance.now() did not move.
+        assert!(contact.step(mono(102), wall(1_002 + 3_600)), "a sleep");
+        assert!(contact.holds(mono(102)));
+        assert!(!contact.step(mono(103), wall(1_003 + 3_600)));
+        contact.heard(mono(104), wall(1_004 + 3_600));
+        assert!(!contact.holds(mono(105)));
+    }
+
     /// W24 (bug sweep 5, review): a page shown again with the server down said "no answer
     /// since" the show, and its clock ran on from 2 s after the show over values from before
     /// the hide, so every running node read "RPC not answering" until the banner came. A show
@@ -647,6 +717,28 @@ mod tests {
         assert!(message.contains("may still be"), "{message}");
     }
 
+    /// R36 (review wave): a config over 64 KiB (413), and a request the server refused (400,
+    /// 404, 405, 408), said Zeal "did not answer the request", which blames reachability while
+    /// every retry fails the same way. "Did not answer" is kept for other statuses.
+    #[test]
+    fn a_refused_or_too_large_request_says_so() {
+        let message = |status| match outcome(status) {
+            Outcome::Refused(message) => message,
+            other => panic!("{status}: {other:?}"),
+        };
+        assert!(message(413).contains("64 KiB"), "{}", message(413));
+        for status in [400, 404, 405, 408] {
+            assert!(
+                message(status).contains("refused"),
+                "{status}: {}",
+                message(status)
+            );
+        }
+        for status in [500, 502] {
+            assert!(message(status).contains("did not answer"), "{status}");
+        }
+    }
+
     fn parts(parts: &[(&'static str, &str)]) -> Vec<Part> {
         parts
             .iter()
@@ -689,6 +781,27 @@ mod tests {
             .map(|index| changed[index].1.as_str())
             .collect();
         assert_eq!(feeds, ["[a,b,c]", "b2", "c1", "test1", "t1"]);
+    }
+
+    /// R17: a `list_nodes` answer applied outside the polls (after an add, or a change this
+    /// window made) can be older than the last poll's: it brought back a node removed
+    /// meanwhile, and every later poll equalled the last, so the ghost stayed. Applying such a
+    /// list forgets the last poll's node list, and the next poll feeds its own again.
+    #[test]
+    fn a_list_from_outside_the_polls_is_corrected_by_the_next_poll() {
+        let answer = parts(&[(NODES, "[a]"), (STATUS, "a1"), (TICK, "t1")]);
+        let mut last: HashSet<Part> = answer.iter().cloned().collect();
+        assert_eq!(
+            fed(&last, &answer).collect::<Vec<_>>(),
+            [2],
+            "only the tick"
+        );
+        forget_nodes(&mut last);
+        assert_eq!(
+            fed(&last, &answer).collect::<Vec<_>>(),
+            [0, 2],
+            "the list again"
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 
-use launcher_types::map::{CrawlLayer, P2pCost};
+use launcher_types::map::{CrawlLayer, CrawlWait, P2pCost};
 use launcher_types::{Settings, peers::PEERS_EVERY};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
@@ -43,8 +43,13 @@ const RESEED: u64 = 6 * 3_600_000;
 /// The view is published every 10 s (ms).
 const PUBLISH: u64 = 10_000;
 
+/// How long after a panic on the crawl's thread the crawl starts again: a bug that panics at
+/// once spins no faster, and each restart is counted for ZEAL ERROR.
+const RESTART_AFTER: Duration = Duration::from_secs(300);
+
 /// Zeal's P2P counts since it started, which outlive the crawler: bytes, dials, connections open
-/// now, and the `getheaders`, `getblocks` and `getdata` requests that remotes sent.
+/// now, and the `getheaders`, `getblocks` and `getdata` requests that remotes sent; and the day
+/// the daily budget counts, so a crawl started again that day takes it up.
 #[derive(Debug, Default)]
 pub struct P2pCounters {
     pub bytes_in: AtomicU64,
@@ -52,6 +57,26 @@ pub struct P2pCounters {
     pub dials: AtomicU64,
     pub open: AtomicU64,
     pub asked: AtomicU64,
+    /// The UTC day of the daily budget and the bytes in and out at its start
+    /// ([`Crawl::budget_day`]). Only the one crawl thread running writes them.
+    budget_day: AtomicU64,
+    budget_base: [AtomicU64; 2],
+}
+
+impl P2pCounters {
+    /// The day of the daily budget the last crawl counted, and its starting bytes.
+    fn budget_day(&self) -> (u64, [u64; 2]) {
+        let base = [0, 1].map(|i| self.budget_base[i].load(Relaxed));
+        (self.budget_day.load(Relaxed), base)
+    }
+
+    /// Keeps the crawl's budget day for the next crawl.
+    fn keep_budget_day(&self, (day, base): (u64, [u64; 2])) {
+        self.budget_day.store(day, Relaxed);
+        for (kept, bytes) in self.budget_base.iter().zip(base) {
+            kept.store(bytes, Relaxed);
+        }
+    }
 }
 
 /// The crawl as the map shows it: `None` while crawling is off.
@@ -82,18 +107,20 @@ impl fmt::Debug for OwnNet {
 }
 
 /// What the crawl follows: the Network crawling setting, the own nodes and the GeoIP table; and
-/// the counters, which outlive it.
+/// the counters, which outlive it, and Zeal's count of its tasks' restarts after a panic.
 #[derive(Clone)]
 pub struct P2pInputs {
     pub on: watch::Receiver<bool>,
     pub own: watch::Receiver<Arc<OwnNet>>,
     pub geo: watch::Receiver<GeoView>,
     pub counters: Arc<P2pCounters>,
+    pub restarts: Arc<AtomicU64>,
 }
 
 /// The crawl's settings: the DNS seeders ("host:port"); a port canonical beside 8233 and 18233
 /// (0: none); whether loopback IPs are dialable; each connection's limits; the loop's period; and
-/// how many ms the crawl's clocks run ahead of the system's. Tests change all but the limits.
+/// how many ms the crawl's clocks run ahead of the system's; and how long after a panic on its
+/// thread the crawl starts again. Tests change all but the limits.
 pub struct P2pConfig {
     pub seeders: Vec<String>,
     pub port: u16,
@@ -101,6 +128,7 @@ pub struct P2pConfig {
     pub limits: conn::Limits,
     pub tick: Duration,
     pub ahead: Arc<AtomicU64>,
+    pub restart_after: Duration,
 }
 
 impl Default for P2pConfig {
@@ -112,6 +140,7 @@ impl Default for P2pConfig {
             limits: conn::LIMITS,
             tick: Duration::from_secs(1),
             ahead: Arc::default(),
+            restart_after: RESTART_AFTER,
         }
     }
 }
@@ -133,8 +162,8 @@ type Out = (
 /// alike: GeoIP, idle until the map asks for its download; PeerWatch, which asks each Running
 /// node for its peers every [`PEERS_EVERY`] and places them with Geo's table; and the crawler
 /// and Origins, which follow the Network crawling setting in `settings`, PeerWatch's own nodes
-/// and Geo's table. `counters` outlive the crawl; PeerWatch adds each of its restarts after a
-/// panic to `restarts`, Zeal's count. Gives Geo, PeerWatch, and the crawl's view and Origins'.
+/// and Geo's table. `counters` outlive the crawl; PeerWatch and the crawler add each of their
+/// restarts after a panic to `restarts`, Zeal's count. Gives Geo, PeerWatch, and the crawl's view and Origins'.
 /// Must run inside a runtime.
 pub fn start(
     paths: &Paths,
@@ -148,7 +177,12 @@ pub fn start(
     (watch::Receiver<Arc<CrawlView>>, OriginsHandle),
 ) {
     let geo = geo::spawn(GeoConfig::new(paths));
-    let peers = peers::spawn(registry, PEERS_EVERY, geo.view.clone(), restarts);
+    let peers = peers::spawn(
+        registry,
+        PEERS_EVERY,
+        geo.view.clone(),
+        Arc::clone(&restarts),
+    );
     let (on_tx, on) = watch::channel(false);
     tokio::spawn(follow(settings, on_tx));
     let inputs = P2pInputs {
@@ -156,6 +190,7 @@ pub fn start(
         own: peers.own.clone(),
         geo: geo.view.clone(),
         counters,
+        restarts,
     };
     let P2pHandle { view, heard } = spawn(inputs, P2pConfig::default());
     (geo, peers, (view, origins::spawn(registry, on, heard)))
@@ -187,8 +222,10 @@ async fn until(on: &mut watch::Receiver<bool>, want: bool) -> bool {
 
 /// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable
 /// from then on. When the setting changes (off, or off and on again) or the thread ends (a
-/// panic), stops and joins the thread and clears the view, keeping the counters; after a panic,
-/// waits for off. Ends once the setting's sender is gone.
+/// panic), stops and joins the thread and clears the view, keeping the counters. A thread that
+/// ended by itself is counted in `inputs.restarts`, logged as an error, and started again
+/// `restart_after` later, or at the next on if crawling is turned off meanwhile. Ends once the
+/// setting's sender is gone.
 async fn supervise(mut inputs: P2pInputs, out: Out) {
     while until(&mut inputs.on, true).await {
         undumpable();
@@ -214,7 +251,12 @@ async fn supervise(mut inputs: P2pInputs, out: Out) {
         };
         out.1.send_replace(Arc::new(None));
         if ended {
-            until(&mut inputs.on, false).await;
+            let (wait, restarts) = (out.0.restart_after, Arc::clone(&inputs.restarts));
+            let off = async {
+                until(&mut inputs.on, false).await;
+            };
+            let message = "the P2P thread stopped after an error; crawling starts again";
+            crate::panics::after_panic(message, &restarts, wait, off).await;
         }
     }
 }
@@ -259,6 +301,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     let clock = || clocks(start, config.ahead.load(Relaxed));
     let mut crawl = Crawl::<RandomState>::default();
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
+    crawl.resume_budget(io.counters.budget_day());
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
     let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
     let (keep_tx, mut keep): (conn::Keep, _) = mpsc::channel(4);
@@ -320,14 +363,17 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 }
                 let total = totals(&io.counters);
                 let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], wall);
+                io.counters.keep_budget_day(crawl.budget_day());
                 let paused = crawl.paused;
-                // Mainnet with no version (no Running own node, or one with no list) is paused too.
-                crawl.paused |= mainnet.is_none();
+                // Before the pause below: only the budget closes the listener connections, as a
+                // closed one rests its IP 6 h, and an own node restarting leaves a short gap.
                 let gone = crawl.close(now);
                 dials.retain(|_, (dial, task)| match dial {
                     Dial::Listen { id, .. } if gone.contains(id) => { task.abort(); false }
                     _ => true,
                 });
+                // Mainnet with no version (no Running own node, or one with no list) is paused too.
+                crawl.paused |= mainnet.is_none();
                 if let Some((version, start_height)) = mainnet {
                     if seeded.is_none_or(|at: u64| now >= at.saturating_add(RESEED)) {
                         seeded = Some(now);
@@ -364,7 +410,11 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     let open = u16::try_from(io.counters.open.load(Relaxed)).unwrap_or(u16::MAX);
                     let cost =
                         P2pCost { since, cpu_ms, bytes_in, bytes_out, dials, open, asked, paused };
-                    view.send_replace(Arc::new(Some(crawl.view(now, cost))));
+                    let mut layer = crawl.view(now, cost);
+                    if mainnet.is_none() {
+                        layer.waiting = Some(CrawlWait::NoOwnPeers);
+                    }
+                    view.send_replace(Arc::new(Some(layer)));
                 }
             }
         }

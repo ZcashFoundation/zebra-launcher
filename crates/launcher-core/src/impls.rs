@@ -109,13 +109,18 @@ pub fn of(kind: NodeKind) -> &'static Impl {
 impl Impl {
     /// Sets the managed keys only this implementation has on `keys`, for a node whose own
     /// folder is `folder`: Zakura's iroh identity in `<folder>/identity`, so nodes do not share
-    /// one; its QUIC listener on every address at the node's `quic` port; and pruned storage
-    /// for a pruned node, which keeps Zakura's minimum of 10,000 blocks of transactions.
+    /// one; its QUIC listener on every address at the node's `quic` port; and its storage
+    /// mode: pruned for a pruned node, which keeps Zakura's minimum of 10,000 blocks of
+    /// transactions, archive otherwise.
     pub fn own_keys(&self, keys: &mut ManagedKeys, folder: &Path, quic: Option<u16>, prune: bool) {
         if self.kind == NodeKind::Zakura {
             keys.identity_dir = Some(folder.join("identity"));
             keys.quic_addr = quic.map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
-            keys.pruned = prune && self.prunable;
+            keys.storage_mode = Some(if prune && self.prunable {
+                "pruned"
+            } else {
+                "archive"
+            });
         }
     }
 }
@@ -223,6 +228,11 @@ pub(crate) enum NoVersion {
     /// to stderr, or how it exited.
     #[error("{0}")]
     DidNotRun(String),
+    /// The system could not run it for the moment: the file was still open for writing
+    /// (ETXTBSY), or the system was out of processes or memory (EAGAIN, ENOMEM). Running
+    /// it again later may work.
+    #[error("{0}")]
+    Busy(String),
     /// It answered, as another program or without a version.
     #[error("{0}")]
     Answered(String),
@@ -230,8 +240,17 @@ pub(crate) enum NoVersion {
 
 /// Runs `path --version` as `imp`'s program and reads its answer ([`check_program`]).
 pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, NoVersion> {
-    let did_not_run =
-        |err: std::io::Error| NoVersion::DidNotRun(format!("it could not be run: {err}"));
+    let did_not_run = |err: std::io::Error| {
+        let why = format!("it could not be run: {err}");
+        match err.kind() {
+            std::io::ErrorKind::ExecutableFileBusy
+            | std::io::ErrorKind::ResourceBusy
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::OutOfMemory => NoVersion::Busy(why),
+            _ => NoVersion::DidNotRun(why),
+        }
+    };
     let mut child = process::spawn_version(imp, path).map_err(did_not_run)?;
     let stdout = child
         .child

@@ -1,6 +1,7 @@
 //! A peer report (docs/PEERS.md): the connected sets or the address books of a network's
-//! Running nodes compared by IP, each set in numbers, the strings behind them for the desktop,
-//! and on request its [`map`]. A pure function over PeerWatch's memory, which asks no node.
+//! Running nodes compared by IP, each set in numbers, the strings behind them, and on request
+//! its [`map`]. The website serves all of it to viewers too (docs/WEB.md). A pure function
+//! over PeerWatch's memory, which asks no node.
 
 use std::{
     cmp::Reverse,

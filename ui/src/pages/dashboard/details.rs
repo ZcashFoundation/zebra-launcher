@@ -80,9 +80,10 @@ pub fn exit_text(exit: &ExitInfo, now: SystemTime) -> String {
     )
 }
 
-/// The Restarts row, only when there were any.
-pub fn restarts_text(restarts: usize) -> Option<String> {
-    (restarts > 0).then(|| format!("{restarts} this session"))
+/// The Restarts row: the backend's automatic restarts since Zeal started
+/// ([`Status::restarts`], as the Overview counts them), only when there were any.
+pub fn restarts_text(restarts: u32) -> Option<String> {
+    (restarts > 0).then(|| format!("{restarts} automatic, since Zeal started"))
 }
 
 /// The Data folder row: the chosen folder, or the launcher's own.
@@ -406,11 +407,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                 view! { <span class="muted">{version}</span> }.into_any(),
             ));
         }
-        let restarts = state
-            .node()
-            .insights
-            .with(|insights| insights.earlier_runs());
-        if let Some(text) = restarts_text(restarts) {
+        if let Some(text) = restarts_text(status.restarts) {
             rows.push(("Restarts", text_cell(text)));
         }
         if let Some(exit) = status.last_exit {
@@ -741,7 +738,10 @@ mod tests {
             "zebrad could not be started, 2 h ago"
         );
         assert_eq!(restarts_text(0), None);
-        assert_eq!(restarts_text(2), Some("2 this session".into()));
+        assert_eq!(
+            restarts_text(2),
+            Some("2 automatic, since Zeal started".into())
+        );
         assert_eq!(
             network_text(1_234_567.0, 300_000.0),
             "1.2 MB/s in · 300.0 kB/s out"

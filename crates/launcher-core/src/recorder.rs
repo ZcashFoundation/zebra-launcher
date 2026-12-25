@@ -257,15 +257,28 @@ pub fn offer(tx: &RecorderSender, message: RecMsg) -> bool {
 }
 
 /// Has the Recorder on `tx` forget a node's history ([`RecMsg::Forget`]): its files and the
-/// base its rows count from, so it writes none of them again. Waits at most [`FORGET_WAIT`].
-/// `None` when the Recorder did not answer: it ended, or its disk stalls.
+/// base its rows count from, so it writes none of them again. Waits at most [`FORGET_WAIT`],
+/// sending again while the channel is full, so a busy Recorder does not lose the message
+/// while the caller deletes the files behind it. `None` when the Recorder did not answer: it
+/// ended, or its disk stalls.
 pub async fn forget(
     tx: &RecorderSender,
     files: SeriesFiles,
 ) -> Option<Result<(), (PathBuf, io::Error)>> {
+    let deadline = tokio::time::Instant::now() + FORGET_WAIT;
     let (done, forgotten) = oneshot::channel();
-    offer(tx, RecMsg::Forget { files, done }).then_some(())?;
-    tokio::time::timeout(FORGET_WAIT, forgotten)
+    let mut message = RecMsg::Forget { files, done };
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(back)) if tokio::time::Instant::now() < deadline => {
+                message = back;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+    tokio::time::timeout_at(deadline, forgotten)
         .await
         .ok()?
         .ok()
@@ -422,8 +435,10 @@ pub struct Recent {
     /// minutes, so within 10 minutes of that.
     pub day: Option<Row>,
     /// When the rows of the node's chain start, in Unix seconds: the first row with a height
-    /// taken after its network last changed (`store::OnNetwork::since`). 0 for Zeal's and the
-    /// computer's series, and for a node whose network has not changed.
+    /// taken after its network last changed (`store::OnNetwork::since`), or after this row
+    /// while its spec names another network than its rows were taken on
+    /// (`NodeSeries::chain_since`). 0 for Zeal's and the computer's series, and for a node
+    /// whose network has not changed.
     pub chain_since: u64,
 }
 
@@ -502,7 +517,7 @@ impl RecorderHandle {
     }
 
     /// Asks the Recorder for its last rows and to write every file and sync those of the last
-    /// minute, then stop; waits at most [`FLUSH_WAIT`]. For the exit path, once the nodes
+    /// flush interval (5 minutes, [`FLUSH_TICKS`]), then stop; waits at most [`FLUSH_WAIT`]. For the exit path, once the nodes
     /// stopped.
     ///
     /// Whether the Recorder has flushed: it answered in time, or it had flushed already for
@@ -812,7 +827,10 @@ impl Recorder {
                 continue;
             }
             if let Some(row) = node.tick(view, closed, now) {
-                let recent = node.series.push(row);
+                let recent = Recent {
+                    chain_since: node.chain_since(t),
+                    ..node.series.push(row)
+                };
                 latest.series.insert(node.series.name.clone(), recent);
             }
         }
@@ -839,7 +857,7 @@ impl Recorder {
             for node in &mut self.nodes {
                 let mut rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
                 // Its time at the tip of the chain it is on: another chain's blocks are not.
-                let since = node.series.chain_since();
+                let since = node.chain_since(t);
                 rows.retain(|row| row.t >= since);
                 node.window = Some(ready_window(&rows, DAY_SECS));
             }
@@ -1028,7 +1046,7 @@ impl Recorder {
             (self.nodes.iter())
                 .filter(|_| reads_the_chain(kind))
                 .find(|node| node.feed.id.as_str() == name)
-                .map_or(0, |node| node.series.chain_since())
+                .map_or(0, |node| node.chain_since(now))
         };
         let since = SeriesReply::follows(since, at)
             .filter(|since| names.iter().all(|name| start(name) <= *since));
@@ -1097,7 +1115,7 @@ impl Recorder {
         let nodes: Vec<(&NodeSeries, Vec<Row>, Option<u32>)> = named
             .filter(|node| Some(node.feed.network) == network)
             .map(|node| {
-                let mut rows = node.series.finest_rows(node.series.chain_since(), now);
+                let mut rows = node.series.finest_rows(node.chain_since(now), now);
                 rows.retain(|row| row.height.is_some());
                 if let Some(at) = rows.windows(2).rposition(fell) {
                     rows.drain(..=at);

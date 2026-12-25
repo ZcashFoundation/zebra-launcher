@@ -6,7 +6,7 @@ describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and p
 Alerts task keeps, and the records it makes of what the probers see, one per block
 (`perf/tracker.rs`), which the Recorder stores for the 7 days the statistics read, the
 statistics over them
-(`perf/stats.rs`), and the figures the status document and the digest show, with the
+(`crates/launcher-types/src/perf/stats.rs`, which the UI's mock uses too), and the figures the status document and the digest show, with the
 Performance page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
 [zeal-headless](HEADLESS.md#config); on the desktop, Settings' "Measure block arrival while 2
@@ -33,9 +33,11 @@ only writer:
 | Field | Meaning |
 |---|---|
 | `measure` | the network is measured |
-| `tick` | the time between two probes of a node: 1 s |
-| `epoch` | the start of the grid: one per Zeal, so every node is probed at the same instants |
 | `probe` | the nodes probed, by id |
+
+Both networks share one `Grid`, fixed while Zeal runs, which every node's monitor and the
+Alerts task get with the link: its `tick`, the time between two probes of a node (1 s), and its
+`epoch`, the grid's start, so every node is probed at the same instants.
 
 Every node's monitor follows its network's plan. While `measure` holds, the node is in
 `probe` and it is `Running`, the monitor runs a prober for it; it stops the prober as soon as
@@ -57,6 +59,13 @@ what the rules see of the nodes:
 
 So a syncing node never enters, gets no probe and no `getblock`, and keeps the monitor's usual
 polls. Each member keeps the tick of the grid it entered at, which its warm-up counts from.
+
+A network is measured, and its members probed, once two members have
+`getbestblockheightandhash` (a node that answers it `-32601` does not count). A member whose
+probes tell nothing, one without the method or whose probes failed 6 times in a row, is left
+out of the records and of the nodes whose blocks the figures share; one whose probes keep
+failing is still probed, and counts again once they answer. A new run forgets an earlier run's
+probe failures.
 
 ## The prober
 
@@ -197,7 +206,7 @@ starts ([Figures](#figures)). No address is stored: nodes are named by id.
 
 ## Statistics
 
-`perf/stats.rs` ports perf.zfnd.org's statistics from zebra-perf-stats' `dashboard.py` and
+`launcher_types::perf::stats` ports perf.zfnd.org's statistics from zebra-perf-stats' `dashboard.py` and
 `report.py` (at 37662c3e38, the code behind the live page), and adds two for the arrival lag.
 They are pure functions over plain values.
 
@@ -336,7 +345,7 @@ network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 `perf/tracker.rs`'s tests cover each rule of [Records](#records), and a seeded simulation of
 20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
 errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
-`perf/stats.rs`'s tests check perf.zfnd.org's own test vectors and the golden fixture
+`launcher_types::perf::stats`' tests check perf.zfnd.org's own test vectors and the golden fixture
 ([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 

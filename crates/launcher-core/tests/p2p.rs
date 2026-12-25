@@ -462,7 +462,7 @@ mod crawler {
     use launcher_core::resources::MachineSampler;
     use launcher_core::settings::SettingsStore;
     use launcher_core::supervisor::StartOptions;
-    use launcher_types::map::{Country, CrawlLayer, GeoState, Place, cell};
+    use launcher_types::map::{Country, CrawlLayer, CrawlWait, GeoState, Place, cell};
     use launcher_types::peers::{PeerSetKind, PeersQuery};
     use launcher_types::{Network, NodeKind, NodePort, Phase};
     use serde_json::json;
@@ -574,6 +574,7 @@ mod crawler {
             own: own_rx,
             geo: geo_rx,
             counters: Arc::clone(&counters),
+            restarts: Arc::default(),
         };
         let config = P2pConfig {
             seeders: seeds.iter().map(ToString::to_string).collect(),
@@ -586,6 +587,7 @@ mod crawler {
             },
             tick: ms(50),
             ahead: Arc::clone(&ahead),
+            ..P2pConfig::default()
         };
         let handle = p2p::spawn(inputs, config);
         Crawler {
@@ -731,12 +733,48 @@ mod crawler {
         crawler.off().await;
     }
 
+    /// An own node restarting leaves no Mainnet version for a poll or so. The crawl pauses,
+    /// but its listener connections stay open: closing them rested each sampled IP for 6 h
+    /// (review wave R49). Only the daily budget closes them.
+    #[tokio::test]
+    async fn a_short_gap_in_the_own_nodes_keeps_the_listener_connections() {
+        let a = fake::node(at(32, 0), zebra).await;
+        let port = a.at.port();
+        let b = fake::node(at(33, port), zebra).await;
+        let peers: Vec<SocketAddr> = (40..47).map(|x| at(x, port)).collect();
+        let mut crawler = start(&[a.at, b.at], port, mainnet(fake::HEIGHT, &peers));
+        crawler.view(|layer| layer.sample[0] == 2).await;
+        let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
+        until("the probes kept as listener connections", listening).await;
+
+        crawler.own.send_replace(Arc::new(OwnNet::default()));
+        sleep(ms(500)).await;
+        crawler
+            .own
+            .send_replace(Arc::new(mainnet(fake::HEIGHT, &peers)));
+        sleep(ms(300)).await;
+        assert!(
+            listening(),
+            "open: A {}, B {}; accepted: A {}, B {}",
+            a.open(),
+            b.open(),
+            a.accepted(),
+            b.accepted()
+        );
+        crawler.off().await;
+    }
+
     #[tokio::test]
     async fn mainnet_is_crawled_only_while_an_own_node_runs_there() {
         let a = fake::node(at(50, 0), zebra).await;
         let mut crawler = start(&[a.at], a.at.port(), OwnNet::default());
         let layer = crawler.view(|_| true).await;
         assert_eq!(layer.known, 0, "not even the seeders are asked");
+        assert_eq!(
+            layer.waiting,
+            Some(CrawlWait::NoOwnPeers),
+            "and the map says why"
+        );
         sleep(ms(300)).await;
         assert_eq!(a.accepted(), 0);
 
@@ -806,9 +844,14 @@ mod crawler {
             fewest: BUILT - 1,
             ..mainnet(fake::HEIGHT, &[])
         };
-        let crawler = start(&[a.at], a.at.port(), building);
-        sleep(ms(500)).await;
+        let mut crawler = start(&[a.at], a.at.port(), building);
+        let layer = crawler.view(|_| true).await;
         assert_eq!(a.accepted(), 0, "the seed waits");
+        assert_eq!(
+            layer.waiting,
+            Some(CrawlWait::PeerSetsBuilding),
+            "and the map says why"
+        );
         crawler
             .own
             .send_replace(Arc::new(mainnet(fake::HEIGHT, &[])));
@@ -850,6 +893,36 @@ mod crawler {
         let accepted = a.accepted();
         sleep(ms(500)).await;
         assert_eq!(a.accepted(), accepted, "no dial after the end");
+    }
+
+    /// A panic on the crawl's thread (here a zero tick, which `tokio::time::interval` refuses)
+    /// is counted in Zeal's restarts, which ZEAL ERROR reads, and the crawl starts again after
+    /// a wait, rather than stopping silently until the setting is toggled (review wave R50).
+    #[tokio::test]
+    async fn a_panic_on_the_crawls_thread_is_counted_and_the_crawl_starts_again() {
+        let (on, on_rx) = watch::channel(true);
+        let (_own, own) = watch::channel(Arc::new(OwnNet::default()));
+        let (_geo, geo) = watch::channel(table());
+        let restarts = Arc::new(AtomicU64::new(0));
+        let inputs = P2pInputs {
+            on: on_rx,
+            own,
+            geo,
+            counters: Arc::default(),
+            restarts: Arc::clone(&restarts),
+        };
+        let config = P2pConfig {
+            seeders: Vec::new(),
+            tick: Duration::ZERO,
+            restart_after: ms(100),
+            ..P2pConfig::default()
+        };
+        let _handle = p2p::spawn(inputs, config);
+        until("two panics, the second after a restart", || {
+            restarts.load(Relaxed) >= 2
+        })
+        .await;
+        on.send_replace(false);
     }
 
     /// Every event and span, with every field, as text.

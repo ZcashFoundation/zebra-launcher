@@ -3586,7 +3586,7 @@ async fn a_running_node_keeps_its_network_until_it_is_stopped() {
     let err = within(fx.registry.update(&first.id, to_testnet.clone()))
         .await
         .expect_err("zebrad runs Mainnet");
-    assert!(err.to_string().contains("stop zebrad first"), "{err}");
+    assert!(err.to_string().contains("stop the node first"), "{err}");
     // Nothing changed: the node, its zebrad.toml, its herd and the end of support it reports.
     let info = first.info();
     assert_eq!(info.network, Network::Mainnet);

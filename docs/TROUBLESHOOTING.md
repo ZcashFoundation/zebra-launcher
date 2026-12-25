@@ -242,8 +242,9 @@ from its disk image (copy it to Applications first) or an AppImage in a folder s
 
 ## Config change rolled back
 
-If zebrad rejects an edited config, the launcher restores the previous file, restarts
-zebrad, and shows zebrad's error. Fix the key named in the error and save again.
+If zebrad rejects an edited config, or exits because a port the edit set is already
+taken, the launcher restores the previous file, restarts zebrad, and shows zebrad's
+error. Fix the key named in the error (or pick a free port) and save again.
 
 If the restart after a save is refused before zebrad runs (a port in use, a zebrad from an
 earlier launcher run, a program that cannot be started), the launcher puts the previous

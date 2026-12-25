@@ -15,7 +15,7 @@ use launcher_core::{
     follow::FollowConfig,
     impls,
     nodes::{self, NodeLayout, NodeSpec, PeerCache},
-    releases, settings, supervisor,
+    recorder, releases, settings, supervisor,
     zeal::{BUNDLED_REFUSED, Headless, NETWORKS},
 };
 use launcher_types::{
@@ -39,11 +39,8 @@ const MAX_KEEP: usize = 10;
 const MIN_FREE_GB: [(NodeKind, u64); 2] = [(NodeKind::Zebrad, 350), (NodeKind::Zakura, 40)];
 /// The largest `follow_min_free_gb`: a petabyte.
 const MAX_FREE_GB: u64 = 1_000_000;
-/// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
-/// and a margin.
-const STOP_MARGIN: Duration = Duration::from_secs(30);
-/// The website's writes in flight, which end before the nodes stop: up to 10 s.
-const WEB_DRAIN: Duration = Duration::from_secs(10);
+/// The stop's slack past the waits `check` adds up for TimeoutStopSec.
+const STOP_MARGIN: Duration = Duration::from_secs(10);
 /// Where the website listens by default.
 const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9901);
 /// The warnings `check` prints and a start logs ([`Config::warnings`]).
@@ -483,10 +480,12 @@ impl Config {
         }));
         // The website's writes end first; then the nodes stop side by side, each within its cap;
         // then the history and the outbox.
-        let drain = self.web.listen.map_or(Duration::ZERO, |_| WEB_DRAIN);
+        let drain = self.web.listen.map_or(Duration::ZERO, |_| crate::web::WAIT);
         let cap = supervisor::shutdown_cap(grace);
         let stop = drain
             .saturating_add(cap)
+            .saturating_add(recorder::FLUSH_WAIT)
+            .saturating_add(crate::headless::DRAIN)
             .saturating_add(STOP_MARGIN)
             .as_secs();
         lines.push(format!("TimeoutStopSec={stop} or more"));

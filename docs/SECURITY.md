@@ -15,7 +15,8 @@ What the launcher protects:
 - **The user's node.** zebrad's RPC and metrics bind to loopback only and RPC uses cookie
   authentication. The launcher refuses to save a config that changes this.
 - **The webview.** Strict CSP (with `'wasm-unsafe-eval'` for the Leptos UI); capabilities
-  list only the launcher's own commands; the Grafana iframe is limited to loopback URLs,
+  list only the launcher's own commands and, of Tauri's core, listening to the backend's events
+  (no window, menu, path or app permission); the Grafana iframe is limited to loopback URLs,
   sandboxed, and has no IPC access. Offline node documentation is shown in a separate
   sandboxed iframe over Tauri's local asset protocol, also without IPC access or a
   runtime network dependency. Every generated and fallback HTML document has its own CSP:

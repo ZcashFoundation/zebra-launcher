@@ -212,8 +212,10 @@ pub fn peers_detail(split: Option<(u32, u32)>, delta: Option<i64>, over: &str) -
     }
 }
 
-/// `since 23 Oct, 21:13 · 2 restarts`; the restarts only when there were any.
-pub fn uptime_detail(since: &str, restarts: usize) -> String {
+/// `since 23 Oct, 21:13 · 2 restarts`; the restarts, the backend's automatic ones since Zeal
+/// started ([`launcher_types::Status::restarts`], as the Overview counts them), only when there
+/// were any.
+pub fn uptime_detail(since: &str, restarts: u32) -> String {
     match restarts {
         0 => format!("since {since}"),
         1 => format!("since {since} · 1 restart"),
@@ -540,10 +542,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
     });
     let uptime_detail = Signal::derive(move || match since.get() {
         Some(since) => {
-            let restarts = state
-                .node()
-                .insights
-                .with(|insights| insights.earlier_runs());
+            let restarts = state.node().status.with(|status| status.restarts);
             uptime_detail(&since, restarts)
         }
         None => {

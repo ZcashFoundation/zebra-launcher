@@ -63,10 +63,7 @@ pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, spawn_hub};
 /// How often the hub and the machine sampler read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
-/// How often the machine sampler reads the volumes that hold the nodes' data folders: free
-/// space moves slowly. The UI mirrors it in `ui/src/machine_history.rs` (`VOLUME_INTERVAL`,
-/// `VOLUME_GAP`).
-pub const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
+pub use launcher_types::VOLUME_INTERVAL;
 
 /// The folder of a node's chain database, in its data folder, whose volume the machine
 /// sampler reads ([`crate::registry::RegistryHandle::watch_data_dirs`]).
@@ -181,6 +178,10 @@ pub struct TreeRequest {
     /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
+    /// The pids whose processes, and their descendants, are no member: the nodes' roots,
+    /// for Zeal's own tree (docs/RESOURCES.md, "Zeal's own row"). The Linux and macOS
+    /// readers do not read them at all; the others read them, and the hub drops them.
+    pub exclude: Vec<u32>,
 }
 
 /// Reads a node's process tree.

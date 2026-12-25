@@ -37,6 +37,7 @@ use launcher_core::{
 use launcher_types::{NodeId, NodeInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::app_state::AppState;
@@ -50,14 +51,6 @@ enum StartupError {
     AlreadyRunning(ClaimError),
     #[error(transparent)]
     Zeal(#[from] launcher_core::zeal::StartupError),
-}
-
-impl StartupError {
-    /// Whether the launcher log was opened before the error: the
-    /// directories come first, so a path error is in no log.
-    fn after_the_log_opened(&self) -> bool {
-        !matches!(self, Self::Paths(_))
-    }
 }
 
 /// Builds and runs the app. Returns when the app exits.
@@ -178,11 +171,14 @@ pub(crate) fn try_state<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<AppStat
 }
 
 /// Starts everything. A failure is logged, shown in an error dialog, and ends
-/// the app with exit code 1 rather than panicking inside the event loop.
+/// the app with exit code 1 rather than panicking inside the event loop. A quit signal during
+/// the start, which runs on the blocked event loop, ends a wait for another Zeal to exit, and
+/// no node is started: the exit flow runs once the loop does.
 fn setup(app: &AppHandle, visibility: &Visibility) {
-    quit_on_signals(app);
-    match tauri::async_runtime::block_on(start(app)) {
-        Ok(state) => {
+    let quit = quit_on_signals(app);
+    match tauri::async_runtime::block_on(start(app, quit.clone())) {
+        Ok(None) => tracing::info!("quit while waiting for another Zeal to exit; nothing started"),
+        Ok(Some(state)) => {
             app.manage(state.clone());
             // One snapshot of the settings and the nodes decides who starts
             // which node at launch.
@@ -192,6 +188,10 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
             bridge::forward_ticks(app.clone(), &state, visibility);
             bridge::forward_herd(app.clone(), &state.herd, visibility);
             tray::install(app, &state);
+            if *quit.borrow() {
+                tracing::info!("quit during the start; no node is started");
+                return;
+            }
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
                     tauri::async_runtime::spawn(start_in_background(state.clone(), node));
@@ -209,8 +209,12 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
 /// Quits through the exit flow ([`exit::on_run_event`]) at SIGTERM, SIGINT and SIGHUP
 /// ([`launcher_core::exit::QuitSignals`]), as the tray's Quit does: a logout, a shutdown or a
 /// `kill` would otherwise end Zeal without stopping its nodes or writing their history.
-fn quit_on_signals(app: &AppHandle) {
+/// SIGINT and SIGHUP that Zeal was started with ignored (`nohup zeal &`) stay ignored. The
+/// receiver holds true from the first signal on, for the start, which runs on the event loop
+/// and so does not see the exit until it is done.
+fn quit_on_signals(app: &AppHandle) -> watch::Receiver<bool> {
     let app = app.clone();
+    let (quit, quitting) = watch::channel(false);
     tauri::async_runtime::spawn(async move {
         let mut signals = match launcher_core::exit::QuitSignals::new() {
             Ok(signals) => signals,
@@ -221,9 +225,11 @@ fn quit_on_signals(app: &AppHandle) {
         };
         while let Some(signal) = signals.next().await {
             tracing::info!(signal, "quitting on a signal; the nodes stop first");
+            quit.send_replace(true);
             app.exit(0);
         }
     });
+    quitting
 }
 
 /// How long the startup error dialog may stay unanswered before the launcher
@@ -243,12 +249,10 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         let _ = window.hide();
         window_shown(app, false);
     }
-    let log_hint = match app.path().app_log_dir() {
-        Ok(dir) if err.after_the_log_opened() => {
-            format!("\n\nThe launcher log is in {}.", dir.display())
-        }
-        _ => String::new(),
-    };
+    let log_hint = log_hint(
+        app.path().app_log_dir().ok().as_deref(),
+        logging::launcher_log_written().is_some(),
+    );
     let (answered, answer) = std::sync::mpsc::channel::<()>();
     let handle = app.clone();
     let watchdog = std::thread::Builder::new()
@@ -285,10 +289,24 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         });
 }
 
+/// The startup error dialog's pointer to the launcher log in `dir`, only once the log
+/// opened (`log_opened`): a path error comes before it, and a log that could not be opened
+/// leaves startup going without one.
+fn log_hint(dir: Option<&std::path::Path>, log_opened: bool) -> String {
+    match dir {
+        Some(dir) if log_opened => format!("\n\nThe launcher log is in {}.", dir.display()),
+        _ => String::new(),
+    }
+}
+
 /// The startup sequence up to a running registry, whose actors
 /// [`launcher_core::zeal::start`] starts. Runs inside the Tokio runtime, which
-/// the registry, its nodes' actors and the settings actor need.
-async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
+/// the registry, its nodes' actors and the settings actor need. `None` when `quit` turned
+/// true while it waited for another Zeal to exit.
+async fn start(
+    app: &AppHandle,
+    quit: watch::Receiver<bool>,
+) -> Result<Option<AppState>, StartupError> {
     let paths = paths::resolve(app)?;
     // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
     // of the P2P threads, whose messages may hold a peer's IP.
@@ -309,7 +327,10 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     );
 
     // Before anything is read: a second Zeal would run the same nodes.
-    let instance = match instance::claim(&paths, instance::HANDOFF).await {
+    let Some(claimed) = instance::claim_unless_quit(&paths, instance::HANDOFF, quit).await else {
+        return Ok(None);
+    };
+    let instance = match claimed {
         Ok(lock) => Some(lock),
         Err(err @ ClaimError::AlreadyRunning { .. }) => {
             return Err(StartupError::AlreadyRunning(err));
@@ -333,7 +354,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         headless: None,
     })
     .await?;
-    Ok(AppState::new(paths, started, instance))
+    Ok(Some(AppState::new(paths, started, instance)))
 }
 
 /// Who starts which node at launch. Decided once, from one snapshot of the
@@ -408,19 +429,19 @@ mod tests {
     use launcher_core::{nodes::NodeSpec, paths::Paths};
     use launcher_types::{Network, Settings};
 
-    use super::{StartupError, launch_plan, paths::PathsError};
+    use super::{launch_plan, log_hint};
 
+    /// R84: a startup error points at the launcher log only once the log opened, whatever the
+    /// error: a log that could not be opened leaves startup going without one.
     #[test]
     fn a_startup_error_points_at_the_log_only_once_it_was_opened() {
-        let paths = StartupError::Paths(PathsError::Create {
-            dir: "/home/me/.config/org.zfnd.zeal".into(),
-            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        });
-        assert!(!paths.after_the_log_opened());
-        let supervisor = StartupError::Zeal(launcher_core::zeal::StartupError::Supervisor(
-            std::io::Error::other("no"),
-        ));
-        assert!(supervisor.after_the_log_opened());
+        let dir = std::path::Path::new("/home/me/.local/share/org.zfnd.zeal/logs");
+        assert_eq!(
+            log_hint(Some(dir), true),
+            format!("\n\nThe launcher log is in {}.", dir.display())
+        );
+        assert_eq!(log_hint(Some(dir), false), "");
+        assert_eq!(log_hint(None, true), "");
     }
 
     #[test]

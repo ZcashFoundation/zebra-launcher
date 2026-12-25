@@ -7,7 +7,6 @@ use launcher_types::{
     NodeId,
     alerts::{Alert, AlertKind},
     history::{self, Row},
-    perf::MeanDiff,
     status::{NetworkStatus, NodeStatus, PerfComparison, PerfStatus, StatusDoc},
     thousands,
 };
@@ -17,6 +16,8 @@ use crate::{
     perf::stats::comparison_text,
     recorder::{Latest, Recent},
 };
+
+pub use launcher_types::perf::stats::arrival_text;
 
 /// The digest of `doc`, with each node's last 24 h from `latest` and its restarts since the
 /// digest before (`restarts_before`, by node).
@@ -114,7 +115,8 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
         .and_then(|l| l.peak_rss)
         .map(|p| format!(", peak {}", size(p)));
     let peak = peak.unwrap_or_default();
-    parts.extend(n.now.map(|now| format!("RSS {}{peak}", size(now.rss))));
+    let rss = n.now.and_then(|now| now.rss);
+    parts.extend(rss.map(|rss| format!("RSS {}{peak}", size(rss))));
     parts.extend(n.data_bytes.map(|d| format!("data {}", size(d))));
     let measured = |row: &Row| history::io(row).is_some();
     let written = (recent.and_then(|r| Some((r.now, r.day?))))
@@ -152,30 +154,6 @@ pub fn arrival_of(perf: &PerfStatus, id: &NodeId, c: &PerfComparison) -> String 
         return MINES.to_owned();
     }
     arrival_text(c.lag_diff_ms.as_ref(), perf.min_n)
-}
-
-/// perf's arrival headline (docs/PERF.md, "Figures"): how much sooner on average the baseline
-/// shows a block than a comparator (`diff` is the comparator's lag less the baseline's), with
-/// its 95 % interval, once `min_n` blocks have both lags.
-pub fn arrival_text(diff: Option<&MeanDiff>, min_n: usize) -> String {
-    let count = |n: usize| thousands(u64::try_from(n).unwrap_or(u64::MAX));
-    let n = diff.map_or(0, |d| d.n);
-    let Some(d) = diff.filter(|_| n >= min_n) else {
-        return format!("Needs {} blocks ({} so far)", count(min_n), count(n));
-    };
-    if d.lo <= 0.0 && d.hi >= 0.0 {
-        let (lo, hi, n) = (d.lo, d.hi, count(n));
-        return format!("No clear difference ({lo:.0} to {hi:.0} ms, {n} blocks)");
-    }
-    // Finite: `as` saturates, and the rounded magnitude is not negative.
-    let ms = |v: f64| thousands(v.abs().round() as u64);
-    let (word, near, far) = if d.mean > 0.0 {
-        ("sooner", d.lo, d.hi)
-    } else {
-        ("later", d.hi, d.lo)
-    };
-    let (mean, near, far, n) = (ms(d.mean), ms(near), ms(far), count(n));
-    format!("{mean} ms {word} on average (95 % interval {near}–{far} ms, {n} blocks)")
 }
 
 /// Node ids, joined with commas.
@@ -364,28 +342,5 @@ mod tests {
         let lines = digest.detail.expect("the lines");
         let zeal = lines.lines().last().expect("Zeal's line");
         assert!(zeal.starts_with("Zeal: CPU 0.004 cores · "), "{zeal}");
-    }
-
-    /// The arrival headline waits for its blocks, says when the interval spans 0, and reads
-    /// "later" when the baseline shows blocks after the comparator.
-    #[test]
-    fn the_arrival_text_needs_its_blocks_and_a_clear_difference() {
-        let diff = |n, mean, lo, hi| MeanDiff { n, mean, lo, hi };
-        assert_eq!(arrival_text(None, 100), "Needs 100 blocks (0 so far)");
-        let few = diff(99, 240.0, 200.0, 280.0);
-        assert_eq!(
-            arrival_text(Some(&few), 100),
-            "Needs 100 blocks (99 so far)"
-        );
-        let unclear = diff(1_500, 4.0, -6.4, 14.4);
-        assert_eq!(
-            arrival_text(Some(&unclear), 100),
-            "No clear difference (-6 to 14 ms, 1,500 blocks)"
-        );
-        let later = diff(20, -1_500.0, -1_750.0, -1_250.0);
-        assert_eq!(
-            arrival_text(Some(&later), 20),
-            "1,500 ms later on average (95 % interval 1,250–1,750 ms, 20 blocks)"
-        );
     }
 }

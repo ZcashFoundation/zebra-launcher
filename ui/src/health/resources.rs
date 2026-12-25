@@ -18,13 +18,13 @@ use crate::{
     charts::byte_rate,
     format::{LOW_SPACE_BYTES, bytes, cores, mem_bytes, mem_of, share},
     machine_history::{
-        Episode, FreeBelow, MachineHistory, MemoryCondition, VOLUME_GAP, available_share,
-        commit_share, volume_fresh,
+        Episode, FreeBelow, MachineHistory, MemoryCondition, available_share, commit_share,
+        volume_fresh,
     },
     pages::dashboard::resources::{idle_line, machine_text},
     resource_history::{RATE_WINDOW, ResourceHistory},
 };
-use launcher_types::thousands;
+use launcher_types::{VOLUME_GAP, thousands};
 
 /// Rule 19's problem: under this much free on the node's data volume, on one reading, since
 /// the next write may fail; it clears above [`DISK_FULL_CLEARS`].

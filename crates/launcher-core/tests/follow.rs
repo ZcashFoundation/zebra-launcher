@@ -54,6 +54,7 @@ fn release(kind: NodeKind, tag: &str, in_window: bool, state: ReleaseState) -> R
         tag: tag.into(),
         published_at: NOW - DAY,
         in_window,
+        retired: false,
         state,
     }
 }
@@ -117,9 +118,10 @@ fn semver(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Over random release lists, each kind's window from `window` as the releases task publishes
-/// it: the nodes follow mode makes are never of a draft, a prerelease or a retired tag, at most
-/// `keep` of a kind, newest first by semver, and each is a followed release node that starts
-/// at launch, pruned only for Zakura.
+/// it: the nodes follow mode makes are never of a draft, a prerelease or a retired tag (on
+/// Mainnet, a tag no newer than one retired), at most `keep` of a kind, the newest by semver of
+/// the window less the retired ones, so an older release never takes a retired one's place,
+/// and each is a followed release node that starts at launch, pruned only for Zakura.
 #[test]
 fn followed_nodes_are_the_newest_stable_releases_of_the_window() {
     let mut rng = SplitMix64(0x5EED_F011);
@@ -153,19 +155,30 @@ fn followed_nodes_are_the_newest_stable_releases_of_the_window() {
                 .map(|(release, _)| release.tag_name.clone())
                 .collect();
             let list: Vec<GhRelease> = rels.iter().map(|(release, _)| release.clone()).collect();
-            let window = releases::window(&list, NOW, keep, releases::MAX_AGE_DAYS, &retired);
+            let window = releases::window(&list, NOW, keep, releases::MAX_AGE_DAYS);
+            let newest_retired = retired.iter().filter_map(|tag| semver(tag)).max();
+            let is_retired = |tag: &String| {
+                retired.contains(tag)
+                    || semver(tag).zip(newest_retired).is_some_and(|(v, n)| v <= n)
+            };
+            let mut stable = BTreeSet::new();
             let mut tags = BTreeSet::new();
             for (r, days) in &rels {
                 let tag = &r.tag_name;
-                if !r.draft && !r.prerelease && !retired.contains(tag) && *days <= 120 {
-                    eligible.entry(kind).or_default().extend(semver(tag));
+                if !r.draft && !r.prerelease && *days <= 120 {
+                    stable.extend(semver(tag).map(|v| (v, !is_retired(tag))));
                 }
                 // The releases task publishes each tag once.
                 if tags.insert(tag) {
                     let in_window = window.contains(tag);
-                    infos.push(release(kind, tag, in_window, ReleaseState::Listed));
+                    let mut info = release(kind, tag, in_window, ReleaseState::Listed);
+                    info.retired = releases::is_retired(tag, &retired);
+                    infos.push(info);
                 }
             }
+            let newest = (stable.iter().rev()).take(keep);
+            let kept = newest.filter(|(_, runs)| *runs).map(|(v, _)| *v);
+            eligible.entry(kind).or_default().extend(kept);
         }
         let mut state = FollowState::default();
         let plan = follow::plan(
@@ -189,7 +202,7 @@ fn followed_nodes_are_the_newest_stable_releases_of_the_window() {
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            let newest = eligible.get(&kind).into_iter().flatten().rev().take(keep);
+            let newest = eligible.get(&kind).into_iter().flatten().rev();
             assert_eq!(versions, newest.copied().collect::<Vec<_>>(), "{infos:?}");
             for node in made {
                 assert!(
@@ -366,6 +379,65 @@ fn the_sizes_are_the_followed_nodes_last_sizes() {
         sizes,
         BTreeMap::from([(id("zebrad-v7-4-0-mainnet"), 300 * GB)])
     );
+}
+
+/// R1 review: a Mainnet halt at v7.3.0's end of support retired v7.3.0 on every network, so a
+/// Testnet follower removed its v7.3.0 node with its data, and the Mainnet window refilled with
+/// v7.1.0, past its own end of support. Now a retired release goes on Mainnet only, and nothing
+/// older takes its place.
+#[test]
+fn a_retired_release_goes_on_mainnet_only_and_is_not_replaced() {
+    let (zebrad, testnet) = (NodeKind::Zebrad, Network::Testnet);
+    let retired = |tag: &str| ReleaseInfo {
+        retired: true,
+        ..listed(tag)
+    };
+    // The window of 2 keeps v7.3.0, and v7.1.0 is listed outside it.
+    let releases = [
+        retired("v7.3.0"),
+        retired("v7.2.0"),
+        ReleaseInfo {
+            in_window: false,
+            ..retired("v7.1.0")
+        },
+    ];
+    let mainnet = [node(
+        "zebrad-v7-3-0-mainnet",
+        zebrad,
+        Network::Mainnet,
+        "v7.3.0",
+        true,
+    )];
+    let mut state = FollowState::default();
+    let on_mainnet = follow::plan(
+        &config(&[zebrad]),
+        &mut state,
+        &releases,
+        &mainnet,
+        &free(u64::MAX),
+        NOW,
+    );
+    assert_eq!(ids(&on_mainnet.remove), ["zebrad-v7-3-0-mainnet"]);
+    assert!(on_mainnet.add.is_empty(), "{on_mainnet:?}");
+
+    let on_testnet = [
+        node("zebrad-v7-3-0-testnet", zebrad, testnet, "v7.3.0", true),
+        node("zebrad-v7-2-0-testnet", zebrad, testnet, "v7.2.0", true),
+    ];
+    let config = FollowConfig {
+        network: testnet,
+        ..config(&[zebrad])
+    };
+    let mut state = FollowState::default();
+    let plan = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &on_testnet,
+        &free(u64::MAX),
+        NOW,
+    );
+    assert_eq!(plan, Plan::default());
 }
 
 /// A release of the window whose download or verification has failed for 2 days is unavailable:

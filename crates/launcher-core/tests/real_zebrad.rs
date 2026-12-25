@@ -468,14 +468,12 @@ async fn perf_reads_a_real_zebrads_best_block_and_getblock() {
         "getblock sends hex in display order"
     );
 
-    let (link, mut ends) = perf::link();
+    let (link, mut ends) = perf::link_on(perf::Grid::new(Duration::from_millis(100)));
     let (probe_tx, probe) = watch::channel(ProbeTip::default());
     let _prober = perf::spawn(ProberConfig {
         rpc: rpc.clone(),
         node: NodeId::new("zebrad").expect("a valid id"),
         run: 1,
-        tick: Duration::from_millis(100),
-        epoch: tokio::time::Instant::now(),
         link,
         tip: Arc::new(probe_tx),
     });

@@ -752,6 +752,7 @@ pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
         .map(|(tag, published_at)| ReleaseInfo {
             kind,
             in_window: published_at > 0,
+            retired: false,
             state: match downloading
                 .iter()
                 .find(|(of, at, _)| *of == kind && *at == tag)

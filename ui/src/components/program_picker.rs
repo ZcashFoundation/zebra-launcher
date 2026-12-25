@@ -235,7 +235,8 @@ impl ProgramChoice {
 
     /// Takes the `list` that the read `mine` gave, unless a newer read started. With no tag
     /// picked, it picks the newest release a node can take. A list with releases ends a "Look
-    /// now" failure. Whether to read again.
+    /// now" failure. Whether to read again. A retired release is never picked: Mainnet is the
+    /// default network.
     fn take_releases(self, list: Vec<ReleaseInfo>, mine: u64) -> bool {
         if self.reads.try_get_value() != Some(mine) {
             return false;
@@ -244,8 +245,8 @@ impl ProgramChoice {
             self.unlisted.set(None);
         }
         if self.tag.with_untracked(String::is_empty)
-            && let Some(newest) =
-                (list.iter()).find(|release| release.in_window && runnable(&release.state))
+            && let Some(newest) = (list.iter())
+                .find(|release| release.in_window && !release.retired && runnable(&release.state))
         {
             self.tag.set(newest.tag.clone());
         }
@@ -587,6 +588,7 @@ mod tests {
                 tag: "v1.9.1".into(),
                 published_at: 1,
                 in_window: true,
+                retired: false,
                 state,
             }]
         };
@@ -637,6 +639,7 @@ mod tests {
             tag: "v7.3.0".into(),
             published_at: 1,
             in_window: true,
+            retired: false,
             state: ReleaseState::Listed,
         };
         choice.take_releases(vec![zebra], mine);
@@ -660,6 +663,7 @@ mod tests {
             tag: tag.into(),
             published_at: 1,
             in_window: true,
+            retired: false,
             state: ReleaseState::Unsupported {
                 why: "this CPU lacks BMI2".into(),
             },

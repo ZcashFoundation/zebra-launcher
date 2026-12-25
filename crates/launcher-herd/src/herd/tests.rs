@@ -1140,6 +1140,25 @@ fn a_node_whose_chain_changed_while_it_was_stopped_is_asked_again() {
 }
 
 #[test]
+fn a_node_whose_chain_changed_in_a_run_no_round_saw_start_is_asked_again() {
+    // As above, but it stops and starts again on the other data folder between two rounds:
+    // its start time tells the engine it is another run, whose chain may differ deep down.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    for node in &mut herd.nodes {
+        node.started_at = Some(herd.wall);
+    }
+    herd.chain.put(&id(2), 0, H - 2_000);
+    let view = herd.run(30);
+    assert_eq!(view.branches.len(), 1);
+    herd.chain.fork(&id(0), H - 3_000, H + 5);
+    herd.nodes[0].started_at = Some(herd.wall);
+    let view = herd.run(10);
+    assert_eq!(view.branches.len(), 2, "{}", view.headline);
+    assert_eq!(view.branches[0].nodes, [id(1), id(2)]);
+    assert_eq!(view.branches[1].nodes, [id(0)]);
+}
+
+#[test]
 fn a_node_running_another_network_is_no_witness_of_this_one() {
     // The user set the third node's zebrad.toml to Testnet by hand: its spec keeps it in the
     // Mainnet herd, and it syncs Testnet, about 900,000 blocks above Mainnet.

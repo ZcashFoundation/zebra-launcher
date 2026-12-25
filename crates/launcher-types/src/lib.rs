@@ -29,7 +29,7 @@ mod tick;
 pub mod web;
 mod zebrad;
 
-pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
+pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS, VOLUME_GAP, VOLUME_INTERVAL};
 pub use nodes::{
     LogDialect, MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
     NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, ReleaseInfo, ReleaseState,
@@ -78,18 +78,20 @@ pub mod events {
 }
 
 /// A location the `open_path` command opens with the system's default
-/// handler. On the wire it is the snake_case name (`config_dir`, ...).
+/// handler. On the wire it is the snake_case name (`config_dir`, ...). The
+/// node's targets are those of the command's `node`, or of the first node
+/// in the list when it names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenTarget {
-    /// The launcher's configuration directory, with `zebrad.toml`.
+    /// The folder with the node's config file (`zebrad.toml`, or
+    /// `zakura.toml` for a Zakura node).
     ConfigDir,
-    /// The chosen chain data directory, or the launcher's data directory
-    /// when none was chosen.
+    /// The node's data folder: the one chosen for it, or its layout's.
     DataDir,
-    /// The directory with the node's `zebrad.log`; without a node, the
-    /// launcher's log directory, which also holds the `zebrad.log` of the
-    /// node set up at first run.
+    /// The folder with the node's `zebrad.log`; without a node, the
+    /// launcher's log directory (not the first node's), which also holds the
+    /// `zebrad.log` of the node set up at first run.
     LogDir,
     /// The launcher's releases page, in the browser.
     ReleasesPage,
@@ -98,8 +100,8 @@ pub enum OpenTarget {
     /// The Grafana URL from the settings, in the browser. Fails when none is
     /// set.
     Grafana,
-    /// zebrad's Prometheus metrics page, `http://<metrics_addr>/metrics`, in
-    /// the browser. Fails while zebrad is not running.
+    /// The node's Prometheus metrics page, `http://<metrics_addr>/metrics`,
+    /// in the browser. Fails while the node is not running.
     MetricsEndpoint,
     /// DB-IP's site, which the map credits for its GeoIP, in the browser.
     DbIp,
@@ -813,7 +815,8 @@ pub struct NodeStats {
     pub best: Option<herd::BlockRef>,
     /// Sync progress from 0.0 to 1.0.
     pub verification_progress: f64,
-    /// Connected peers: `getinfo.connections`, 0 until `getinfo` first answers.
+    /// Connected peers: `getinfo.connections`; the statistics wait for `getinfo`'s first
+    /// answer, so 0 only from a zebrad without the method.
     pub peers: u32,
     /// Transactions in the mempool.
     pub mempool_transactions: u64,
@@ -837,9 +840,13 @@ pub struct NodeStats {
     pub updated_at: SystemTime,
 }
 
-/// Synced: within a block of the estimated tip, or a progress of 99.99 % or more.
+/// Synced: within a block of the estimated tip, or a progress of 99.99 % or more. Never at
+/// height 0 or an estimate of 0: a node with no block yet, or with no peer to estimate the tip
+/// from, is not at the tip.
 pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) -> bool {
-    estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999
+    height > 0
+        && estimated_height > 0
+        && (estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999)
 }
 
 /// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
@@ -1232,8 +1239,7 @@ pub enum ApplyOutcome {
         restarted: bool,
     },
     /// The new file is kept, and zebrad was restarted with it, but has not
-    /// started: it stopped after loading the file, or a stop sent meanwhile
-    /// ended the start. The node's status shows what it does next.
+    /// started: it stopped after loading the file. The node's status shows what it does next.
     NotStarted {
         /// What happened to the start.
         error: String,
@@ -1269,8 +1275,9 @@ pub enum ApplyErrorKind {
     Closed,
     /// zebrad was stopped for the restart, but its start was refused before
     /// anything ran (a port taken, a zebrad from an earlier run still alive,
-    /// or a program that could not be started): it never tried the new file,
-    /// so the previous one was restored, and zebrad is left stopped.
+    /// or a program that could not be started), or a stop sent meanwhile cancelled it before
+    /// zebrad finished starting: it never confirmed the new file, so the previous one was
+    /// restored, and zebrad is left stopped.
     NotStarted,
     /// The launcher could not finish the change for a reason that is neither
     /// the file's nor zebrad's (a task of its own failed); the launcher log
@@ -1464,8 +1471,11 @@ mod tests {
         assert!(!at_tip_behind(3_100_000, 400));
         // Early in a sync, 2 blocks are far from 99.99 %.
         assert!(!at_tip_behind(1_000, 2));
-        assert!(at_tip_behind(0, 0));
+        // No block yet, or no estimate of the tip (a node with no peer): never the tip.
+        assert!(!at_tip_behind(0, 0));
         assert!(!at_tip_behind(0, 2));
+        assert!(!at_tip(0, 0, 0.0));
+        assert!(!at_tip(5, 0, 1.0));
         assert!(at_tip_behind(u64::MAX, 5), "no overflow");
     }
 

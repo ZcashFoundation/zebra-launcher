@@ -9,10 +9,14 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, Network, NodeId, PerfSettings, Settings,
+    MachineResources, Network, NodeId, PerfSettings, Phase, Settings,
     alerts::AlertSettings,
+    peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
+    perf::PerfView,
     status::{Mode, StatusDoc},
 };
+#[cfg(target_os = "linux")]
+use launcher_types::{NodeKind, ReleaseInfo};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(target_os = "linux")]
@@ -31,7 +35,8 @@ use crate::{
     origins::OriginsHandle,
     p2p::{self, CrawlView, P2pCounters},
     paths::Paths,
-    peers::PeerWatchHandle,
+    peers::{PeerWatchHandle, PeersError},
+    perf::summary::page_since,
     policy::RevivePolicy,
     recorder::{self, RecorderConfig, RecorderHandle, Sources},
     registry::{self, Customize, ProgramResolver, RegistryConfig, RegistryHandle},
@@ -83,6 +88,63 @@ pub struct Zeal {
     pub notifier: watch::Receiver<NotifierHealth>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
+}
+
+impl Zeal {
+    /// `get_peers`: PeerWatch's report for `query` ([`PeerWatchHandle::report`]), whose
+    /// Mainnet map, when asked for, also carries the crawl, the only network crawled.
+    pub async fn peers_report(&self, query: PeersQuery) -> Result<PeersReport, PeersError> {
+        let mainnet = query.network == Network::Mainnet;
+        let mut report = self.peers.report(query).await?;
+        if let Some(map) = report.map.as_mut().filter(|_| mainnet) {
+            map.crawl = Option::clone(&self.crawl.borrow());
+        }
+        Ok(report)
+    }
+
+    /// `get_peer_history`: the peer history of `network`'s Running nodes, the first
+    /// [`MAX_COMPARED`] in the list's order ([`RecorderHandle::peer_history`]); `None` when the
+    /// Recorder did not answer.
+    pub async fn peer_history(
+        &self,
+        network: Network,
+        range_secs: Option<u64>,
+        since: Option<u64>,
+    ) -> Option<PeerHistory> {
+        let nodes: Vec<NodeId> = (self.registry.watch_summaries().borrow().iter())
+            .filter(|node| node.phase == Phase::Running && node.info.network == network)
+            .take(MAX_COMPARED)
+            .map(|node| node.info.id.clone())
+            .collect();
+        self.recorder.peer_history(nodes, range_secs, since).await
+    }
+
+    /// `get_status_doc`: the status document, without its alert list unless `alerts`.
+    pub fn status_doc(&self, alerts: bool) -> StatusDoc {
+        // The Arc is cloned first, so the watch is not held while the document is.
+        let shared = self.status.borrow().clone();
+        let mut doc = Arc::unwrap_or_clone(shared);
+        if !alerts {
+            doc.alerts.clear();
+        }
+        doc
+    }
+
+    /// `get_perf_view`: `network`'s Performance page with only the chart points after `since`
+    /// ([`page_since`]).
+    pub fn perf_view(&self, network: Network, since: Option<u64>) -> Option<PerfView> {
+        // The Arc is cloned first, so the watch is not held while the page is.
+        let pages = self.perf.borrow().clone();
+        page_since(&pages, network, since)
+    }
+
+    /// `list_releases`: the releases of `kind` Zeal offers or keeps, newest first.
+    #[cfg(target_os = "linux")]
+    pub fn releases_of(&self, kind: NodeKind) -> Vec<ReleaseInfo> {
+        let all = self.releases.watch();
+        let all = all.borrow();
+        all.iter().filter(|r| r.kind == kind).cloned().collect()
+    }
 }
 
 /// What [`start`] starts Zeal with.
@@ -363,15 +425,14 @@ pub fn check_headless(
 ) -> Result<(Settings, Vec<NodeSpec>), StartupError> {
     let (mut current, mut nodes) = crate::settings::peek(paths, Mode::Headless)?;
     apply(headless, &mut current, &mut nodes)?;
-    let baseline = headless.check_baseline(&nodes);
-    baseline.map_err(StartupError::Config)?;
     let checked = crate::settings::check(&nodes, Mode::Headless);
     checked.map_err(crate::settings::SettingsError::from)?;
     crate::settings::validate(&current)?;
     Ok((current, nodes))
 }
 
-/// Applies `headless` to `settings` and `nodes`, refusing a bundled program.
+/// Applies `headless` to `settings` and `nodes`, refusing a bundled program and a `[perf]`
+/// baseline that names no node ([`Headless::check_baseline`]).
 fn apply(
     headless: &Headless,
     settings: &mut Settings,
@@ -384,7 +445,7 @@ fn apply(
         let why = format!("{}: {BUNDLED_REFUSED}", node.id);
         return Err(StartupError::Config(why));
     }
-    Ok(())
+    headless.check_baseline(nodes).map_err(StartupError::Config)
 }
 
 #[cfg(test)]
@@ -414,6 +475,41 @@ mod tests {
         let why = format!("zebrad-mainnet: {BUNDLED_REFUSED}");
         assert!(
             matches!(&err, StartupError::Config(said) if *said == why),
+            "{err}"
+        );
+    }
+
+    /// A `[perf]` baseline that names no node of its network, which `check` refuses, is
+    /// refused by the start too, before anything starts: it went live silently, and the
+    /// network's nodes were compared with their default baseline (review wave R53).
+    #[tokio::test]
+    async fn headless_start_refuses_a_baseline_that_names_no_node() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let baseline = launcher_types::Baselines {
+            mainnet: Some(NodeId::new("zebrad-typo").expect("an id")),
+            testnet: None,
+        };
+        let headless = Headless {
+            name: "bench".into(),
+            perf: Some(PerfSettings {
+                enabled: true,
+                baseline,
+            }),
+            ..Headless::default()
+        };
+        let config = ZealConfig {
+            paths: Paths::under(dir.path()),
+            resolver: Arc::new(|_| Err(std::io::Error::other("no program in this test"))),
+            customize: None,
+            zebra_cache_dir: None,
+            notes: None,
+            headless: Some(headless),
+        };
+        let Err(err) = start(config).await else {
+            panic!("the start was not refused");
+        };
+        assert!(
+            matches!(&err, StartupError::Config(said) if said.contains("names no node on mainnet")),
             "{err}"
         );
     }

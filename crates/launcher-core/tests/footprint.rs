@@ -531,6 +531,7 @@ async fn crawling_asks_one_getblock_per_block() {
         own,
         geo,
         counters: Arc::clone(&counters),
+        restarts: Arc::default(),
     };
     let config = P2pConfig {
         seeders: vec![a.at.to_string(), b.at.to_string()],
@@ -543,6 +544,7 @@ async fn crawling_asks_one_getblock_per_block() {
         },
         tick: Duration::from_millis(50),
         ahead: Arc::clone(&ahead),
+        ..P2pConfig::default()
     };
     let crawler = p2p::spawn(inputs, config);
     let origins = origins::spawn(&registry, on, crawler.heard);

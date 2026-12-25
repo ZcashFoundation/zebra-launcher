@@ -15,6 +15,7 @@ use launcher_types::{
     is_loopback_http_url,
     map::CrawlLayer,
     peers::{PEERS_EVERY, PeerSetKind, PeersQuery},
+    status::Mode,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -77,6 +78,15 @@ fn edited(draft: &Settings, fields: &TextFields) -> Result<Settings, String> {
     settings.alerts.heartbeat_url = parse_alert_url(&fields.heartbeat_url)?;
     settings.status_addr = parse_status_addr(fields.status_on, &fields.status_addr)?;
     Ok(settings)
+}
+
+/// The UNREACHABLE box's text in `mode`, with that mode's default ([`AlertSettings::for_mode`]).
+fn unreachable_label(mode: Mode) -> &'static str {
+    if AlertSettings::for_mode(mode).unreachable {
+        "Send UNREACHABLE too: on by default on a server, which should take inbound peers"
+    } else {
+        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+    }
 }
 
 /// Checks a webhook or heartbeat URL field. Empty means none; anything else must pass the rule
@@ -336,6 +346,22 @@ pub(crate) fn free_space_text(free: Option<u64>) -> String {
     }
 }
 
+/// Save's note, from the launcher settings' save (`saved`) and then the node's choices'
+/// (`node_saved`, `None` when none were sent): a node change refused after the launcher
+/// settings were stored says those were saved.
+fn save_note(
+    saved: Result<(), String>,
+    node_saved: Option<Result<(), String>>,
+) -> Result<String, String> {
+    match (saved, node_saved) {
+        (Err(error), _) => Err(format!("Could not save: {error}")),
+        (Ok(()), Some(Err(error))) => Err(format!(
+            "Saved the launcher settings, but not the node's: {error}"
+        )),
+        (Ok(()), _) => Ok("Saved.".to_owned()),
+    }
+}
+
 /// The note after the data folder was changed: the free space there, with the warning when
 /// Mainnet would not fit.
 fn data_dir_saved_text(free: Option<u64>) -> String {
@@ -349,9 +375,10 @@ fn data_dir_saved_text(free: Option<u64>) -> String {
     text
 }
 
-/// A change in flight on this page. Only one runs at a time: Save sends the whole settings
-/// object, so a Save racing a data folder change could store the folder it read before the
-/// change, and neither should run while node data is being deleted.
+/// A change in flight on this page. Only one runs at a time: a Save that changes the node's
+/// network, a data folder change and a node data deletion each hold the node's data permit
+/// (and the first two its config permit) in the backend, so one started beside another would
+/// be refused as busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mutation {
     Save,
@@ -529,34 +556,48 @@ pub fn SettingsPage() -> impl IntoView {
         };
         let base = settings_base.get_untracked();
         let node = state.node_untracked();
+        // Read before the await: a poll can drop the node meanwhile, and reading a dropped
+        // node's state aborts the UI.
+        let id = node.id();
         let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
         let node_update = stored_node.get_untracked().and_then(|stored_node| {
             node_base.with_untracked(|base| {
-                node_update_to_send(shown, base.as_ref(), &edited_node, &node.id(), &stored_node)
+                node_update_to_send(shown, base.as_ref(), &edited_node, &id, &stored_node)
             })
         });
         busy.set(Some(Mutation::Save));
         outcome.clear();
         spawn_local(async move {
             let saved = save_settings(base, settings, api::get_settings, api::set_settings).await;
-            let mut saved = saved.map(|stored| state.settings.set(Some(stored)));
-            if saved.is_ok()
-                && let Some(update) = node_update
-            {
-                match api::update_node(&node.id(), update).await {
-                    Ok(info) => {
-                        node.info.set(info);
-                        state.refresh_nodes();
-                    }
-                    Err(error) => saved = Err(error),
-                }
-            }
-            match saved {
-                Ok(()) => {
+            let saved = saved
+                .map(|stored| state.settings.set(Some(stored)))
+                .map_err(|error| error.to_string());
+            let node_saved = match (&saved, node_update) {
+                (Ok(()), Some(update)) => Some(
+                    api::update_node(&id, update)
+                        .await
+                        .map(|info| {
+                            node.info.set(info);
+                            state.refresh_nodes();
+                        })
+                        .map_err(|error| error.to_string()),
+                ),
+                _ => None,
+            };
+            let partial = matches!(node_saved, Some(Err(_)));
+            match save_note(saved, node_saved) {
+                Ok(note) => {
                     reset();
-                    outcome.report(Ok("Saved.".into()));
+                    outcome.report(Ok(note));
                 }
-                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
+                Err(note) => {
+                    // The launcher settings are stored: the next Save sends only what still
+                    // differs from them, and the node fields keep the user's choice.
+                    if partial {
+                        settings_base.set(state.settings.get_untracked());
+                    }
+                    outcome.report(Err(note));
+                }
             }
             busy.set(None);
         });
@@ -583,6 +624,8 @@ pub fn SettingsPage() -> impl IntoView {
     };
     // With several nodes, a node's own settings are on its pages, not here.
     let one_node = move || !state.herd();
+    // A running node keeps the network it started on, as it keeps its data folder.
+    let network_open = data_change_open(state);
     let (nodes, settings) = (state.nodes, state.settings);
     let running = move || {
         let runs = |node: &&NodeState| node.status.with(|status| status.phase == Phase::Running);
@@ -753,6 +796,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <label class="field">
                         <span>"Network"</span>
                         <select
+                            disabled=move || !network_open()
                             prop:value=move || {
                                 node_draft.with(|d| match d.as_ref().map(|d| d.network) {
                                     Some(Network::Testnet) => "testnet",
@@ -775,6 +819,10 @@ pub fn SettingsPage() -> impl IntoView {
                             <option value="mainnet">"Mainnet"</option>
                             <option value="testnet">"Testnet"</option>
                         </select>
+                        {move || {
+                            (!network_open())
+                                .then(|| view! { <span class="muted">"Stop the node to change it."</span> })
+                        }}
                     </label>
                     <DataDirRow busy />
                     <p class="muted cfg-settings-pointer">
@@ -838,7 +886,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <label class="check">
                         <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
                             on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
-                        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+                        {unreachable_label(if web { Mode::Headless } else { Mode::Desktop })}
                     </label>
                     <label class="check">
                         <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
@@ -1018,11 +1066,13 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         busy.set(Some(Mutation::DataDir));
         outcome.clear();
         let node = state.node_untracked();
+        // Read before the picker's await, for the same reason as Save.
+        let id = node.id();
         spawn_local(async move {
             // Nothing to say when the picker was cancelled.
             let saved = match api::pick_data_dir().await {
                 Ok(None) => None,
-                Ok(Some(path)) => Some(match api::choose_data_dir(&node.id(), path).await {
+                Ok(Some(path)) => Some(match api::choose_data_dir(&id, path).await {
                     Ok(choice) => {
                         node.info.set(choice.node);
                         Ok(data_dir_saved_text(choice.free_bytes))
@@ -1369,6 +1419,13 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The website's box, ticked by headless' default, said "off by default", the desktop's.
+    #[test]
+    fn the_unreachable_box_names_its_modes_default() {
+        assert!(unreachable_label(Mode::Desktop).contains("off by default"));
+        assert!(unreachable_label(Mode::Headless).contains("on by default"));
+    }
 
     /// The setting's text names the networks crawled now, of those own nodes run on: Mainnet,
     /// once a node runs there (Testnet is never crawled), and Zeal's agent with its version.
@@ -1821,6 +1878,22 @@ mod tests {
         assert_eq!(
             testnet.update(&node()).and_then(|update| update.network),
             Some(Network::Testnet)
+        );
+    }
+
+    /// Save's note: the launcher settings are saved before the node's choices, so a node
+    /// change that fails after them is a partial save, not "nothing saved".
+    #[test]
+    fn save_note_reports_a_partial_save() {
+        assert_eq!(save_note(Ok(()), None), Ok("Saved.".to_owned()));
+        assert_eq!(save_note(Ok(()), Some(Ok(()))), Ok("Saved.".to_owned()));
+        assert_eq!(
+            save_note(Err("no backend".into()), None),
+            Err("Could not save: no backend".to_owned())
+        );
+        assert_eq!(
+            save_note(Ok(()), Some(Err("stop the node first".into()))),
+            Err("Saved the launcher settings, but not the node's: stop the node first".to_owned())
         );
     }
 

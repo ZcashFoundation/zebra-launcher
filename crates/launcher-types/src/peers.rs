@@ -86,7 +86,7 @@ pub struct NodePeers {
     pub counts: PeerCounts,
     /// Its connected peers in and out, from its list while it has one, in either set.
     pub connected: Option<[u16; 2]>,
-    /// Its whole address book by state, for a full book only; desktop only.
+    /// Its whole address book by state, for a full book only.
     pub book: Option<BookCounts>,
     /// Its last poll's failure, or for a book its last fetch's; `None` once one succeeds.
     pub problem: Option<RpcProblemKind>,
@@ -118,7 +118,7 @@ pub enum SetSource {
     NoBook,
 }
 
-/// A peer set in numbers only, which the website may serve.
+/// A peer set in numbers only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCounts {
     /// Its entries, one per address and port.
@@ -145,8 +145,9 @@ pub struct Groups {
     pub other: u32,
 }
 
-/// The strings behind a report's counts, for the desktop only. Its `Debug` prints counts only,
-/// so a log line cannot quote an IP or an agent.
+/// The strings behind a report's counts. The website serves them to every signed-in role,
+/// viewers included, as it serves the peer lists and books (docs/WEB.md). Its `Debug` prints
+/// counts only, so a log line cannot quote an IP or an agent.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportDetail {
     /// Each node's largest groups as prefixes, such as `198.51.0.0/16`, as [`Groups::top`].

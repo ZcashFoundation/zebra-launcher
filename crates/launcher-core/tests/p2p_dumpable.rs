@@ -76,6 +76,7 @@ async fn the_process_is_not_dumpable_once_crawling_starts() {
         own,
         geo,
         counters: Arc::default(),
+        restarts: Arc::default(),
     };
     let config = P2pConfig {
         seeders: Vec::new(),

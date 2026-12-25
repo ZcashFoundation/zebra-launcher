@@ -875,6 +875,54 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
     assert!(matches!(err, ReleaseError::Failed(_)), "{err:?}");
 }
 
+/// Review wave R21: a kept release whose program changed was downloaded again and rejected,
+/// but its old folder stayed. Cleanup then removed that folder with the Rejected state, so the
+/// next fetch downloaded the release again and `releases.json` gained a second rejection.
+#[tokio::test]
+async fn cleanup_keeps_a_rejection_and_a_rejection_is_stored_once() {
+    let mut site = site(Archive::Altered);
+    site.list = list(&[(TAG, 300)]);
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let folder = Paths::under(root.path())
+        .programs_dir()
+        .join("zakura")
+        .join(TAG);
+    let record = Verified {
+        sha256: "00".repeat(32),
+        size: 1,
+        archive_sha256: "00".repeat(32),
+        commit: None,
+        bundle_digest: "00".repeat(32),
+        verified_at: 0,
+    };
+    std::fs::create_dir_all(&folder).expect("mkdir");
+    let json = serde_json::to_vec(&record).expect("json");
+    std::fs::write(folder.join("verified.json"), json).expect("write");
+    std::fs::write(folder.join("zakurad"), "changed").expect("write");
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::from([(NodeKind::Zakura, TAG.to_owned())]));
+
+    let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    let Err(ReleaseError::Rejected(why)) = fetched else {
+        panic!("{fetched:?}");
+    };
+    handle.set_in_use(InUse::new());
+    within(handle.refresh()).await.expect("listed");
+    assert!(!folder.exists(), "the old folder is removed");
+    let state = release(&handle, TAG).map(|release| release.state);
+    assert_eq!(state, Some(ReleaseState::Rejected { why: why.clone() }));
+
+    let downloads = counts.downloads.load(Ordering::SeqCst);
+    let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert_eq!(again, Err(ReleaseError::Rejected(why)));
+    assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
+    drop(handle);
+    let file = Paths::under(root.path()).releases_file();
+    let stored = std::fs::read_to_string(&file).expect("stored");
+    assert_eq!(stored.matches("\"why\"").count(), 1, "{stored}");
+}
+
 #[tokio::test]
 async fn cleanup_keeps_a_data_folder_chosen_inside_programs() {
     let mut site = site(Archive::Good);
@@ -1522,7 +1570,7 @@ async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
+async fn a_release_halted_at_its_end_of_support_is_retired() {
     let (addr, _) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
@@ -1536,7 +1584,8 @@ async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
     };
     wait_status(&node.supervisor, LIMIT, "halted", |s| s.phase == halted).await;
     let mut watch = releases.watch();
-    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && !r.in_window)))
+    // R1 review: it stays in the window, for the test networks, and is marked retired.
+    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && r.in_window && r.retired)))
         .await
         .expect("the task runs");
     let stored = std::fs::read(Paths::under(root.path()).releases_file()).expect("stored");
@@ -1600,18 +1649,13 @@ fn the_window_holds_only_the_newest_stable_releases() {
                 (release, days)
             })
             .collect();
-        let retired: BTreeSet<String> = (rels.iter())
-            .filter(|_| rng.below(6) == 0)
-            .map(|(release, _)| release.tag_name.clone())
-            .collect();
         let keep = usize::try_from(rng.below(4)).expect("below 4");
         let list: Vec<GhRelease> = rels.iter().map(|(release, _)| release.clone()).collect();
-        let window = releases::window(&list, now, keep, 120, &retired);
+        let window = releases::window(&list, now, keep, 120);
 
         let eligible = |(release, days): &(GhRelease, u64)| {
             !release.draft
                 && !release.prerelease
-                && !retired.contains(&release.tag_name)
                 && *days <= 120
                 && semver(&release.tag_name).is_some()
         };
@@ -1619,7 +1663,7 @@ fn the_window_holds_only_the_newest_stable_releases() {
         for tag in &window {
             assert!(
                 rels.iter().any(|r| &r.0.tag_name == tag && eligible(r)),
-                "{tag} in {rels:?}, retired {retired:?}"
+                "{tag} in {rels:?}"
             );
         }
         let versions: Vec<_> = window.iter().filter_map(|tag| semver(tag)).collect();
@@ -1632,6 +1676,6 @@ fn the_window_holds_only_the_newest_stable_releases() {
             .filter_map(|(release, _)| semver(&release.tag_name))
             .collect();
         let expected: Vec<_> = all.iter().rev().take(keep).copied().collect();
-        assert_eq!(versions, expected, "{rels:?}, retired {retired:?}");
+        assert_eq!(versions, expected, "{rels:?}");
     }
 }

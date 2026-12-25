@@ -4,8 +4,9 @@
 //! waits for its Retry-After, which never shortens the backoff and which only a new URL cuts
 //! short; a 4xx after a failure leaves the webhook healthy, but one that is gone or refuses
 //! every alert is failing; the heartbeat GET stops while an alert is stuck at the webhook, the
-//! webhook refuses every alert or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a digest goes out; the Notifier ends with
-//! the settings, and after a panic starts again from its outbox and counts it. No log line,
+//! webhook refuses every alert or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a digest goes out, and one after a panic counts
+//! the restarts since the one before; the Notifier ends with the settings, and after a panic
+//! starts again from its outbox and counts it. No log line,
 //! whatever its level, holds a URL.
 
 use std::{
@@ -565,6 +566,32 @@ async fn the_heartbeat_stops_while_an_alert_is_stuck_or_the_tick_is_stale() {
     );
 }
 
+/// Review wave R28: an alert queued while the clock was a year ahead, kept in `outbox.json`,
+/// read as waiting 0 s once the clock was set right, so the heartbeat went on while the alert
+/// was stuck. A time queued after now counts from now.
+#[tokio::test]
+async fn an_alert_queued_while_the_clock_was_ahead_still_stops_the_heartbeat() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("outbox.json");
+    let ahead = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+        + 365 * 86_400;
+    let item = json!({"queued_at": ahead, "alert": alert("ahead", AlertKind::Stalled)});
+    let saved = json!({"items": [item], "dropped": 0});
+    std::fs::write(&path, saved.to_string()).expect("written");
+    let (url, mut got) = sink(vec![]).await;
+    let settings = AlertSettings {
+        heartbeat_url: Some(format!("{url}/beat/{SECRET}")),
+        ..webhook(dead())
+    };
+    let run = start(&path, settings, timing());
+    let _ticking = ticks(&run.status);
+    quiet(&mut got, STUCK).await;
+    run.end().await;
+}
+
 /// Changes the status document every 100 ms while the flag returned is set, as the Alerts task
 /// ticks.
 fn ticks(status: &watch::Sender<Arc<StatusDoc>>) -> Arc<AtomicBool> {
@@ -803,4 +830,47 @@ async fn after_a_panic_the_notifier_starts_again_from_its_outbox_and_counts_it()
     let lines = run.end().await;
     let panicked = |l: &String| l.starts_with("ERROR") && l.contains("panicked");
     assert!(lines.iter().any(panicked), "{lines:?}");
+}
+
+/// The digest's "restarts in 24 h" counted from a baseline the Notifier kept in its own memory:
+/// after a panic, the next digest counted every restart since Zeal started again.
+#[tokio::test]
+async fn a_digest_after_a_panic_counts_only_the_restarts_since_the_one_before() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![]).await;
+    // The first digest at 200 ms, then the first heartbeat, at 500 ms, panics; the Notifier
+    // started again sends its own first digest 200 ms later.
+    let timing = Timing {
+        heartbeat: Duration::from_millis(500),
+        digest_first: Duration::from_millis(200),
+        ..timing()
+    };
+    let heartbeat = Some("zeal::heartbeat");
+    let path = dir.path().join("outbox.json");
+    let alerts = webhook(format!("{url}/hook/{SECRET}"));
+    let run = start_with(&path, alerts, timing, heartbeat, SystemTime::now);
+    let mut doc = doc(None);
+    doc.nodes.push(
+        serde_json::from_value(
+            json!({"id": "zebrad-a", "name": "zebrad-a", "kind": "zebrad",
+            "program": {"from": "release", "tag": "v1"}, "network": "mainnet",
+            "state": "running", "pruned": false, "restarts": 3, "stalled": false,
+            "logs": {"warn": 0, "error": 0}}),
+        )
+        .expect("a node"),
+    );
+    run.status.send_replace(Arc::new(doc));
+    let texts: Vec<String> = next(&mut got, 2)
+        .await
+        .into_iter()
+        .map(|g| g.body["text"].as_str().expect("a text").to_owned())
+        .collect();
+    assert!(texts[0].contains("3 restarts in 24 h"), "{texts:?}");
+    assert!(texts[1].contains("0 restarts in 24 h"), "{texts:?}");
+    assert_eq!(
+        run.restarts.load(Ordering::SeqCst),
+        1,
+        "it panicked between"
+    );
+    run.end().await;
 }

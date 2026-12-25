@@ -8,7 +8,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr};
 
-use launcher_types::map::{CrawlLayer, P2pCost, Place};
+use launcher_types::map::{CrawlLayer, CrawlWait, P2pCost, Place};
 
 use super::conn::Probe;
 use crate::net::{PeerAddr, public};
@@ -245,7 +245,8 @@ impl<S: BuildHasher> Crawl<S> {
 
     /// The own nodes' highest tip, the IPs they are connected to, which Zeal leaves alone, their
     /// outbound peers with each one's implementation, reachable without a probe on any port but
-    /// the other coins', and the fewest outbound peers one of them lists, for the first pass.
+    /// the other coins' (one resting keeps its rest), and the fewest outbound peers one of them
+    /// lists, for the first pass.
     pub fn own(
         &mut self,
         tip: u32,
@@ -262,7 +263,9 @@ impl<S: BuildHasher> Crawl<S> {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
             self.own.extend(ipv4(at));
             let ip = ipv4(at).filter(|_| self.dialable(at) && !OTHER_COINS.contains(&port));
-            if let Some(entry) = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now))) {
+            let entry = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now)));
+            // A resting entry keeps its rest: a remote that misbehaved with Zeal rests its day.
+            if let Some(entry) = entry.filter(|entry| entry.state != State::Resting) {
                 entry.reached(entry.reachable(now).unwrap_or(true), now);
                 entry.implementation = kind;
             }
@@ -493,6 +496,18 @@ impl<S: BuildHasher> Crawl<S> {
         }
     }
 
+    /// The UTC day [`budget`](Self::budget) counts and the bytes in and out at its start, which
+    /// the next crawl takes up ([`resume_budget`](Self::resume_budget)).
+    pub fn budget_day(&self) -> (u64, [u64; 2]) {
+        (self.day, self.base)
+    }
+
+    /// Counts the budget from a day an earlier crawl started ([`budget_day`](Self::budget_day)):
+    /// turning crawling off and on the same day gives no new budget.
+    pub fn resume_budget(&mut self, (day, base): (u64, [u64; 2])) {
+        (self.day, self.base) = (day, base);
+    }
+
     /// Counts `total`, Zeal's P2P bytes in and out so far, against the [`DAILY`] budget from 00:00
     /// UTC, or from the crawl's start on its first day, and gives the day's bytes in and out. While
     /// their sum is spent, it pauses every dial and closes the sample until the next 00:00 UTC.
@@ -587,6 +602,7 @@ impl<S: BuildHasher> Crawl<S> {
             implementations: kinds,
             sample: [self.open.len(), k, eligible].map(count),
             cost,
+            waiting: (now < self.hold.unwrap_or(0)).then_some(CrawlWait::PeerSetsBuilding),
         }
     }
 }
@@ -963,6 +979,19 @@ mod tests {
         );
     }
 
+    /// A misbehaving remote rests its day even when an own node then connects out to it: before,
+    /// the own node's connection wiped its failures and Zeal dialled it again within hours.
+    #[test]
+    fn an_own_nodes_connection_does_not_end_a_rest() {
+        let mut crawl = Test::default();
+        seed(&mut crawl, [nth(1)], T0);
+        assert!(matches!(crawl.next(T0), Some(Dial::Probe { .. })));
+        crawl.done(nth(1), Err(Fault::Misbehaved), T0);
+        crawl.own(0, [], [(nth(1), 0)], BUILT, T0 + MINUTE);
+        let entry = &crawl.table[&ip("11.1.0.1")];
+        assert_eq!((entry.state, entry.due), (State::Resting, T0 + DAY));
+    }
+
     /// A remote that turned Zeal away before its first byte (its inbound slots full, or this IP
     /// within its 119 s) is tried again after 10 and 30 minutes, then 1, 3 and 6 hours; the 6th
     /// in a row rests it a day. A listener connection turned away is probed again 10 minutes later.
@@ -1270,6 +1299,27 @@ mod tests {
         assert!(crawl.next(midnight).is_some(), "resumed");
         let today = crawl.budget([4_500 + DAILY, 1_201], midnight + SECOND);
         assert_eq!(today, [500, 200], "the day's bytes");
+    }
+
+    /// A crawl started again the same day, as when crawling is turned off and on, counts
+    /// against the day's budget its last one spent instead of a new one (review wave R8).
+    #[test]
+    fn a_crawl_started_again_the_same_day_keeps_the_spent_budget() {
+        let counters = crate::p2p::P2pCounters::default();
+        let mut first = Test::default();
+        first.resume_budget(counters.budget_day());
+        first.budget([4_000, 1_000], T0);
+        first.budget([4_000 + DAILY, 1_000], T0 + HOUR);
+        assert!(first.paused);
+        counters.keep_budget_day(first.budget_day());
+
+        let mut again = Test::default();
+        again.resume_budget(counters.budget_day());
+        let today = again.budget([4_000 + DAILY, 1_000], T0 + 2 * HOUR);
+        assert_eq!((today, again.paused), ([DAILY, 0], true), "still spent");
+        let midnight = T0 - HOUR + DAY;
+        again.budget([4_000 + DAILY, 1_000], midnight);
+        assert!(!again.paused, "until 00:00 UTC");
     }
 
     // Listener.

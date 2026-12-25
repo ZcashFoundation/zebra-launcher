@@ -931,6 +931,13 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
     logged("unknown field `colour`");
     assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
 
+    // Nor does one whose `[perf]` baseline names no node, which `check` refuses: none of it
+    // goes live, not even the removal of every node (review wave R53).
+    setup.write("[perf]\nbaseline = { mainnet = \"typo\" }\n");
+    sighup(&child);
+    logged("names no node on mainnet");
+    assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
+
     // A file with no node left removes them all, their folders kept. Its new `[web] listen`
     // waits for no restart: with no admin token, the website is off before and after.
     setup.write("[web]\nlisten = \"\"\n");
@@ -947,12 +954,40 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
 
     // A first admin token waits for a restart: the website binds at the start only.
     let admin = token_hash("zeal_a_x");
+    let waits = "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
+                 admin_token added or removed, waits for a restart";
+    let warned = || setup.stderr().matches(waits).count();
     setup.write(&format!("[web]\nadmin_token = \"{admin}\"\n"));
     sighup(&child);
-    logged(
-        "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
-         admin_token added or removed, waits for a restart",
-    );
+    logged(waits);
+    // The warnings compare with what runs, not with the file applied last (review wave R54):
+    // the token, still not served, waits again; taken out again, it waits for nothing.
+    let applied = |text: &str| {
+        let before = setup
+            .stderr()
+            .matches("SIGHUP: reading the config again")
+            .count();
+        setup.write(text);
+        sighup(&child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Read, then applied: the next reload's read waits for no apply, so sleep a moment.
+        while setup
+            .stderr()
+            .matches("SIGHUP: reading the config again")
+            .count()
+            == before
+        {
+            assert!(Instant::now() < deadline, "{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    applied(&format!(
+        "[alerts]\nwebhook_format = \"json\"\n[web]\nadmin_token = \"{admin}\"\n"
+    ));
+    assert_eq!(warned(), 2, "{}", setup.stderr());
+    applied("[web]\nlisten = \"\"\n");
+    assert_eq!(warned(), 2, "{}", setup.stderr());
     drop(held);
     sigterm(&child);
     assert_eq!(
@@ -1094,6 +1129,53 @@ fn sighup_leaves_a_stopped_node_stopped_when_its_ports_or_program_change() {
             "{id}: {body}"
         );
     }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+/// R3 review: a reload that changed the ports of a node that gave up stopped it, which took its
+/// scheduled revive, and did not start it again, as it was not active: it stayed stopped until
+/// someone started it. Now it starts on its new ports.
+#[test]
+fn sighup_starts_a_node_that_gave_up_when_its_ports_change() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(9);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!("{web}{}", node(0, &ports[1..5])));
+    // Every run aborts as zebrad does on a metrics port in use: the node gives up at once.
+    let (mut child, notify) = setup.run("port-in-use");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let cookie = signed_in(port, &admin);
+    let status = || {
+        let body = serde_json::json!({ "node": "fake-0" }).to_string();
+        let (status, body) = invoke(port, &cookie, "get_status", &body);
+        assert_eq!(status, "200", "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()
+    };
+    let until = |done: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let doc = status();
+            if done(&doc) {
+                return doc;
+            }
+            assert!(Instant::now() < deadline, "{doc}\n{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let gave_up =
+        |doc: &serde_json::Value| doc["phase"]["phase"] == "failed" && !doc["revive_at"].is_null();
+    let run = until(&gave_up)["run"].as_u64().expect("a run");
+
+    setup.write(&format!("{web}{}", node(0, &ports[5..])));
+    sighup(&child);
+    until(&|doc| doc["run"].as_u64().is_some_and(|now| now > run) && gave_up(doc));
     sigterm(&child);
     assert_eq!(
         wait(&mut child, Duration::from_secs(100)).code(),

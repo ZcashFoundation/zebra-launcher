@@ -1124,6 +1124,46 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// R19, Linux: a start sent while the exit waiter holds a zebrad that exited 0 by itself for
+/// the hub's final reading failed with `ExitedDuringStart(Clean)`, and nothing started, though
+/// the same start a moment later, once the exit was in, started zebrad. It now waits for the
+/// exit and starts zebrad, as a start sent after it does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_during_the_final_reading_hold_starts_zebrad() {
+    use launcher_core::resources::FinalReadings;
+
+    let mut fx = fixture("ok");
+    let (finals, mut requests) = FinalReadings::channel();
+    fx.config.final_readings = Some(finals);
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    let pid = handle.status().pid.expect("zebrad runs");
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    // Signalled from outside the launcher, it exits 0, which no restart follows.
+    let zebrad = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(zebrad, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
+    // Kept and never answered: the exit is held for 2 s.
+    let _request = within(requests.recv()).await.expect("the final request");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handle.status().last_exit, None, "the exit is held");
+
+    within(handle.start())
+        .await
+        .expect("the start waits for the exit, then starts zebrad");
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Running);
+    assert_ne!(status.pid, Some(pid), "a new zebrad");
+    let exit = status.last_exit.expect("the first run's exit");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// Linux: a stop whose grace period ends while the exit waiter holds the exited zebrad for the
 /// hub's final reading is not escalated. zebrad stopped in time, so nothing is killed, the stop
 /// is not forced, and an exit during the stop keeps its class: a crash is not made clean.
@@ -1287,6 +1327,61 @@ fn the_port_probe_sees_a_socket_that_holds_the_address() {
     // Port 0 always binds: nothing holds it.
     assert_eq!(refusal(PortRole::Rpc, lo(0)), None);
     drop(holder);
+}
+
+/// A start's preparation that hangs (here its pre-spawn step, as a program or data folder on a
+/// share that stopped answering does) no longer holds the supervisor: its history and a stop
+/// are answered meanwhile. The stop cancels the start, and the zebrad spawned once the step
+/// returns is stopped at once (review wave R43).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_start_preparation_does_not_hold_the_supervisor() {
+    let mut fx = fixture("ok");
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (released, rpc) = (Arc::clone(&release), fx.rpc);
+    fx.config.before_spawn = Some(BeforeSpawn(Arc::new(move |_| {
+        let until = std::time::Instant::now() + LIMIT;
+        while !released.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vec![rpc]
+    })));
+    let handle = fx.spawn();
+    let start = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.start().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Far within the step's hang.
+    let soon = Duration::from_secs(2);
+    let history = tokio::time::timeout(soon, handle.history_since(0)).await;
+    history
+        .expect("the history is answered while the start prepares")
+        .expect("the supervisor runs");
+    let stop = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.stop().await }
+    });
+    let started = tokio::time::timeout(soon, start)
+        .await
+        .expect("the stop cancels the start at once")
+        .expect("the start task ends");
+    assert!(
+        matches!(started, Err(SupervisorError::Cancelled)),
+        "{started:?}"
+    );
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    within(stop)
+        .await
+        .expect("the stop task ends")
+        .expect("stopped");
+    let status = wait_phase(&handle, |phase| *phase == Phase::Stopped).await;
+    assert!(
+        status.last_exit.as_ref().is_some_and(|exit| exit.requested),
+        "{status:?}"
+    );
+    within(handle.shutdown()).await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1778,12 +1873,16 @@ fn an_unreadable_process_of_the_same_user_is_not_stale() {
     assert!(!path.exists(), "the entry is removed");
 }
 
+/// R18: a stale zebrad that took more than 5 s to exit after `SIGTERM` failed the start
+/// with `StaleProcess`, and the user had to click again. It now gets the node's stop grace
+/// period, as a stop gives zebrad, and is then killed, and the start goes ahead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
-    let fx = fixture("ok");
+    let mut fx = fixture("ok");
+    fx.config.stop_grace = Duration::from_secs(3);
     // A left-behind zebrad that ignores the termination request, so the
-    // supervisor waits the whole stale-kill period for it (on Unix; Windows
-    // terminates it outright).
+    // supervisor waits the whole grace period for it, then kills it (on Unix;
+    // Windows terminates it outright).
     let mut orphan = Command::new(fake_zebrad())
         .args([
             "-c",
@@ -1815,6 +1914,10 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         &fake_zebrad(),
     )
     .expect("write pidfile");
+    // The test process is the orphan's parent: reap it once it dies, or it would linger as a
+    // zombie that `is_alive` still reports. On a thread of its own, killed if the test fails,
+    // so a failure cannot leave the runtime waiting for it.
+    let mut orphan = Reaped::new(orphan);
 
     let handle = fx.spawn();
     let starter = {
@@ -1830,7 +1933,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
-    // orphan (which ignores SIGTERM) and must answer well within STALE_KILL_WAIT; on Windows
+    // orphan (which ignores SIGTERM) and must answer well within the grace period; on Windows
     // the termination is immediate and the actor may be busy starting zebrad, which a cold
     // process spawn can make slow, after probing the RPC port the orphan held until the
     // system released it (up to 2 s).
@@ -1857,31 +1960,57 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     #[cfg(windows)]
     let _ = &history;
 
+    // Killed after the grace period on Unix; on Windows not refused for the RPC port the
+    // orphan held: the start waited for it to be released.
     let result = within(starter).await.expect("task");
-    if cfg!(unix) {
-        assert!(
-            matches!(result, Err(SupervisorError::StaleProcess(ref s)) if s.pid == orphan_pid),
-            "{result:?}"
-        );
-        assert_eq!(
-            handle.status().stale.as_ref().map(|s| s.pid),
-            Some(orphan_pid)
-        );
-    } else {
-        // Not refused for the RPC port the orphan held: the start waited for it to be released.
-        result.expect("the stale zebrad was terminated");
-    }
-    // It exits after the wait gave up on it: no longer shown as running.
-    orphan.kill().expect("kill orphan");
-    orphan.wait().expect("reap orphan");
-    wait_status(
-        &handle,
-        STALE_GONE_LIMIT,
-        "the exited stale zebrad to be forgotten",
-        |s| s.stale.is_none(),
-    )
-    .await;
+    result.expect("the stale zebrad was terminated and the start went ahead");
+    assert_eq!(handle.status().phase, Phase::Running);
+    assert_eq!(handle.status().stale, None);
+    orphan.join().expect("orphan reaped");
+    assert!(!pidfile::is_alive(orphan_pid));
     within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A child reaped on a thread of its own, and killed when dropped before it ended.
+struct Reaped {
+    pid: u32,
+    reaper: Option<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>>,
+}
+
+impl Reaped {
+    fn new(mut child: std::process::Child) -> Self {
+        let pid = child.id();
+        let reaper = std::thread::spawn(move || child.wait());
+        Reaped {
+            pid,
+            reaper: Some(reaper),
+        }
+    }
+
+    /// Waits for the child, which has ended or is ending, to be reaped.
+    fn join(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let reaper = self.reaper.take().expect("joined once");
+        reaper.join().expect("the reaper thread does not panic")
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // Still unreaped, so the pid is still the child's.
+        if self
+            .reaper
+            .as_ref()
+            .is_some_and(|reaper| !reaper.is_finished())
+        {
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(self.pid) {
+                let pid = nix::unistd::Pid::from_raw(pid);
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            #[cfg(windows)]
+            let _ = pidfile::terminate(self.pid);
+        }
+    }
 }
 
 /// On Windows a port a terminated stale zebrad listened on can still be refused for a moment

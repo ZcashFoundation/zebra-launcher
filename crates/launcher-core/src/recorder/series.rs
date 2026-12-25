@@ -159,14 +159,35 @@ impl Series {
         }
     }
 
-    /// Notes how a write went: a failure starts a streak, logged once; a success ends it.
+    /// Notes how an append of the tier files (or their opening) went: a failure starts a
+    /// streak, logged once; a success ends it.
+    ///
+    /// A file or folder not found means the history was deleted behind the store (by hand, or
+    /// by a forget the Recorder never got): the store and the rings are dropped, so the next
+    /// tick opens the series again from what is left on disk instead of failing every write.
     pub fn wrote(&mut self, result: io::Result<()>, now: u64) {
         match result {
             Ok(()) => {
                 self.streak.flushed(Ok(()));
                 self.failing_since = None;
             }
-            Err(err) => self.failed(err, now),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound {
+                    self.store = None;
+                    self.ring.clear();
+                    self.day.clear();
+                }
+                self.failed(err, now);
+            }
+        }
+    }
+
+    /// Notes how a write of `node.json` or `runs.jsonl` went: a failure starts a streak, or
+    /// joins it, as [`Self::wrote`]'s; a success does not end it, since the tier appends,
+    /// which hold the rows, may still fail.
+    pub fn noted(&mut self, result: io::Result<()>, now: u64) {
+        if let Err(err) = result {
+            self.wrote(Err(err), now);
         }
     }
 
@@ -639,6 +660,19 @@ impl NodeSeries {
         }
     }
 
+    /// When the rows of the node's chain start, as of `now` (Unix seconds): as
+    /// [`Series::chain_since`], or after `now`, so none, while the network its rows were
+    /// taken on is not its spec's network. Its first row with a height on the new network
+    /// notes the change ([`SeriesStore::note_network`]); a change saved back before then reads
+    /// the rows as before.
+    pub fn chain_since(&self, now: u64) -> u64 {
+        let noted = self.series.store.as_ref().and_then(SeriesStore::network);
+        match noted {
+            Some(noted) if noted.network != self.feed.network => now.saturating_add(1),
+            _ => self.series.chain_since(),
+        }
+    }
+
     /// Forgets the node's history with no write: its rows, rings, base, failures and size, as
     /// a new series has them. The run open now is not counted again, nor are the requests Zeal
     /// sent so far: the next row counts from 0, and the next tick opens new files.
@@ -663,7 +697,8 @@ impl NodeSeries {
     /// node removed with its data kept and added again) counts its runs and requests from
     /// the start. The open run of the old one is closed at once: with the totals of the hub's
     /// close of that run among the messages `pending`, which the old one sent as it stopped,
-    /// else with what was seen of it. Every close of a run of the old one is then late
+    /// else with what was seen of it; its other closes there, of runs no tick saw, are counted
+    /// under it too. Every close of a run of the old one is then late
     /// ([`Self::on_closed`]), however its run is numbered, so none counts twice.
     pub fn follow(&mut self, feed: NodeFeed, now: u64, pending: &[RecMsg]) {
         if !Arc::ptr_eq(&feed.requests, &self.feed.requests) {
@@ -697,6 +732,27 @@ impl NodeSeries {
                 // them: it stopped after the last tick borrowed them.
                 self.view = NodeView::of(&self.feed, None);
                 self.finish(now);
+            }
+            // Its other closes, of runs no tick saw: counted under it now, so none marks a
+            // number of the new one's closed.
+            for message in pending {
+                if let RecMsg::RunClosed {
+                    node,
+                    run,
+                    spawned_at,
+                    totals,
+                    exact,
+                } = message
+                    && *node == self.feed.id
+                {
+                    let close = Closed {
+                        run: *run,
+                        spawned_at: *spawned_at,
+                        totals: totals.clone(),
+                        exact: *exact,
+                    };
+                    self.on_closed(close, now);
+                }
             }
             self.live = None;
             self.last_closed = None;
@@ -756,7 +812,7 @@ impl NodeSeries {
             && let Some(store) = &mut self.series.store
             && let Some(noted) = store.note_network(self.feed.network, t)
         {
-            self.series.wrote(noted, t);
+            self.series.noted(noted, t);
         }
         for message in closed {
             self.on_closed(message, t);
@@ -933,7 +989,7 @@ impl NodeSeries {
                 started_at: unix_secs(live.spawned_at),
                 h0: self.last_height,
             });
-            self.series.wrote(result, now);
+            self.series.noted(result, now);
         }
     }
 
@@ -958,7 +1014,7 @@ impl NodeSeries {
             exact: live.closing.unwrap_or(false),
             build: std::mem::take(&mut self.run_build),
         });
-        self.series.wrote(ended.map(|_| ()), now);
+        self.series.noted(ended.map(|_| ()), now);
         self.last_closed = Some(live.run);
         self.last_closed_spawn = self.last_closed_spawn.max(Some(live.spawned_at));
         self.rq_mark = self.view.requests;
@@ -991,6 +1047,7 @@ impl NodeSeries {
             .resources
             .as_ref()
             .filter(|sample| view.live(sample.run));
+        let unsampled = sample.is_none() && view.probe.is_some();
         let rss = sample.map_or(0, |sample| sample.memory_bytes);
         let net_seen =
             self.live.is_some_and(|live| live.net_seen) || base.net_in > 0 || base.net_out > 0;
@@ -1007,12 +1064,14 @@ impl NodeSeries {
             cpu_secs: total.cpu_secs,
             // A sample without a CPU figure (Rosetta) or I/O counters (the OS refused them) left
             // those counters where they stood: the rates to and from the row are unknown, not 0.
-            cpu_unknown: sample.is_some_and(|sample| sample.cpu_cores.is_none()),
+            // So did a live run without a sample, as after the resource reader panicked.
+            cpu_unknown: sample.map_or(unsampled, |sample| sample.cpu_cores.is_none()),
             rss,
             rss_max: self.series.take_memory(rss),
+            memory_unknown: unsampled,
             read: total.read,
             written: total.written,
-            io_unknown: sample.is_some_and(|sample| {
+            io_unknown: sample.map_or(unsampled, |sample| {
                 sample.read_bytes.is_none() || sample.written_bytes.is_none()
             }),
             net_in: net_seen.then_some(total.net_in),
@@ -1076,7 +1135,7 @@ impl ZealSeries {
                         started_at: unix_secs(started),
                         h0: None,
                     });
-                    self.series.wrote(result, t);
+                    self.series.noted(result, t);
                 }
                 Live::new(0, started)
             }
@@ -1128,7 +1187,7 @@ impl ZealSeries {
             exact: true,
             build: RunBuild::default(),
         });
-        self.series.wrote(result.map(|_| ()), now);
+        self.series.noted(result.map(|_| ()), now);
         self.live = None;
     }
 }

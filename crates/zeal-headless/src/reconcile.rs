@@ -9,7 +9,7 @@ use launcher_core::{
     settings::SettingsHandle,
     zeal::Zeal,
 };
-use launcher_types::{NodeUpdate, Phase};
+use launcher_types::NodeUpdate;
 use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
@@ -20,7 +20,8 @@ use crate::config::{self, Config};
 /// them up; `applied` gets it once its settings keys applied, before its nodes wait on their
 /// stops, so the website refuses changing them from then on. Reloads apply one at a time, each
 /// the newest file loaded. One that cannot be read or applied is logged, and the one before
-/// stays.
+/// stays. The keys that wait for a restart are compared with the config Zeal started with,
+/// which `applied` holds when this is called, and the status address it serves.
 pub async fn on_sighup(
     zeal: Zeal,
     hup: Signal,
@@ -28,9 +29,13 @@ pub async fn on_sighup(
     applied: watch::Sender<Arc<Config>>,
 ) {
     let owns = applied.clone();
-    let apply = |old: Arc<Config>, next| {
-        let (zeal, owns) = (zeal.clone(), owns.clone());
-        async move { apply(&zeal, &old, next, &owns).await }
+    let started = Arc::new(Started {
+        config: Arc::clone(&applied.borrow()),
+        status_addr: zeal.settings.current().status_addr,
+    });
+    let apply = |_old: Arc<Config>, next| {
+        let (zeal, owns, started) = (zeal.clone(), owns.clone(), Arc::clone(&started));
+        async move { apply(&zeal, &started, next, &owns).await }
     };
     reload(hup, loaded, applied, apply).await
 }
@@ -100,20 +105,30 @@ async fn file_keys(settings: &SettingsHandle, file: Arc<Config>) -> Result<(), S
     saved.await.map(drop).map_err(|err| err.to_string())
 }
 
-/// Applies `next` over `old`, sending it to `owns` once its settings keys applied: what it names
+/// What the running Zeal started with: the keys that wait for a restart are compared with it.
+struct Started {
+    config: Arc<Config>,
+    status_addr: Option<std::net::SocketAddr>,
+}
+
+/// Applies `next`, sending it to `owns` once its settings keys applied: what it names
 /// is the file's on the website from then on. A node that cannot be added, changed or removed is
 /// logged, and the rest still applies. The ports of the nodes removed or moved are free before
 /// any node is added or changed.
 async fn apply(
     zeal: &Zeal,
-    old: &Config,
+    started: &Started,
     next: Arc<Config>,
     owns: &watch::Sender<Arc<Config>>,
 ) -> Result<Arc<Config>, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;
-    let addr = zeal.settings.current().status_addr;
+    // Refused as `check` and a start refuse it, before any of the file goes live.
+    next.zeal.check_baseline(&nodes)?;
+    // Against what runs, not the file applied last: a key changed by an earlier reload still
+    // waits, and one changed back no longer does.
+    let (old, addr) = (&started.config, started.status_addr);
     let (n, o) = (&next.zeal, &old.zeal);
     if (&n.name, n.revive, n.keep, settings.status_addr) != (&o.name, o.revive, o.keep, addr)
         || (&n.follow, next.geoip, next.web.serves()) != (&o.follow, old.geoip, old.web.serves())
@@ -163,14 +178,9 @@ async fn apply(
         if program.is_none() && !stopped {
             continue;
         }
+        // Before the stop below takes a scheduled revive or a restart's start.
         let node = zeal.registry.node(&spec.id).ok();
-        let runs = node.as_ref().is_some_and(|node| {
-            let phase = node.supervisor.status().phase;
-            matches!(
-                phase,
-                Phase::Starting | Phase::Running | Phase::Backoff { .. }
-            )
-        });
+        let runs = node.as_ref().is_some_and(NodeHandle::will_run);
         if let (true, Some(node)) = (stopped, node) {
             stops.spawn(async move { (node.supervisor.stop().await, node.id) });
         }
@@ -227,7 +237,8 @@ async fn apply(
 }
 
 /// A node of the file to add (no `update`) or change, whether it was stopped for its new
-/// ports, and whether it starts once changed: a new node, or one that ran before the reload.
+/// ports, and whether it starts once changed: a new node, or one that ran or would have run
+/// before the reload ([`NodeHandle::will_run`]: a revive scheduled, or a restart under way).
 struct Change {
     spec: NodeSpec,
     update: Option<NodeUpdate>,

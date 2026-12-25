@@ -106,15 +106,17 @@
 //! `FAKE_ZEBRAD_ESTIMATED_HEIGHT=N` makes `getblockchaininfo`'s estimated
 //! height `N` (default 2,510,000, 10,000 blocks above the tip) and its
 //! verification progress the tip's share of it, as zebrad computes it.
-//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` estimates the tip at its
-//! own height, with a progress of 1.0, where by default it is still syncing (99.60 %).
+//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` gives its headers and
+//! estimates the tip at its own height (a scripted chain's too), with a progress of 1.0, where
+//! by default it is still syncing (99.60 %).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
 //! `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>` makes every call of that method
 //! wait that long before its answer (the connection is closed after 10 s),
 //! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
-//! the JSON-RPC error `-32000`; several methods are separated by commas. Such
+//! the JSON-RPC error `-32000`, or `FAKE_ZEBRAD_FAIL_CODE`'s, after the first
+//! `FAKE_ZEBRAD_FAIL_AFTER` calls (0 by default); several methods are separated by commas. Such
 //! a call is counted as it arrives. `FAKE_ZEBRAD_RPC_DELAY_MS=N` makes every
 //! counted call wait `N` ms before its answer, and `FAKE_ZEBRAD_GETBLOCK_DELAY_MS=N`
 //! makes `getblock` wait `N` ms more, for the perf prober's tests.
@@ -245,15 +247,19 @@ fn product() -> &'static str {
 /// When the fake printed `Starting zebrad`, which `/ready` counts from.
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
+/// The pin of the channel whose sidecar `file_name` is: its name as Tauri runs it
+/// (`zeal-zebrad-beta`), or as bundled, with a target triple after a `-`; Stable otherwise.
 fn version_for_file_name(file_name: &str) -> &'static str {
-    let channel = if file_name.starts_with("zeal-zebrad-beta-") {
-        ZebradChannel::Beta
-    } else if file_name.starts_with("zeal-zebrad-nightly-") {
-        ZebradChannel::Nightly
-    } else {
-        ZebradChannel::Stable
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    let named = |channel: &ZebradChannel| {
+        let name = channel.sidecar_name();
+        let rest = stem.strip_prefix(name);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     };
-    channel.version()
+    let channel = [ZebradChannel::Beta, ZebradChannel::Nightly]
+        .into_iter()
+        .find(named);
+    channel.unwrap_or(ZebradChannel::Stable).version()
 }
 
 fn pinned_version() -> &'static str {
@@ -1271,11 +1277,17 @@ async fn handle_rpc(body: &[u8]) -> Value {
             };
             let delay = env_u64("FAKE_ZEBRAD_RPC_DELAY_MS", 0).saturating_add(getblock);
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
+            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method)
+                && previous >= env_u64("FAKE_ZEBRAD_FAIL_AFTER", 0)
+            {
+                let code = std::env::var("FAKE_ZEBRAD_FAIL_CODE")
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(-32000);
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": "simulated failure" },
+                    "error": { "code": code, "message": "simulated failure" },
                 });
             }
             if method == "getdeprecationinfo"
@@ -1356,12 +1368,8 @@ async fn handle_rpc(body: &[u8]) -> Value {
             };
             let result = match result {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
-                mut info
-                    if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 =>
-                {
-                    info["estimatedheight"] = json!(chain::TIP);
-                    info["verificationprogress"] = json!(1.0);
-                    info
+                info if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 => {
+                    synced(info)
                 }
                 result => result,
             };
@@ -1376,6 +1384,16 @@ async fn handle_rpc(body: &[u8]) -> Value {
             })
         }
     }
+}
+
+/// `getblockchaininfo`'s answer `info` of a synced node (`FAKE_ZEBRAD_SYNCED`): its headers and
+/// estimated tip at its own blocks, a scripted chain's included.
+fn synced(mut info: Value) -> Value {
+    let blocks = info["blocks"].clone();
+    info["headers"] = blocks.clone();
+    info["estimatedheight"] = blocks;
+    info["verificationprogress"] = json!(1.0);
+    info
 }
 
 /// How long a call of `method` waits before its answer: the `<ms>` of a
@@ -1802,6 +1820,18 @@ fn env_u64(name: &str, default: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// R41 (review wave): with a scripted chain at block 100, a synced node estimated the tip at
+    /// 2,500,000, which contradicts its own progress of 1.0. It is at its own blocks now.
+    #[test]
+    fn a_synced_node_estimates_the_tip_at_its_own_blocks() {
+        let info = synced(json!({"blocks": 100, "headers": 112, "estimatedheight": 112}));
+        assert_eq!(
+            (&info["estimatedheight"], &info["headers"]),
+            (&json!(100), &json!(100))
+        );
+        assert_eq!(info["verificationprogress"], json!(1.0));
+    }
+
     #[test]
     fn file_name_selects_the_channel_pin() {
         for (file_name, channel) in [
@@ -1815,6 +1845,11 @@ mod tests {
             ),
             ("zeal-zebrad-aarch64-apple-darwin", ZebradChannel::Stable),
             ("fake-zebrad", ZebradChannel::Stable),
+            // R40 (review wave): Tauri runs a sidecar under its name without the target triple.
+            ("zeal-zebrad-beta", ZebradChannel::Beta),
+            ("zeal-zebrad-nightly.exe", ZebradChannel::Nightly),
+            ("zeal-zebrad", ZebradChannel::Stable),
+            ("zeal-zebrad-betamax", ZebradChannel::Stable),
         ] {
             assert_eq!(version_for_file_name(file_name), channel.version());
         }

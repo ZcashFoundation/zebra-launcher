@@ -107,6 +107,12 @@ pub(super) fn terminate(raw: u32) -> io::Result<()> {
     ignore_gone(kill(pid(raw)?, Signal::SIGTERM))
 }
 
+/// Sends `SIGKILL` to `raw` alone: a stale zebrad that outlived its grace period. A process
+/// that is already gone is not an error.
+pub(super) fn kill_pid(raw: u32) -> io::Result<()> {
+    ignore_gone(kill(pid(raw)?, Signal::SIGKILL))
+}
+
 /// Maps `ESRCH` (no such process) to success.
 fn ignore_gone(result: nix::Result<()>) -> io::Result<()> {
     match result {

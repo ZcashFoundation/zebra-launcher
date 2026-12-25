@@ -33,7 +33,7 @@ use tokio::{
 use super::{
     Answer, Run, Site,
     assets::{Asset, Assets, EMBEDDED},
-    cmd::{Fail, WebCmd},
+    cmd::{Fail, WebCmd, free_space},
 };
 use crate::config::{self, Config};
 
@@ -1657,4 +1657,32 @@ async fn a_refusal_has_a_fixed_body_and_every_command_answer_is_no_store_json() 
         let said = format!("{:?}{}", answer.headers(), text(answer));
         assert!(!said.contains(SENTINEL), "{status}: {said}");
     }
+}
+
+/// R4 review: `free_space` on a hung mount blocked in `statvfs` with its read permit, so after 4
+/// calls every admin read answered 503 until a restart. A read that takes longer than its limit
+/// now answers null, and the permit goes back.
+#[tokio::test]
+async fn free_space_on_a_hung_volume_answers_null_within_its_limit() {
+    let hung = |_: &std::path::Path| {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(1)
+    };
+    let started = Instant::now();
+    let answer = free_space("/hung".into(), Duration::from_millis(100), hung).await;
+    assert_eq!(answer, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let quick = |_: &std::path::Path| Ok(7);
+    assert_eq!(
+        free_space("/".into(), Duration::from_secs(5), quick).await,
+        Some(7)
+    );
+    assert_eq!(
+        free_space("relative".into(), Duration::from_secs(5), quick).await,
+        None
+    );
 }

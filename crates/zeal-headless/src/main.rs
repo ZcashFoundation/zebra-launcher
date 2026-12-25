@@ -114,7 +114,7 @@ mod headless {
     pub const INVALID: u8 = 2;
     pub const TAKEN: u8 = 3;
     /// How long the stop waits for the webhook's outbox to empty.
-    const DRAIN: Duration = Duration::from_secs(10);
+    pub(crate) const DRAIN: Duration = Duration::from_secs(10);
 
     /// `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
     /// `~/.config/zeal/headless.toml`.
