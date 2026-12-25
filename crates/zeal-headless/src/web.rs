@@ -54,8 +54,9 @@ const NOT_SIGNED_IN: &[u8] = b"not signed in";
 /// and writes, enough for "Start all" beside a long `apply_config`.
 const READS: usize = 4;
 const WRITES: usize = 16;
-/// How long a command waits for its pool's permit (503 past it), and for its body (408).
-const WAIT: Duration = Duration::from_secs(10);
+/// How long a command waits for its pool's permit (503 past it), and for its body (408), and
+/// how long the stop waits for the writes in flight ([`drain`]).
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 const BAD_ARGS: Refusal = (
     StatusCode::BAD_REQUEST,
     b"the arguments do not fit the command",
