@@ -194,7 +194,8 @@ nodes in the same way:
   soon as they apply, while the reload still stops nodes.
 - A new `name`, `status_addr`, `revive`, `[releases]`, `[map] geoip` or `[web] listen` key,
   and an `admin_token` added or removed (the website listens only with one), waits for a
-  restart, which the log says.
+  restart, which the log says. Each reload compares these keys with what Zeal started with,
+  so it says so again while the change still waits, and not once the file is changed back.
 
 A file that cannot be read or breaks a rule is logged as an error and changes nothing: the
 running config stays. A new `data_dir` (the log names the folder that waits for a restart), or a

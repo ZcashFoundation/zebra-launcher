@@ -954,12 +954,40 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
 
     // A first admin token waits for a restart: the website binds at the start only.
     let admin = token_hash("zeal_a_x");
+    let waits = "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
+                 admin_token added or removed, waits for a restart";
+    let warned = || setup.stderr().matches(waits).count();
     setup.write(&format!("[web]\nadmin_token = \"{admin}\"\n"));
     sighup(&child);
-    logged(
-        "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
-         admin_token added or removed, waits for a restart",
-    );
+    logged(waits);
+    // The warnings compare with what runs, not with the file applied last (review wave R54):
+    // the token, still not served, waits again; taken out again, it waits for nothing.
+    let applied = |text: &str| {
+        let before = setup
+            .stderr()
+            .matches("SIGHUP: reading the config again")
+            .count();
+        setup.write(text);
+        sighup(&child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Read, then applied: the next reload's read waits for no apply, so sleep a moment.
+        while setup
+            .stderr()
+            .matches("SIGHUP: reading the config again")
+            .count()
+            == before
+        {
+            assert!(Instant::now() < deadline, "{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    applied(&format!(
+        "[alerts]\nwebhook_format = \"json\"\n[web]\nadmin_token = \"{admin}\"\n"
+    ));
+    assert_eq!(warned(), 2, "{}", setup.stderr());
+    applied("[web]\nlisten = \"\"\n");
+    assert_eq!(warned(), 2, "{}", setup.stderr());
     drop(held);
     sigterm(&child);
     assert_eq!(
