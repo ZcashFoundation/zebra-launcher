@@ -152,8 +152,12 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 updater(app).as_ref(),
                 LOOP_END_INSTALL_CAP,
             ));
-            // Tauri restarts by itself if a restart was asked of it.
-            state.exit.finish();
+            // A restart asked of the guard alone (an update installed, then the loop ended
+            // before the exit flow asked Tauri) is asked of Tauri now: Tauri restarts after
+            // this handler returns, or at once when the loop can take no exit request.
+            if state.exit.finish() == Ending::Restart {
+                app.request_restart();
+            }
         }
         _ => {}
     }
