@@ -1305,7 +1305,8 @@ fn names_version(version: &str, ver: &str) -> bool {
 /// Its archive matched the signed checksum, so only a program that answers as another program
 /// or version is rejected. One that does not run here (a newer C library, a CPU it was not
 /// built for, a folder that may not run programs) is unsupported, with its own words, and one
-/// too slow to answer is tried again later.
+/// too slow to answer, or that the system could not run for the moment
+/// ([`NoVersion::Busy`]), is tried again later.
 async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), ReleaseError> {
     let ver = tag.strip_prefix('v').unwrap_or(tag);
     let asked = impls::ask_version(impls::of(kind), program);
@@ -1320,6 +1321,9 @@ async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), 
         Ok(Err(NoVersion::DidNotRun(why))) => Err(ReleaseError::Unsupported(format!(
             "its program does not run on this computer: {why}"
         ))),
+        Ok(Err(NoVersion::Busy(why))) => Err(ReleaseError::Failed(format!(
+            "its program could not be run for the moment: {why}"
+        ))),
         Err(_) => Err(ReleaseError::Failed(
             "its program did not answer --version in time".into(),
         )),
@@ -1328,7 +1332,28 @@ async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::names_version;
+    use super::{NodeKind, ReleaseError, check_version, names_version};
+
+    /// A program the system cannot run for the moment (on Linux, one still open for writing:
+    /// ETXTBSY) is tried again later, not marked unsupported until the list changes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_busy_for_the_moment_is_tried_again() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let program = dir.path().join("zebrad");
+        let mut open = std::fs::File::create(&program).expect("create");
+        open.write_all(b"#!/bin/sh\necho zebrad 1.0.0\n")
+            .expect("write");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        // `open` is still open for writing, so running the file fails with ETXTBSY.
+        let checked = check_version(NodeKind::Zebrad, "v1.0.0", &program).await;
+        assert!(matches!(checked, Err(ReleaseError::Failed(_))), "{checked:?}");
+        drop(open);
+        let checked = check_version(NodeKind::Zebrad, "v1.0.0", &program).await;
+        assert_eq!(checked, Ok(()));
+    }
 
     /// M4 review: `--version` was a substring test, so for v1.9.1 a program answering 1.9.10
     /// or 11.9.1 passed.

@@ -228,6 +228,11 @@ pub(crate) enum NoVersion {
     /// to stderr, or how it exited.
     #[error("{0}")]
     DidNotRun(String),
+    /// The system could not run it for the moment: the file was still open for writing
+    /// (ETXTBSY), or the system was out of processes or memory (EAGAIN, ENOMEM). Running
+    /// it again later may work.
+    #[error("{0}")]
+    Busy(String),
     /// It answered, as another program or without a version.
     #[error("{0}")]
     Answered(String),
@@ -235,8 +240,17 @@ pub(crate) enum NoVersion {
 
 /// Runs `path --version` as `imp`'s program and reads its answer ([`check_program`]).
 pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, NoVersion> {
-    let did_not_run =
-        |err: std::io::Error| NoVersion::DidNotRun(format!("it could not be run: {err}"));
+    let did_not_run = |err: std::io::Error| {
+        let why = format!("it could not be run: {err}");
+        match err.kind() {
+            std::io::ErrorKind::ExecutableFileBusy
+            | std::io::ErrorKind::ResourceBusy
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::OutOfMemory => NoVersion::Busy(why),
+            _ => NoVersion::DidNotRun(why),
+        }
+    };
     let mut child = process::spawn_version(imp, path).map_err(did_not_run)?;
     let stdout = child
         .child

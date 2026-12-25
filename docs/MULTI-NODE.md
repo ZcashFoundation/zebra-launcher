@@ -285,7 +285,8 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   and a failed one starts again from the first byte. Only the
   program is extracted, and it must answer `--version` with the tag's version, alone or
   followed by a `-` or `+` suffix, so 1.9.10 is not taken for v1.9.1 (one that does not run
-  on this computer is Unsupported, one too slow to answer Failed). Zeal writes
+  on this computer is Unsupported; one too slow to answer, or that the system cannot run for
+  the moment (the file still open for writing, no free process slot), Failed). Zeal writes
   `verified.json` beside it, syncs both and the folder to disk, and renames the folder to
   `programs/<kind>/<tag>/`, so a power cut leaves a whole release or a temporary folder. A
   failure removes the temporary folder, and Zeal removes any a crash left when it starts.
