@@ -1600,7 +1600,7 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
   -> NodeControl::before_install, outside that cap: the history recorder closes the runs that
      stopped and writes and syncs its files (RecorderHandle::checkpoint, at most 10 s), which
      the Windows installer's exit skips
-  -> write <config>/pending_update_check {from, to, zebrad_was_running, running_nodes}
+  -> write <config>/pending_update_check {from, to, running_nodes}
   -> Update::install -> exit::restart: the exit flow, then Tauri's restart
      (Windows: the installer exits the app)
 stop fails -> start the nodes again that ran, Error
@@ -1618,11 +1618,10 @@ The launcher verifies the package once, right before stopping zebrad; the plugin
 verifies inside `download` and `install`. The marker is written only after zebrad
 stopped, so a crash or failed stop before the install leaves no marker behind.
 
-At the next launch, if `pending_update_check` exists, the health gate retains its launcher
-version check: the newly installed launcher version, or a newer one the user installed
-since, must be running. Every node the marker lists as running
-(`PendingUpdate::nodes_to_check`: a marker from a single-node launcher means the first
-node, and a node removed since is left out) must also reach `Running` with an RPC address
+At the next launch, if `pending_update_check` exists, the health gate checks the launcher
+version: the newly installed launcher version, or a newer one the user installed since,
+must be running. Every node the marker lists as running (`PendingUpdate::running_nodes`;
+a node removed since is left out) must also reach `Running` with an RPC address
 within 5 minutes, each checked side by side and started first unless it starts at launch
 by itself. A node that had halted at its end of support is not in the list. The 5 minutes
 count only the time the computer is awake: the gate counts them in steps of at most 10 s,

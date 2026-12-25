@@ -217,12 +217,16 @@ impl<R: Runtime> NodeControl for GatedNode<R> {
         self.node.supervisor.watch_status()
     }
 
-    fn watch_stats(&self) -> Option<watch::Receiver<Option<NodeStats>>> {
-        Some(self.node.stats.clone())
+    fn watch_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+        self.node.stats.clone()
     }
 
     async fn stop(&self) -> Result<(), String> {
-        NodeControl::stop(&self.node.supervisor).await
+        self.node
+            .supervisor
+            .stop()
+            .await
+            .map_err(|err| err.to_string())
     }
 
     async fn start(&self) -> Result<(), String> {
@@ -231,6 +235,17 @@ impl<R: Runtime> NodeControl for GatedNode<R> {
 
     fn shutdown_cap(&self) -> Duration {
         self.node.supervisor.shutdown_cap()
+    }
+
+    fn running_nodes(&self) -> Vec<NodeId> {
+        let active = self
+            .node
+            .supervisor
+            .watch_status()
+            .borrow()
+            .phase
+            .is_active();
+        active.then(|| self.node.id.clone()).into_iter().collect()
     }
 }
 
@@ -312,13 +327,19 @@ impl<R: Runtime> NodeControl for Herd<R> {
         result
     }
 
-    fn running_nodes(&self) -> Option<Vec<NodeId>> {
-        Some(self.state.registry.running_nodes())
+    fn watch_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+        // The herd as a whole has no RPC stats; the health gate checks each
+        // node's own.
+        watch::channel(None).1
+    }
+
+    fn running_nodes(&self) -> Vec<NodeId> {
+        self.state.registry.running_nodes()
     }
 }
 
 /// The nodes the health gate checks after an update: those the marker lists
-/// as running ([`PendingUpdate::nodes_to_check`]) that are still there, each
+/// as running ([`PendingUpdate::running_nodes`]) that are still there, each
 /// started by the gate unless the launcher starts it anyway, and named when
 /// there are several.
 fn gate_nodes<R: Runtime>(
@@ -327,11 +348,9 @@ fn gate_nodes<R: Runtime>(
     plan: &LaunchPlan,
     pending: &PendingUpdate,
 ) -> Vec<GateNode<GatedNode<R>>> {
-    let first = state.registry.first().map(|node| node.id);
-    let ids = pending.nodes_to_check(first.as_ref());
     let nodes: Vec<_> = state
         .registry
-        .nodes_of(&ids)
+        .nodes_of(&pending.running_nodes)
         .into_iter()
         .filter(|node| {
             if node.spec().program.channel().is_some() {
@@ -339,7 +358,7 @@ fn gate_nodes<R: Runtime>(
             }
             // Non-bundled nodes (picked files or downloaded releases) are brought back if the
             // update stopped them, without gating Zeal's own post-update health on them.
-            if pending.zebrad_was_running && plan.gate_may_start(&node.id) {
+            if plan.gate_may_start(&node.id) {
                 let (app, state, node) = (app.clone(), state.clone(), node.clone());
                 let span = launcher_core::log_span::node_span(&node.id);
                 tauri::async_runtime::spawn(
