@@ -70,7 +70,7 @@ impl NodeGates {
     pub fn data_change_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         let permit = self.block_starts()?;
         if !self.status.borrow().is_settled() {
-            return Err("stop zebrad first".to_string());
+            return Err("stop the node first".to_string());
         }
         Ok(permit)
     }

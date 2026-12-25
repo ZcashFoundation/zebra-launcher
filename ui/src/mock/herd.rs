@@ -705,7 +705,7 @@ pub async fn apply_config(
 pub fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     if !format::data_change_allowed(&found.phase()) {
-        return Err("stop zebrad first".into());
+        return Err("stop the node first".into());
     }
     let info = found.info.get_untracked();
     let fresh = fresh_config(&info);
@@ -717,7 +717,7 @@ pub fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
 pub fn delete_data(node: &NodeId) -> Result<u64, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     if !format::data_change_allowed(&found.phase()) {
-        return Err("stop zebrad first".into());
+        return Err("stop the node first".into());
     }
     Ok(found.height.swap(0, Ordering::Relaxed) * 50_000)
 }

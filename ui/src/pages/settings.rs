@@ -336,6 +336,22 @@ pub(crate) fn free_space_text(free: Option<u64>) -> String {
     }
 }
 
+/// Save's note, from the launcher settings' save (`saved`) and then the node's choices'
+/// (`node_saved`, `None` when none were sent): a node change refused after the launcher
+/// settings were stored says those were saved.
+fn save_note(
+    saved: Result<(), String>,
+    node_saved: Option<Result<(), String>>,
+) -> Result<String, String> {
+    match (saved, node_saved) {
+        (Err(error), _) => Err(format!("Could not save: {error}")),
+        (Ok(()), Some(Err(error))) => Err(format!(
+            "Saved the launcher settings, but not the node's: {error}"
+        )),
+        (Ok(()), _) => Ok("Saved.".to_owned()),
+    }
+}
+
 /// The note after the data folder was changed: the free space there, with the warning when
 /// Mainnet would not fit.
 fn data_dir_saved_text(free: Option<u64>) -> String {
@@ -542,24 +558,35 @@ pub fn SettingsPage() -> impl IntoView {
         outcome.clear();
         spawn_local(async move {
             let saved = save_settings(base, settings, api::get_settings, api::set_settings).await;
-            let mut saved = saved.map(|stored| state.settings.set(Some(stored)));
-            if saved.is_ok()
-                && let Some(update) = node_update
-            {
-                match api::update_node(&id, update).await {
-                    Ok(info) => {
-                        node.info.set(info);
-                        state.refresh_nodes();
-                    }
-                    Err(error) => saved = Err(error),
-                }
-            }
-            match saved {
-                Ok(()) => {
+            let saved = saved
+                .map(|stored| state.settings.set(Some(stored)))
+                .map_err(|error| error.to_string());
+            let node_saved = match (&saved, node_update) {
+                (Ok(()), Some(update)) => Some(
+                    api::update_node(&id, update)
+                        .await
+                        .map(|info| {
+                            node.info.set(info);
+                            state.refresh_nodes();
+                        })
+                        .map_err(|error| error.to_string()),
+                ),
+                _ => None,
+            };
+            let partial = matches!(node_saved, Some(Err(_)));
+            match save_note(saved, node_saved) {
+                Ok(note) => {
                     reset();
-                    outcome.report(Ok("Saved.".into()));
+                    outcome.report(Ok(note));
                 }
-                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
+                Err(note) => {
+                    // The launcher settings are stored: the next Save sends only what still
+                    // differs from them, and the node fields keep the user's choice.
+                    if partial {
+                        settings_base.set(state.settings.get_untracked());
+                    }
+                    outcome.report(Err(note));
+                }
             }
             busy.set(None);
         });
@@ -586,6 +613,8 @@ pub fn SettingsPage() -> impl IntoView {
     };
     // With several nodes, a node's own settings are on its pages, not here.
     let one_node = move || !state.herd();
+    // A running node keeps the network it started on, as it keeps its data folder.
+    let network_open = data_change_open(state);
     let (nodes, settings) = (state.nodes, state.settings);
     let running = move || {
         let runs = |node: &&NodeState| node.status.with(|status| status.phase == Phase::Running);
@@ -756,6 +785,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <label class="field">
                         <span>"Network"</span>
                         <select
+                            disabled=move || !network_open()
                             prop:value=move || {
                                 node_draft.with(|d| match d.as_ref().map(|d| d.network) {
                                     Some(Network::Testnet) => "testnet",
@@ -778,6 +808,10 @@ pub fn SettingsPage() -> impl IntoView {
                             <option value="mainnet">"Mainnet"</option>
                             <option value="testnet">"Testnet"</option>
                         </select>
+                        {move || {
+                            (!network_open())
+                                .then(|| view! { <span class="muted">"Stop the node to change it."</span> })
+                        }}
                     </label>
                     <DataDirRow busy />
                     <p class="muted cfg-settings-pointer">
@@ -1826,6 +1860,22 @@ mod tests {
         assert_eq!(
             testnet.update(&node()).and_then(|update| update.network),
             Some(Network::Testnet)
+        );
+    }
+
+    /// Save's note: the launcher settings are saved before the node's choices, so a node
+    /// change that fails after them is a partial save, not "nothing saved".
+    #[test]
+    fn save_note_reports_a_partial_save() {
+        assert_eq!(save_note(Ok(()), None), Ok("Saved.".to_owned()));
+        assert_eq!(save_note(Ok(()), Some(Ok(()))), Ok("Saved.".to_owned()));
+        assert_eq!(
+            save_note(Err("no backend".into()), None),
+            Err("Could not save: no backend".to_owned())
+        );
+        assert_eq!(
+            save_note(Ok(()), Some(Err("stop the node first".into()))),
+            Err("Saved the launcher settings, but not the node's: stop the node first".to_owned())
         );
     }
 

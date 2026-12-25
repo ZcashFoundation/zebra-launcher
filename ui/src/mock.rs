@@ -552,7 +552,7 @@ impl Mock {
         if format::data_change_allowed(&self.phase()) {
             Ok(())
         } else {
-            Err("stop zebrad first".into())
+            Err("stop the node first".into())
         }
     }
 
