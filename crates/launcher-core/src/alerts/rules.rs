@@ -587,6 +587,8 @@ impl Rules {
                     out.push(alert(now.wall, kind, node, text));
                 }
             }
+            // [`Rules::reach`] skips it: what it knew of its reachability is not known any more.
+            self.state.reachable.remove(id);
             return;
         }
         let running = node.phase == Phase::Running;
@@ -2228,6 +2230,8 @@ mod tests {
         assert_eq!(raised, [NoOutbound, Concentrated, Unreachable, Unreachable]);
         let closed = fake.step(30, herd(true));
         assert_eq!(kinds(&closed), [PeersOk, Reachable, Spread, Reachable]);
+        // Whether they are reachable is not known any more: no old "not reachable" stays.
+        assert!(fake.rules.state.reachable.is_empty());
         assert_eq!(
             closed[0].text,
             "PEERS OK alpha: has P2P v2 connections, which Zeal does not count"

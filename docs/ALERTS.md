@@ -68,7 +68,8 @@ count is never read as 0 peers: the counts stand still until the next one that d
 with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers page says so), is left
 out of these rules, as a node and as a sibling: its open NO OUTBOUND, CONCENTRATED and
 UNREACHABLE close at once with PEERS OK, SPREAD and REACHABLE ("has P2P v2 connections, which
-Zeal does not count"), and its counts start again when it has none.
+Zeal does not count"), whether it is reachable is no longer known (the status document and
+digest stop naming it), and its counts start again when it has none.
 
 | Alert | Raised when | Cleared |
 |---|---|---|
