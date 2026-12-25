@@ -703,17 +703,11 @@ mod tests {
     #[test]
     fn launcher_notes_become_typed_events() {
         let now = at(100);
-        let cases: [(&str, EventKind, &str, Tone); 15] = [
+        let cases: [(&str, EventKind, &str, Tone); 14] = [
             (
                 "zebrad started (pid 4242)",
                 EventKind::Started,
                 "zebrad started (pid 4242)",
-                Tone::Neutral,
-            ),
-            (
-                "stop requested (stdin closed)",
-                EventKind::StopRequested,
-                "Stop requested (graceful)",
                 Tone::Neutral,
             ),
             (

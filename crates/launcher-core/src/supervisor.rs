@@ -635,13 +635,8 @@ impl SupervisorHandle {
 
     /// Sets the program every spawn from the next one on runs, crash restarts included: a binary,
     /// or why there is none ([`ProgramCommand`]). Sent before a start, it is in place for it.
-    pub async fn set_command(&self, program: ProgramCommand) -> Result<(), SupervisorError> {
-        self.set_command_leased(program, None).await
-    }
-
-    /// Like [`Self::set_command`], keeping `lease` alive while the supervisor is armed with or
-    /// running `program`.
-    pub async fn set_command_leased(
+    /// `lease`, if any, is kept alive while the supervisor is armed with or running `program`.
+    pub async fn set_command(
         &self,
         program: ProgramCommand,
         lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -687,14 +682,9 @@ impl SupervisorHandle {
         self.send_stop().await
     }
 
-    /// Stops zebrad, then starts it again.
-    pub async fn restart(&self) -> Result<(), SupervisorError> {
-        self.restart_with(StartOptions::default()).await
-    }
-
-    /// [`Self::restart`] with options for its start; its own stop is not counted
+    /// Stops zebrad, then starts it again with `options`; its own stop is not counted
     /// ([`Self::stops`]).
-    pub async fn restart_with(&self, options: StartOptions) -> Result<(), SupervisorError> {
+    pub async fn restart(&self, options: StartOptions) -> Result<(), SupervisorError> {
         self.send_stop().await?;
         self.start_with(options).await
     }

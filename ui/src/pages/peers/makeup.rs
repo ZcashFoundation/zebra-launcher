@@ -8,7 +8,9 @@ use launcher_types::peers::PeerColumn;
 use leptos::prelude::*;
 
 use super::{PeersPage, Style, chart, charts, gauges, history_charts, pick};
-use crate::{charts::activity::Columns, format::thousands, node_state::NodeState};
+use launcher_types::thousands;
+
+use crate::{charts::activity::Columns, node_state::NodeState};
 
 /// The most entries a book holds, in zebrad and Zakura alike: where every bar ends.
 const CAP: u16 = 5_000;
@@ -43,7 +45,7 @@ fn bar_view(book: [u16; 5]) -> impl IntoView {
     let piece = |(class, count)| view! { <span class=class style:width=share(count)></span> };
     let count = |(&(label, fill, pattern, _), count): (&Style, u16)| {
         let key = format!("chart-key-block {fill} {pattern}");
-        view! { <span><span class=key aria-hidden="true"></span>{label}" "{thousands(count.into())}</span> }
+        view! { <span><span class=key aria-hidden="true"></span>{label}" "{thousands(count)}</span> }
     };
     view! {
         <div class="peers-bar" aria-hidden="true">{pieces(book).into_iter().map(piece).collect_view()}</div>

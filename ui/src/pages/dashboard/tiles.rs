@@ -18,14 +18,13 @@ use crate::{
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
-    format::{
-        bytes, exit_class_text, exit_code_note, local_datetime_short, named, relative, thousands,
-    },
+    format::{bytes, exit_class_text, exit_code_note, local_datetime_short, named, relative},
     health::STALE_AFTER,
     machine_history::volume_fresh,
     series::{self, Change, DashSeries},
     stats_history::{Field, MIN_RATE_SPAN, StatsHistory},
 };
+use launcher_types::thousands;
 
 use super::{Dash, Icon};
 

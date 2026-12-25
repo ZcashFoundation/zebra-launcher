@@ -581,8 +581,8 @@ pub struct NodeUpdate {
     pub from_file: bool,
 }
 
-/// An event about one node: which node, and what changed. Every node-scoped event (`status`,
-/// `stale_process`) carries one. A node's statistics, details, metrics and resources go out in
+/// An event about one node: which node, and what changed. The node-scoped `status` event
+/// carries one. A node's statistics, details, metrics and resources go out in
 /// the `tick` event ([`events::TICK`](crate::events::TICK)) instead, each node's in a
 /// [`NodeTick`](crate::NodeTick) that names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

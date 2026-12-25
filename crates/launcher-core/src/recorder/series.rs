@@ -13,13 +13,14 @@ use std::{
     collections::{BTreeSet, VecDeque},
     io,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::{
     ExitClass, MachineResources, NodeProgram, NodeResources, STALE_AFTER, at_tip,
     history::{ReadyWindow, Row, Span},
     metrics::names,
+    unix_secs,
 };
 
 use super::{
@@ -43,12 +44,6 @@ const DAY_SECS: u64 = 86_400;
 
 /// The seconds the ring spans.
 const RING_SECS: u64 = 6 * 3_600;
-
-/// Unix seconds of `at`; 0 before the epoch.
-pub(crate) fn unix(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
 
 /// A height or a count from a node, which fits a `u32` on every real chain.
 fn small(value: u64) -> u32 {
@@ -749,7 +744,7 @@ impl NodeSeries {
     /// The row of this tick, from `view` and the hub's `closed` messages; `None` while the
     /// files cannot be opened.
     pub fn tick(&mut self, view: NodeView, closed: Vec<Closed>, now: SystemTime) -> Option<Row> {
-        let t = unix(now);
+        let t = unix_secs(now);
         self.view = view;
         if !self.series.open(t) {
             self.series.memory = 0;
@@ -935,7 +930,7 @@ impl NodeSeries {
         };
         if let Some(store) = &mut self.series.store {
             let result = store.start_run(OpenRun {
-                started_at: unix(live.spawned_at),
+                started_at: unix_secs(live.spawned_at),
                 h0: self.last_height,
             });
             self.series.wrote(result, now);
@@ -952,7 +947,7 @@ impl NodeSeries {
         let exit = self.view.exit.filter(|exit| exit.0 == live.run);
         let requests = self.view.requests.saturating_sub(self.rq_mark);
         let ended = store.end_run(ClosedRun {
-            ended: unix(live.last_seen),
+            ended: unix_secs(live.last_seen),
             class: exit.map(|exit| exit.1),
             code: exit.and_then(|exit| exit.2),
             h1: live.h1,
@@ -1035,7 +1030,8 @@ impl NodeSeries {
             turned_away: seen(0, base.turned_away != [0; 3]).then_some(total.turned_away),
             handshakes: seen(1, base.handshakes != [0; 2]).then_some(total.handshakes),
             // Ready while its statistics are fresh: a hung node keeps its last ones.
-            rd: (view.ready).is_some_and(|at| unix(at).saturating_add(STALE_AFTER.as_secs()) >= t)
+            rd: (view.ready)
+                .is_some_and(|at| unix_secs(at).saturating_add(STALE_AFTER.as_secs()) >= t)
                 && view.probe.is_some(),
         }
     }
@@ -1065,7 +1061,7 @@ impl ZealSeries {
         p2p: [u64; 2],
         now: SystemTime,
     ) -> Option<Row> {
-        let t = unix(now);
+        let t = unix_secs(now);
         if !self.series.open(t) {
             self.series.memory = 0;
             return None;
@@ -1077,7 +1073,7 @@ impl ZealSeries {
                 let started = sample.as_ref().map_or(now, |sample| sample.spawned_at);
                 if let Some(store) = &mut self.series.store {
                     let result = store.start_run(OpenRun {
-                        started_at: unix(started),
+                        started_at: unix_secs(started),
                         h0: None,
                     });
                     self.series.wrote(result, t);
@@ -1171,7 +1167,7 @@ impl MachineSeries {
     }
 
     pub fn tick(&mut self, sample: Option<MachineResources>, now: SystemTime) -> Option<Row> {
-        let t = unix(now);
+        let t = unix_secs(now);
         if !self.series.open(t) {
             return None;
         }

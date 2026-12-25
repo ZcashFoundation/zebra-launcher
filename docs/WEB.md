@@ -55,7 +55,7 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 |---|---|
 | `POST /api/v1/login` with `{"token":"..."}` | 204 with a new session's cookie. 401 with the fixed body `not signed in` for any other token. The body is at most 256 bytes (413) and must arrive within 2 s (408) |
 | `POST /api/v1/logout` | 204, ending the session, with the cookie cleared (`Max-Age=0`) |
-| `GET /api/v1/session` | 200 with `{role, expires_in, name, version, ui_build, default_data_dir, releases_offered}` (launcher-types' `WebSession`) |
+| `GET /api/v1/session` | 200 with `{role, expires_in, name, version, ui_build, default_data_dir}` (launcher-types' `WebSession`) |
 | Any other `/api/` route without a session, the session route included | 401 with the fixed body, which names no server, version or path |
 | `GET` or `HEAD` to the sign-in or sign-out routes, or another method than `GET` to the session's | 405 |
 
@@ -176,20 +176,8 @@ and its node only, never an argument or a path: `web: s3 admin stop_node node=ze
 
 ### What headless.toml owns
 
-What the file names changes only through the file and a reload
-([HEADLESS.md](HEADLESS.md#the-file-and-launcherjson)). The website refuses a change to it with
-422 and the reason, which the interface shows as it shows any error: nodes and settings carry no
-owner of their own.
-
-| What | Owner | What an admin may do on the website |
-|---|---|---|
-| A node of a `[[node]]` table | The file | Start, stop and restart it, rename it, edit its zebrad.toml, delete its data. Removing it, moving its data folder, changing its program, ports or network, or turning off its start at launch, gets 422 "declared in headless.toml: edit the file and reload" |
-| A node follow mode made, while it runs the node's kind on its network | `[releases] follow` | The same, with 422 "made by headless.toml's [releases] follow, which removes it when its release leaves the window". Follow mode keeps the `[releases]` keys Zeal started with: a change waits for a restart |
-| A node added on the website, or one follow mode made and no longer runs | The website | Everything. Neither a start nor a reload touches it |
-| `status_addr`, `[alerts]`, `[perf]` and `[map] crawl`, when the file sets them | The file | See them. A change gets the same 422 as a file node |
-| The same settings, when the file leaves them out | The website | Change them: a reload keeps them |
-| `[map] geoip = true` in the file Zeal started with (a change waits for a restart) | The file | Fetch the newest table. Cancel gets 422 |
-| The webhook and heartbeat URLs | The file, the environment or `launcher.json` | Neither see nor change them |
+A change to what headless.toml names is refused with 422 and the reason, which the interface
+shows as it shows any error; [HEADLESS.md](HEADLESS.md#the-file-and-launcherjson) has the rules.
 
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
 `0.0.0.0` or `[::]` (422): one of the two could not listen there.

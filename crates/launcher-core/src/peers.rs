@@ -26,13 +26,8 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     net::{IpAddr, SocketAddr},
     panic::AssertUnwindSafe,
-    pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    task::Poll,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, atomic::AtomicU64},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::{
@@ -41,6 +36,7 @@ use launcher_types::{
     peers::{
         BOOK_EVERY, BOOK_KEEP, MAX_COMPARED, PeerCounts, PeerSetKind, PeersQuery, PeersReport,
     },
+    unix_secs,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -223,14 +219,12 @@ async fn supervise(
             placing: JoinSet::new(),
             book_for: Vec::new(),
         };
-        if expected(actor.run()).await.is_some() {
+        if panics::catch_future(actor.run(), true).await.is_some() {
             return;
         }
-        restarts.fetch_add(1, Ordering::Relaxed);
-        tracing::error!("the peer watch panicked; it starts again");
-        tokio::select! {
-            () = tokio::time::sleep(every) => {}
-            () = out.closed() => return,
+        let message = "the peer watch panicked; it starts again";
+        if !panics::after_panic(message, &restarts, every, out.closed()).await {
+            return;
         }
     }
 }
@@ -351,7 +345,7 @@ impl Actor<'_> {
             *next = now + self.every;
             let (node, client, run) = (node.clone(), client.clone(), (peers.serial, peers.run));
             self.calls.spawn(async move {
-                let answer = expected(client.get_peer_info()).await;
+                let answer = panics::catch_future(client.get_peer_info(), true).await;
                 let answer = answer.map(|answer| answer.map_err(|err| err.kind()));
                 Polled { node, run, answer }
             });
@@ -406,7 +400,7 @@ impl Actor<'_> {
         let (node, client, run) = (node.clone(), client.clone(), (peers.serial, peers.run));
         let verbose = peers.support.verbose();
         self.books.spawn(async move {
-            let answer = expected(client.get_node_addresses(verbose)).await;
+            let answer = panics::catch_future(client.get_node_addresses(verbose), true).await;
             let answer = answer.map(|answer| answer.map_err(|err| err.kind()));
             Polled { node, run, answer }
         });
@@ -421,7 +415,7 @@ impl Actor<'_> {
         if (peers.serial, peers.run) != run {
             return;
         }
-        let (at, mono) = (unix(SystemTime::now()), Instant::now());
+        let (at, mono) = (unix_secs(SystemTime::now()), Instant::now());
         let read = answer.map(|answer| {
             if let Err(kind) = &answer {
                 tracing::debug!(%node, ?kind, "asking a node for its address book failed");
@@ -466,7 +460,7 @@ impl Actor<'_> {
                         (id, peers)
                     })
                     .collect();
-                let (at, now) = (unix(SystemTime::now()), Instant::now());
+                let (at, now) = (unix_secs(SystemTime::now()), Instant::now());
                 let geo = self.geo.borrow().clone();
                 let built = AssertUnwindSafe(|| report::report(at, now, query, &compared, &geo));
                 match panics::catch_expected(built) {
@@ -564,26 +558,6 @@ fn send_new<T: PartialEq>(out: &watch::Sender<Arc<T>>, value: T) {
         let changed = **current != value;
         changed.then(|| *current = Arc::new(value)).is_some()
     });
-}
-
-/// Runs `call` under [`panics::catch_expected`] at each poll: `None` if it panicked, a message
-/// that could quote a peer and that the panic hook therefore does not log.
-pub(crate) async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
-    let mut call = pin!(call);
-    std::future::poll_fn(move |cx| {
-        match panics::catch_expected(AssertUnwindSafe(|| call.as_mut().poll(cx))) {
-            Ok(Poll::Ready(value)) => Poll::Ready(Some(value)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(_) => Poll::Ready(None),
-        }
-    })
-    .await
-}
-
-/// Unix seconds of `at`; 0 before the epoch.
-fn unix(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 /// How long after PeerWatch sees `node` Running it polls it first: a share of `every` from a
@@ -1053,7 +1027,7 @@ mod tests {
                 set,
                 map: true,
             };
-            let (at, geo) = (unix(SystemTime::now()), actor.geo.borrow().clone());
+            let (at, geo) = (unix_secs(SystemTime::now()), actor.geo.borrow().clone());
             let nodes = [(node.clone(), Some(&actor.nodes[&node].2))];
             let map = report::report(at, Instant::now(), query, &nodes, &geo)
                 .map
@@ -1269,7 +1243,7 @@ mod tests {
             };
             assert_eq!(kept(&actor), (1, true, Some(RpcProblemKind::Timeout)));
             let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
-            let answer = expected(decode).await;
+            let answer = panics::catch_future(decode, true).await;
             assert!(answer.is_none(), "the panic is caught");
             listen();
             actor.take(polled(answer));

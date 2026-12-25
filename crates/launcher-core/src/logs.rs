@@ -47,7 +47,7 @@ pub fn parse_line(seq: u64, stream: LogStream, raw: &str) -> LogLine {
     let Some((level, rest)) = rest.split_once(' ') else {
         return unparsed();
     };
-    let Ok(level) = level.parse::<LogLevel>() else {
+    let Some(level) = LogLevel::parse(level) else {
         return unparsed();
     };
 

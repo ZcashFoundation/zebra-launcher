@@ -2113,7 +2113,7 @@ mod tests {
             "2026-10-23T18:41:30Z",
             LogLevel::Info,
             "zebrad::signal",
-            "stdin closed, starting shutdown",
+            "received SIGINT, starting shutdown",
         ));
         lines.push(launcher_at(
             m + 1,
@@ -2132,7 +2132,7 @@ mod tests {
         );
         let second = insights.current_run().unwrap();
         assert_eq!(second.started_at, at("2026-10-23T18:41:00Z"));
-        assert_eq!(second.shutdown_reason.as_deref(), Some("stdin closed"));
+        assert_eq!(second.shutdown_reason.as_deref(), Some("SIGINT"));
         // No `stopping zebrad`: the launcher's exit note, stamped by the supervisor, gives the
         // stop time.
         assert_eq!(second.stopped_at, Some(at("2026-10-23T18:41:32Z")));

@@ -15,10 +15,11 @@ use launcher_types::{
         BOOK_EVERY, BookState, Groups, MAX_COMPARED, NodePeers, PeerCounts, PeerSetKind,
         PeersQuery, PeersReport, SetSource, project,
     },
+    unix_secs,
 };
 use tokio::time::Instant;
 
-use super::{RunPeers, Support, book::Book, map, unix};
+use super::{RunPeers, Support, book::Book, map};
 use crate::geo::GeoView;
 
 /// The report at `at` (Unix seconds) and `now` (monotonic) on `nodes`, the network's Running
@@ -87,7 +88,9 @@ fn connected<'a>(out: &mut NodePeers, peers: &'a RunPeers) -> Vec<Seen<'a>> {
         return Vec::new();
     };
     (out.dropped, out.truncated) = (peers.dropped, peers.truncated);
-    out.source = SetSource::Connected { at: unix(taken) };
+    out.source = SetSource::Connected {
+        at: unix_secs(taken),
+    };
     (list.iter().enumerate())
         .map(|(i, peer)| Seen::of(peer, peers.places[0].at(i)))
         .collect()
@@ -155,7 +158,7 @@ impl<'a> Seen<'a> {
         Seen {
             addr: *addr,
             inbound: peer.inbound,
-            newest: peer.last_seen.map_or(0, unix),
+            newest: peer.last_seen.map_or(0, unix_secs),
             agent,
             implementation: agent.map(implementation),
             place,

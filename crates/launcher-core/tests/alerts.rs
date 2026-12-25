@@ -47,6 +47,7 @@ use launcher_types::{
     peers::PEERS_EVERY,
     perf::Point,
     status::{Mode, StatusDoc},
+    thousands,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -473,19 +474,6 @@ impl Zeal {
         })
         .await
     }
-}
-
-/// `n` with commas: `3,551,204`.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// Two nodes on the main chain and one on a branch of its own 10 blocks below its tip, which

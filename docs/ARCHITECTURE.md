@@ -7,8 +7,8 @@ documentation offline. A small Rust team must be able to maintain it for years, 
 rules are: Rust only (no Node toolchain), a thin Tauri layer over testable crates, and
 no mutexes.
 
-This document describes the launcher as built. The plan it grew from is [PLAN.md](PLAN.md),
-kept as the historical design record; where the two differ, this file describes the code.
+This document describes the launcher as built; where a design doc differs, this file
+describes the code.
 
 ## Overview
 
@@ -156,7 +156,7 @@ files are brought up to date and its actors started in
   data deletes the folder whole), and that Zeal can write to when the user chose it
   (`check_chosen_dir`, as for `choose_data_dir`; the node's own folder chosen by hand
   counts as its default). A folder the user chose is compared with links resolved too
-  (`check_data_dir_with`), so a path through a symbolic link, junction or substituted
+  (`check_data_dir`), so a path through a symbolic link, junction or substituted
   drive cannot hand another node's chain to a second node; a folder that does not answer
   within `FOLDER_READ_LIMIT` (10 s), such as another node's on a network mount that
   dropped, refuses the choice by name instead of holding the add, or the node's permits
@@ -467,8 +467,7 @@ Events carry changes the UI did not ask for:
 | Event | Payload | When |
 |---|---|---|
 | `nodes` | the list, a `Vec<NodeInfo>` | whenever a node's info changes |
-| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons |
-| `stale_process` | `NodeEvent {node, value: StaleProcessInfo}` | a zebrad from an earlier launcher run blocked the start at launch |
+| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons, and `Status.stale` names a zebrad from an earlier launcher run that blocked a start |
 | `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s while the page is shown, with what changed since the previous tick, and none when nothing did; with every value at once each time the page is said to be shown |
 | `herd` | one network's `HerdView` | whenever it changes, at most once a second per network; a change while the page is hidden waits, and the latest goes out at once on show |
 | `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
@@ -554,15 +553,14 @@ snapshot request is in flight is newer than the snapshot, so the UI drops a node
 read once a `status` event has come for that node, and the list snapshot once a `nodes`
 event has (for the updater: `update_info`; an `update_state` that arrives before any `update_info`
 replaces the snapshot's state). Log batches are merged by `seq`, so their order does not matter.
-`stale_process` may be emitted before the UI listens, so the stale-process banner is
-driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`
-is also in `UpdateInfo.health_failure`. A payload that does not deserialize is shown in
+`update_health_failed` may be emitted before the UI listens, so it is also in
+`UpdateInfo.health_failure`, which the snapshot carries. A payload that does not deserialize is shown in
 the UI's error banner (the first one per event or channel), not only logged.
 
 **Launcher lines in the log stream.** The launcher's own decisions appear in the same
 stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
-(`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
+(`zebrad started (pid N)`, `stop requested (SIGTERM)`, `restarting zebrad in 4s`,
 `not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
 `Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
@@ -658,29 +656,22 @@ and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Graceful stop with `LAUNCHER_STDIN_CLOSE=1` (zebrad started with `--shutdown-on-stdin-close`: fake-zebrad, or a zebrad with the proposed upstream flag) | close stdin | close stdin | close stdin |
-| Graceful stop otherwise (the pinned zebrad today) | `SIGTERM` | `SIGTERM` | none: the Job Object is terminated at once |
+| Graceful stop | `SIGTERM` | `SIGTERM` | none: the Job Object is terminated at once |
 | Escalation after the grace period (default 60 s) | `SIGKILL` to the process group, `wait()` | `SIGKILL` to the process group, `wait()` | `TerminateJobObject`, wait |
 | Launcher exits | the exit flow stops zebrad first; `PR_SET_PDEATHSIG(SIGTERM)` covers a crash | the exit flow stops zebrad first; after a crash zebrad runs on until the next launch finds it through the pidfile | `KILL_ON_JOB_CLOSE` on the per-zebrad Job Object |
 | Stale zebrad on start | pidfile | pidfile | pidfile |
 | Process tree for resource monitoring ([RESOURCES.md](RESOURCES.md)) | from a `/proc` scan every 5 s: the root (checked once against the spawn time), its process group, children of members by parent link (started no earlier than the parent) and members seen before; read parent first | the same rules through libproc: the root, its process group (`proc_listpgrppids`), children of members by parent link (`proc_listchildpids`) and members seen before; `proc_pidinfo(PROC_PIDTASKALLINFO)` for the parent, group and start time, `PROC_PIDTBSDINFO` for a zombie | the job: its process list (`JobObjectBasicProcessIdList`, nested jobs included), each pid checked with `IsProcessInJob` and a zero wait; no parent links. The probe holds the job through a `Weak` for one read at a time, and dropping the run's handle terminates a kill-on-close job, so what is left in it dies at `finalize` even while a read holds the job |
 | CPU, memory, disk I/O and counts of the tree | `stat` (utime + stime, and cutime + cstime of the reaped children), `status` (VmRSS, VmHWM), `io` (read_bytes, and write_bytes less cancelled_write_bytes, floored at 0: see [Disk I/O](RESOURCES.md#disk-io)), the entries of `fd`; the computer from `/proc/stat` and `/proc/meminfo` | `proc_pid_rusage(RUSAGE_INFO_V4)`: user + system time and the reaped children's (Mach ticks × `mach_timebase_info`; not read under Rosetta), the physical footprint and its lifetime peak, disk bytes (a departed member's are lost with it, as XNU rolls up none); threads from `PROC_PIDTASKALLINFO`, open files from `PROC_PIDLISTFDS`; the computer from `HOST_CPU_LOAD_INFO`, `HOST_VM_INFO64`, `hw.memsize`, `vm.swapusage` and `kern.memorystatus_vm_pressure_level` | CPU and all I/O from the job's `JobObjectBasicAndIoAccountingInformation`, exited processes included; per process `GetProcessTimes`, `K32GetProcessMemoryInfo` (working set, its peak, `PrivateUsage`), `GetProcessIoCounters` and `GetProcessHandleCount`, no threads; the computer from `GetSystemTimes` (one processor group only: above one, the computer's CPU is not read), `GetActiveProcessorCount` and `K32GetPerformanceInfo` (memory and commit) |
 
-- **Stdin-close shutdown** is a proposed upstream, opt-in zebrad flag: zebrad shuts down
-  when its stdin reaches EOF and logs `stdin closed, starting shutdown` (target
-  `zebrad::signal`). It is one mechanism on every OS, and a launcher crash closes the
-  pipe too. Windows needs it because zebrad there only handles Ctrl-C, which a
-  console-less GUI parent cannot deliver reliably. The pinned zebrad does not have the
-  flag yet, so the launcher passes it only when `LAUNCHER_STDIN_CLOSE=1` is set
-  ([DEVELOPMENT.md](DEVELOPMENT.md#run-the-app)); fake-zebrad implements it. Until then a
-  stop on Windows is a hard stop: zebrad is terminated without running its shutdown (no
-  `stopping zebrad` lines), and the UI does not label it differently.
+- **No graceful stop on Windows:** zebrad there only handles Ctrl-C, which a
+  console-less GUI parent cannot deliver reliably, so a stop is a hard stop: zebrad is
+  terminated without running its shutdown (no `stopping zebrad` lines), and the UI does
+  not label it differently.
 - **Windows Job Object:** one per zebrad, created with `CREATE_SUSPENDED` → assign →
   resume, as `zebra-test`'s `process_group/windows.rs` does. The launcher itself is never
   in a job (that would kill the NSIS updater and browsers it opened). `KILL_ON_JOB_CLOSE`
-  is always set today (`ZebradCommand::kill_on_launcher_exit`); once the pinned zebrad has
-  stdin-close it can be dropped, so a launcher crash lets zebrad shut down through stdin
-  EOF while the job stays for escalation. `CREATE_NO_WINDOW` is kept.
+  is always set, so zebrad dies with the launcher, also after a crash. `CREATE_NO_WINDOW`
+  is kept.
 - **Stale process:** an orphan cannot be adopted, because its pipes are gone. On startup
   the user chooses "wait for it to exit" or "kill". While `Status.stale` shows it, the
   supervisor checks every second whether it is still alive and clears the field once it
@@ -854,7 +845,7 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 
 | Command | Returns | Does |
 | --- | --- | --- |
-| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound; 0 as a lower bound when the state folder cannot be read), done once per session |
+| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor) |
 | `pick_data_dir` | `Option<String>` | the native folder picker |
 | `pick_program` | `Option<String>` | the native file picker, for a node's program |
 | `check_program(kind, path)` | `String` (the version) | `impls::check_program`: runs a picked file with `--version` as `add_node` and `update_node` do, and gives its version or why a node of `kind` cannot take it |
@@ -864,10 +855,8 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable, that a `state` folder in it holds only a node's chain state (deleting the node's data deletes it whole), and that it is not another node's; saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier. Settings stays mounted, so it reads it each time its page comes on screen, and while it is, when the folder changes or Delete node data ends |
 | `node_ids_with_files` | `Vec<NodeId>` | read-only: the ids whose folder is in `<app data>/nodes` (`nodes::ids_with_files`), which `add_node` gives no new node, so a removed node's kept folder holds its id back; the add-node dialog reads them each time it opens and shows the id and folder `add_node` gives, not a kept one; nothing when the folder cannot be read |
-| `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
-| `delete_legacy_state` | `u64` (bytes freed) | removes `dirs::cache_dir()/zebra/state` only (the peer cache stays), with the rules of `delete_node_data` and the zebra cache dir as the only root; refuses when a node's own state dir is inside that cache dir |
-| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: refused, with nothing deleted, while the node's pid file names a live zebrad from an earlier launcher run (on macOS one outlives a force quit), which has the chain open, so the deletion would free none of its space (the error names the node's program, zakurad for a Zakura node, and its pid); otherwise removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own, those in every folder under `<app data>/nodes`, and those of removals `deleting.json` names) or the next deletion removes what was left there; a chain on a disk of its own, mounted at the state (or where a `state` link leads) or at zebrad's database folder `state/state`, is emptied where it is instead (but for the `lost+found` at the top of the disk, which belongs to the filesystem and only root can delete) and stays mounted, as a mount point cannot be renamed and one below the state would move into `state.deleting` with it, leaving zebrad's next start to make its chain on another disk; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the Alerts task forgets the node's sync record, so its next start is a first start (what it raised stays raised), and the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the node and its history all the same, then fails. A node whose data folder is missing (its disk unplugged, or the mount or share it is in not mounted) fails it with nothing deleted, its history included, rather than freeing 0 bytes: the chain on that disk stays. A data folder that is itself a mount point is an empty folder while unmounted, so it is not caught: the call frees 0 bytes and forgets the history |
-| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log (the values of credential keys redacted in both), then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
+| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: refused, with nothing deleted, while the node's pid file names a live zebrad from an earlier launcher run (on macOS one outlives a force quit), which has the chain open, so the deletion would free none of its space (the error names the node's program, zakurad for a Zakura node, and its pid); otherwise removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own, those in every folder under `<app data>/nodes`, and those of removals `deleting.json` names) or the next deletion removes what was left there; a chain on a disk of its own, mounted at the state (or where a `state` link leads) or at zebrad's database folder `state/state`, is emptied where it is instead (but for the `lost+found` at the top of the disk, which belongs to the filesystem and only root can delete) and stays mounted, as a mount point cannot be renamed and one below the state would move into `state.deleting` with it, leaving zebrad's next start to make its chain on another disk; the bytes are 0 (unknown), never from a walk of the whole state. Then the Alerts task forgets the node's sync record, so its next start is a first start (what it raised stays raised), and the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the node and its history all the same, then fails. A node whose data folder is missing (its disk unplugged, or the mount or share it is in not mounted) fails it with nothing deleted, its history included, rather than freeing 0 bytes: the chain on that disk stays. A data folder that is itself a mount point is an empty folder while unmounted, so it is not caught: the call frees 0 bytes and forgets the history |
+| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status (with any stale zebrad), node statistics, the problem of Zeal's RPC calls to it, its newest resource sample, `zebrad.toml` and the last 200 lines of its log (the values of credential keys redacted in both), then the computer's newest sample; structured values as pretty JSON; never the RPC cookie |
 | `complete_first_run` | `()` | sets `first_run_done`; from then on the nodes that start at launch do |
 
 No node is started before the first run is complete: `firstrun::start_allowed` is the
@@ -1465,8 +1454,7 @@ loop.
 
 ## The herd
 
-The nodes Zeal runs check each other ([HERD.md](HERD.md); the agreement core of its phases
-H1 and H2 is built, and its "Built so far" section lists where the code differs). For each
+The nodes Zeal runs check each other ([HERD.md](HERD.md); its agreement core is built). For each
 network, from every witness node's best block, Zeal says in one sentence whether the nodes are
 on one chain, and which are behind, stuck or on another branch.
 
@@ -1610,7 +1598,7 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
   -> NodeControl::before_install, outside that cap: the history recorder closes the runs that
      stopped and writes and syncs its files (RecorderHandle::checkpoint, at most 10 s), which
      the Windows installer's exit skips
-  -> write <config>/pending_update_check {from, to, zebrad_was_running, running_nodes}
+  -> write <config>/pending_update_check {from, to, running_nodes}
   -> Update::install -> exit::restart: the exit flow, then Tauri's restart
      (Windows: the installer exits the app)
 stop fails -> start the nodes again that ran, Error
@@ -1628,11 +1616,10 @@ The launcher verifies the package once, right before stopping zebrad; the plugin
 verifies inside `download` and `install`. The marker is written only after zebrad
 stopped, so a crash or failed stop before the install leaves no marker behind.
 
-At the next launch, if `pending_update_check` exists, the health gate retains its launcher
-version check: the newly installed launcher version, or a newer one the user installed
-since, must be running. Every node the marker lists as running
-(`PendingUpdate::nodes_to_check`: a marker from a single-node launcher means the first
-node, and a node removed since is left out) must also reach `Running` with an RPC address
+At the next launch, if `pending_update_check` exists, the health gate checks the launcher
+version: the newly installed launcher version, or a newer one the user installed since,
+must be running. Every node the marker lists as running (`PendingUpdate::running_nodes`;
+a node removed since is left out) must also reach `Running` with an RPC address
 within 5 minutes, each checked side by side and started first unless it starts at launch
 by itself. A node that had halted at its end of support is not in the list. The 5 minutes
 count only the time the computer is awake: the gate counts them in steps of at most 10 s,
@@ -1661,7 +1648,7 @@ when the update did not complete), and recovery hints:
 | a stale zebrad (`Status.stale`) still blocks the start at the limit, or blocked it and exited while the node stayed stopped; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
-(and the restart after a failed install) emits `stale_process` like the start at launch,
+(and the restart after a failed install) shows it in `Status.stale` like the start at launch,
 the gate waits for the user to resolve it, and the 5 minutes start again once a start goes
 ahead. One that exits by itself (or is ended outside Zeal) leaves the node stopped: nothing
 starts it again, so the gate keeps its time limit and then says the node was not started.
@@ -1816,5 +1803,3 @@ Nightly have manual bump scripts, not a new automatic bumping bot.
 Routine choices: minimal managed `zebrad.toml`; an app-owned state dir chosen at first
 run, never reusing a CLI zebrad's state; `zcashd_compat` unsupported; a GitHub App token
 for the existing Stable watcher PRs.
-
-The full plan these decisions come from is [PLAN.md](PLAN.md).

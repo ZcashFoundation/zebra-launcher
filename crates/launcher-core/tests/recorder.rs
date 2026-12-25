@@ -3884,7 +3884,7 @@ fn perf_block(height: u32, at_ms: u64) -> PerfBlock {
 }
 
 /// Perf records go to a file per network and UTC day and read back as they were; a torn last
-/// line is skipped and the next write starts a new line; past 31 days a day's file goes, and
+/// line is skipped and the next write starts a new line; past 7 days a day's file goes, and
 /// the files kept are counted.
 #[test]
 fn perf_records_round_trip_and_a_torn_line_is_skipped() {
@@ -3919,7 +3919,11 @@ fn perf_records_round_trip_and_a_torn_line_is_skipped() {
     assert_eq!(read(Network::Mainnet, 0), [a, b.clone(), d.clone()]);
 
     let mut pruned = store::Pruned::default();
-    let kept = store::prune_perf(&perf, T0 + 32 * 86_400, &mut pruned);
+    let kept = store::prune_perf(
+        &perf,
+        T0 + launcher_core::perf::summary::KEEP_MS / 1000 + 86_400,
+        &mut pruned,
+    );
     assert_eq!(pruned.removed.len(), 2, "{pruned:?}");
     assert_eq!(read(Network::Mainnet, 0), [b, d]);
     let len = fs::metadata(&second).expect("kept").len();

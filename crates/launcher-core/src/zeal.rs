@@ -22,7 +22,6 @@ use crate::{
         self, AlertsConfig, Forget, NotifierHealth,
         notifier::{self, NotifierConfig, UrlOverride},
     },
-    firstrun::SizeCache,
     follow::FollowConfig,
     geo::GeoHandle,
     herd::{HerdConfig, HerdHandle},
@@ -82,10 +81,6 @@ pub struct Zeal {
     pub perf: watch::Receiver<Arc<crate::perf::summary::PerfPages>>,
     /// The webhook's health, with what its outbox holds.
     pub notifier: watch::Receiver<NotifierHealth>,
-    /// The alpha.4 state size, measured once per launcher session by the app's
-    /// `get_first_run_info` and reused by `delete_legacy_state`; the registry shares it for
-    /// removals and `delete_node_data`.
-    pub sizes: Arc<SizeCache>,
     #[cfg(target_os = "linux")]
     pub releases: ReleasesHandle,
 }
@@ -240,12 +235,10 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         None => Default::default(),
     };
 
-    let sizes = Arc::new(SizeCache::default());
     let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| resolver(spec));
     config.customize = customize;
     config.revive = revive;
     config.keep_one = mode == Mode::Desktop;
-    config.sizes = sizes.clone();
     #[cfg(target_os = "linux")]
     let releases = {
         let mut releases = ReleasesConfig::new(&paths);
@@ -340,7 +333,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         status,
         perf: pages,
         notifier,
-        sizes,
         #[cfg(target_os = "linux")]
         releases,
     })

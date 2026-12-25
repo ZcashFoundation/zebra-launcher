@@ -1,5 +1,5 @@
 //! First-run data handling: where the chain state goes, how much room there
-//! is, leftovers from the v0.0.0-alpha.4 prototype, and deleting the state.
+//! is, and deleting the state.
 //!
 //! Everything here is plain blocking filesystem code; the Tauri commands run
 //! it off the async runtime and check that zebrad is stopped first. Nothing
@@ -11,26 +11,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{FirstRunInfo, ImportOutcome, LegacyInstall, Settings};
+use launcher_types::{FirstRunInfo, Settings};
 
 use crate::paths::Paths;
 
 /// How many directory entries [`dir_size`] looks at before it gives up and
 /// reports a lower bound. A synced Mainnet state has tens of thousands of
-/// files, so a large state may be reported as "at least" its counted size;
-/// the first-run flow only needs the order of magnitude.
+/// files, so a large state may be reported as "at least" its counted size.
 pub const SIZE_WALK_LIMIT: usize = 50_000;
 
 /// The name of the chain state directory, both in zebrad's cache directory
 /// and in the launcher's data directories.
 const STATE_DIR_NAME: &str = "state";
 
-/// What the first-run flow shows. `legacy` comes from [`detect_legacy`].
-pub fn first_run_info(
-    paths: &Paths,
-    settings: &Settings,
-    legacy: Option<LegacyInstall>,
-) -> FirstRunInfo {
+/// What the first-run flow shows.
+pub fn first_run_info(paths: &Paths, settings: &Settings) -> FirstRunInfo {
     let free_bytes_at_default = match free_space(paths.data_dir()) {
         Ok(bytes) => Some(bytes),
         Err(err) => {
@@ -42,7 +37,6 @@ pub fn first_run_info(
         is_first_run: !settings.first_run_done,
         default_data_dir: paths.data_dir().display().to_string(),
         free_bytes_at_default,
-        legacy,
     }
 }
 
@@ -395,62 +389,10 @@ pub fn dir_size(dir: &Path, limit: usize, measure: Measure) -> io::Result<(u64, 
     Ok((total, false))
 }
 
-/// Remembers the size of one directory for a launcher session, so the
-/// first-run flow does not walk the alpha.4 state on every call.
-///
-/// The first directory measured through [`SizeCache::size`] is kept; other
-/// directories are measured every time. Without locks: a
-/// [`tokio::sync::OnceCell`] is set once, and two concurrent first calls at
-/// worst both walk the directory.
-#[derive(Debug, Default)]
-pub struct SizeCache {
-    cell: tokio::sync::OnceCell<(PathBuf, (u64, bool))>,
-}
-
-impl SizeCache {
-    /// The length of the files in `dir` as [`dir_size`] with [`SIZE_WALK_LIMIT`] reports it,
-    /// from the cache when `dir` was measured before. A `dir` that cannot be read is a lower
-    /// bound of 0: its size is unknown.
-    pub fn size(&self, dir: &Path) -> (u64, bool) {
-        if let Some(size) = self.cached(dir) {
-            return size;
-        }
-        let size = dir_size(dir, SIZE_WALK_LIMIT, Measure::Length).unwrap_or((0, true));
-        // Already holding another directory: this one is not kept.
-        let _ = self.cell.set((dir.to_path_buf(), size));
-        size
-    }
-
-    /// The remembered size of `dir`, if it was measured.
-    pub fn cached(&self, dir: &Path) -> Option<(u64, bool)> {
-        self.cell
-            .get()
-            .filter(|(cached, _)| cached == dir)
-            .map(|(_, size)| *size)
-    }
-}
-
-/// Where the v0.0.0-alpha.4 prototype left its files.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LegacyLocations {
-    /// The directory of the running executable: alpha.4 kept `zebrad.toml`
-    /// next to it.
-    pub exe_dir: Option<PathBuf>,
-    /// zebrad's default `state.cache_dir`, `dirs::cache_dir()/zebra`, which
-    /// alpha.4's zebrad used for the chain state.
-    pub zebra_cache_dir: Option<PathBuf>,
-}
-
-impl LegacyLocations {
-    /// The locations for this machine and user.
-    pub fn current() -> Self {
-        Self {
-            exe_dir: std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf)),
-            zebra_cache_dir: dirs::cache_dir().map(|dir| dir.join("zebra")),
-        }
-    }
+/// zebrad's default `state.cache_dir`, `dirs::cache_dir()/zebra`, whose shared peer file a node
+/// moving to a peer cache of its own starts from.
+pub fn zebra_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("zebra"))
 }
 
 /// `path` with symbolic links resolved, as far as it exists: the nearest
@@ -469,156 +411,10 @@ pub fn resolve(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Looks for alpha.4 leftovers: a `zebrad.toml` in `exe_dir`, or a
-/// `zebra_cache_dir` holding a `state` directory. The state size is counted
-/// up to [`SIZE_WALK_LIMIT`] entries, once per `sizes` cache.
-///
-/// `current_state_dir` is the launcher's own `state.cache_dir`: when it lies
-/// inside the zebra cache directory (the user chose that location, possibly
-/// through a symbolic link), the state there is the launcher's and is not
-/// reported. Both paths are compared with links resolved.
-pub fn detect_legacy(
-    locations: &LegacyLocations,
-    current_state_dir: &Path,
-    sizes: &SizeCache,
-) -> Option<LegacyInstall> {
-    let config_file = locations
-        .exe_dir
-        .as_deref()
-        .map(|dir| dir.join("zebrad.toml"))
-        .filter(|file| file.is_file());
-    let current_state_dir = resolve(current_state_dir);
-    let state_dir = locations
-        .zebra_cache_dir
-        .as_deref()
-        .filter(|dir| dir.join(STATE_DIR_NAME).is_dir())
-        .filter(|dir| !current_state_dir.starts_with(resolve(dir)))
-        .map(Path::to_path_buf);
-    if config_file.is_none() && state_dir.is_none() {
-        return None;
-    }
-    let (state_bytes, state_bytes_is_lower_bound) = match &state_dir {
-        Some(dir) => sizes.size(&dir.join(STATE_DIR_NAME)),
-        None => (0, false),
-    };
-    Some(LegacyInstall {
-        config_file: config_file.map(|file| file.display().to_string()),
-        state_dir: state_dir.map(|dir| dir.display().to_string()),
-        state_bytes,
-        state_bytes_is_lower_bound,
-    })
-}
-
-/// Moves `<from>/state` (alpha.4's chain state in zebrad's cache directory)
-/// to `<to>/state`, where `to` is the launcher's `state.cache_dir`.
-///
-/// The caller must make sure no zebrad uses either directory; the app only
-/// allows this while its zebrad is stopped. The move is a rename, so it only
-/// works within one volume. Across volumes it fails with
-/// [`io::ErrorKind::CrossesDevices`] and a message asking the user to move
-/// the folder by hand: the state is never copied behind the user's back.
-/// It also refuses when `<to>/state` already holds something.
-pub fn import_legacy_state(from: &Path, to: &Path) -> io::Result<ImportOutcome> {
-    import_with(from, to, |source, target| fs::rename(source, target))
-}
-
-fn import_with(
-    from: &Path,
-    to: &Path,
-    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<ImportOutcome> {
-    let source = from.join(STATE_DIR_NAME);
-    if !source.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("there is no chain state at {}", source.display()),
-        ));
-    }
-    let target = to.join(STATE_DIR_NAME);
-    // Compared with links resolved, so a directory is never moved into itself
-    // through a symbolic link.
-    let (resolved_source, resolved_target) = (resolve(&source), resolve(&target));
-    if resolved_target.starts_with(&resolved_source)
-        || resolved_source.starts_with(&resolved_target)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} and {} overlap; choose another data directory",
-                source.display(),
-                target.display()
-            ),
-        ));
-    }
-    // An empty target (left by an earlier run) is replaced, but only removed
-    // right before the rename, and put back if the rename fails.
-    let empty_target = match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_dir() && fs::read_dir(&target)?.next().is_none() => true,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} already holds chain state; delete the node data first or leave the old state where it is",
-                    target.display()
-                ),
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
-    fs::create_dir_all(to)?;
-    // Renaming onto an empty directory fails on some platforms.
-    if empty_target {
-        fs::remove_dir(&target)?;
-    }
-    let renamed = rename(&source, &target);
-    if renamed.is_err()
-        && empty_target
-        && let Err(err) = fs::create_dir(&target)
-    {
-        tracing::warn!(%err, dir = %target.display(), "could not restore the empty state directory");
-    }
-    match renamed {
-        Ok(()) => {
-            tracing::info!(from = %source.display(), to = %target.display(), "moved the alpha.4 chain state");
-            Ok(ImportOutcome {
-                from: source.display().to_string(),
-                to: target.display().to_string(),
-            })
-        }
-        Err(err) if is_cross_device(&err) => Err(io::Error::new(
-            io::ErrorKind::CrossesDevices,
-            format!(
-                "{} is on another drive than {}, so it cannot be moved instantly, and the launcher does not copy hundreds of GB on its own. \
-                 With the node stopped, move the folder by hand to {}, or choose a data directory on the same drive.",
-                source.display(),
-                to.display(),
-                target.display()
-            ),
-        )),
-        Err(err) => Err(err),
-    }
-}
-
-/// True for the "rename across volumes" error of every platform.
-fn is_cross_device(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::CrossesDevices {
-        return true;
-    }
-    #[cfg(unix)]
-    let code = nix::errno::Errno::EXDEV as i32;
-    #[cfg(windows)]
-    let code = windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE as i32;
-    err.raw_os_error() == Some(code)
-}
-
 /// Deletes the chain state directory `state_dir` and returns how many bytes
-/// it held as far as `sizes` knows them. Only the state goes: config, logs
-/// and the RPC cookie stay.
-///
-/// The directory is not walked just to report its size (a synced state is
-/// hundreds of GB in tens of thousands of files): when `sizes` has not
-/// measured `state_dir`, the result is 0, meaning "unknown".
+/// it held, always 0 ("unknown"): the directory is not walked just to report
+/// its size (a synced state is hundreds of GB in tens of thousands of files).
+/// Only the state goes: config, logs and the RPC cookie stay.
 ///
 /// Refuses unless `state_dir` is named `state` and lies strictly inside one
 /// of `allowed_roots` (the launcher's data directory and the data directory
@@ -633,11 +429,7 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// mounted, and the chain on it stays. A data folder that is itself a mount
 /// point is an empty folder while unmounted, so it is not caught. The caller
 /// makes sure zebrad is stopped.
-pub fn delete_node_data(
-    state_dir: &Path,
-    allowed_roots: &[&Path],
-    sizes: &SizeCache,
-) -> io::Result<u64> {
+pub fn delete_node_data(state_dir: &Path, allowed_roots: &[&Path]) -> io::Result<u64> {
     if let Some(data_dir) = state_dir.parent().filter(|dir| !dir.as_os_str().is_empty())
         && matches!(fs::metadata(data_dir), Err(err) if err.kind() == io::ErrorKind::NotFound)
     {
@@ -649,53 +441,7 @@ pub fn delete_node_data(
             ),
         ));
     }
-    delete_state_dir(
-        state_dir,
-        allowed_roots,
-        sizes,
-        "the launcher's data directories",
-    )
-}
-
-/// Deletes the alpha.4 chain state, `<zebra_cache_dir>/state`, and returns
-/// how many bytes it held as far as `sizes` knows them (0 for unknown), like
-/// [`delete_node_data`]. The rest of the zebra cache directory (the peer
-/// cache) stays.
-///
-/// The same safety rules as [`delete_node_data`] apply, with
-/// `zebra_cache_dir` (zebrad's default cache directory) as the only allowed
-/// root: the directory must be named `state` and lie strictly inside it after
-/// resolving symbolic links. It also refuses when one of `current_state_dirs`,
-/// the nodes' own `state.cache_dir`, lies inside the zebra cache directory or
-/// contains the state to delete: that state is the launcher's, which
-/// [`detect_legacy`] does not report as a leftover either. A missing directory
-/// frees 0 bytes. The caller makes sure zebrad is stopped.
-pub fn delete_legacy_state(
-    zebra_cache_dir: &Path,
-    current_state_dirs: &[&Path],
-    sizes: &SizeCache,
-) -> io::Result<u64> {
-    let state_dir = zebra_cache_dir.join(STATE_DIR_NAME);
-    for current_state_dir in current_state_dirs {
-        let current = resolve(current_state_dir);
-        if current.starts_with(resolve(zebra_cache_dir))
-            || resolve(&state_dir).starts_with(&current)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to delete {}: the launcher keeps its own chain state there",
-                    state_dir.display()
-                ),
-            ));
-        }
-    }
-    delete_state_dir(
-        &state_dir,
-        &[zebra_cache_dir],
-        sizes,
-        "zebrad's default cache directory",
-    )
+    delete_state_dir(state_dir, allowed_roots)
 }
 
 /// The name a chain state is renamed to before it is deleted, next to it.
@@ -721,7 +467,7 @@ pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Resul
 }
 
 /// Deletes `state_dir` if it is a `state` directory strictly inside one of
-/// `allowed_roots` (described as `roots_text` in the refusal). A `state` that
+/// `allowed_roots`. A `state` that
 /// is a link goes with the folder it leads to: a link to nothing would keep
 /// zebrad from making its state again.
 ///
@@ -737,17 +483,12 @@ pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Resul
 /// would move into the trash with it, leaving zebrad's next start to make
 /// its chain on another disk. The `lost+found` at the top of such a disk
 /// stays: it belongs to the filesystem, and only root can delete it.
-fn delete_state_dir(
-    state_dir: &Path,
-    allowed_roots: &[&Path],
-    sizes: &SizeCache,
-    roots_text: &str,
-) -> io::Result<u64> {
+fn delete_state_dir(state_dir: &Path, allowed_roots: &[&Path]) -> io::Result<u64> {
     let refuse = || {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "refusing to delete {}: it is not a state directory inside {roots_text}",
+                "refusing to delete {}: it is not a state directory inside the launcher's data directories",
                 state_dir.display()
             ),
         )
@@ -789,16 +530,12 @@ fn delete_state_dir(
     if !strictly_inside(&resolved, allowed_roots) {
         return Err(refuse());
     }
-    let bytes = sizes
-        .cached(state_dir)
-        .or_else(|| sizes.cached(&resolved))
-        .map_or(0, |(bytes, _)| bytes);
     let parent = resolved.parent().ok_or_else(refuse)?;
     let state_is_mount = is_mount_point(&resolved, parent)?;
     if state_is_mount || is_mount_point(&resolved.join(STATE_DIR_NAME), &resolved)? {
         empty_keeping_mounts(&resolved, state_is_mount)?;
-        tracing::info!(dir = %resolved.display(), bytes, "emptied a chain state directory on a disk of its own");
-        return Ok(bytes);
+        tracing::info!(dir = %resolved.display(), "emptied a chain state directory on a disk of its own");
+        return Ok(0);
     }
     // A link moves as itself, still leading to the folder.
     fs::rename(state_dir, &trash)?;
@@ -808,8 +545,8 @@ fn delete_state_dir(
     } else {
         fs::remove_dir_all(&trash)?;
     }
-    tracing::info!(dir = %resolved.display(), bytes, "deleted a chain state directory");
-    Ok(bytes)
+    tracing::info!(dir = %resolved.display(), "deleted a chain state directory");
+    Ok(0)
 }
 
 /// Like [`delete_node_data`], also refusing any resolved target inside `forbidden_roots` (such as
@@ -821,7 +558,6 @@ pub fn delete_node_data_excluding(
     allowed_roots: &[&Path],
     forbidden_roots: &[&Path],
     other_states: &[&Path],
-    sizes: &SizeCache,
 ) -> io::Result<u64> {
     if let Ok(resolved) = state_dir.canonicalize() {
         for other in other_states {
@@ -852,7 +588,7 @@ pub fn delete_node_data_excluding(
             }
         }
     }
-    delete_node_data(state_dir, allowed_roots, sizes)
+    delete_node_data(state_dir, allowed_roots)
 }
 
 /// Deletes what a deletion cut short left in `trash`: the rest of a state,
@@ -1060,7 +796,7 @@ mod tests {
         let dir = tempdir();
         let paths = Paths::under(dir.path());
         paths.ensure_dirs().expect("dirs");
-        let info = first_run_info(&paths, &Settings::default(), None);
+        let info = first_run_info(&paths, &Settings::default());
         assert!(info.is_first_run);
         assert_eq!(
             info.default_data_dir,
@@ -1071,7 +807,7 @@ mod tests {
             first_run_done: true,
             ..Settings::default()
         };
-        assert!(!first_run_info(&paths, &done, None).is_first_run);
+        assert!(!first_run_info(&paths, &done).is_first_run);
     }
 
     #[test]
@@ -1115,8 +851,7 @@ mod tests {
     }
 
     /// A folder that cannot be read has no size, not 0: the history leaves the chain's size
-    /// unknown, and the first run shows a lower bound. A folder below it that cannot be read
-    /// is skipped.
+    /// unknown. A folder below it that cannot be read is skipped.
     #[cfg(unix)]
     #[test]
     fn an_unreadable_folder_has_no_size() {
@@ -1143,14 +878,12 @@ mod tests {
         );
         lock(&state, 0o000);
         let unreadable = dir_size(&state, usize::MAX, Measure::Allocated);
-        let cached = SizeCache::default().size(&state);
         lock(&state, 0o700);
         lock(&locked, 0o700);
         assert_eq!(
             unreadable.map_err(|err| err.kind()),
             Err(io::ErrorKind::PermissionDenied)
         );
-        assert_eq!(cached, (0, true), "a lower bound of 0");
     }
 
     /// A sparse file's length counts its holes; the space allocated to it does not. The
@@ -1211,185 +944,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_alpha4_leftovers() {
-        let dir = tempdir();
-        let exe_dir = dir.path().join("app");
-        let cache = dir.path().join("cache/zebra");
-        fs::create_dir_all(&exe_dir).expect("mkdir");
-        let locations = LegacyLocations {
-            exe_dir: Some(exe_dir.clone()),
-            zebra_cache_dir: Some(cache.clone()),
-        };
-        let ours = dir.path().join("launcher/data/state");
-        let sizes = SizeCache::default();
-        assert_eq!(detect_legacy(&locations, &ours, &sizes), None);
-
-        // A cache dir without `state` (only a peer cache) is not reported.
-        write_file(&cache.join("network/mainnet.peers"), 5);
-        assert_eq!(detect_legacy(&locations, &ours, &sizes), None);
-
-        write_file(&cache.join("state/v27/mainnet/000001.sst"), 100);
-        write_file(&exe_dir.join("zebrad.toml"), 3);
-        let found = detect_legacy(&locations, &ours, &sizes).expect("found");
-        assert_eq!(
-            found,
-            LegacyInstall {
-                config_file: Some(exe_dir.join("zebrad.toml").display().to_string()),
-                state_dir: Some(cache.display().to_string()),
-                state_bytes: 100,
-                state_bytes_is_lower_bound: false,
-            }
-        );
-
-        // The size is counted once per cache.
-        write_file(&cache.join("state/v27/mainnet/000002.sst"), 50);
-        let again = detect_legacy(&locations, &ours, &sizes).expect("found");
-        assert_eq!(again.state_bytes, 100);
-        let fresh = detect_legacy(&locations, &ours, &SizeCache::default()).expect("found");
-        assert_eq!(fresh.state_bytes, 150);
-
-        // The launcher's own state inside the zebra cache dir is not a leftover.
-        let inside = detect_legacy(&locations, &cache.join("state"), &sizes).expect("config only");
-        assert_eq!(inside.state_dir, None);
-        assert!(inside.config_file.is_some());
-    }
-
-    #[test]
-    fn import_moves_the_state_directory() {
-        let dir = tempdir();
-        let from = dir.path().join("cache/zebra");
-        let to = dir.path().join("launcher/data/state");
-        write_file(&from.join("state/v27/mainnet/000001.sst"), 7);
-        write_file(&from.join("network/mainnet.peers"), 1);
-        // An empty target left by an earlier run is replaced.
-        fs::create_dir_all(to.join("state")).expect("mkdir");
-
-        let outcome = import_legacy_state(&from, &to).expect("import");
-        assert_eq!(
-            outcome,
-            ImportOutcome {
-                from: from.join("state").display().to_string(),
-                to: to.join("state").display().to_string(),
-            }
-        );
-        assert!(!from.join("state").exists());
-        assert!(from.join("network/mainnet.peers").exists());
-        assert_eq!(
-            fs::read(to.join("state/v27/mainnet/000001.sst")).expect("moved"),
-            vec![b'x'; 7]
-        );
-
-        // Nothing left to import.
-        let err = import_legacy_state(&from, &to).expect_err("no state");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn import_refuses_a_non_empty_target() {
-        let dir = tempdir();
-        let from = dir.path().join("cache/zebra");
-        let to = dir.path().join("data/state");
-        write_file(&from.join("state/a"), 1);
-        write_file(&to.join("state/b"), 1);
-        let err = import_legacy_state(&from, &to).expect_err("occupied");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert!(from.join("state/a").exists());
-        assert!(to.join("state/b").exists());
-    }
-
-    #[test]
-    fn import_refuses_overlapping_directories() {
-        let dir = tempdir();
-        let from = dir.path().join("zebra");
-        write_file(&from.join("state/a"), 1);
-        let err = import_legacy_state(&from, &from.join("state")).expect_err("overlap");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_data_dirs_are_compared_resolved() {
-        let dir = tempdir();
-        let cache = dir.path().join("cache/zebra");
-        write_file(&cache.join("state/v27/mainnet/000001.sst"), 3);
-        let locations = LegacyLocations {
-            exe_dir: None,
-            zebra_cache_dir: Some(cache.clone()),
-        };
-
-        // The chosen data dir is a link to the zebra cache dir: its state is
-        // the launcher's own, not a leftover, and cannot be imported.
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&cache, &link).expect("symlink");
-        let sizes = SizeCache::default();
-        assert_eq!(detect_legacy(&locations, &link.join("state"), &sizes), None);
-        let err = import_legacy_state(&cache, &link).expect_err("same directory");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-        // A data dir reached through a link into the state itself would move
-        // the state into itself.
-        let into_state = dir.path().join("into-state");
-        std::os::unix::fs::symlink(cache.join("state"), &into_state).expect("symlink");
-        let to = into_state.join("sub");
-        assert_eq!(detect_legacy(&locations, &to.join("state"), &sizes), None);
-        let err = import_legacy_state(&cache, &to).expect_err("into itself");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(cache.join("state/v27/mainnet/000001.sst").is_file());
-        assert!(!cache.join("state/sub").exists());
-
-        // A real directory elsewhere still sees the leftover.
-        let found =
-            detect_legacy(&locations, &dir.path().join("data/state"), &sizes).expect("found");
-        assert_eq!(found.state_dir, Some(cache.display().to_string()));
-    }
-
-    #[test]
-    fn import_across_volumes_asks_for_a_manual_move() {
-        let dir = tempdir();
-        let from = dir.path().join("cache/zebra");
-        let to = dir.path().join("data/state");
-        write_file(&from.join("state/a"), 1);
-        let err = import_with(&from, &to, |_, _| {
-            Err(io::Error::from(io::ErrorKind::CrossesDevices))
-        })
-        .expect_err("cross-device");
-        assert_eq!(err.kind(), io::ErrorKind::CrossesDevices);
-        let message = err.to_string();
-        assert!(message.contains("move the folder by hand"), "{message}");
-        assert!(message.contains(&to.join("state").display().to_string()));
-        assert!(
-            from.join("state/a").exists(),
-            "nothing was copied or removed"
-        );
-
-        // An empty target directory is still there after a failed rename.
-        fs::create_dir_all(to.join("state")).expect("mkdir");
-        let err = import_with(&from, &to, |_, target| {
-            assert!(
-                !target.exists(),
-                "the empty target is removed for the rename"
-            );
-            Err(io::Error::from(io::ErrorKind::CrossesDevices))
-        })
-        .expect_err("cross-device");
-        assert_eq!(err.kind(), io::ErrorKind::CrossesDevices);
-        assert!(to.join("state").is_dir(), "the empty target was restored");
-        assert_eq!(fs::read_dir(to.join("state")).expect("list").count(), 0);
-        assert!(from.join("state/a").exists());
-
-        #[cfg(unix)]
-        let raw = io::Error::from_raw_os_error(nix::errno::Errno::EXDEV as i32);
-        #[cfg(windows)]
-        let raw = io::Error::from_raw_os_error(
-            windows_sys::Win32::Foundation::ERROR_NOT_SAME_DEVICE as i32,
-        );
-        assert!(is_cross_device(&raw));
-        assert!(!is_cross_device(&io::Error::from(
-            io::ErrorKind::PermissionDenied
-        )));
-    }
-
-    #[test]
     fn chosen_dir_refuses_a_state_folder_that_holds_other_files() {
         let dir = tempdir();
         let default = dir.path().join("default");
@@ -1430,20 +984,9 @@ mod tests {
         write_file(&node.rpc_cookie_file(), 1);
         write_file(&node.zebrad_log(), 1);
 
-        // Without a measured size the bytes freed are unknown (0)...
-        let freed =
-            delete_node_data(&state, &[paths.data_dir()], &SizeCache::default()).expect("delete");
+        // The bytes freed are unknown (0).
+        let freed = delete_node_data(&state, &[paths.data_dir()]).expect("delete");
         assert_eq!(freed, 0);
-        assert!(!state.exists());
-        // ...and with one, they are reported without another walk.
-        write_file(&state.join("c"), 5);
-        let sizes = SizeCache::default();
-        assert_eq!(sizes.size(&state), (5, false));
-        write_file(&state.join("d"), 5);
-        assert_eq!(
-            delete_node_data(&state, &[paths.data_dir()], &sizes).expect("delete"),
-            5
-        );
         assert!(!state.exists());
         assert!(node.zebrad_config().exists());
         assert!(node.rpc_cookie_file().exists());
@@ -1451,7 +994,7 @@ mod tests {
         assert!(paths.data_dir().is_dir());
         // Already gone.
         assert_eq!(
-            delete_node_data(&state, &[paths.data_dir()], &sizes).expect("again"),
+            delete_node_data(&state, &[paths.data_dir()]).expect("again"),
             0
         );
     }
@@ -1468,8 +1011,8 @@ mod tests {
         fs::rename(&usb, &away).expect("the disk is unplugged");
 
         // Nothing is there to delete, but the chain is not gone either.
-        let err = delete_node_data(&state, &[data.as_path()], &SizeCache::default())
-            .expect_err("the data folder is missing");
+        let err =
+            delete_node_data(&state, &[data.as_path()]).expect_err("the data folder is missing");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(
             err.to_string().contains(&data.display().to_string()),
@@ -1481,92 +1024,9 @@ mod tests {
         // A state zebrad has not made yet frees 0 bytes.
         fs::remove_dir_all(&state).expect("no state yet");
         assert_eq!(
-            delete_node_data(&state, &[data.as_path()], &SizeCache::default())
-                .expect("not made yet"),
+            delete_node_data(&state, &[data.as_path()]).expect("not made yet"),
             0
         );
-    }
-
-    #[test]
-    fn delete_legacy_removes_only_the_old_state() {
-        let dir = tempdir();
-        let cache = dir.path().join("cache/zebra");
-        let ours = dir.path().join("launcher/data/state");
-        write_file(&cache.join("state/v27/mainnet/000001.sst"), 100);
-        write_file(&cache.join("network/mainnet.peers"), 5);
-        write_file(&ours.join("v27/mainnet/a.sst"), 1);
-        let locations = LegacyLocations {
-            exe_dir: None,
-            zebra_cache_dir: Some(cache.clone()),
-        };
-
-        // The size measured by the detection is what is reported.
-        let sizes = SizeCache::default();
-        let found = detect_legacy(&locations, &ours, &sizes).expect("found");
-        assert_eq!(found.state_bytes, 100);
-        assert_eq!(
-            delete_legacy_state(&cache, &[&ours], &sizes).expect("delete"),
-            100
-        );
-        assert!(!cache.join("state").exists());
-        assert!(cache.join("network/mainnet.peers").exists());
-        assert!(ours.join("v27/mainnet/a.sst").exists());
-        assert_eq!(detect_legacy(&locations, &ours, &sizes), None);
-
-        // Already gone; without a measured size the bytes are unknown (0).
-        assert_eq!(
-            delete_legacy_state(&cache, &[&ours], &sizes).expect("again"),
-            0
-        );
-        write_file(&cache.join("state/x"), 3);
-        assert_eq!(
-            delete_legacy_state(&cache, &[&ours], &SizeCache::default()).expect("unmeasured"),
-            0
-        );
-        assert!(!cache.join("state").exists());
-    }
-
-    #[test]
-    fn delete_legacy_refuses_the_launchers_own_state() {
-        let dir = tempdir();
-        let sizes = SizeCache::default();
-        let cache = dir.path().join("cache/zebra");
-        write_file(&cache.join("state/a"), 1);
-
-        // The launcher's data directory is the zebra cache dir, or inside it.
-        for ours in [cache.join("state"), cache.join("mine/state")] {
-            let err = delete_legacy_state(&cache, &[&ours], &sizes).expect_err("ours");
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-            assert!(cache.join("state/a").exists());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn delete_legacy_resolves_links() {
-        let dir = tempdir();
-        let sizes = SizeCache::default();
-        let cache = dir.path().join("cache/zebra");
-        let ours = dir.path().join("data/state");
-        fs::create_dir_all(&cache).expect("mkdir");
-
-        // `state` is a link out of the cache dir: refused, nothing deleted.
-        let elsewhere = dir.path().join("elsewhere/state");
-        write_file(&elsewhere.join("a"), 1);
-        std::os::unix::fs::symlink(&elsewhere, cache.join("state")).expect("symlink");
-        let err = delete_legacy_state(&cache, &[&ours], &sizes).expect_err("link out");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert!(elsewhere.join("a").exists());
-        fs::remove_file(cache.join("state")).expect("unlink");
-
-        // The launcher's data dir is a link to the zebra cache dir.
-        write_file(&cache.join("state/b"), 1);
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&cache, &link).expect("symlink");
-        let err =
-            delete_legacy_state(&cache, &[&link.join("state")], &sizes).expect_err("ours via link");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert!(cache.join("state/b").exists());
     }
 
     #[cfg(unix)]
@@ -1579,7 +1039,7 @@ mod tests {
         let state = root.join("state");
         std::os::unix::fs::symlink(&chain, &state).expect("symlink");
 
-        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        delete_node_data(&state, &[root.as_path()]).expect("delete");
         assert!(!chain.exists(), "the chain is freed");
         assert_eq!(
             fs::symlink_metadata(&state).map_err(|err| err.kind()).err(),
@@ -1602,7 +1062,7 @@ mod tests {
         let not_found = |path: &Path| fs::symlink_metadata(path).map_err(|err| err.kind()).err();
 
         assert_eq!(
-            delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete"),
+            delete_node_data(&state, &[root.as_path()]).expect("delete"),
             0
         );
         assert_eq!(
@@ -1618,8 +1078,7 @@ mod tests {
         fs::create_dir_all(&elsewhere).expect("mkdir");
         let outside = elsewhere.join("state");
         std::os::unix::fs::symlink(elsewhere.join("gone"), &outside).expect("symlink");
-        let err = delete_node_data(&outside, &[root.as_path()], &SizeCache::default())
-            .expect_err("outside");
+        let err = delete_node_data(&outside, &[root.as_path()]).expect_err("outside");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(not_found(&outside), None, "the link outside stays");
     }
@@ -1650,11 +1109,11 @@ mod tests {
             return;
         }
 
-        let deleted = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
+        let deleted = delete_node_data(&state, &[root.as_path()]);
         let gone = fs::symlink_metadata(&state).map_err(|err| err.kind()).err();
         // zebrad makes a new state.
         write_file(&state.join("v27/mainnet/a.sst"), 1);
-        let again = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
+        let again = delete_node_data(&state, &[root.as_path()]);
         unlock();
         deleted.expect_err("the locked files stay");
         // zebrad found no state, so its start synced from scratch instead of
@@ -1671,7 +1130,7 @@ mod tests {
         assert!(state.join("v27/mainnet/a.sst").exists());
 
         // Once it can be, the next deletion takes it with the new state.
-        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        delete_node_data(&state, &[root.as_path()]).expect("delete");
         assert!(!state.exists());
         assert!(!root.join("state.deleting").exists());
         assert!(root.is_dir());
@@ -1691,7 +1150,7 @@ mod tests {
         let state = root.join("state");
 
         // With no state since, the leftover still goes.
-        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        delete_node_data(&state, &[root.as_path()]).expect("delete");
         assert!(!chain.exists(), "the rest of the chain is freed");
         assert_eq!(
             fs::symlink_metadata(&trash).map_err(|err| err.kind()).err(),
@@ -1705,7 +1164,7 @@ mod tests {
         write_file(&elsewhere.join("a"), 1);
         std::os::unix::fs::symlink(&elsewhere, &trash).expect("symlink");
         write_file(&state.join("v27/testnet/a.sst"), 1);
-        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        delete_node_data(&state, &[root.as_path()]).expect("delete");
         assert!(!state.exists());
         assert!(elsewhere.join("a").exists(), "never outside the roots");
         assert_eq!(
@@ -1793,7 +1252,6 @@ mod tests {
                 .collect();
             mounted(dir) && names == [LOST_FOUND]
         };
-        let sizes = SizeCache::default();
 
         // The disk at `state`.
         let data = root.join("at-state");
@@ -1804,7 +1262,7 @@ mod tests {
         }
         write_file(&state.join("state/v27/mainnet/a.sst"), 1);
         write_file(&state.join("b"), 1);
-        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete at state");
+        delete_node_data(&state, &[data.as_path()]).expect("delete at state");
         assert!(emptied(&state), "the disk stays mounted at state, empty");
         assert!(!trash_dir(&state).exists());
 
@@ -1815,7 +1273,7 @@ mod tests {
         write_file(&state.join("state/v27/mainnet/a.sst"), 1);
         write_file(&state.join("b"), 1);
         write_file(&state.join("lost+found/c"), 1);
-        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete at state/state");
+        delete_node_data(&state, &[data.as_path()]).expect("delete at state/state");
         assert!(
             emptied(&state.join("state")),
             "the disk stays mounted at state/state, empty"
@@ -1834,7 +1292,7 @@ mod tests {
         write_file(&disk.join("state/v27/mainnet/a.sst"), 1);
         let state = data.join("state");
         std::os::unix::fs::symlink(&disk, &state).expect("symlink");
-        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete through a link");
+        delete_node_data(&state, &[data.as_path()]).expect("delete through a link");
         assert!(emptied(&disk), "the disk stays mounted, empty");
         assert_eq!(
             fs::read_link(&state).expect("the link stays"),
@@ -1847,7 +1305,6 @@ mod tests {
     #[test]
     fn delete_refuses_outside_the_allowed_roots() {
         let dir = tempdir();
-        let sizes = SizeCache::default();
         let root = dir.path().join("data");
         let chosen = dir.path().join("big-disk");
         let elsewhere = dir.path().join("elsewhere/state");
@@ -1856,24 +1313,24 @@ mod tests {
         }
         let roots = [root.as_path(), chosen.as_path()];
 
-        let err = delete_node_data(&elsewhere, &roots, &sizes).expect_err("outside");
+        let err = delete_node_data(&elsewhere, &roots).expect_err("outside");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(elsewhere.exists());
 
         // A root itself, or a directory not named `state`, is refused too.
-        let err = delete_node_data(&root, &[dir.path()], &sizes).expect_err("not a state dir");
+        let err = delete_node_data(&root, &[dir.path()]).expect_err("not a state dir");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         write_file(&chosen.join("logs/x"), 1);
-        let err = delete_node_data(&chosen.join("logs"), &roots, &sizes).expect_err("not state");
+        let err = delete_node_data(&chosen.join("logs"), &roots).expect_err("not state");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         // `..` does not escape the check.
         let sneaky = root.join("..").join("elsewhere").join("state");
-        let err = delete_node_data(&sneaky, &roots, &sizes).expect_err("escapes");
+        let err = delete_node_data(&sneaky, &roots).expect_err("escapes");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(elsewhere.exists());
 
         assert_eq!(
-            delete_node_data(&chosen.join("state"), &roots, &sizes).expect("chosen"),
+            delete_node_data(&chosen.join("state"), &roots).expect("chosen"),
             0
         );
         assert!(!chosen.join("state").exists());

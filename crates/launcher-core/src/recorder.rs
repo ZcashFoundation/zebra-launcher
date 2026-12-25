@@ -39,6 +39,7 @@ use launcher_types::{
     },
     peers::{COLUMNS, PeerHistory, peer_columns},
     perf::PerfBlock,
+    unix_secs,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -57,7 +58,7 @@ pub mod store;
 
 pub use launcher_types::history::{MACHINE, ZEAL};
 pub use series::{CLOSE_AFTER, RING_ROWS};
-use series::{Closed, MachineSeries, NodeSeries, NodeView, ZealSeries, unix};
+use series::{Closed, MachineSeries, NodeSeries, NodeView, ZealSeries};
 use store::{SeriesFiles, Tier};
 
 /// How often the Recorder takes a row of every series.
@@ -732,7 +733,7 @@ impl Recorder {
 
     /// One tick, its rows taken at `now` (docs/RESOURCES.md, "The Recorder thread").
     pub fn tick_at(&mut self, now: SystemTime) {
-        let t = unix(now);
+        let t = unix_secs(now);
         self.ticks = self.ticks.wrapping_add(1);
 
         // 1. The nodes and every watch. The messages in the channel are taken as they are
@@ -859,7 +860,7 @@ impl Recorder {
     /// end Zeal before the hub's close of them comes. Zeal's own run stays open.
     pub fn checkpoint(&mut self, now: SystemTime) {
         self.tick_at(now);
-        let t = unix(now);
+        let t = unix_secs(now);
         for node in &mut self.nodes {
             node.finish_at_exit(t);
         }
@@ -875,7 +876,7 @@ impl Recorder {
     /// for are answered.
     pub fn finish(&mut self, now: SystemTime) {
         self.tick_at(now);
-        let t = unix(now);
+        let t = unix_secs(now);
         for node in &mut self.nodes {
             node.finish_at_exit(t);
         }
@@ -1019,7 +1020,7 @@ impl Recorder {
         let at = self.latest.borrow().at;
         let now = match at {
             // Before the first tick.
-            0 => unix(SystemTime::now()),
+            0 => unix_secs(SystemTime::now()),
             at => at,
         };
         // When the rows of `name` that `kind` reads start.
@@ -1079,7 +1080,11 @@ impl Recorder {
     /// one series at a time.
     pub fn compare(&self, names: &[String]) -> CompareReply {
         let at = self.latest.borrow().at;
-        let now = if at == 0 { unix(SystemTime::now()) } else { at };
+        let now = if at == 0 {
+            unix_secs(SystemTime::now())
+        } else {
+            at
+        };
         let mut named = (names.iter())
             .filter_map(|name| self.nodes.iter().find(|node| node.feed.id.as_str() == name))
             .peekable();
@@ -1224,7 +1229,11 @@ impl Recorder {
         since: Option<u64>,
     ) -> PeerHistory {
         let at = self.latest.borrow().at;
-        let now = if at == 0 { unix(SystemTime::now()) } else { at };
+        let now = if at == 0 {
+            unix_secs(SystemTime::now())
+        } else {
+            at
+        };
         let since = SeriesReply::follows(since, at);
         let found: Vec<&NodeSeries> = (nodes.iter())
             .filter_map(|id| self.nodes.iter().find(|node| &node.feed.id == id))

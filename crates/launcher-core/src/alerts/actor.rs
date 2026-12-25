@@ -4,14 +4,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
-    panic::AssertUnwindSafe,
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    task::Poll,
     time::{Duration, SystemTime},
 };
 
@@ -20,6 +16,7 @@ use launcher_types::{
     alerts::Alert,
     herd::HerdView,
     status::{MAX_ALERTS, Mode, StatusDoc, WebhookStatus},
+    unix_secs,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -27,15 +24,14 @@ use tokio::{
 };
 
 use super::{
-    rules::{
-        self, Clock, LoadAt, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix,
-    },
+    rules::{self, Clock, LoadAt, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs},
     status::{self, Inputs, NodeIn},
     store::{self, encode},
 };
 use crate::{
     herd::HerdHandle,
     p2p::CrawlView,
+    panics,
     paths::Paths,
     peers::{PeerWatchHandle, Samples},
     perf::{
@@ -189,7 +185,7 @@ pub fn spawn(
     mpsc::Receiver<Alert>,
     watch::Receiver<Arc<PerfPages>>,
 ) {
-    let started_at = unix(SystemTime::now());
+    let started_at = unix_secs(SystemTime::now());
     // Until the first tick: Zeal and nothing else.
     let empty = status::build(&Inputs {
         now: started_at,
@@ -265,28 +261,15 @@ async fn supervise(
             store: Default::default(),
             health: Health::default(),
         };
-        if caught(actor.run()).await.is_some() {
+        if panics::catch_future(actor.run(), false).await.is_some() {
             return;
         }
-        config.restarts.fetch_add(1, Ordering::Relaxed);
-        tracing::error!("the alerts task panicked; it starts again");
-        tokio::select! {
-            () = tokio::time::sleep(config.every) => {}
-            () = out.status.closed() => return,
+        let message = "the alerts task panicked; it starts again";
+        let closed = out.status.closed();
+        if !panics::after_panic(message, &config.restarts, config.every, closed).await {
+            return;
         }
     }
-}
-
-/// `run` to its end, or `None` once it panics. The panic hook logs the panic.
-pub(super) async fn caught(run: impl Future<Output = ()>) -> Option<()> {
-    let mut run = pin!(run);
-    std::future::poll_fn(move |cx| {
-        match std::panic::catch_unwind(AssertUnwindSafe(|| run.as_mut().poll(cx))) {
-            Ok(poll) => poll.map(Some),
-            Err(_) => Poll::Ready(None),
-        }
-    })
-    .await
 }
 
 struct Actor<'a> {
@@ -354,7 +337,7 @@ impl Actor<'_> {
     /// Builds and publishes the status document, after a step of the rules every
     /// [`RULES_EVERY`]th tick.
     async fn tick(&mut self) {
-        let (wall, sources) = (unix(SystemTime::now()), self.sources);
+        let (wall, sources) = (unix_secs(SystemTime::now()), self.sources);
         let (handles, latest) = ((sources.nodes)(), sources.latest.borrow().clone());
         let samples = sources.peers.borrow().clone();
         let notifier = sources.notifier.borrow().clone();

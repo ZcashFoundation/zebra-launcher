@@ -243,7 +243,7 @@ impl SettingsStore {
     }
 
     /// Like [`Self::open`], in `mode`, with zebrad's default cache folder
-    /// (`firstrun::LegacyLocations::zebra_cache_dir`), whose shared peer file a node moving to a
+    /// (`firstrun::zebra_cache_dir`), whose shared peer file a node moving to a
     /// peer cache of its own starts from. In headless a missing file gives no node, a list may be
     /// empty, and the first run counts as done ([`fresh`]).
     pub fn open_in(

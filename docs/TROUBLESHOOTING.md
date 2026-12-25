@@ -175,6 +175,15 @@ last Zeal without health ports). To go back: quit Zeal, move `launcher.json` asi
 copy to `launcher.json`, and open the older Zeal. Nodes added after the upgrade are not in the
 copy; their data folders stay where they are.
 
+## A chain state from v0.0.0-alpha.4
+
+Zeal does not import the chain state the v0.0.0-alpha.4 prototype (or a zebrad you ran
+yourself) left in zebrad's default cache dir: `~/.cache/zebra/state` (Linux),
+`~/Library/Caches/zebra/state` (macOS), `%LOCALAPPDATA%\zebra\state` (Windows). To reuse it,
+stop the node and move that `state` folder by hand to `<data folder>/state/state` (Settings shows
+the node's data folder), while nothing is there yet. Otherwise delete it to free the space,
+unless a zebrad you run yourself still uses it.
+
 ## Blank window on Linux
 
 Some GPU drivers (often NVIDIA, or VMs) leave the WebKitGTK window blank. Start the

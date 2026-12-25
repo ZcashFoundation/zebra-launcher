@@ -9,8 +9,7 @@ use std::{
     fmt,
     net::SocketAddr,
     ops::RangeInclusive,
-    str::FromStr,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -61,10 +60,6 @@ pub mod events {
     /// [`Tick`](crate::Tick). Not sent when nothing changed. Not about one node: each
     /// [`NodeTick`](crate::NodeTick) carries its node's id.
     pub const TICK: &str = "tick";
-    /// A node was to start at launch, but a zebrad from an earlier launcher
-    /// run is still alive: a [`StaleProcessInfo`](crate::StaleProcessInfo).
-    /// The UI offers `start_node_killing_stale`.
-    pub const STALE_PROCESS: &str = "stale_process";
     /// Every [`UpdateState`](crate::UpdateState) change.
     pub const UPDATE_STATE: &str = "update_state";
     /// Every [`UpdateInfo`](crate::UpdateInfo) change.
@@ -146,38 +141,23 @@ impl LogLevel {
             LogLevel::Error => "ERROR",
         }
     }
+
+    /// The level `s` names, as `tracing` writes it; `None` for anything else.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "TRACE" => Some(LogLevel::Trace),
+            "DEBUG" => Some(LogLevel::Debug),
+            "INFO" => Some(LogLevel::Info),
+            "WARN" => Some(LogLevel::Warn),
+            "ERROR" => Some(LogLevel::Error),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// The error returned when a string is not one of the five `tracing` levels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownLogLevel(pub String);
-
-impl fmt::Display for UnknownLogLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown log level {:?}", self.0)
-    }
-}
-
-impl std::error::Error for UnknownLogLevel {}
-
-impl FromStr for LogLevel {
-    type Err = UnknownLogLevel;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "TRACE" => Ok(LogLevel::Trace),
-            "DEBUG" => Ok(LogLevel::Debug),
-            "INFO" => Ok(LogLevel::Info),
-            "WARN" => Ok(LogLevel::Warn),
-            "ERROR" => Ok(LogLevel::Error),
-            other => Err(UnknownLogLevel(other.to_string())),
-        }
     }
 }
 
@@ -474,10 +454,8 @@ pub struct Status {
     /// A zebrad from an earlier launcher run that is still alive, if detected.
     pub stale: Option<StaleProcessInfo>,
     /// Whether a requested stop lets zebrad run its shutdown: the supervisor
-    /// closes its stdin (zebrad started with `--shutdown-on-stdin-close`) or
     /// sends `SIGTERM`. False when a stop terminates the process instead,
-    /// which is the case on Windows while the bundled zebrad lacks the
-    /// stdin-close flag: a hard stop, with no `stopping zebrad` lines. Fixed
+    /// which is the case on Windows: a hard stop, with no `stopping zebrad` lines. Fixed
     /// for the supervisor's lifetime, set from its configuration. A status
     /// from a backend without the field reads as graceful.
     #[serde(default = "default_true")]
@@ -879,6 +857,25 @@ pub fn at_tip_behind(height: u64, behind: u64) -> bool {
         height as f64 / estimated_height as f64
     };
     at_tip(height, estimated_height, progress)
+}
+
+/// `3551204` as `3,551,204`.
+pub fn thousands(value: impl Into<u64>) -> String {
+    let digits = value.into().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Unix seconds of `at`; 0 before the epoch.
+pub fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// When the running zebrad release reaches its end of support and halts.
@@ -1310,34 +1307,6 @@ pub struct FirstRunInfo {
     /// Free space on the volume holding [`Self::default_data_dir`], if it
     /// could be read. Mainnet state needs hundreds of GB.
     pub free_bytes_at_default: Option<u64>,
-    /// Files left by the v0.0.0-alpha.4 prototype, if any were found.
-    pub legacy: Option<LegacyInstall>,
-}
-
-/// Files left by the v0.0.0-alpha.4 prototype.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyInstall {
-    /// A `zebrad.toml` next to the launcher executable, if present. It is
-    /// only reported; the launcher never reads it.
-    pub config_file: Option<String>,
-    /// zebrad's default cache directory (`~/.cache/zebra` on Linux,
-    /// `~/Library/Caches/zebra` on macOS, `%LOCALAPPDATA%\zebra` on Windows),
-    /// when it holds a `state` directory. A zebrad run from a terminal uses
-    /// the same directory.
-    pub state_dir: Option<String>,
-    /// The size of `<state_dir>/state` in bytes, as far as it was counted.
-    pub state_bytes: u64,
-    /// True when counting stopped early, so [`Self::state_bytes`] is a lower bound.
-    pub state_bytes_is_lower_bound: bool,
-}
-
-/// What `import_legacy_state` moved.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportOutcome {
-    /// The directory that was moved.
-    pub from: String,
-    /// Where it is now.
-    pub to: String,
 }
 
 /// The result of `choose_data_dir` for a node.
@@ -1498,6 +1467,27 @@ mod tests {
         assert!(at_tip_behind(0, 0));
         assert!(!at_tip_behind(0, 2));
         assert!(at_tip_behind(u64::MAX, 5), "no overflow");
+    }
+
+    #[test]
+    fn thousands_groups_digits_by_three() {
+        assert_eq!(thousands(0u64), "0");
+        assert_eq!(thousands(999u32), "999");
+        assert_eq!(thousands(1_000u32), "1,000");
+        assert_eq!(thousands(3_551_204u32), "3,551,204");
+        assert_eq!(thousands(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn unix_secs_is_zero_before_the_epoch() {
+        assert_eq!(
+            unix_secs(SystemTime::UNIX_EPOCH + Duration::from_secs(7)),
+            7
+        );
+        assert_eq!(
+            unix_secs(SystemTime::UNIX_EPOCH - Duration::from_secs(7)),
+            0
+        );
     }
 
     #[test]

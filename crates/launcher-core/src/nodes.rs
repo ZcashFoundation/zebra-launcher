@@ -663,7 +663,7 @@ pub fn plan_new_node(
         from_file: false,
         followed: false,
     };
-    check_data_dir(&node, nodes, paths)?;
+    check_data_dir(&node, nodes, paths, &Path::to_path_buf)?;
     Ok(node)
 }
 
@@ -687,21 +687,12 @@ pub fn ids_with_files(paths: &Paths) -> Vec<NodeId> {
 /// Refuses a data folder that is another node's, whose chain state is
 /// another node's or holds it or lies inside it, or that lies in another
 /// node's own folder, which that node's removal deletes whole (and the other
-/// way round). The folders are compared as written; [`check_data_dir_with`]
-/// compares them with links resolved.
+/// way round). Every folder is mapped by `resolve` before it is compared:
+/// [`crate::firstrun::resolve`] tells two spellings of one folder (through a
+/// symbolic link, a junction or a substituted drive) apart from two folders,
+/// but reads the disk, which can hang on a dead network mount;
+/// `&Path::to_path_buf` compares them as written.
 pub fn check_data_dir(
-    node: &NodeSpec,
-    others: &[NodeSpec],
-    paths: &Paths,
-) -> Result<(), NodeError> {
-    check_data_dir_with(node, others, paths, &Path::to_path_buf)
-}
-
-/// [`check_data_dir`], with every folder mapped by `resolve` before it is
-/// compared: [`crate::firstrun::resolve`] tells two spellings of one folder
-/// (through a symbolic link, a junction or a substituted drive) apart from
-/// two folders, but reads the disk, which can hang on a dead network mount.
-pub fn check_data_dir_with(
     node: &NodeSpec,
     others: &[NodeSpec],
     paths: &Paths,
@@ -767,26 +758,13 @@ pub fn data_dir_clash<'a>(
 /// a stop grace within bounds, a new program this release offers (taken at
 /// the next start), for a new network the ports [`assign_free_ports`] gives
 /// on it, with a default name following the network, and new ports that
-/// [`check_ports`] accepts. A port the node has already is not probed
-/// (`in_use`), so a running node can be changed; the caller leaves the ports its
-/// running zebrad holds out of `in_use` too. With `rename`, a node in the
-/// launcher's directories also takes the network's id (the first run, before
-/// anything ran or could depend on the node).
+/// [`check_ports`] accepts. A port in `held` is not probed (`in_use`) for the
+/// same protocol (UDP for [`PortRole::Quic`], TCP for the others), so a running
+/// node can be changed: pass the running process's launched ports, or `&[]`
+/// when the node is stopped so every port is probed against the OS. With
+/// `rename`, a node in the launcher's directories also takes the network's id
+/// (the first run, before anything ran or could depend on the node).
 pub fn plan_update(
-    node: &NodeSpec,
-    update: &NodeUpdate,
-    others: &[NodeSpec],
-    rename: bool,
-    in_use: &dyn Fn(PortRole, u16) -> bool,
-) -> Result<NodeSpec, NodeError> {
-    plan_update_holding(node, update, others, rename, &node.ports, in_use)
-}
-
-/// Like [`plan_update`], exempting from `in_use` only the ports in `held` that share the same
-/// protocol (UDP for [`PortRole::Quic`], TCP for the others). Pass `&[]` when the node is
-/// stopped so every port is probed against the OS, or the running process's launched ports when
-/// active.
-pub fn plan_update_holding(
     node: &NodeSpec,
     update: &NodeUpdate,
     others: &[NodeSpec],
@@ -1137,7 +1115,9 @@ mod tests {
     #[test]
     fn an_update_changes_the_program_to_another_bundled_channel_a_picked_file_or_a_release() {
         let node = NodeSpec::first(Network::Mainnet);
-        let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false, &nothing_in_use);
+        let plan = |update: NodeUpdate| {
+            plan_update(&node, &update, &[], false, &node.ports, &nothing_in_use)
+        };
         let kept = plan(NodeUpdate {
             name: Some("Archive".into()),
             network: Some(Network::Testnet),
@@ -1167,8 +1147,15 @@ mod tests {
                 ..to(program.clone())
             };
             assert_eq!(
-                plan_update(&holder, &renamed, &[], false, &nothing_in_use)
-                    .map(|node| node.program),
+                plan_update(
+                    &holder,
+                    &renamed,
+                    &[],
+                    false,
+                    &holder.ports,
+                    &nothing_in_use
+                )
+                .map(|node| node.program),
                 Ok(program)
             );
         }
@@ -1182,7 +1169,17 @@ mod tests {
             program: release(),
             ..node.clone()
         };
-        assert!(plan_update(&holder, &to(release()), &[], false, &nothing_in_use).is_ok());
+        assert!(
+            plan_update(
+                &holder,
+                &to(release()),
+                &[],
+                false,
+                &holder.ports,
+                &nothing_in_use
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1419,7 +1416,7 @@ mod tests {
             ..first.clone()
         };
         assert!(matches!(
-            check_data_dir(&first_there, &nodes, &paths),
+            check_data_dir(&first_there, &nodes, &paths, &Path::to_path_buf),
             Err(NodeError::DataDirTaken { holder, .. }) if holder == moved.name
         ));
         // And a node whose own folder would hold another node's chain.
@@ -1428,7 +1425,12 @@ mod tests {
             ..first.clone()
         };
         assert!(matches!(
-            check_data_dir(&moved, std::slice::from_ref(&first_in_own), &paths),
+            check_data_dir(
+                &moved,
+                std::slice::from_ref(&first_in_own),
+                &paths,
+                &Path::to_path_buf
+            ),
             Err(NodeError::DataDirTaken { holder, .. }) if holder == first.name
         ));
         // Next to it is fine.
@@ -1448,7 +1450,15 @@ mod tests {
             network: Some(Network::Testnet),
             ..NodeUpdate::default()
         };
-        let moved = plan_update(&first, &to_testnet, &[], false, &nothing_in_use).expect("update");
+        let moved = plan_update(
+            &first,
+            &to_testnet,
+            &[],
+            false,
+            &first.ports,
+            &nothing_in_use,
+        )
+        .expect("update");
         assert_eq!(moved.network, Network::Testnet);
         assert_eq!(
             moved.ports,
@@ -1459,7 +1469,15 @@ mod tests {
             moved.id, first.id,
             "ids are stable once the first run is done"
         );
-        let renamed = plan_update(&first, &to_testnet, &[], true, &nothing_in_use).expect("update");
+        let renamed = plan_update(
+            &first,
+            &to_testnet,
+            &[],
+            true,
+            &first.ports,
+            &nothing_in_use,
+        )
+        .expect("update");
         assert_eq!(renamed.id.as_str(), "zebrad-testnet");
 
         // Out of the way of another node; a name the user gave stays.
@@ -1477,6 +1495,7 @@ mod tests {
             &to_testnet,
             std::slice::from_ref(&other),
             true,
+            &named.ports,
             &nothing_in_use,
         )
         .expect("update");
@@ -1496,6 +1515,7 @@ mod tests {
             &to_testnet,
             std::slice::from_ref(&lower),
             false,
+            &first.ports,
             &nothing_in_use,
         )
         .expect("update");
@@ -1512,6 +1532,7 @@ mod tests {
                 },
                 std::slice::from_ref(&other),
                 false,
+                &first.ports,
                 &nothing_in_use
             ),
             Err(NodeError::NameTaken("zebra · testnet".into()))
@@ -1525,6 +1546,7 @@ mod tests {
                 },
                 &[],
                 false,
+                &first.ports,
                 &nothing_in_use
             ),
             Err(NodeError::StopGrace(1))
@@ -1539,6 +1561,7 @@ mod tests {
             },
             &[],
             false,
+            &first.ports,
             &nothing_in_use,
         )
         .expect("update");
@@ -1716,7 +1739,7 @@ mod tests {
                 ports: Some(ports.clone()),
                 ..NodeUpdate::default()
             };
-            let changed = plan_update(&edited, &update, others, false, &running);
+            let changed = plan_update(&edited, &update, others, false, &edited.ports, &running);
             if changed.is_ok() {
                 accepted += 1;
             }
@@ -1747,7 +1770,7 @@ mod tests {
         let mut bad_p2p = zakura.ports.clone();
         bad_p2p[0].port = 8232;
         bad_p2p[1].port = 28232;
-        let err = plan_update_holding(
+        let err = plan_update(
             &zakura,
             &NodeUpdate {
                 ports: Some(bad_p2p),
@@ -1776,7 +1799,7 @@ mod tests {
         swap_quic_to_rpc[1].port = 8234; // Rpc -> 8234 (TCP)
         swap_quic_to_rpc[4].port = 28234; // Quic -> 28234 (UDP)
         let tcp_8234_busy = |role: PortRole, port: u16| role != PortRole::Quic && port == 8234;
-        let err = plan_update_holding(
+        let err = plan_update(
             &zakura,
             &NodeUpdate {
                 ports: Some(swap_quic_to_rpc),
@@ -1798,7 +1821,7 @@ mod tests {
 
         // When stopped (`held = &[]`), even a port already in `spec.ports` is probed.
         zakura.ports[1].port = 28232;
-        let err = plan_update_holding(
+        let err = plan_update(
             &zakura,
             &NodeUpdate {
                 ports: Some(zakura.ports.clone()),

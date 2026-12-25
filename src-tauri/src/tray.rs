@@ -113,7 +113,6 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
                         && status.stale.is_none()
                     {
                         tauri::async_runtime::spawn(crate::start_in_background(
-                            app.clone(),
                             state.clone(),
                             node.clone(),
                         ));

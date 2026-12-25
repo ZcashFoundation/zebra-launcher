@@ -12,7 +12,19 @@
 //! peer's IP or agent, which never reach a log: the hook logs only where the
 //! panic happened, and prints nothing ([MAP.md](../../../docs/MAP.md#memory-only)).
 
-use std::{any::Any, cell::Cell, panic::UnwindSafe, sync::Once};
+use std::{
+    any::Any,
+    cell::Cell,
+    future::Future,
+    panic::{AssertUnwindSafe, UnwindSafe},
+    pin::pin,
+    sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 
 thread_local! {
     /// Set on this thread while [`catch_expected`] runs its closure.
@@ -52,6 +64,44 @@ pub fn catch_expected<T>(f: impl FnOnce() -> T + UnwindSafe) -> Result<T, String
     let result = std::panic::catch_unwind(f);
     EXPECTED.set(outer);
     result.map_err(|payload| message(&*payload))
+}
+
+/// Runs `fut` to its end, or `None` once a poll of it panics. With `expected`, each poll runs
+/// under [`catch_expected`], for a panic whose message could quote a peer: the hook does not log
+/// it. Otherwise the hook logs the panic.
+pub(crate) async fn catch_future<T>(fut: impl Future<Output = T>, expected: bool) -> Option<T> {
+    let mut fut = pin!(fut);
+    std::future::poll_fn(move |cx| {
+        let poll = AssertUnwindSafe(|| fut.as_mut().poll(cx));
+        let polled = if expected {
+            catch_expected(poll).ok()
+        } else {
+            std::panic::catch_unwind(poll).ok()
+        };
+        match polled {
+            Some(Poll::Ready(value)) => Poll::Ready(Some(value)),
+            Some(Poll::Pending) => Poll::Pending,
+            None => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
+/// The tail of a task's loop after its actor panicked: counts the restart in `restarts`, logs
+/// `message` as an error and waits `every`, so a panic at each poll does not spin. Returns false
+/// when `closed` completes first: no one listens any more, and the task ends.
+pub(crate) async fn after_panic(
+    message: &str,
+    restarts: &AtomicU64,
+    every: Duration,
+    closed: impl Future<Output = ()>,
+) -> bool {
+    restarts.fetch_add(1, Ordering::Relaxed);
+    tracing::error!("{message}");
+    tokio::select! {
+        () = tokio::time::sleep(every) => true,
+        () = closed => false,
+    }
 }
 
 /// A panic payload's message: the `&str` or `String` that `panic!` gives.

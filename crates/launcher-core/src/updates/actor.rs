@@ -1068,15 +1068,11 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     // others still run. A failed install brings back the nodes that ran, and
     // the next launch starts and checks them.
     let running_nodes = node.running_nodes();
-    let was_running = match &running_nodes {
-        Some(nodes) => !nodes.is_empty(),
-        None => node.watch_status().borrow().phase.is_active(),
-    };
+    let was_running = !running_nodes.is_empty();
     let pending = PendingUpdate {
         from_version,
         to_version,
-        zebrad_was_running: was_running,
-        running_nodes: running_nodes.unwrap_or_default(),
+        running_nodes,
         written_at: SystemTime::now(),
     };
     tracing::info!("stopping zebrad before installing the update");
@@ -1318,8 +1314,8 @@ mod tests {
         stopping: Arc<AtomicBool>,
         /// A start arrived while a stop was under way.
         started_while_stopping: Arc<AtomicBool>,
-        /// What `running_nodes` answers: None for a single node, else the
-        /// herd's running nodes.
+        /// What `running_nodes` answers. None answers the Mainnet node when
+        /// the status is active, else no node.
         running: Arc<watch::Sender<Option<Vec<NodeId>>>>,
         /// `start` never returns: zebrad never logs that it runs.
         start_hangs: Arc<AtomicBool>,
@@ -1388,8 +1384,17 @@ mod tests {
             self.status.send_replace(running());
             Ok(())
         }
-        fn running_nodes(&self) -> Option<Vec<NodeId>> {
-            self.running.borrow().clone()
+        fn watch_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+            watch::channel(None).1
+        }
+        fn running_nodes(&self) -> Vec<NodeId> {
+            self.running.borrow().clone().unwrap_or_else(|| {
+                let active = self.status.borrow().phase.is_active();
+                active
+                    .then(|| NodeId::new("zebrad-mainnet").expect("a valid id"))
+                    .into_iter()
+                    .collect()
+            })
         }
     }
 
@@ -1621,7 +1626,7 @@ mod tests {
             .expect("marker written");
         assert_eq!(pending.to_version, "0.2.0");
         assert_eq!(pending.from_version, "0.1.0");
-        assert!(pending.zebrad_was_running);
+        assert!(!pending.running_nodes.is_empty());
         assert!(matches!(h.handle.state(), UpdateState::Installing { .. }));
     }
 
@@ -1779,7 +1784,7 @@ mod tests {
         assert_eq!(h.backend.count(|i| &i.installs), 1);
         // zebrad was not running, so the marker says so and nothing restarts it.
         let pending = read_marker(&h.marker).expect("read").expect("marker");
-        assert!(!pending.zebrad_was_running);
+        assert!(pending.running_nodes.is_empty(), "{pending:?}");
     }
 
     /// The herd as the updater sees it when a Mainnet node halted at its end
@@ -1806,7 +1811,6 @@ mod tests {
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
         // The next launch brings the Testnet node back and checks it.
         let pending = read_marker(&h.marker).expect("read").expect("marker");
-        assert!(pending.zebrad_was_running);
         assert_eq!(pending.running_nodes, vec![testnet]);
     }
 
@@ -1822,9 +1826,7 @@ mod tests {
         assert_eq!(h.backend.count(|i| &i.installs), 1);
         // The next launch starts and checks no node, not the first one.
         let pending = read_marker(&h.marker).expect("read").expect("marker");
-        let first = NodeId::new("zebrad-mainnet").expect("an id");
-        assert!(!pending.zebrad_was_running);
-        assert_eq!(pending.nodes_to_check(Some(&first)), Vec::<NodeId>::new());
+        assert!(pending.running_nodes.is_empty(), "{pending:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1844,7 +1846,6 @@ mod tests {
         assert_eq!(h.backend.count(|i| &i.installs), 1);
         // The next launch leaves it stopped.
         let pending = read_marker(&h.marker).expect("read").expect("marker");
-        assert!(!pending.zebrad_was_running);
         assert!(pending.running_nodes.is_empty(), "{pending:?}");
     }
 

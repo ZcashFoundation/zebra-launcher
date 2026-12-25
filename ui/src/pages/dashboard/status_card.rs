@@ -18,11 +18,12 @@ use crate::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::{local_when_short, named, thousands},
+    format::{local_when_short, named},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
 };
+use launcher_types::thousands;
 
 use super::{Dash, Icon, with_health_input};
 

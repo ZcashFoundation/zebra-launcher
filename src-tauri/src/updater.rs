@@ -193,44 +193,48 @@ impl<R: Runtime> UpdateBackend for PluginBackend<R> {
 /// supervisor, but starts go through [`crate::start_node`], the same path as
 /// a start at launch or from the tray: not before the first run is done, not
 /// while the node data is being changed, and a zebrad left by an earlier run
-/// is reported to the UI (`stale_process`); the health gate waits for the
+/// is shown in its status (`Status::stale`); the health gate waits for the
 /// user to resolve it.
-struct GatedNode<R: Runtime> {
-    app: AppHandle<R>,
+#[derive(Clone)]
+struct GatedNode {
     state: AppState,
     node: NodeHandle,
 }
 
-// Not derived: that would require `R: Clone`.
-impl<R: Runtime> Clone for GatedNode<R> {
-    fn clone(&self) -> Self {
-        Self {
-            app: self.app.clone(),
-            state: self.state.clone(),
-            node: self.node.clone(),
-        }
-    }
-}
-
-impl<R: Runtime> NodeControl for GatedNode<R> {
+impl NodeControl for GatedNode {
     fn watch_status(&self) -> watch::Receiver<Status> {
         self.node.supervisor.watch_status()
     }
 
-    fn watch_stats(&self) -> Option<watch::Receiver<Option<NodeStats>>> {
-        Some(self.node.stats.clone())
+    fn watch_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+        self.node.stats.clone()
     }
 
     async fn stop(&self) -> Result<(), String> {
-        NodeControl::stop(&self.node.supervisor).await
+        self.node
+            .supervisor
+            .stop()
+            .await
+            .map_err(|err| err.to_string())
     }
 
     async fn start(&self) -> Result<(), String> {
-        crate::start_node(&self.app, &self.state, &self.node).await
+        crate::start_node(&self.state, &self.node).await
     }
 
     fn shutdown_cap(&self) -> Duration {
         self.node.supervisor.shutdown_cap()
+    }
+
+    fn running_nodes(&self) -> Vec<NodeId> {
+        let active = self
+            .node
+            .supervisor
+            .watch_status()
+            .borrow()
+            .phase
+            .is_active();
+        active.then(|| self.node.id.clone()).into_iter().collect()
     }
 }
 
@@ -240,24 +244,13 @@ impl<R: Runtime> NodeControl for GatedNode<R> {
 /// [`crate::start_node`], and logs each failure in its node's log too. The
 /// status is the nodes' phases folded into one
 /// ([`launcher_core::registry::herd_phase`]).
-struct Herd<R: Runtime> {
-    app: AppHandle<R>,
+#[derive(Clone)]
+struct Herd {
     state: AppState,
     status: watch::Receiver<Status>,
 }
 
-// Not derived: that would require `R: Clone`.
-impl<R: Runtime> Clone for Herd<R> {
-    fn clone(&self) -> Self {
-        Self {
-            app: self.app.clone(),
-            state: self.state.clone(),
-            status: self.status.clone(),
-        }
-    }
-}
-
-impl<R: Runtime> NodeControl for Herd<R> {
+impl NodeControl for Herd {
     fn watch_status(&self) -> watch::Receiver<Status> {
         self.status.clone()
     }
@@ -290,9 +283,9 @@ impl<R: Runtime> NodeControl for Herd<R> {
         let mut starts = Vec::new();
         // A node removed since it was stopped stays gone.
         for node in self.state.registry.nodes_of(&stopped) {
-            let (app, state) = (self.app.clone(), self.state.clone());
+            let state = self.state.clone();
             starts.push(tauri::async_runtime::spawn(async move {
-                let started = crate::start_node(&app, &state, &node).await;
+                let started = crate::start_node(&state, &node).await;
                 // The updater logs one error for every node, and a refused
                 // start (the node's data being changed) adds no line of the
                 // node's supervisor: this is all its log says of it.
@@ -312,26 +305,29 @@ impl<R: Runtime> NodeControl for Herd<R> {
         result
     }
 
-    fn running_nodes(&self) -> Option<Vec<NodeId>> {
-        Some(self.state.registry.running_nodes())
+    fn watch_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+        // The herd as a whole has no RPC stats; the health gate checks each
+        // node's own.
+        watch::channel(None).1
+    }
+
+    fn running_nodes(&self) -> Vec<NodeId> {
+        self.state.registry.running_nodes()
     }
 }
 
 /// The nodes the health gate checks after an update: those the marker lists
-/// as running ([`PendingUpdate::nodes_to_check`]) that are still there, each
+/// as running ([`PendingUpdate::running_nodes`]) that are still there, each
 /// started by the gate unless the launcher starts it anyway, and named when
 /// there are several.
-fn gate_nodes<R: Runtime>(
-    app: &AppHandle<R>,
+fn gate_nodes(
     state: &AppState,
     plan: &LaunchPlan,
     pending: &PendingUpdate,
-) -> Vec<GateNode<GatedNode<R>>> {
-    let first = state.registry.first().map(|node| node.id);
-    let ids = pending.nodes_to_check(first.as_ref());
+) -> Vec<GateNode<GatedNode>> {
     let nodes: Vec<_> = state
         .registry
-        .nodes_of(&ids)
+        .nodes_of(&pending.running_nodes)
         .into_iter()
         .filter(|node| {
             if node.spec().program.channel().is_some() {
@@ -339,12 +335,12 @@ fn gate_nodes<R: Runtime>(
             }
             // Non-bundled nodes (picked files or downloaded releases) are brought back if the
             // update stopped them, without gating Zeal's own post-update health on them.
-            if pending.zebrad_was_running && plan.gate_may_start(&node.id) {
-                let (app, state, node) = (app.clone(), state.clone(), node.clone());
+            if plan.gate_may_start(&node.id) {
+                let (state, node) = (state.clone(), node.clone());
                 let span = launcher_core::log_span::node_span(&node.id);
                 tauri::async_runtime::spawn(
                     async move {
-                        if let Err(err) = crate::start_node(&app, &state, &node).await {
+                        if let Err(err) = crate::start_node(&state, &node).await {
                             let program = node.spec().kind.program();
                             tracing::warn!(%err, "{program} did not start after the update");
                         }
@@ -366,7 +362,6 @@ fn gate_nodes<R: Runtime>(
                 name: several.then(|| node.info().name),
                 program,
                 node: GatedNode {
-                    app: app.clone(),
                     state: state.clone(),
                     node,
                 },
@@ -410,7 +405,6 @@ pub(crate) fn start<R: Runtime>(
     // so enter the runtime.
     let handle = tauri::async_runtime::block_on(async {
         let herd = Herd {
-            app: app.clone(),
             state: state.clone(),
             status: state.registry.watch_herd(),
         };
@@ -430,7 +424,7 @@ pub(crate) fn start<R: Runtime>(
         let gate = updates::run_health_gate(
             &marker_file,
             &current_version,
-            |pending| gate_nodes(&app, &state, &plan, pending),
+            |pending| gate_nodes(&state, &plan, pending),
             updates::HEALTH_GATE_TIMEOUT,
             RELEASES_URL,
         )

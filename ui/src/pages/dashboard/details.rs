@@ -20,12 +20,12 @@ use crate::{
     },
     format::{
         bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short,
-        local_when_short, named, pools_text, relative, rough_duration, short_hash, thousands,
-        zec_text,
+        local_when_short, named, pools_text, relative, rough_duration, short_hash, zec_text,
     },
     health::warning_text,
     stats_history::{Sample, StatsHistory},
 };
+use launcher_types::thousands;
 
 /// How long "Copied" stays beside the best block's Copy button.
 const COPIED_FOR: Duration = Duration::from_secs(2);

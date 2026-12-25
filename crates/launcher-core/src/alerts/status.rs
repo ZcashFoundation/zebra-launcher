@@ -14,10 +14,11 @@ use launcher_types::{
         MAX_ALERTS, Mode, NetworkStatus, NodeStatus, NowStatus, PeerSetStatus, PerBlock,
         ProgramStatus, SplitStatus, StatusDoc, SyncStatus, VolumeStatus, WebhookStatus, ZealStatus,
     },
+    unix_secs,
 };
 use sha2::{Digest, Sha256};
 
-use super::rules::{LoadAt, NodeObs, RuleState, SyncRecord, fresh, sample, unix};
+use super::rules::{LoadAt, NodeObs, RuleState, SyncRecord, fresh, sample};
 use crate::{
     perf::{summary::PerfPages, tracker::index},
     recorder::{Latest, Recent},
@@ -195,7 +196,7 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
         restarts: obs.restarts,
         // Its run's process lives.
         uptime_secs: (n.status.started_at.filter(|_| n.status.pid.is_some()))
-            .map(|at| i.now.saturating_sub(unix(at))),
+            .map(|at| i.now.saturating_sub(unix_secs(at))),
         height: stats.map(|s| s.height),
         headers: obs.headers,
         behind: stats.map(|s| s.estimated_height.saturating_sub(s.height)),
@@ -214,7 +215,7 @@ fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
         efficiency: recent.map(|r| efficiency(r, record, day)),
         eos: stats.and_then(|s| s.eos.as_ref()).map(|e| EosStatus {
             block_height: e.block_height,
-            estimated_time: unix(e.estimated_time),
+            estimated_time: unix_secs(e.estimated_time),
         }),
         zeal_requests_per_min: recent
             .and_then(|r| r.rate(r.min10, |r| Some(float(r.zeal_requests))))

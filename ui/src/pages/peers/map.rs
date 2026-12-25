@@ -16,14 +16,9 @@ use wasm_bindgen::JsCast;
 
 use super::{PeersPage, blocks::BlockList, chosen};
 use crate::{
-    api,
-    app::AppState,
-    backend,
-    charts::Range,
-    clock,
-    format::{bytes, thousands},
-    pages::dashboard::ask_while,
+    api, app::AppState, backend, charts::Range, clock, format::bytes, pages::dashboard::ask_while,
 };
+use launcher_types::thousands;
 
 /// Natural Earth's 110 m land as one path of the 1000 × 487 view.
 const LAND: &str = include_str!("land.path");
@@ -135,7 +130,7 @@ fn tip(spot: &Spot, shown: [bool; 5]) -> Option<(String, Vec<String>)> {
     }
     let rows = (LAYERS.iter().zip(spot.counts).zip(shown))
         .filter(|((_, count), shown)| *count > 0 && *shown)
-        .map(|(((label, _), count), _)| format!("{label}: {}", thousands(count.into())));
+        .map(|(((label, _), count), _)| format!("{label}: {}", thousands(count)));
     let rows: Vec<String> = rows.collect();
     (!rows.is_empty()).then(|| (countries.join(", "), rows))
 }
@@ -213,7 +208,7 @@ fn crawl_off(on: bool, network: Network) -> Option<&'static str> {
 
 /// The crawl's lines: paused by the daily budget, or in its first pass, then the listener.
 fn crawl_lines(crawl: &CrawlLayer) -> Vec<String> {
-    let found = thousands(crawl.current.saturating_add(crawl.behind).into());
+    let found = thousands(crawl.current.saturating_add(crawl.behind));
     let first = crawl.at.saturating_sub(crawl.cost.since) < FIRST_PASS;
     let state = match crawl.cost.paused {
         true => Some("Paused: daily budget, resumes at 00:00 UTC".to_owned()),
@@ -398,9 +393,8 @@ pub(super) fn MapCard(
             let ((label, class), count) = (LAYERS[at], counts.as_ref()?[at - 3].clone());
             shown[at].then(|| view! { <span>{swatch(class)}{label}" "{count}</span> })
         });
-        let unplaced = format!("not placed: {}", thousands(unplaced.into()));
-        let trimmed =
-            (trimmed > 0).then(|| format!(", {} more not drawn", thousands(trimmed.into())));
+        let unplaced = format!("not placed: {}", thousands(unplaced));
+        let trimmed = (trimmed > 0).then(|| format!(", {} more not drawn", thousands(trimmed)));
         let ages = ages.iter().map(age).collect_view();
         Some(view! { {ages} {crawl} <span>{unplaced}{trimmed}</span> })
     };

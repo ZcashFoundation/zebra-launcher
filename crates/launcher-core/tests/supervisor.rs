@@ -139,8 +139,8 @@ async fn starts_streams_logs_and_stops_cleanly() {
         assert_eq!(exit.code, Some(0), "{exit:?}");
         assert_eq!(exit.detail, None, "{exit:?}");
     } else {
-        // Without the stdin-close mode a stop on Windows terminates the job, so
-        // zebrad never exits on its own: the launcher records the kill.
+        // A stop on Windows terminates the job, so zebrad never exits on its own: the
+        // launcher records the kill.
         assert_ne!(exit.code, Some(0), "{exit:?}");
         assert_eq!(
             exit.detail.as_deref(),
@@ -153,7 +153,7 @@ async fn starts_streams_logs_and_stops_cleanly() {
     assert!(!fx.config.pidfile.as_ref().unwrap().exists());
     assert_eq!(status.restarts, 0, "nothing restarted by itself");
     let report = status.last_stop.expect("the stop is reported");
-    // Graceful on Unix (SIGTERM); a job termination, so forced, on Windows without stdin-close.
+    // Graceful on Unix (SIGTERM); a job termination, so forced, on Windows.
     assert_eq!(report.forced, !status.stop_is_graceful, "{report:?}");
     // The stop was requested and zebrad exited while `stop` ran, by the monotonic clock, which
     // no step of the wall clock moves; zebrad took some time to exit.
@@ -447,31 +447,6 @@ async fn the_probe_names_each_run_until_it_is_finalized() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stdin_close_mode_stops_gracefully_on_every_platform() {
-    let mut fx = fixture("ok");
-    fx.config.command.shutdown_on_stdin_close = true;
-    let handle = fx.spawn();
-    assert!(handle.status().stop_is_graceful);
-    within(handle.start()).await.expect("start");
-    within(handle.stop()).await.expect("stop");
-    let status = handle.status();
-    assert!(
-        status.stop_is_graceful,
-        "fixed for the supervisor's lifetime"
-    );
-    let exit = status.last_exit.expect("exit recorded");
-    assert_eq!(exit.code, Some(0), "{exit:?}");
-    let history = within(handle.history_since(0)).await.expect("history");
-    assert!(
-        contains(&history, "stdin closed, starting shutdown"),
-        "{:#?}",
-        messages(&history)
-    );
-    assert!(contains(&history, "stop requested (stdin closed)"));
-    within(handle.shutdown()).await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hanging_child_is_killed_after_the_grace_period() {
     let mut fx = fixture("hang-on-signal");
     fx.config.stop_grace = Duration::from_millis(500);
@@ -509,8 +484,8 @@ async fn hanging_child_is_killed_after_the_grace_period() {
         assert!(took >= Duration::from_millis(500), "{took:?}");
     }
     let history = within(handle.history_since(0)).await.expect("history");
-    // On Windows (without the stdin-close mode) the stop itself terminates the job, so
-    // there is no grace period to run out.
+    // On Windows the stop itself terminates the job, so there is no grace period to run
+    // out.
     let expected = if cfg!(unix) {
         "did not stop within"
     } else {
@@ -527,11 +502,11 @@ async fn hanging_child_is_killed_after_the_grace_period() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// Unix: a stop on Windows terminates zebrad, so it never crashes while stopping.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_during_a_graceful_stop_is_not_clean() {
-    let mut fx = fixture("crash-on-stop");
-    // The graceful path on every platform, so the stop is never forced.
-    fx.config.command.shutdown_on_stdin_close = true;
+    let fx = fixture("crash-on-stop");
     let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     within(handle.stop()).await.expect("stop");
@@ -833,7 +808,7 @@ async fn a_node_that_gave_up_is_revived_with_backoff() {
         assert_eq!((&status.phase, status.run), (&crash, run + 3));
     }
     assert_eq!(status.restarts, 2 + 3 * 3);
-    within(handle.set_command(Err("the program is gone".into())))
+    within(handle.set_command(Err("the program is gone".into()), None))
         .await
         .expect("the supervisor runs");
     for hours in [8, 16, 24, 24] {
@@ -991,12 +966,14 @@ async fn an_hour_of_running_starts_the_revives_over() {
     // The next revive finds the program, and it runs for an hour.
     let path = binary.to_str().expect("a UTF-8 path").to_owned();
     let program = Ok((binary, launcher_types::NodeProgram::File { path }));
-    within(handle.set_command(program)).await.expect("set");
+    within(handle.set_command(program, None))
+        .await
+        .expect("set");
     jump(HOUR * 2).await;
     let running = wait_phase(&handle, |p| *p == Phase::Running).await;
     jump(HOUR).await;
     // Then it is killed, and its crash restart cannot start.
-    within(handle.set_command(Err("the program is gone".into())))
+    within(handle.set_command(Err("the program is gone".into()), None))
         .await
         .expect("set");
     let pid = running.pid.expect("zebrad runs");
@@ -1158,10 +1135,9 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         ("crash-on-stop", 3, ExitClass::Crash),
     ] {
         let mut fx = fixture(mode);
-        // The graceful path, and a grace period that ends inside the 2 s hold. The hold begins
-        // at the exit, after the stop, so a grace under 2 s ends inside it whenever zebrad
-        // exits within the grace: 1.8 s gives a loaded runner that long to stop it.
-        fx.config.command.shutdown_on_stdin_close = true;
+        // A grace period that ends inside the 2 s hold. The hold begins at the exit, after the
+        // stop, so a grace under 2 s ends inside it whenever zebrad exits within the grace:
+        // 1.8 s gives a loaded runner that long to stop it.
         let grace = supervisor::FINAL_READING_WAIT - Duration::from_millis(200);
         fx.config.stop_grace = grace;
         let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
@@ -2028,13 +2004,12 @@ async fn a_stop_after_send_start_stops_what_it_launched() {
 /// A start sent while a stop is under way waits for zebrad to exit. A stop sent after it, such
 /// as a tray Stop all or the updater's stop, cancels it: zebrad stays stopped once that stop
 /// has returned, instead of being launched again right after.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
-    // zebrad ignores the stop until the grace period ends, so the stop stays under way. The
-    // stdin-close mode makes the stop a request zebrad can ignore on every platform: without it,
-    // a stop on Windows ends zebrad's job at once.
-    let mut fx = fixture("hang-on-signal");
-    fx.config.command.shutdown_on_stdin_close = true;
+    // zebrad ignores the stop until the grace period ends, so the stop stays under way. Unix
+    // only: a stop on Windows ends zebrad's job at once.
+    let fx = fixture("hang-on-signal");
     let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     let first_stop = {
@@ -2108,7 +2083,9 @@ async fn stop_during_startup_and_restart() {
         "{start_result:?}"
     );
 
-    within(handle.restart()).await.expect("restart");
+    within(handle.restart(StartOptions::default()))
+        .await
+        .expect("restart");
     assert_eq!(handle.status().phase, Phase::Running);
     within(handle.shutdown()).await.expect("shutdown");
 }

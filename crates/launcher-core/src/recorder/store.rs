@@ -15,7 +15,8 @@
 //! docs/RESOURCES.md, "History on disk".
 //!
 //! The perf records (docs/PERF.md) are in `<data>/zeal/perf/<network>-YYYY-MM-DD.jsonl`, by the
-//! UTC day of their `at`, kept [`PERF_KEPT_SECS`] and counted against [`CAP_BYTES`].
+//! UTC day of their `at`, kept as long as the statistics read them
+//! ([`KEEP_MS`](crate::perf::summary::KEEP_MS)) and counted against [`CAP_BYTES`].
 
 use std::{
     cmp::Reverse,
@@ -44,9 +45,6 @@ pub const NODE_JSON_VERSION: u32 = 1;
 
 /// How long `runs.jsonl` keeps a run after its end: 2 years, like the coarsest tier.
 pub const RUNS_KEPT_SECS: u64 = 730 * DAY_SECS;
-
-/// How long the perf records are kept: 31 days.
-pub const PERF_KEPT_SECS: u64 = 31 * DAY_SECS;
 
 const DAY_SECS: u64 = 86_400;
 
@@ -1091,10 +1089,12 @@ fn perf_files(dir: &Path) -> io::Result<Vec<(PathBuf, Network, String, u64)>> {
     Ok(files)
 }
 
-/// Deletes the perf files in `dir` older than [`PERF_KEPT_SECS`] at `now`, into `pruned`;
-/// returns the bytes of those kept, which count against the cap.
+/// Deletes the perf files in `dir` older than [`KEEP_MS`](crate::perf::summary::KEEP_MS) at
+/// `now`, into `pruned`; returns the bytes of those kept, which count against the cap.
 pub fn prune_perf(dir: &Path, now: u64, pruned: &mut Pruned) -> u64 {
-    let cutoff = Tier::TenSeconds.period(now.saturating_sub(PERF_KEPT_SECS));
+    // KEEP_MS is a whole number of days, so the division is exact.
+    let kept_secs = crate::perf::summary::KEEP_MS / 1000;
+    let cutoff = Tier::TenSeconds.period(now.saturating_sub(kept_secs));
     let files = perf_files(dir).unwrap_or_else(|err| {
         pruned.failed.push((dir.to_path_buf(), err));
         Vec::new()

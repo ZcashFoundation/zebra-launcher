@@ -16,7 +16,7 @@ use launcher_types::{
 use super::{Action, Facts, Level, STALE_AFTER, Verdict, for_text};
 use crate::{
     charts::byte_rate,
-    format::{LOW_SPACE_BYTES, bytes, cores, mem_bytes, mem_of, share, thousands},
+    format::{LOW_SPACE_BYTES, bytes, cores, mem_bytes, mem_of, share},
     machine_history::{
         Episode, FreeBelow, MachineHistory, MemoryCondition, VOLUME_GAP, available_share,
         commit_share, volume_fresh,
@@ -24,6 +24,7 @@ use crate::{
     pages::dashboard::resources::{idle_line, machine_text},
     resource_history::{RATE_WINDOW, ResourceHistory},
 };
+use launcher_types::thousands;
 
 /// Rule 19's problem: under this much free on the node's data volume, on one reading, since
 /// the next write may fail; it clears above [`DISK_FULL_CLEARS`].

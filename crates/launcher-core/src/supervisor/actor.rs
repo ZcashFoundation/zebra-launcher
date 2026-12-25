@@ -1121,7 +1121,6 @@ impl Actor {
                     let mut forced = false;
                     let mut sigterm = false;
                     let note = match run.handle.request_stop() {
-                        Ok(StopMethod::StdinClosed) => "stop requested (stdin closed)".to_string(),
                         Ok(StopMethod::Signal) => {
                             sigterm = true;
                             "stop requested (SIGTERM)".to_string()

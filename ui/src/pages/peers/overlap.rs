@@ -9,7 +9,8 @@ use launcher_types::{
 use leptos::prelude::*;
 
 use super::{PeersPage, STATES, chosen, compared_sets, gauges, name};
-use crate::{app::AppState, format::thousands};
+use crate::app::AppState;
+use launcher_types::thousands;
 
 /// The patterns with a row of their own, the largest; the rest share one.
 const ROWS: usize = 15;
@@ -70,7 +71,7 @@ fn source_label(source: SetSource, set: PeerSetKind) -> String {
 /// Zakura's caption for the P2P v2 connections of the node `name`, which `getpeerinfo` lists
 /// only when they were upgraded from a legacy handshake (DESIGN-PEERS §2.5).
 fn v2_caption(name: &str, gauges: Option<PeerGauges>) -> Option<String> {
-    let v2 = thousands(gauges?.v2.filter(|v2| *v2 > 0)?.into());
+    let v2 = thousands(gauges?.v2.filter(|v2| *v2 > 0)?);
     let text = "P2P v2 connections; those not upgraded from a legacy handshake are not listed";
     Some(format!("{name}: {v2} {text}"))
 }
@@ -101,10 +102,10 @@ pub(super) fn Overlap(page: PeersPage, network: Signal<Network>) -> impl IntoVie
         let largest = f64::from(rows.iter().map(|row| row.1).fold(other, u32::max).max(1));
         let count = move |count: u32| {
             let width = f64::from(count) / largest * 100.0;
-            view! { <td><span class="peers-upset-bar" style:width=format!("{width:.1}%")></span></td><td>{thousands(count.into())}</td> }
+            view! { <td><span class="peers-upset-bar" style:width=format!("{width:.1}%")></span></td><td>{thousands(count)}</td> }
         };
         let head = |(id, ips, source): &Column| {
-            let (ips, source) = (thousands((*ips).into()), source_label(*source, set));
+            let (ips, source) = (thousands(*ips), source_label(*source, set));
             view! { <th scope="col">{name(id)}<span class="muted">{format!("{ips} IPs · {source}")}</span></th> }
         };
         let mark = |on| view! { <td aria-label=if on { "in" } else { "not in" }>{if on { "●" } else { "○" }}</td> };

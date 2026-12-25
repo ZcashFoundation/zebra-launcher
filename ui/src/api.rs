@@ -7,10 +7,10 @@
 use std::{cell::Cell, fmt};
 
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind,
-    NodeUpdate, OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
-    UpdateHealthFailure, UpdateInfo, UpdateState, events,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, LogLine, Network,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
+    OpenTarget, PeerInfo, ReleaseInfo, Settings, Status, Tick, UpdateHealthFailure, UpdateInfo,
+    UpdateState, events,
     herd::HerdView,
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
@@ -234,20 +234,6 @@ pub async fn on_status(
         return Ok(());
     }
     Ok(tauri::listen(events::STATUS, on_status, on_error).await?)
-}
-
-/// Calls `on_stale` when the backend reports, at launch, that a zebrad from an earlier launcher
-/// run of a node is still alive. It may fire before the UI listens, so `get_status().stale` is
-/// read too.
-pub async fn on_stale_process(
-    on_stale: impl Fn(NodeEvent<StaleProcessInfo>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if is_mock() {
-        // The mock reports a stale process through `status.stale` only.
-        return Ok(());
-    }
-    Ok(tauri::listen(events::STALE_PROCESS, on_stale, on_error).await?)
 }
 
 /// Calls `on_tick` with every `tick` event for the rest of the page's life: every 5 s, what
@@ -682,8 +668,7 @@ pub async fn compare_nodes(nodes: &[String]) -> ApiResult<CompareReply> {
     Ok(tauri::invoke("compare_nodes", &CompareArgs { nodes }).await?)
 }
 
-/// What the first-run flow shows: the default data directory, its free space and any alpha.4
-/// leftovers. Sizing the leftovers can take a moment.
+/// What the first-run flow shows: the default data directory and its free space.
 pub async fn get_first_run_info() -> ApiResult<FirstRunInfo> {
     if is_mock() {
         return Ok(wire(mock::get_first_run_info().await)?);
@@ -830,24 +815,6 @@ pub async fn node_ids_with_files() -> ApiResult<Vec<NodeId>> {
         return Ok(wire(mock::nodes::node_ids_with_files().await)?);
     }
     Ok(tauri::invoke0("node_ids_with_files").await?)
-}
-
-/// Moves the alpha.4 state into the current state directory: a rename on the same volume,
-/// only while zebrad is stopped or failed.
-pub async fn import_legacy_state() -> ApiResult<ImportOutcome> {
-    if is_mock() {
-        return Ok(wire(mock::import_legacy_state().await.map_err(ApiError)?)?);
-    }
-    Ok(tauri::invoke0("import_legacy_state").await?)
-}
-
-/// Deletes the alpha.4 chain state in zebrad's default cache directory and returns the bytes
-/// freed (0 when unknown). Only while zebrad is stopped or failed.
-pub async fn delete_legacy_state() -> ApiResult<u64> {
-    if is_mock() {
-        return Ok(wire(mock::delete_legacy_state().await.map_err(ApiError)?)?);
-    }
-    Ok(tauri::invoke0("delete_legacy_state").await?)
 }
 
 /// Deletes a node's chain state and returns the bytes freed (0 when unknown). Only while it is

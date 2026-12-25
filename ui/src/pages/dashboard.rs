@@ -36,7 +36,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
         updates::CheckForUpdate,
     },
-    format::{local_date_short, named, relative, thousands},
+    format::{local_date_short, named, relative},
     health::{
         Action, HealthInput, ResourceInput, Verdict, checkpoint_at_work, eos_advice, health_verdict,
     },
@@ -46,6 +46,7 @@ use crate::{
     series::{self, DashSeries, Line, Of, SERIES_INTERVAL, span_of},
     stats_history::{Sample, StatsHistory},
 };
+use launcher_types::thousands;
 
 use self::{
     activity::ActivityRow, details::Details, resources::ResourcesCard, status_card::StatusCard,

@@ -20,12 +20,13 @@ use crate::{
         uptime_text,
         widgets::{StatTile, Tone},
     },
-    format::{bytes, cores, cores_number, local_when_short, mem_bytes, mem_of, share, thousands},
+    format::{bytes, cores, cores_number, local_when_short, mem_bytes, mem_of, share},
     insights::SyncStage,
     machine_history::volume_fresh,
     resource_history::{ProcessRate, RATE_WINDOW, RunSummary},
     series::{self, DashSeries, Line, Of},
 };
+use launcher_types::thousands;
 
 use super::{Dash, tiles::MEMORY_RULES};
 

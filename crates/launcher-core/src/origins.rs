@@ -10,7 +10,7 @@ use launcher_types::{Network, NodeKind, at_tip, map::Origin, map::Origins};
 use tokio::{sync::mpsc, sync::watch, task::JoinSet, time::Instant};
 
 use crate::{herd::MemberInput, herd::members_of, rpc::Block, rpc::RpcClient, rpc::RpcError};
-use crate::{p2p::crawl::Heard, panics, peers::expected, registry::RegistryHandle};
+use crate::{p2p::crawl::Heard, panics, registry::RegistryHandle};
 
 /// The most blocks kept.
 const KEEP: usize = 1_000;
@@ -180,7 +180,7 @@ async fn run(
         let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let node = pick(ours(&members.borrow()), sighting.hash[0]);
         if let Some(client) = view.ask(&sighting, (now, unix()), node) {
-            let answer = expected(client.get_block(sighting.hash)).await;
+            let answer = panics::catch_future(client.get_block(sighting.hash), true).await;
             if let Some(sighting) = view.read(sighting, answer, retried, unix()) {
                 retries.spawn(async move {
                     tokio::time::sleep(RETRY).await;

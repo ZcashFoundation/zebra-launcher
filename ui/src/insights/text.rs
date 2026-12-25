@@ -4,12 +4,13 @@
 use std::time::SystemTime;
 
 use crate::{
-    format::{relative, thousands},
+    format::relative,
     insights::{
         Checkpoints, Mempool, Peers, Run,
         events::{ending_words, parse_exit_note},
     },
 };
+use launcher_types::thousands;
 
 /// `12 peers connected at start, 3 failed`, with the later troubles appended.
 pub fn peers_line(peers: &Peers, connected: bool) -> String {

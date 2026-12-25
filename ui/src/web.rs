@@ -502,9 +502,10 @@ pub fn is_admin() -> bool {
     })
 }
 
-/// Whether the server runs the releases Zeal downloads.
+/// Whether the server runs the releases Zeal downloads: zeal-headless runs on Linux only, where
+/// Zebra and Zakura publish binaries, so once the session is read it always does.
 pub fn releases_offered() -> bool {
-    with(|feed| feed.session.as_ref().is_some_and(|s| s.releases_offered))
+    with(|feed| feed.session.is_some())
 }
 
 /// A text of the session's, `""` before it is read.
@@ -518,7 +519,6 @@ pub fn first_run_info() -> FirstRunInfo {
         is_first_run: false,
         default_data_dir: session(|s| s.default_data_dir.clone()),
         free_bytes_at_default: None,
-        legacy: None,
     }
 }
 
@@ -615,7 +615,6 @@ mod tests {
             version: "1.0.0".into(),
             ui_build: Some("abc".into()),
             default_data_dir: "/var/lib/zeal".into(),
-            releases_offered: true,
         };
         let renewed = WebSession {
             expires_in: 28_800,
@@ -712,7 +711,6 @@ mod tests {
     #[test]
     fn every_event_is_fed_from_web_poll_or_listed_as_not_fed() {
         let not_fed = [
-            events::STALE_PROCESS,
             events::UPDATE_STATE,
             events::UPDATE_INFO,
             events::UPDATE_HEALTH_FAILED,
@@ -733,7 +731,7 @@ mod tests {
             .filter_map(|line| line.trim().strip_prefix("pub const "))
             .filter_map(|line| line.split('"').nth(1))
             .collect();
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(names.len(), 8, "{names:?}");
         for name in names {
             assert!(
                 polled.contains(name) != not_fed.contains(&name),

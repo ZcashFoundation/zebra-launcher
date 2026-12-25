@@ -7,22 +7,10 @@ use std::time::Duration;
 use launcher_types::{
     Network, SYNCED_PROGRESS,
     herd::{BlockRef, Branch, ExcludedWhy, Family, HerdState, NodeInHerd, Relation, Side},
+    thousands,
 };
 
 use super::engine::{agrees, counts_in_n};
-
-/// `3551204` as `3,551,204`.
-pub fn thousands(value: u32) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
 
 /// A duration in round words: "45 s", "6 min", "2 h".
 pub fn rough(duration: Duration) -> String {
@@ -405,9 +393,6 @@ mod tests {
 
     #[test]
     fn numbers_and_durations_read_plainly() {
-        assert_eq!(thousands(3_551_204), "3,551,204");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(1_000), "1,000");
         assert_eq!(rough(Duration::from_secs(45)), "45 s");
         assert_eq!(rough(Duration::from_secs(6 * 60)), "6 min");
         assert_eq!(rough(Duration::from_secs(3 * 3600)), "3 h");

@@ -11,12 +11,13 @@ use crate::{
     components::node_commands::NodeCommands,
     format::{
         self, Controls, controls, exit_class_text, is_synced, named, percent, phase_class,
-        phase_label, sync_percent, thousands,
+        phase_label, sync_percent,
     },
     health::rpc_problem_text,
     node_state::NodeState,
     pages::docs::DocsSection,
 };
+use launcher_types::thousands;
 
 /// Extra words for the badge: the release a start downloads, the restart countdown or the
 /// failure reason, with the time of the revive that will start the node again.
