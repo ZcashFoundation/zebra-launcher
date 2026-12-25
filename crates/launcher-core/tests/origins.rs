@@ -192,6 +192,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         own,
         geo,
         counters: Arc::default(),
+        restarts: Arc::default(),
     };
     let ahead = Arc::new(AtomicU64::new(0));
     let config = P2pConfig {
@@ -205,6 +206,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         },
         tick: ms(50),
         ahead: Arc::clone(&ahead),
+        ..P2pConfig::default()
     };
     let crawler = p2p::spawn(inputs, config);
     let origins = origins::spawn(&registry, on, crawler.heard);

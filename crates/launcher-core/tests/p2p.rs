@@ -574,6 +574,7 @@ mod crawler {
             own: own_rx,
             geo: geo_rx,
             counters: Arc::clone(&counters),
+            restarts: Arc::default(),
         };
         let config = P2pConfig {
             seeders: seeds.iter().map(ToString::to_string).collect(),
@@ -586,6 +587,7 @@ mod crawler {
             },
             tick: ms(50),
             ahead: Arc::clone(&ahead),
+            ..P2pConfig::default()
         };
         let handle = p2p::spawn(inputs, config);
         Crawler {
@@ -891,6 +893,36 @@ mod crawler {
         let accepted = a.accepted();
         sleep(ms(500)).await;
         assert_eq!(a.accepted(), accepted, "no dial after the end");
+    }
+
+    /// A panic on the crawl's thread (here a zero tick, which `tokio::time::interval` refuses)
+    /// is counted in Zeal's restarts, which ZEAL ERROR reads, and the crawl starts again after
+    /// a wait, rather than stopping silently until the setting is toggled (review wave R50).
+    #[tokio::test]
+    async fn a_panic_on_the_crawls_thread_is_counted_and_the_crawl_starts_again() {
+        let (on, on_rx) = watch::channel(true);
+        let (_own, own) = watch::channel(Arc::new(OwnNet::default()));
+        let (_geo, geo) = watch::channel(table());
+        let restarts = Arc::new(AtomicU64::new(0));
+        let inputs = P2pInputs {
+            on: on_rx,
+            own,
+            geo,
+            counters: Arc::default(),
+            restarts: Arc::clone(&restarts),
+        };
+        let config = P2pConfig {
+            seeders: Vec::new(),
+            tick: Duration::ZERO,
+            restart_after: ms(100),
+            ..P2pConfig::default()
+        };
+        let _handle = p2p::spawn(inputs, config);
+        until("two panics, the second after a restart", || {
+            restarts.load(Relaxed) >= 2
+        })
+        .await;
+        on.send_replace(false);
     }
 
     /// Every event and span, with every field, as text.

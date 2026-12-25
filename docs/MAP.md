@@ -167,7 +167,9 @@ memory. None of them is written to disk, and turning crawling off, or quitting Z
   counts as a malformed frame, and the panic's message, which could hold the peer's bytes, goes
   nowhere. On any thread named `zeal-p2p*`, Zeal's panic hook logs only where a panic happened,
   never its message, and prints nothing
-  ([`panics.rs`](../crates/launcher-core/src/panics.rs)).
+  ([`panics.rs`](../crates/launcher-core/src/panics.rs)). A panic that ends the `zeal-p2p`
+  thread clears the view, counts as one of Zeal's restarts (ZEAL ERROR, [ALERTS.md](ALERTS.md)),
+  and the crawl starts afresh 5 minutes later while the setting is on.
 - **Core dumps (Linux).** When crawling first starts, Zeal marks its process as not dumpable
   (`prctl(PR_SET_DUMPABLE, 0)`), so the kernel writes no core file of it and systemd-coredump
   stores none. The flag stays until Zeal quits: after crawling stops, the memory it freed can
