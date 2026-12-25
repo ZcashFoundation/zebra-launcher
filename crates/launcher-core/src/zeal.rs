@@ -363,15 +363,14 @@ pub fn check_headless(
 ) -> Result<(Settings, Vec<NodeSpec>), StartupError> {
     let (mut current, mut nodes) = crate::settings::peek(paths, Mode::Headless)?;
     apply(headless, &mut current, &mut nodes)?;
-    let baseline = headless.check_baseline(&nodes);
-    baseline.map_err(StartupError::Config)?;
     let checked = crate::settings::check(&nodes, Mode::Headless);
     checked.map_err(crate::settings::SettingsError::from)?;
     crate::settings::validate(&current)?;
     Ok((current, nodes))
 }
 
-/// Applies `headless` to `settings` and `nodes`, refusing a bundled program.
+/// Applies `headless` to `settings` and `nodes`, refusing a bundled program and a `[perf]`
+/// baseline that names no node ([`Headless::check_baseline`]).
 fn apply(
     headless: &Headless,
     settings: &mut Settings,
@@ -384,7 +383,7 @@ fn apply(
         let why = format!("{}: {BUNDLED_REFUSED}", node.id);
         return Err(StartupError::Config(why));
     }
-    Ok(())
+    headless.check_baseline(nodes).map_err(StartupError::Config)
 }
 
 #[cfg(test)]
@@ -414,6 +413,39 @@ mod tests {
         let why = format!("zebrad-mainnet: {BUNDLED_REFUSED}");
         assert!(
             matches!(&err, StartupError::Config(said) if *said == why),
+            "{err}"
+        );
+    }
+
+    /// A `[perf]` baseline that names no node of its network, which `check` refuses, is
+    /// refused by the start too, before anything starts: it went live silently, and the
+    /// network's nodes were compared with their default baseline (review wave R53).
+    #[tokio::test]
+    async fn headless_start_refuses_a_baseline_that_names_no_node() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let baseline = launcher_types::Baselines {
+            mainnet: Some(NodeId::new("zebrad-typo").expect("an id")),
+            testnet: None,
+        };
+        let headless = Headless {
+            name: "bench".into(),
+            perf: Some(PerfSettings {
+                enabled: true,
+                baseline,
+            }),
+            ..Headless::default()
+        };
+        let config = ZealConfig {
+            paths: Paths::under(dir.path()),
+            resolver: Arc::new(|_| Err(std::io::Error::other("no program in this test"))),
+            customize: None,
+            zebra_cache_dir: None,
+            notes: None,
+            headless: Some(headless),
+        };
+        let err = start(config).await.err().expect("refused");
+        assert!(
+            matches!(&err, StartupError::Config(said) if said.contains("names no node on mainnet")),
             "{err}"
         );
     }

@@ -931,6 +931,13 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
     logged("unknown field `colour`");
     assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
 
+    // Nor does one whose `[perf]` baseline names no node, which `check` refuses: none of it
+    // goes live, not even the removal of every node (review wave R53).
+    setup.write("[perf]\nbaseline = { mainnet = \"typo\" }\n");
+    sighup(&child);
+    logged("names no node on mainnet");
+    assert_eq!(states(&setup.status_until(|_| true)).len(), 3);
+
     // A file with no node left removes them all, their folders kept. Its new `[web] listen`
     // waits for no restart: with no admin token, the website is off before and after.
     setup.write("[web]\nlisten = \"\"\n");

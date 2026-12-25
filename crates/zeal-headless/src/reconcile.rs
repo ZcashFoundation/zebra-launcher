@@ -113,6 +113,8 @@ async fn apply(
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;
+    // Refused as `check` and a start refuse it, before any of the file goes live.
+    next.zeal.check_baseline(&nodes)?;
     let addr = zeal.settings.current().status_addr;
     let (n, o) = (&next.zeal, &old.zeal);
     if (&n.name, n.revive, n.keep, settings.status_addr) != (&o.name, o.revive, o.keep, addr)
