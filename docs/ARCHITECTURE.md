@@ -1631,9 +1631,12 @@ stopped, so a crash or failed stop before the install leaves no marker behind.
 At the next launch, if `pending_update_check` exists, the health gate checks the launcher
 version: the newly installed launcher version, or a newer one the user installed since,
 must be running. Every node the marker lists as running (`PendingUpdate::running_nodes`;
-a node removed since is left out) must also reach `Running` with an RPC address
-within 5 minutes, each checked side by side and started first unless it starts at launch
-by itself. A node that had halted at its end of support is not in the list. The 5 minutes
+a node removed since is left out) that runs a bundled channel's zebrad must also reach
+`Running` with an RPC address within 5 minutes, each checked side by side and started first
+unless it starts at launch by itself. A listed node that runs a downloaded release (every
+Zakura node) or a picked file is not checked: it is only started again, unless it starts
+at launch by itself (`gate_nodes` in `src-tauri/src/updater.rs`). A node that had halted
+at its end of support is not in the list. The 5 minutes
 count only the time the computer is awake: the gate counts them in steps of at most 10 s,
 and a step of a minute or more spans a sleep, which the monotonic clock counts on Windows,
 so it counts nothing.
@@ -1646,7 +1649,8 @@ equal the channel pin.
 Build metadata does not relax that check: when it reports a commit hash, such as
 `7.1.0-alpha.0+git.<commit>`, the hash must also match the pinned commit. A base-version
 or reported-commit mismatch fails the gate promptly instead of waiting for the 5-minute
-timeout. The marker is removed only after the launcher and every required node pass. On
+timeout. The marker is removed once the gate has its result, pass or fail, so a failure
+is reported once and not checked again at the next launch. On
 failure the `update_health_failed` event (and `UpdateInfo.health_failure`) carries a
 message, led by the node's name when several were checked, the node's id (`node`, `None`
 when the update did not complete), and recovery hints:
