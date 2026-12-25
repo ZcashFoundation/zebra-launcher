@@ -837,9 +837,13 @@ pub struct NodeStats {
     pub updated_at: SystemTime,
 }
 
-/// Synced: within a block of the estimated tip, or a progress of 99.99 % or more.
+/// Synced: within a block of the estimated tip, or a progress of 99.99 % or more. Never at
+/// height 0 or an estimate of 0: a node with no block yet, or with no peer to estimate the tip
+/// from, is not at the tip.
 pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) -> bool {
-    estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999
+    height > 0
+        && estimated_height > 0
+        && (estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999)
 }
 
 /// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
@@ -1464,8 +1468,11 @@ mod tests {
         assert!(!at_tip_behind(3_100_000, 400));
         // Early in a sync, 2 blocks are far from 99.99 %.
         assert!(!at_tip_behind(1_000, 2));
-        assert!(at_tip_behind(0, 0));
+        // No block yet, or no estimate of the tip (a node with no peer): never the tip.
+        assert!(!at_tip_behind(0, 0));
         assert!(!at_tip_behind(0, 2));
+        assert!(!at_tip(0, 0, 0.0));
+        assert!(!at_tip(5, 0, 1.0));
         assert!(at_tip_behind(u64::MAX, 5), "no overflow");
     }
 

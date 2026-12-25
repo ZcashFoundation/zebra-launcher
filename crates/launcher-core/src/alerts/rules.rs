@@ -318,7 +318,7 @@ impl Rules {
             && let Some(s) = stats
         {
             let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
-            record.synced_before = s.ready == Some(true) || (s.height > 0 && synced);
+            record.synced_before = s.ready == Some(true) || synced;
         }
         record.start_height = record.start_height.or(stats.map(|s| s.height));
         // A starting node's first rows have no height yet: Efficiency counts blocks from the
@@ -337,7 +337,7 @@ impl Rules {
         let running = stats.filter(|_| node.phase == Phase::Running);
         let polling = running.is_some_and(|s| {
             let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
-            s.ready.is_none() && s.height > 0 && synced
+            s.ready.is_none() && synced
         });
         let polls = streak(streaks, &key, polling);
         if let Some(s) = running.filter(|s| s.ready == Some(true) || polls >= 2) {
@@ -420,11 +420,10 @@ impl Rules {
         }
         let stats = fresh(node, now.wall);
         let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
-        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is. At
-        // height 0 a node is never at the tip: one with no peer estimates the tip at 0 too.
+        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is.
         let behind = stats.is_none_or(|s| {
             let below = top.is_some_and(|top| top.saturating_sub(s.height) > 3);
-            let at = s.height > 0 && at_tip(s.height, s.estimated_height, s.verification_progress);
+            let at = at_tip(s.height, s.estimated_height, s.verification_progress);
             below || !at
         });
         let timer = timers.entry(key.clone()).or_default();
@@ -471,7 +470,7 @@ impl Rules {
         // stalled chain.
         let tip = |s: &NodeStats| {
             let at = at_tip(s.height, s.estimated_height, s.verification_progress);
-            s.height == top && (s.ready == Some(true) || (top > 0 && at))
+            s.height == top && (s.ready == Some(true) || at)
         };
         let ours = |n: &&NodeObs| n.network == network && n.phase.is_active();
         let synced = obs
@@ -2419,8 +2418,8 @@ mod tests {
     }
 
     /// A lone zebrad with no peer never gets its genesis block: height 0 of an estimate of 0,
-    /// which `at_tip` alone reads as the tip. It stalls all the same, as SYNCED and CHAIN
-    /// STALLED read `at_tip` only above height 0 (seen in the M5 evidence run on Testnet).
+    /// which `at_tip` never reads as the tip. It stalls all the same (seen in the M5 evidence
+    /// run on Testnet).
     #[test]
     fn a_lone_node_that_never_gets_its_first_block_stalls() {
         let mut fake = Fake::new();
