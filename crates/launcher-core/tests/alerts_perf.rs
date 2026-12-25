@@ -4,18 +4,27 @@
 
 use std::{sync::Arc, time::Duration};
 
-use launcher_core::{alerts::digest::arrival_text, perf::summary::page_since};
-use launcher_types::{Network, NodeId, perf::Point, status::StatusDoc};
+use launcher_core::{
+    alerts::digest::arrival_text,
+    perf::{ProbeTip, summary::page_since},
+    registry::NodeHandle,
+};
+use launcher_types::{
+    Network, NodeId,
+    perf::Point,
+    status::{PerfNode, StatusDoc},
+};
 use serde_json::Value;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::within_limit;
+use support::{within, within_limit};
 
 #[path = "support/alerts.rs"]
 mod harness;
 use harness::{
-    ALERT_WITHIN, Fake, H, PERF, Perf, call_counts, count, fake, leak, served_status, start_with,
+    ALERT_WITHIN, Fake, H, Opts, PERF, Perf, Zeal, call_counts, count, fake, leak, served_status,
+    start_opts, start_with,
 };
 
 #[path = "../src/bin/fake/chain.rs"]
@@ -47,14 +56,23 @@ async fn perf_probes_the_synced_nodes_and_never_a_syncing_one() {
 }
 
 /// DESIGN-PERF §9's integration: three synced fakes on one schedule, a block every 3 s, and a
-/// syncing one, on a 250 ms grid with no warm-up, for 2 minutes. B shows each block 1,500 ms
-/// late, C answers `getblock` 20 ms slowly and stalls after a minute. The first node, the
-/// baseline, reads about 1,500 ms sooner than B and some times faster than C, C misses blocks,
-/// A's `getblock` times go on past C's stall, the syncing node is never probed, and `/status`
-/// has `perf` and `day`.
+/// syncing one, on a 250 ms grid with no warm-up. B shows each block 1,500 ms late, C answers
+/// `getblock` 20 ms slowly and stalls once its first times are compared with A's. The first
+/// node, the baseline, reads about 1,500 ms sooner than B and some times faster than C, C misses
+/// blocks, A's `getblock` times go on past C's stall, the syncing node is never probed, and
+/// `/status` has `perf` and `day`. Each phase lasts until the status document shows what it
+/// checks, about 75 s in all, rather than a fixed minute each.
+///
+/// The blocks stay 3 s apart, not 1 s: a sighting is handled 15 s after it ([`Timing::settle`]),
+/// which is when its record opens with the members of that moment, and C leaves the set 6
+/// blocks behind the top. At a block a second C would leave before the record of the first
+/// block it missed opens, and miss nothing.
+///
+/// [`Timing::settle`]: launcher_core::perf::tracker::Timing::settle
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
-    let epoch = chain::schedule_clock().as_millis();
+    let started = chain::schedule_clock();
+    let epoch = started.as_millis();
     let schedule = format!("start={H},rate=0.33333333,epoch_ms={epoch}");
     let a = fake(leak(schedule.clone()));
     let b = fake(leak(format!("{schedule},lag_ms=1500")));
@@ -71,17 +89,59 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
         m3_cadence: true,
         ..PERF
     };
-    let zeal = start_with(&[a, b, c, d], Some(perf)).await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    // At the next block, so its tip never steps back to a stall below it.
-    let tip = zeal.nodes[2].stats.borrow().as_ref().map(|s| s.height + 1);
-    zeal.control(2, &format!("stall_at={}", tip.expect("C answers")));
-    tokio::time::sleep(Duration::from_secs(60)).await;
-
-    let doc = zeal.status.borrow().clone();
+    let opts = Opts {
+        perf: Some(perf),
+        ready_minutes: true,
+        ..Opts::default()
+    };
+    let zeal = start_opts(&[a, b, c, d], opts).await;
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| zeal.nodes[i].id.clone());
+    let figures = |doc: &StatusDoc| doc.networks[0].perf.clone();
+    let mut status = zeal.status.clone();
+    within_limit(Duration::from_secs(60), "C's getblock times", async {
+        let compared = |doc: &Arc<StatusDoc>| {
+            let perf = figures(doc);
+            let slow = perf.as_ref().and_then(|p| p.comparisons.get(&c));
+            slow.is_some_and(|slow| slow.getblock.n >= 3)
+        };
+        status.wait_for(compared).await.expect("the task runs");
+    })
+    .await;
+    // At the block after C's tip on the schedule, so its tip never steps back to a stall below
+    // it, whatever the Monitor last read at M3's cadence.
+    let scheduled = chain::Chain {
+        start: H,
+        rate: 0.333_333_33,
+        ..chain::Chain::default()
+    };
+    let tip = scheduled.tip(chain::schedule_clock().saturating_sub(started));
+    zeal.control(2, &format!("stall_at={}", tip + 1));
+    // Until A and B have 20 lags in common, C missed a block, and A's times went on past C's.
+    let doc = within_limit(
+        Duration::from_secs(120),
+        "the figures after C's stall",
+        async {
+            loop {
+                let doc = status.borrow_and_update().clone();
+                let done = figures(&doc).is_some_and(|perf| {
+                    let pairs = (perf.comparisons.get(&b)).and_then(|b| b.lag_diff_ms);
+                    let (base, slow) = (perf.nodes.get(&a), perf.nodes.get(&c));
+                    let past =
+                        |(base, slow): (&PerfNode, &PerfNode)| base.getblock_ms.n > slow.seen;
+                    pairs.is_some_and(|lag| lag.n >= 20)
+                        && slow.is_some_and(|slow| slow.missing > 0)
+                        && base.zip(slow).is_some_and(past)
+                });
+                if done {
+                    return doc;
+                }
+                status.changed().await.expect("the task runs");
+            }
+        },
+    )
+    .await;
     let net = &doc.networks[0];
     let perf = net.perf.as_ref().expect("Mainnet is measured");
-    let [a, b, c, d] = [0, 1, 2, 3].map(|i| zeal.nodes[i].id.clone());
     assert!(perf.measuring, "{perf:?}");
     assert_eq!(perf.baseline.as_ref(), Some(&a), "the first zebrad node");
     let lag = perf.comparisons[&b].lag_diff_ms.expect("lags of both");
@@ -149,10 +209,38 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     let since = page_since(&pages, Network::Mainnet, newest).expect("Mainnet's page");
     assert!(since.points.is_empty(), "{:?}", since.points);
     assert!(page_since(&pages, Network::Testnet, None).is_none());
+    // From A's ready 1-minute rows before its start (`Opts::ready_minutes`).
     within_limit(ALERT_WITHIN, "A's ready window", async {
         let mut status = zeal.status.clone();
         let ready = |doc: &Arc<StatusDoc>| doc.nodes[0].day.is_some_and(|d| d.window.secs > 0);
         status.wait_for(ready).await.expect("the task runs");
+    })
+    .await;
+}
+
+/// The status document published by the `n`th tick of the Alerts task from now: from the
+/// second on, a tick that began after this call, and so saw what the test saw before it.
+async fn after_ticks(zeal: &Zeal, n: usize) -> Arc<StatusDoc> {
+    let mut status = zeal.status.clone();
+    status.borrow_and_update();
+    within(async {
+        for _ in 0..n {
+            status.changed().await.expect("the task runs");
+        }
+    })
+    .await;
+    status.borrow().clone()
+}
+
+/// Waits for `node`'s monitor to publish its statistics `n` times more: each tip it reads,
+/// every 200 ms here, dates them anew.
+async fn polls(node: &NodeHandle, n: usize) {
+    let mut stats = node.stats.clone();
+    stats.borrow_and_update();
+    within(async {
+        for _ in 0..n {
+            stats.changed().await.expect("the monitor runs");
+        }
     })
     .await;
 }
@@ -187,9 +275,20 @@ async fn a_node_whose_probes_keep_failing_is_not_measured() {
         status.wait_for(some).await.expect("the task runs");
     })
     .await;
-    // C's 60 good probes take 15 s, and its next 6 failures, backing off, about 16 s.
-    tokio::time::sleep(Duration::from_secs(40)).await;
-    let before = times(&zeal.status.borrow());
+    // C's 60 good probes take 15 s, and its next 6 failures, backing off, about 16 s: then its
+    // probes tell nothing, and every tick from the next one leaves it out of the records.
+    let mut tip = zeal.nodes[2].probe.clone();
+    within_limit(
+        Duration::from_secs(90),
+        "C's probes to tell nothing",
+        async {
+            tip.wait_for(ProbeTip::tells_nothing)
+                .await
+                .expect("C's monitor runs");
+        },
+    )
+    .await;
+    let before = times(&*after_ticks(&zeal, 2).await);
     within_limit(
         Duration::from_secs(30),
         "A's getblock times after C failed",
@@ -219,15 +318,31 @@ async fn a_node_without_the_probe_method_is_not_a_second_node() {
         ..PERF
     };
     let zeal = start_with(&[a, absent], Some(perf)).await;
-    tokio::time::sleep(Duration::from_secs(15)).await;
-    let doc = zeal.status.borrow().clone();
+    // The set of both is measured, and probed, until B answers its first probe with -32601.
+    let mut tip = zeal.nodes[1].probe.clone();
+    within_limit(
+        Duration::from_secs(60),
+        "B's answer that it has no probe",
+        async {
+            tip.wait_for(|tip| tip.unsupported)
+                .await
+                .expect("B's monitor runs");
+        },
+    )
+    .await;
+    // The tick after that one no longer measures the network, and its plan probes no node.
+    let doc = after_ticks(&zeal, 2).await;
     let measuring = doc.networks[0].perf.as_ref().is_some_and(|p| p.measuring);
     assert!(!measuring, "{:?}", doc.networks[0].perf);
+    // A's monitor applies the plan at the top of each turn of its loop: by its second answer
+    // since, it has dropped A's prober, which then sends nothing; five answers more span four
+    // ticks of the grid.
+    polls(&zeal.nodes[0], 2).await;
     let calls = count(
         &call_counts(&zeal.nodes[0]).await,
         "getbestblockheightandhash",
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    polls(&zeal.nodes[0], 5).await;
     let later = count(
         &call_counts(&zeal.nodes[0]).await,
         "getbestblockheightandhash",
@@ -236,8 +351,8 @@ async fn a_node_without_the_probe_method_is_not_a_second_node() {
 }
 
 /// With perf off in the settings no node is probed or asked `getblock`, and a synced node gets
-/// M3's requests (`tests/footprint.rs`): 12 a minute, and one more of each of the 7 kinds on
-/// the window's edges.
+/// M3's requests (`tests/footprint.rs`): 12 a minute, 4 in the 20 s measured, and one more of
+/// each of the 7 kinds on the window's edges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_off_probes_nothing_and_keeps_m3s_requests() {
     let synced = fake("start=3551204");
@@ -255,14 +370,14 @@ async fn perf_off_probes_nothing_and_keeps_m3s_requests() {
             .sum()
     };
     let before = total(&call_counts(&zeal.nodes[0]).await);
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
     for node in &zeal.nodes {
         let counts = call_counts(node).await;
         assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
         assert_eq!(count(&counts, "getblock"), 0, "{counts}");
     }
-    let minute = total(&call_counts(&zeal.nodes[0]).await) - before;
-    assert!(minute <= 12 + 7, "{minute} requests in a minute");
+    let measured = total(&call_counts(&zeal.nodes[0]).await) - before;
+    assert!(measured <= 4 + 7, "{measured} requests in 20 s");
     assert!(zeal.status.borrow().networks[0].perf.is_none());
 }
 

@@ -113,6 +113,10 @@ pub struct Opts {
     /// Each node's history starts with a 10-minute row from a day before, which counted no
     /// handshake.
     pub day_old: bool,
+    /// Each node's history starts with two ready 1-minute rows, 2 and 1 minutes before: its
+    /// ready window has a minute from the Recorder's first sizing, not only once two of its own
+    /// minute rows were taken, up to 2 minutes and 12 s in by where the minutes' edges fall.
+    pub ready_minutes: bool,
 }
 
 /// Zeal over the fakes, and what its Alerts task publishes.
@@ -177,6 +181,7 @@ pub async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         machine,
         tune,
         day_old,
+        ready_minutes,
     } = opts;
     let dir = tempfile::tempdir().expect("a folder");
     let paths = Paths::under(dir.path());
@@ -314,6 +319,27 @@ pub async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         let line = serde_json::to_string(&row).expect("a row") + "\n";
         let file = dir.join(Tier::TenMinutes.file_name(t));
         std::fs::write(file, line).expect("a day-old row");
+    }
+    for node in registry.nodes().iter().filter(|_| ready_minutes) {
+        let dir = SeriesFiles::node(&node.paths).dir;
+        std::fs::create_dir_all(&dir).expect("a history folder");
+        let minute = Tier::Minute.step_secs();
+        let now = since_1970.as_secs() / minute * minute;
+        for t in [now - 2 * minute, now - minute] {
+            let row = Row {
+                t,
+                up: true,
+                rd: true,
+                ..Row::default()
+            };
+            let line = serde_json::to_string(&row).expect("a row") + "\n";
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(Tier::Minute.file_name(t)))
+                .expect("a minute file");
+            std::io::Write::write_all(&mut file, line.as_bytes()).expect("a ready row");
+        }
     }
     let restarts = Arc::new(AtomicU64::new(0));
     // No GeoIP table: PeerWatch places nothing.
