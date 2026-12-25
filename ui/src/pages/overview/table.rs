@@ -21,12 +21,13 @@ use crate::{
     components::{
         log_insights::local_hhmm, radio_choice::RadioChoice, zebrad_channel::ProgramChip,
     },
-    format::{bytes, controls, cores, cores_number, mem_bytes, rough_duration, thousands},
+    format::{bytes, controls, cores, cores_number, mem_bytes, rough_duration},
     herd_view,
     node_state::NodeState,
     node_summary::summarize,
     series::time_of,
 };
+use launcher_types::thousands;
 
 /// The group of columns the table shows, which its switch picks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -359,8 +360,8 @@ const PEERS: [Column; 5] = [
         let fds = now.fds?;
         let limit = now
             .fd_limit
-            .map_or_else(String::new, |l| format!(" / {}", thousands(l.into())));
-        cell(format!("{}{limit}", thousands(fds.into())), f64::from(fds))
+            .map_or_else(String::new, |l| format!(" / {}", thousands(l)));
+        cell(format!("{}{limit}", thousands(fds)), f64::from(fds))
     }),
 ];
 

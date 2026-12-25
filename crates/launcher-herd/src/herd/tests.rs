@@ -231,7 +231,7 @@ fn a_node_behind_and_still_advancing_lags() {
         view.headline,
         format!(
             "2 of your 3 Mainnet nodes agree on block {}; Zebra · Mainnet 3 is {behind} blocks behind",
-            super::verdict::thousands(herd.height(0))
+            launcher_types::thousands(herd.height(0))
         )
     );
 }
@@ -454,7 +454,7 @@ fn a_fork_is_found_and_named_with_its_height() {
         view.headline,
         format!(
             "Zebra · Mainnet 3 is on a different chain since block 3,551,202; your other 2 Mainnet nodes agree on block {}",
-            super::verdict::thousands(herd.height(0))
+            launcher_types::thousands(herd.height(0))
         )
     );
     assert_eq!(relation(&view, 0), Relation::InAgreement { behind: 0 });
@@ -794,7 +794,7 @@ fn a_split_whose_other_side_stops_still_reads_as_a_sentence() {
         view.headline,
         format!(
             "Your 2 Mainnet nodes agree on block {}; Zebra · Mainnet 3 is stopped",
-            super::verdict::thousands(herd.height(0))
+            launcher_types::thousands(herd.height(0))
         )
     );
 }

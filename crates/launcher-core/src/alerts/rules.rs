@@ -4,10 +4,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
-use launcher_herd::herd::verdict;
 use launcher_types::{
     ExitClass, ExitInfo, Network, NodeId, NodeStats, Phase, ReleaseInfo, ReleaseState,
     RpcProblemKind, STALE_AFTER, VolumeUsage,
@@ -15,6 +14,7 @@ use launcher_types::{
     at_tip,
     herd::{BlockRef, Split},
     history::Row,
+    thousands, unix_secs,
 };
 use serde::{Deserialize, Serialize};
 
@@ -365,7 +365,7 @@ impl Rules {
         let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
         if let Some(eos) = eos {
             state.once.insert(format!("halt/{id}"), eos.block_height);
-            let left = unix(eos.estimated_time).saturating_sub(wall);
+            let left = unix_secs(eos.estimated_time).saturating_sub(wall);
             let window = left <= self.thresholds.eos_window;
             if window && state.first(format!("eos/{id}"), eos.block_height) {
                 let (height, left) = (thousands(eos.block_height), dur(left));
@@ -376,7 +376,7 @@ impl Rules {
         let halted = matches!(node.phase, Phase::Failed { class } if class == ExitClass::EosHalt);
         let passed = eos.zip(top).is_some_and(|(e, top)| top > e.block_height);
         let exit = node.last_exit.as_ref();
-        let exited = exit.map_or(0, |e| unix(e.at));
+        let exited = exit.map_or(0, |e| unix_secs(e.at));
         // Run ids start again at 1 with Zeal, and `alerts.json` outlives them: a retirement is
         // known by its end-of-support height, or by its halt's time when that is not known.
         let retired = state.once.get(&format!("halt/{id}")).copied();
@@ -398,7 +398,7 @@ impl Rules {
             let mut text =
                 format!("{id}: {class}, {restarts} automatic restarts since Zeal started");
             if let Some(at) = node.revive_at {
-                let secs = unix(at) % 86_400;
+                let secs = unix_secs(at) % 86_400;
                 let (hour, minute) = (secs / 3_600, secs / 60 % 60);
                 text.push_str(&format!("; revive at {hour:02}:{minute:02} UTC"));
             }
@@ -678,7 +678,7 @@ impl Rules {
             let (free, total) = (volume.free_bytes, volume.total_bytes);
             let share = (total / 100).saturating_mul(t.disk_percent);
             let low = share.max(t.disk_floor);
-            let fresh = unix(volume.measured_at).saturating_add(VOLUME_FRESH) >= now.wall;
+            let fresh = unix_secs(volume.measured_at).saturating_add(VOLUME_FRESH) >= now.wall;
             let seen = fresh.then_some((free < low, free > low.saturating_add(low / 4)));
             let critical = free < t.disk_critical;
             let limits = (if critical { 0 } else { t.disk_for }, t.disk_for);
@@ -840,7 +840,7 @@ fn zeal_alert(at: u64, kind: AlertKind, text: String, detail: Option<&str>) -> A
 /// `node`'s PeerWatch sample, if the peer-set rules may read it: of its current run, not stale,
 /// and taken within [`SAMPLE_FRESH`]. A sample they may not read never counts as 0 peers.
 pub(super) fn sample(node: &NodeObs, wall: u64) -> Option<&PeerSample> {
-    let fresh = |s: &&PeerSample| unix(s.at).saturating_add(SAMPLE_FRESH) >= wall;
+    let fresh = |s: &&PeerSample| unix_secs(s.at).saturating_add(SAMPLE_FRESH) >= wall;
     let ours = |s: &&PeerSample| s.run == node.run && !s.stale;
     node.peers.as_ref().filter(ours).filter(fresh)
 }
@@ -854,12 +854,9 @@ fn top(obs: &Observation, network: Network, wall: u64) -> Option<u64> {
 
 /// `node`'s statistics, if their tip answered within [`STALE_AFTER`] of `wall`.
 pub(crate) fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
-    let fresh = |s: &&NodeStats| unix(s.updated_at).saturating_add(STALE_AFTER.as_secs()) >= wall;
+    let fresh =
+        |s: &&NodeStats| unix_secs(s.updated_at).saturating_add(STALE_AFTER.as_secs()) >= wall;
     node.stats.as_ref().filter(fresh)
-}
-
-pub(super) fn unix(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The start of `split`'s key, which names its fork: `split/<network>/<height>:<hash>:<hash>/`,
@@ -984,12 +981,6 @@ fn bytes(bytes: u64) -> String {
     }
 }
 
-/// `3551204` as `3,551,204`.
-pub(crate) fn thousands(value: impl Into<u64>) -> String {
-    let value = value.into();
-    u32::try_from(value).map_or_else(|_| value.to_string(), verdict::thousands)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1008,7 +999,7 @@ mod tests {
     }
 
     fn at(secs: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(secs)
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     /// A tip of `height` against an estimated `tip`, answered at `wall`.

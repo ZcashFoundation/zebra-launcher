@@ -19,7 +19,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, warning_icon},
         rows::{Rows, text_rows},
     },
-    format::{local_when_short, named, percent, relative, thousands},
+    format::{local_when_short, named, percent, relative},
     insights::{
         MinuteBucket, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
         order_problems, pick_filter,
@@ -28,6 +28,7 @@ use crate::{
         },
     },
 };
+use launcher_types::thousands;
 
 /// `time` as `HH:MM` in the browser's zone at that instant, as the line charts label theirs.
 pub(crate) fn local_hhmm(time: SystemTime) -> String {

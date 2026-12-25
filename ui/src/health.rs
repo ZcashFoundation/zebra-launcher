@@ -25,13 +25,14 @@ use crate::{
     charts::{eta_text, percent_1},
     format::{
         bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
-        relative, rough_duration, start_download, thousands,
+        relative, rough_duration, start_download,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
     pages::dashboard::tiles::rate_text,
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
+use launcher_types::thousands;
 
 /// A running zebrad gets this long to bring its first statistics. It is Running from its RPC's
 /// first answer, so this counts from then, not from the spawn: a slow start is rule 6's.

@@ -9,7 +9,8 @@ use launcher_types::peers::{
 use leptos::prelude::*;
 
 use super::{PeersPage, chosen, compared_sets, name};
-use crate::format::{share, thousands};
+use crate::format::share;
+use launcher_types::thousands;
 
 /// [`PeerCounts::implementations`]' order, which keys their pieces alike on every node's bar.
 const IMPLEMENTATIONS: [&str; 4] = ["Zebra", "Zakura", "zcashd", "other"];
@@ -40,13 +41,13 @@ fn figures(counts: &PeerCounts, book: bool) -> [String; 7] {
     let outbound = total.saturating_sub(counts.inbound.unwrap_or(0));
     let (all, bound) = (|part| of(part, total), if book { "≥ " } else { "" });
     [
-        thousands(total.into()),
+        thousands(total),
         format!("{} / {}", all(counts.family[0]), all(counts.family[1])),
         of(counts.canonical_port, outbound),
         (counts.inbound.filter(|_| total > 0))
             .map_or("—".into(), |n| format!("{bound}{}", all(n))),
-        thousands(counts.groups.distinct.into()),
-        format!("{} ({})", thousands(largest.into()), all(largest)),
+        thousands(counts.groups.distinct),
+        format!("{} ({})", thousands(largest), all(largest)),
         all(three),
     ]
 }
@@ -59,7 +60,7 @@ fn has_figures(source: SetSource, set: PeerSetKind) -> bool {
 
 /// What Zeal left out of a node's list (`dropped N`), and whether it listed more than Zeal keeps.
 fn left_out(node: &NodePeers) -> Option<String> {
-    let dropped = (node.dropped > 0).then(|| format!("dropped {}", thousands(node.dropped.into())));
+    let dropped = (node.dropped > 0).then(|| format!("dropped {}", thousands(node.dropped)));
     let truncated = node.truncated.then(|| "listed more than Zeal keeps".into());
     let parts: Vec<String> = dropped.into_iter().chain(truncated).collect();
     Some(parts.join(" · ")).filter(|text| !text.is_empty())
@@ -108,7 +109,7 @@ fn list(rows: Vec<(String, u32)>, whole: u32, table: bool, stacked: bool) -> Any
         view! { <p class="muted">"None"</p> }.into_any()
     } else if table {
         let row = |(_, (label, count)): (usize, (String, u32))| {
-            view! { <tr><td>{label}</td><td>{thousands(count.into())}</td><td>{of(count, whole)}</td></tr> }
+            view! { <tr><td>{label}</td><td>{thousands(count)}</td><td>{of(count, whole)}</td></tr> }
         };
         let rows = rows.into_iter().map(row).collect_view();
         view! { <table class="chart-table"><tbody>{rows}</tbody></table> }.into_any()
@@ -127,7 +128,7 @@ fn list(rows: Vec<(String, u32)>, whole: u32, table: bool, stacked: bool) -> Any
         .into_any()
     } else {
         let bar = |(_, (label, count)): (usize, (String, u32))| {
-            let figure = format!("{} · {}", thousands(count.into()), of(count, whole));
+            let figure = format!("{} · {}", thousands(count), of(count, whole));
             view! { <div class="peers-share"><span>{label}</span><span class="peers-share-bar"><span style:width=width(count)></span></span><span>{figure}</span></div> }
         };
         rows.into_iter().map(bar).collect_view().into_any()

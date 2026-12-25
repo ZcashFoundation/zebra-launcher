@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     ops::RangeInclusive,
     str::FromStr,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -879,6 +879,25 @@ pub fn at_tip_behind(height: u64, behind: u64) -> bool {
     at_tip(height, estimated_height, progress)
 }
 
+/// `3551204` as `3,551,204`.
+pub fn thousands(value: impl Into<u64>) -> String {
+    let digits = value.into().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Unix seconds of `at`; 0 before the epoch.
+pub fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// When the running zebrad release reaches its end of support and halts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EosInfo {
@@ -1468,6 +1487,27 @@ mod tests {
         assert!(at_tip_behind(0, 0));
         assert!(!at_tip_behind(0, 2));
         assert!(at_tip_behind(u64::MAX, 5), "no overflow");
+    }
+
+    #[test]
+    fn thousands_groups_digits_by_three() {
+        assert_eq!(thousands(0u64), "0");
+        assert_eq!(thousands(999u32), "999");
+        assert_eq!(thousands(1_000u32), "1,000");
+        assert_eq!(thousands(3_551_204u32), "3,551,204");
+        assert_eq!(thousands(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn unix_secs_is_zero_before_the_epoch() {
+        assert_eq!(
+            unix_secs(SystemTime::UNIX_EPOCH + Duration::from_secs(7)),
+            7
+        );
+        assert_eq!(
+            unix_secs(SystemTime::UNIX_EPOCH - Duration::from_secs(7)),
+            0
+        );
     }
 
     #[test]

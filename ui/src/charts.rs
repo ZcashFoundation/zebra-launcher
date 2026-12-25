@@ -18,13 +18,12 @@ use std::{
 use launcher_types::{MAX_NODES, Phase};
 
 use crate::{
-    format::{
-        bytes, cores, cores_number, day_month, mem_bytes, month_year, rough_duration, thousands,
-    },
+    format::{bytes, cores, cores_number, day_month, mem_bytes, month_year, rough_duration},
     pages::dashboard::tiles::rate_text,
     series::time_of,
     stats_history::Sample,
 };
+use launcher_types::thousands;
 
 /// The chart's drawing surface: one `viewBox` unit per CSS pixel, as wide as the card gives
 /// (`VIEW_W` until measured, or when the measurement is useless) and `VIEW_H` tall.

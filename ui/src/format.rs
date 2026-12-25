@@ -1,4 +1,4 @@
-//! Display helpers for the node and its numbers: phase labels and controls, thousands, sizes,
+//! Display helpers for the node and its numbers: phase labels and controls, sizes,
 //! durations and relative times, the data directory and the sync bar. Pure Rust, tested
 //! natively. The words for launcher updates are in [`crate::update_text`], the appearance's
 //! in [`crate::theme`], the TOML highlighter in [`crate::config_view`] and the chart texts in
@@ -7,7 +7,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use launcher_types::SYNCED_PROGRESS;
-use launcher_types::{ExitClass, ExitInfo, NodeKind, Phase, Status, ValuePool};
+use launcher_types::{ExitClass, ExitInfo, NodeKind, Phase, Status, ValuePool, thousands};
 
 use crate::charts::compact;
 
@@ -123,19 +123,6 @@ pub fn controls(status: &Status) -> Controls {
         stop,
         restart,
     }
-}
-
-/// `2950000` becomes `2,950,000`.
-pub fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// A fraction as a percentage with two decimals, such as `94.53 %`: the verification progress
@@ -581,10 +568,6 @@ mod tests {
 
     #[test]
     fn numbers() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(1000), "1,000");
-        assert_eq!(thousands(2_950_000), "2,950,000");
         assert_eq!(percent(0.94531), "94.53 %");
         assert_eq!(percent(1.2), "100.00 %");
         assert_eq!(percent(f64::NAN), "0.00 %");

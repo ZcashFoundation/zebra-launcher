@@ -11,9 +11,10 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::AppState,
-    format::{bytes, cores_number, rough_duration, thousands},
+    format::{bytes, cores_number, rough_duration},
     pages::performance::{Rows, node_name, node_table},
 };
+use launcher_types::thousands;
 
 const COLUMNS: [&str; 5] = [
     "Blocks",
@@ -31,14 +32,14 @@ pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, R
         Some((lo, hi)) if hi < lo => "The nodes have no block in common.".to_owned(),
         Some((lo, hi)) if hi - lo < MIN_COMPARED_BLOCKS => format!(
             "Blocks {} to {}: under {} blocks in common, so no figures.",
-            thousands(lo.into()),
-            thousands(hi.into()),
-            thousands(MIN_COMPARED_BLOCKS.into())
+            thousands(lo),
+            thousands(hi),
+            thousands(MIN_COMPARED_BLOCKS)
         ),
         Some((lo, hi)) => format!(
             "Blocks {} to {}, which every node synced.",
-            thousands(lo.into()),
-            thousands(hi.into())
+            thousands(lo),
+            thousands(hi)
         ),
     };
     let row = |n: &NodeRange| {
@@ -59,11 +60,7 @@ pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, R
             _ => dash(),
         };
         let cells = vec![
-            format!(
-                "{} to {}",
-                thousands(n.heights.0.into()),
-                thousands(n.heights.1.into())
-            ),
+            format!("{} to {}", thousands(n.heights.0), thousands(n.heights.1)),
             n.cpu_secs
                 .map_or_else(dash, |c| format!("{:.1}", c * 1_000.0 / blocks)),
             format!("{} · {}", per(n.written), per(n.net_in)),

@@ -9,9 +9,10 @@ use launcher_types::{
     history::{self, Row},
     perf::MeanDiff,
     status::{NetworkStatus, NodeStatus, PerfComparison, PerfStatus, StatusDoc},
+    thousands,
 };
 
-use super::rules::{dur, thousands, wire};
+use super::rules::{dur, wire};
 use crate::{
     perf::stats::comparison_text,
     recorder::{Latest, Recent},

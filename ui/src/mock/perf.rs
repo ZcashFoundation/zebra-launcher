@@ -29,7 +29,8 @@ use launcher_types::{
 use leptos::prelude::WithUntracked;
 
 use super::{nodes, sleep};
-use crate::{clock, format::thousands};
+use crate::clock;
+use launcher_types::thousands;
 
 const BLOCK_MS: u64 = 25_000;
 /// The block before seq 1, counted in blocks since 1970.

@@ -23,10 +23,11 @@ use crate::{
     backend,
     charts::{ChartData, Series, Unit, XKind, line_chart::LineChart, node_class},
     components::log_insights::local_hhmm,
-    format::{share, thousands},
+    format::share,
     node_state::NodeState,
     pages::dashboard::ask_while,
 };
+use launcher_types::thousands;
 
 /// How often the page asks for the network's page while it is shown.
 const ASK_EVERY: Duration = Duration::from_secs(30);

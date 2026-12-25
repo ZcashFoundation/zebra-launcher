@@ -35,6 +35,7 @@ use launcher_types::{
         BookCounts, BookState, Groups, MAX_COMPARED, NodePeers, PeerColumn, PeerCounts, PeerGauges,
         PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource, project,
     },
+    unix_secs,
 };
 
 use leptos::prelude::*;
@@ -338,16 +339,11 @@ fn running(network: Network) -> Vec<(NodeInfo, Status)> {
         .collect()
 }
 
-fn unix(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 /// The report `get_peers` gives for `query`.
 pub async fn get_peers(query: PeersQuery) -> PeersReport {
     sleep(50).await;
     let now = clock::now();
-    let at = unix(now);
+    let at = unix_secs(now);
     let main = mock();
     let state = match query.set {
         PeerSetKind::Connected => None,
@@ -530,10 +526,10 @@ pub async fn get_peer_history(
     since: Option<u64>,
 ) -> PeerHistory {
     sleep(50).await;
-    let at = unix(clock::now());
+    let at = unix_secs(clock::now());
     let since = since.filter(|since| *since <= at);
     let starts: Vec<(NodeInfo, u64)> = (running(network).into_iter())
-        .map(|(info, status)| (info, status.started_at.map_or(at, unix)))
+        .map(|(info, status)| (info, status.started_at.map_or(at, unix_secs)))
         .collect();
     let first = starts.iter().map(|(_, start)| *start).min().unwrap_or(at);
     let span = range_secs.unwrap_or(at.saturating_sub(first));

@@ -15,6 +15,7 @@ use launcher_types::{
     NodeId, Settings,
     alerts::{Alert, AlertKind, AlertSettings, WebhookFormat},
     status::{StatusDoc, WebhookStatus},
+    unix_secs,
 };
 use reqwest_tls::{
     Client, RequestBuilder, Response, StatusCode,
@@ -29,15 +30,10 @@ use tokio::{
     time::{Instant, MissedTickBehavior, sleep_until},
 };
 
-use super::{
-    actor::{NotifierHealth, caught},
-    digest,
-    rules::{self, unix},
-    status::url_hash,
-    store,
-};
+use super::{actor::NotifierHealth, digest, rules, status::url_hash, store};
 use crate::{
     clock::{Due, WALL_CLOCK_LOOK},
+    panics,
     paths::Paths,
     recorder::Latest,
 };
@@ -190,7 +186,7 @@ fn client(timeout: Duration) -> Result<Client, reqwest_tls::Error> {
 /// without the URL; `None` for a URL not set.
 pub async fn send_test(settings: &AlertSettings, name: &str) -> [Option<Result<u16, String>>; 2] {
     let text = "from zeal-headless notify-test".into();
-    let alert = rules::labelled(unix(SystemTime::now()), AlertKind::Test, text);
+    let alert = rules::labelled(unix_secs(SystemTime::now()), AlertKind::Test, text);
     let text = |err: reqwest_tls::Error| err.without_url().to_string();
     let client = client(Timing::default().timeout).map_err(text);
     let body = payload(&alert, settings.webhook_format, name);
@@ -251,7 +247,10 @@ async fn supervise(
                     ticked: Instant::now(),
                     restarts: BTreeMap::new(),
                 };
-                if caught(notifier.run(&mut alerts)).await.is_some() {
+                if panics::catch_future(notifier.run(&mut alerts), false)
+                    .await
+                    .is_some()
+                {
                     return;
                 }
                 tracing::error!("the Notifier panicked; it starts again from its outbox");
@@ -353,7 +352,7 @@ impl Notifier<'_> {
                 self.outbox.dropped = self.outbox.dropped.saturating_add(1);
                 tracing::warn!("the webhook's outbox is full: its oldest alert is dropped");
             }
-            let queued_at = unix(SystemTime::now());
+            let queued_at = unix_secs(SystemTime::now());
             self.outbox.items.push_back(Item { queued_at, alert });
             queued = true;
         }
@@ -426,7 +425,7 @@ impl Notifier<'_> {
         match answer {
             Ok(sent) => {
                 if sent {
-                    self.outbox.last_ok_at = Some(unix(SystemTime::now()));
+                    self.outbox.last_ok_at = Some(unix_secs(SystemTime::now()));
                     self.backoff = t.retry_first;
                 } else {
                     self.outbox.dropped = self.outbox.dropped.saturating_add(1);
@@ -455,7 +454,7 @@ impl Notifier<'_> {
         let front = self.outbox.items.front();
         let oldest = front.filter(|_| settings.webhook_url.is_some());
         let oldest = oldest.map(|item| item.queued_at);
-        let waited = oldest.map(|at| unix(SystemTime::now()).saturating_sub(at));
+        let waited = oldest.map(|at| unix_secs(SystemTime::now()).saturating_sub(at));
         let refusing = self.refusing() && settings.webhook_url.is_some();
         let stuck = refusing || waited.is_some_and(|secs| secs > t.stuck.as_secs());
         let (pending, dropped) = (self.outbox.items.len(), self.outbox.dropped);

@@ -13,6 +13,7 @@ use launcher_types::{
         Rtt,
     },
     status::{Fails, LagStatus, PerfComparison, PerfNode, PerfStatus, Probes},
+    thousands,
 };
 
 use super::{
@@ -23,7 +24,7 @@ use super::{
     },
     tracker::index,
 };
-use crate::alerts::{digest::arrival_of, rules::thousands};
+use crate::alerts::digest::arrival_of;
 
 /// How long a [`Store`] keeps a record, in ms: 7 days.
 pub const KEEP_MS: u64 = 7 * DAY_MS;

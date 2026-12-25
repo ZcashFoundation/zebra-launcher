@@ -9,7 +9,8 @@ use launcher_types::{
     herd::{BlockRef, HerdState, HerdView, Split},
 };
 
-use crate::format::{short_hash, thousands};
+use crate::format::short_hash;
+use launcher_types::thousands;
 
 /// How the herd's words read, as a colour beside the word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +116,7 @@ pub fn split_lines(view: &HerdView) -> Vec<(String, String)> {
     let name = |id: &NodeId| view.node(id).map_or(id.to_string(), |n| n.name.clone());
     let names = |ids: &[NodeId]| ids.iter().map(name).collect::<Vec<_>>().join(", ");
     let line = |split: &Split, hash: fn(&str) -> String| {
-        let at = |b: &BlockRef| format!("{} {}", thousands(b.height.into()), hash(&b.hash));
+        let at = |b: &BlockRef| format!("{} {}", thousands(b.height), hash(&b.hash));
         let side = |ids: &[NodeId], tip: &BlockRef| format!("{} (tip {})", names(ids), at(tip));
         let common = match &split.last_common {
             Some(block) => format!("split after block {}", at(block)),
@@ -127,7 +128,7 @@ pub fn split_lines(view: &HerdView) -> Vec<(String, String)> {
             "{} and {} {common}; first divergent block {}: {} against {}{}",
             side(&split.a, &split.tip_a),
             side(&split.b, &split.tip_b),
-            thousands((*height).into()),
+            thousands(*height),
             hash(a),
             hash(b),
             if split.past_rollback { window } else { "" },

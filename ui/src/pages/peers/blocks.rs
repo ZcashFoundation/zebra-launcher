@@ -7,7 +7,8 @@ use std::{cmp::Reverse, time::Duration, time::SystemTime, time::UNIX_EPOCH};
 use launcher_types::map::Origin;
 use leptos::prelude::*;
 
-use crate::{app::AppState, format::relative, format::thousands};
+use crate::{app::AppState, format::relative};
+use launcher_types::thousands;
 
 /// The rows shown, the newest blocks'.
 const ROWS: usize = 10;
@@ -29,7 +30,7 @@ Kept in memory only, and reset when crawling turns off or Zeal restarts. Transac
 /// A block's cells as text at `now`, blank where it has no value (a block too large to read has
 /// no height), and its caption.
 fn row(origin: &Origin, now: SystemTime) -> ([String; 7], String) {
-    let ms = |ms: u32| format!("{} ms", thousands(ms.into()));
+    let ms = |ms: u32| format!("{} ms", thousands(ms));
     let country = origin.place.map(|p| String::from(p.country));
     let lead = origin.lead_ms.map(ms);
     let heard = format!("{} of {}", origin.heard, origin.sampled);
@@ -39,7 +40,7 @@ fn row(origin: &Origin, now: SystemTime) -> ([String; 7], String) {
         country.as_deref().unwrap_or("an unknown country"),
         lead.as_deref().unwrap_or("none"),
     );
-    let height = (origin.height > 0).then(|| thousands(origin.height.into()));
+    let height = (origin.height > 0).then(|| thousands(origin.height));
     let at = UNIX_EPOCH.checked_add(Duration::from_millis(origin.at));
     let (age, tag) = (at.map(|at| relative(at, now)), origin.tag.clone());
     let template = origin.template.map(|kind| kind.label().to_owned());

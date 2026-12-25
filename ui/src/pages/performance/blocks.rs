@@ -10,7 +10,8 @@ use launcher_types::{
 use leptos::prelude::*;
 
 use super::{Rows, count, ms, node_name, node_table};
-use crate::{app::AppState, format::thousands};
+use crate::app::AppState;
+use launcher_types::thousands;
 
 fn dash() -> String {
     "—".to_owned()
