@@ -1,13 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "What the launcher UI in the main window may call. The Grafana iframe gets nothing. build.rs fails the build unless the allow-* list below matches its COMMANDS.",
+  "description": "What the launcher UI in the main window may call. Of Tauri's core it gets only listen and unlisten, for the backend's events; a Channel's fetch needs no permission. The Grafana iframe gets nothing. build.rs fails the build unless the allow-* list below matches its COMMANDS.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:window:allow-close",
-    "core:window:allow-hide",
-    "core:window:allow-show",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-list-nodes",
     "allow-add-node",
     "allow-update-node",
