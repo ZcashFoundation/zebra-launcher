@@ -337,7 +337,13 @@ impl Reader for MacReader {
         // the process it hangs off is under a reused pid, so its children are not walked.
         let mut queued = HashSet::new();
         let mut queue: VecDeque<(u32, Option<u64>)> = VecDeque::new();
-        let group = list_pids(libc::proc_listpgrppids, probe.pid)?;
+        // Zeal's group is not its own: a shell's pipeline, such as `| tee`, shares it.
+        let own_process = probe.pid == std::process::id();
+        let group = if own_process {
+            Vec::new()
+        } else {
+            list_pids(libc::proc_listpgrppids, probe.pid)?
+        };
         for pid in std::iter::once(probe.pid)
             .chain(group)
             .chain(sticky.iter().map(|id| id.pid))
@@ -368,7 +374,12 @@ impl Reader for MacReader {
             .copied()
             .or_else(|| own_root(&infos, probe))
             .or_else(|| root_at_spawn(&infos, probe));
-        let ids = fold::select(&entries, probe.pid, root, sticky);
+        let ids = fold::select(
+            &entries,
+            if own_process { 0 } else { probe.pid },
+            root,
+            sticky,
+        );
         let at = SystemTime::now();
         let mono = Instant::now();
         let mut denied = Denied {

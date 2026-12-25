@@ -568,8 +568,10 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
   call as the nodes. No run spawned it, so its root is taken as it is: the Linux and macOS
   readers skip the spawn check for a probe that names their own pid, which no node has.
-  The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
-  their own, so none is selected by group.
+  No group is passed to `fold::select` (group 0), and the macOS reader lists none: the
+  group with Zeal's pid is a shell's job, which holds the rest of a pipeline such as
+  `zeal-headless run | tee log`, not Zeal's processes. Zeal's own processes are its
+  descendants, and the nodes lead groups of their own.
 - **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
   reading each node's process, and that process's descendants. It knows a node's process by
   the pid of its run, or of the run its probe names now. The reading is in tree order, so a
