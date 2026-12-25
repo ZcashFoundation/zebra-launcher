@@ -780,8 +780,9 @@ Applying an edit:
    later start would fail the same way), the `.bak` is restored, zebrad is restarted, and the UI shows the exit's
    detail, the node's refusal (from its stderr, or the reason on Zakura's `shutting down`
    line for its storage-mode and verification-limit checks), plus "rolled back". A start refused before anything ran (a port taken, a stale
-   zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
-   `not_started` and the refusal, and the editor keeps the draft. Any other failed start
+   zebrad, a spawn that failed), or cancelled by a stop sent before zebrad finished starting,
+   restores the `.bak` without a restart: the save fails with `not_started` and the reason,
+   and the editor keeps the draft. Any other failed start
    keeps the new file, which zebrad got past loading and checking (outcome `not_started`). A launcher
    exit during the restart restores the `.bak` too, since zebrad never loaded the new
    file. A crash mid-apply rolls back on the next launch via the marker. Both ways the interrupted file is kept as

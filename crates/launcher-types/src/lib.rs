@@ -1237,8 +1237,7 @@ pub enum ApplyOutcome {
         restarted: bool,
     },
     /// The new file is kept, and zebrad was restarted with it, but has not
-    /// started: it stopped after loading the file, or a stop sent meanwhile
-    /// ended the start. The node's status shows what it does next.
+    /// started: it stopped after loading the file. The node's status shows what it does next.
     NotStarted {
         /// What happened to the start.
         error: String,
@@ -1274,8 +1273,9 @@ pub enum ApplyErrorKind {
     Closed,
     /// zebrad was stopped for the restart, but its start was refused before
     /// anything ran (a port taken, a zebrad from an earlier run still alive,
-    /// or a program that could not be started): it never tried the new file,
-    /// so the previous one was restored, and zebrad is left stopped.
+    /// or a program that could not be started), or a stop sent meanwhile cancelled it before
+    /// zebrad finished starting: it never confirmed the new file, so the previous one was
+    /// restored, and zebrad is left stopped.
     NotStarted,
     /// The launcher could not finish the change for a reason that is neither
     /// the file's nor zebrad's (a task of its own failed); the launcher log

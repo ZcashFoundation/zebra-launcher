@@ -184,11 +184,11 @@ async fn blocking<T: Send + 'static>(
 /// restored, the new one is kept as `zebrad.toml.abandoned`, and the error
 /// is [`ApplyErrorKind::Closed`]. A start refused before anything ran
 /// ([`SupervisorError::PortInUse`], [`SupervisorError::StaleProcess`] or
-/// [`SupervisorError::Spawn`]) restores the previous file too and leaves zebrad stopped; the
-/// error is [`ApplyErrorKind::NotStarted`] with what refused it. Any other start
-/// failure, a stop sent meanwhile included, keeps the new file (zebrad got
-/// past loading it): the outcome is [`ApplyOutcome::NotStarted`], and the
-/// status shows the rest. Rejections leave the file unchanged. A change an earlier
+/// [`SupervisorError::Spawn`]), or cancelled by a stop sent before zebrad finished starting
+/// ([`SupervisorError::Cancelled`]), restores the previous file too and leaves zebrad
+/// stopped; the error is [`ApplyErrorKind::NotStarted`] with the reason. Any other start
+/// failure keeps the new file (zebrad got past loading it): the outcome is
+/// [`ApplyOutcome::NotStarted`], and the status shows the rest. Rejections leave the file unchanged. A change an earlier
 /// apply could not finish (its rollback failed) is undone first
 /// ([`config::recover_leftover`]).
 ///
