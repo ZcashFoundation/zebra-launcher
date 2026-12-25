@@ -61,7 +61,7 @@ use crate::{
     recorder::{self, RecorderSender, store::SeriesFiles},
     resources::{self, HubHandle, Reader},
     rpc::RpcClient,
-    runtime::{self, NodeActors},
+    runtime,
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, Refusal, StartOptions, SupervisorConfig, SupervisorError},
     updates::EosStats,
@@ -99,7 +99,7 @@ pub struct RegistryConfig {
     /// The launcher's directories.
     pub paths: Paths,
     /// The binary each node runs, resolved at every start.
-    resolver: ProgramResolver,
+    pub(crate) resolver: ProgramResolver,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
     /// When a node that gave up is started again ([`SupervisorConfig::revive`]): headless only.
@@ -313,8 +313,8 @@ pub struct NodeHandle {
     /// A number no other handle of this registry has had, so a node removed
     /// and added again under the same id is told apart.
     pub serial: u64,
-    spec: watch::Receiver<NodeSpec>,
-    launcher: Paths,
+    pub(crate) spec: watch::Receiver<NodeSpec>,
+    pub(crate) launcher: Paths,
     /// The node's files.
     pub paths: NodePaths,
     /// The node's zebrad supervisor.
@@ -352,15 +352,15 @@ pub struct NodeHandle {
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
     /// Resolves the node's program at every start.
-    resolver: Resolver,
+    pub(crate) resolver: Resolver,
     /// [`RegistryConfig::releases`].
     #[cfg(target_os = "linux")]
-    releases: Option<ReleasesHandle>,
+    pub(crate) releases: Option<ReleasesHandle>,
 }
 
 /// [`RegistryConfig`]'s program resolver, as a node's handle keeps it.
 #[derive(Clone)]
-struct Resolver(ProgramResolver);
+pub(crate) struct Resolver(pub(crate) ProgramResolver);
 
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -787,7 +787,7 @@ enum Event {
 struct Runtime {
     handle: NodeHandle,
     spec: watch::Sender<NodeSpec>,
-    /// The ports of the node's newest spawn ([`NodeActors::launched`]).
+    /// The ports of the node's newest spawn ([`runtime::spawn`]).
     launched: watch::Receiver<Vec<NodePort>>,
     /// A removal is under way.
     removing: bool,
@@ -1719,34 +1719,22 @@ impl Actor {
     /// spawner), monitor and poller, its track on the hub, its gates, and in headless the task
     /// that starts its revives ([`NodeHandle::revive`]).
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
-        let paths = spec.paths(&self.config.paths);
         // Made first: the hub names the node from it, so a rename reaches its lines.
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
-        // Shared by the gates and the runtime's rewrite of the managed keys at each spawn.
-        let config_writer = Arc::new(Semaphore::new(1));
-        let NodeActors {
-            supervisor,
-            stats,
-            details,
-            rpc_error,
-            rpc,
-            probe,
-            requests,
-            metrics,
-            resources,
-            ended,
-            launched,
-        } = runtime::spawn(
+        let serial = self.next_serial;
+        let (handle, launched) = runtime::spawn(
             &self.config,
             &self.hub,
             &self.spawner,
-            spec_rx.clone(),
-            config_writer.clone(),
+            spec_rx,
+            Arc::new(Semaphore::new(1)),
+            serial,
         )?;
+        self.next_serial += 1;
         // Phase changes, a start's download beginning or ending, and a zebrad from an
         // earlier run showing or going reach the summaries through the actor. A run of a
         // release that halts at its end of support retires the release.
-        let mut status = supervisor.watch_status();
+        let mut status = handle.supervisor.watch_status();
         let events = self.events_tx.clone();
         #[cfg(target_os = "linux")]
         let (releases, kind) = (self.config.releases.clone(), spec.kind);
@@ -1778,31 +1766,8 @@ impl Actor {
                 }
             }
         });
-        let serial = self.next_serial;
-        self.next_serial += 1;
         let runtime = Runtime {
-            handle: NodeHandle {
-                id: spec.id,
-                serial,
-                spec: spec_rx,
-                launcher: self.config.paths.clone(),
-                gates: NodeGates::new(supervisor.watch_status(), config_writer),
-                resolver: Resolver(self.config.resolver.clone()),
-                #[cfg(target_os = "linux")]
-                releases: self.config.releases.clone(),
-                log_counts: supervisor.watch_log_counts(),
-                paths,
-                supervisor,
-                stats,
-                details,
-                rpc_error,
-                rpc,
-                probe,
-                requests,
-                metrics,
-                resources,
-                ended,
-            },
+            handle,
             spec: spec_tx,
             launched,
             removing: false,

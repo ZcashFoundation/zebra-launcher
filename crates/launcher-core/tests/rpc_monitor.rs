@@ -14,10 +14,10 @@ use launcher_core::{
     nodes::NodeSpec,
     paths::Paths,
     process::{InheritNone, Spawner},
-    registry::RegistryConfig,
+    registry::{NodeHandle, RegistryConfig},
     resources,
     rpc::{BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError},
-    runtime::{self, NodeActors},
+    runtime,
 };
 use launcher_herd::herd::ProbeResult;
 use launcher_types::{
@@ -405,19 +405,23 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
     let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
-    let NodeActors {
-        supervisor,
-        mut stats,
-        mut metrics,
-        rpc,
-        requests,
-        ..
-    } = runtime::spawn(
+    let (
+        NodeHandle {
+            supervisor,
+            mut stats,
+            mut metrics,
+            rpc,
+            requests,
+            ..
+        },
+        _launched,
+    ) = runtime::spawn(
         &config,
         &hub,
         &spawner,
         spec_rx,
         Arc::new(Semaphore::new(1)),
+        0,
     )
     .expect("the node's actors");
     // Started on the supervisor, not through a node: the program a node would resolve.

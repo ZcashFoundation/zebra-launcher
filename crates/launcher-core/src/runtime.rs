@@ -9,13 +9,12 @@ use std::{
     time::Duration,
 };
 
-use launcher_types::{
-    MetricsSnapshot, NodeDetails, NodeId, NodePort, NodeResources, NodeStats, RpcProblem,
-};
+use launcher_types::{NodeId, NodePort};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
     config::{self, ConfigError, Recovered},
+    gates::NodeGates,
     impls,
     log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
@@ -24,45 +23,10 @@ use crate::{
     nodes::{NodeLayout, NodeSpec},
     paths::{NodePaths, Paths},
     process::{Spawner, ZebradCommand},
-    registry::{self, RegistryConfig},
+    registry::{self, NodeHandle, RegistryConfig, Resolver},
     resources::{FinalReadings, HubHandle},
-    rpc::RpcClient,
-    supervisor::{self, BeforeSpawn, Listener, StartOptions, SupervisorConfig, SupervisorHandle},
+    supervisor::{self, BeforeSpawn, Listener, StartOptions, SupervisorConfig},
 };
-
-/// What [`spawn`] starts for a node.
-#[derive(Debug)]
-pub struct NodeActors {
-    /// The zebrad supervisor.
-    pub supervisor: SupervisorHandle,
-    /// The latest RPC poll, `None` while zebrad is not running.
-    pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind `stats`, from the same polls.
-    pub details: watch::Receiver<Option<NodeDetails>>,
-    /// Zeal's RPC calls to the node are failing: from the first failure,
-    /// until the tip answers again.
-    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
-    /// The RPC client the monitor made for the current run, `None` while
-    /// zebrad is not running: the node's other callers use its clones.
-    pub rpc: watch::Receiver<Option<RpcClient>>,
-    /// What the node's probers saw ([`crate::perf::ProbeTip`]).
-    pub probe: watch::Receiver<crate::perf::ProbeTip>,
-    /// Every request Zeal sent to the node since this runtime started, over
-    /// RPC and to its metrics page.
-    pub requests: Arc<AtomicU64>,
-    /// The latest read of zebrad's Prometheus metrics page, `None` while
-    /// zebrad is not running or the page stopped answering.
-    pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
-    /// The newest sample of the node's process tree from the hub, `None`
-    /// while it has no run or on a platform that is not measured yet.
-    pub resources: watch::Receiver<Option<NodeResources>>,
-    /// The last sample of the node's newest run whose sample the hub
-    /// withdrew (`ended`, [`HubHandle::track`]).
-    pub ended: watch::Receiver<Option<NodeResources>>,
-    /// The ports of the node's newest spawn ([`prepare_spawn`]): those its zebrad listens on
-    /// while it runs, which an edit of the node's ports since may have left out of its spec.
-    pub launched: watch::Receiver<Vec<NodePort>>,
-}
 
 /// Logs what [`config::recover`] found for `node`'s files: the rollback,
 /// which is the only place that says where the interrupted edit went, or why
@@ -186,13 +150,19 @@ fn prepare_spawn(
 /// log, not only to the launcher's. Each of them, and the hub, builds that span
 /// from `spec` when the node's id changed, so its lines name the node's id
 /// as it is then: the first run renames the first node and keeps its runtime.
+///
+/// Returns the node's handle, numbered `serial`, whose gates share `config_writer` with the
+/// rewrite of the managed keys at each spawn, and the ports of the node's newest spawn
+/// ([`prepare_spawn`]): those its zebrad listens on while it runs, which an edit of the
+/// node's ports since may have left out of its spec.
 pub fn spawn(
     config: &RegistryConfig,
     hub: &HubHandle,
     spawner: &Spawner,
     spec: watch::Receiver<NodeSpec>,
     config_writer: Arc<Semaphore>,
-) -> io::Result<NodeActors> {
+    serial: u64,
+) -> io::Result<(NodeHandle, watch::Receiver<Vec<NodePort>>)> {
     let current = spec.borrow().clone();
     // What is logged before this returns is about the node as it is now.
     let _entered = log_span::node_span(&current.id).entered();
@@ -206,16 +176,10 @@ pub fn spawn(
     let mut supervisor_config = SupervisorConfig::new(command);
     supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
     let (launcher, files, keys_of) = (config.paths.clone(), node.clone(), spec.clone());
+    let writer = Arc::clone(&config_writer);
     let (launched_tx, launched) = watch::channel(Vec::new());
     supervisor_config.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
-        prepare_spawn(
-            &launcher,
-            &files,
-            &keys_of,
-            &config_writer,
-            &launched_tx,
-            options,
-        )
+        prepare_spawn(&launcher, &files, &keys_of, &writer, &launched_tx, options)
     })));
     supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
@@ -254,8 +218,19 @@ pub fn spawn(
         Arc::clone(&requests),
         imp,
     );
-    let (resources, ended) = hub.track(spec, supervisor.watch_probe(), Some(final_requests));
-    Ok(NodeActors {
+    let (resources, ended) =
+        hub.track(spec.clone(), supervisor.watch_probe(), Some(final_requests));
+    let handle = NodeHandle {
+        id: current.id,
+        serial,
+        spec,
+        launcher: config.paths.clone(),
+        paths: node,
+        gates: NodeGates::new(supervisor.watch_status(), config_writer),
+        resolver: Resolver(config.resolver.clone()),
+        #[cfg(target_os = "linux")]
+        releases: config.releases.clone(),
+        log_counts: supervisor.watch_log_counts(),
         supervisor,
         stats,
         details,
@@ -266,8 +241,8 @@ pub fn spawn(
         metrics,
         resources,
         ended,
-        launched,
-    })
+    };
+    Ok((handle, launched))
 }
 
 #[cfg(test)]
@@ -414,14 +389,14 @@ mod tests {
         let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let writer = Arc::new(Semaphore::new(1));
-        let actors = spawn(&config, &hub, &spawner, spec_rx, writer).expect("spawn");
+        let (node, _launched) = spawn(&config, &hub, &spawner, spec_rx, writer, 0).expect("spawn");
         spec_tx.send_replace(NodeSpec {
             id: NodeId::new("zebrad-testnet").expect("a valid id"),
             ..spec
         });
-        let _ = actors.supervisor.start().await;
-        actors.supervisor.note(LogLevel::Info, "test", "one");
-        actors.supervisor.note(LogLevel::Info, "test", "two");
+        let _ = node.supervisor.start().await;
+        node.supervisor.note(LogLevel::Info, "test", "one");
+        node.supervisor.note(LogLevel::Info, "test", "two");
 
         for seen in wait_for(
             &mut events,
