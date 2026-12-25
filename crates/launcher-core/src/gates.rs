@@ -24,8 +24,7 @@ pub struct NodeGates {
     pub config_writer: Arc<Semaphore>,
     /// Keeps zebrad starts and node-data changes apart: every start holds one
     /// permit until it has finished, and a data change (choosing the data
-    /// directory, importing or deleting the state or the alpha.4 state,
-    /// resetting `zebrad.toml`) holds all of them.
+    /// directory, deleting the state, resetting `zebrad.toml`) holds all of them.
     data_gate: Arc<Semaphore>,
     /// The supervisor's status: a data change needs zebrad stopped or failed.
     status: watch::Receiver<Status>,

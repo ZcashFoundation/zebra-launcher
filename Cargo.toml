@@ -50,7 +50,7 @@ base64 = "0.23"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = "0.1"
-# Platform directories, for zebrad's default cache dir (alpha.4 leftovers).
+# Platform directories, for zebrad's default cache dir (its shared peer file).
 dirs = "7"
 # The sha256 of the binary each run executes. Already in the tree through Tauri.
 sha2 = "0.10"

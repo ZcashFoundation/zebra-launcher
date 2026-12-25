@@ -6,13 +6,11 @@
 
 use std::{
     ops::Deref,
-    path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
 
 use launcher_core::{
-    exit::ExitGuard, firstrun::LegacyLocations, instance::InstanceLock, paths::Paths,
-    registry::NodeHandle, zeal::Zeal,
+    exit::ExitGuard, instance::InstanceLock, paths::Paths, registry::NodeHandle, zeal::Zeal,
 };
 use launcher_types::NodeId;
 
@@ -65,12 +63,4 @@ impl AppState {
             .first()
             .ok_or_else(|| "Zeal has no node".to_string())
     }
-}
-
-/// zebrad's default cache directory, where an alpha.4 launcher (or a zebrad
-/// run by hand) kept its chain state.
-pub fn legacy_cache_dir() -> Result<PathBuf, String> {
-    LegacyLocations::current()
-        .zebra_cache_dir
-        .ok_or_else(|| "this system has no default cache directory".to_string())
 }

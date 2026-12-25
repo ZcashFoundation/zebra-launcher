@@ -1190,9 +1190,8 @@ const NOT_ROUTED: [(&str, &str); 2] = [
     ),
     (
         "desktop only",
-        "copy_diagnostics get_node_docs get_first_run_info import_legacy_state \
-         delete_legacy_state complete_first_run get_update_state get_update_info \
-         check_for_update install_update cancel_update",
+        "copy_diagnostics get_node_docs get_first_run_info complete_first_run \
+         get_update_state get_update_info check_for_update install_update cancel_update",
     ),
 ];
 /// The commands a viewer runs, the admin's writes, and the admin's reads of the server's files.
@@ -1241,7 +1240,7 @@ fn every_desktop_command_is_routed_with_its_role_or_listed_with_why_not() {
         .map(|name| name.trim().trim_matches('"'))
         .filter(|name| !name.is_empty())
         .collect();
-    assert_eq!(commands.len(), 50, "{commands:?}");
+    assert_eq!(commands.len(), 48, "{commands:?}");
     let unrouted: Vec<&str> = unrouted().collect();
     for name in &commands {
         let routed = WebCmd::from_name(name).is_some();

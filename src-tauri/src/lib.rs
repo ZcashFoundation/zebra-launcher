@@ -27,7 +27,7 @@ pub mod updater;
 use std::{sync::Arc, time::Duration};
 
 use launcher_core::{
-    firstrun::{self, LegacyLocations},
+    firstrun,
     instance::{self, ClaimError},
     pidfile::StaleProcess,
     registry::{self, NodeHandle, StartError},
@@ -122,9 +122,7 @@ pub fn run() {
             commands::refresh_releases,
             commands::free_space,
             commands::node_ids_with_files,
-            commands::import_legacy_state,
             commands::delete_node_data,
-            commands::delete_legacy_state,
             commands::copy_diagnostics,
             commands::complete_first_run,
             commands::get_update_state,
@@ -334,7 +332,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
             registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
         }),
         customize: None,
-        zebra_cache_dir: LegacyLocations::current().zebra_cache_dir,
+        zebra_cache_dir: firstrun::zebra_cache_dir(),
         notes,
         // The desktop waits for the user after a node gave up.
         headless: None,

@@ -3,18 +3,14 @@
 //! which the backend does not start at launch until then. The network and the data folder
 //! chosen here are the first node's (`update_node`, `choose_data_dir`).
 //!
-//! Steps: welcome, data location and network, alpha.4 leftovers (only when some were found:
-//! move the old chain state here, delete it, or leave it), update mode, and notes (firewall
-//! prompt, logs). [`Wizard`] holds the choices and makes the backend calls; each step's body is
+//! Steps: welcome, data location and network, update mode, and notes (firewall prompt, logs). [`Wizard`] holds the choices and makes the backend calls; each step's body is
 //! a plain function over it, and [`FirstRun`] is the shell: the step count, the title, the
 //! error line and the Back, Next and Finish footer, which saves what a step chose.
 
-use launcher_types::{
-    FirstRunInfo, ImportOutcome, Network, NodeUpdate, OpenTarget, Phase, Settings, UpdateMode,
-};
+use launcher_types::{FirstRunInfo, Network, NodeUpdate, OpenTarget, Phase, Settings, UpdateMode};
 use leptos::{prelude::*, task::spawn_local};
 
-use steps::{data_step, legacy_step, notes_step, updates_step, welcome_step};
+use steps::{data_step, notes_step, updates_step, welcome_step};
 
 use crate::{api, app::AppState};
 
@@ -25,7 +21,6 @@ mod steps;
 enum Step {
     Welcome,
     Data,
-    Legacy,
     Updates,
     Notes,
 }
@@ -35,22 +30,14 @@ impl Step {
         match self {
             Step::Welcome => "Welcome to Zeal",
             Step::Data => "Where to keep the chain",
-            Step::Legacy => "Files from an earlier launcher",
             Step::Updates => "Launcher updates",
             Step::Notes => "Before the node starts",
         }
     }
 }
 
-/// The steps shown, in order. The legacy step only appears when leftovers were found.
-fn steps(has_legacy: bool) -> Vec<Step> {
-    let mut steps = vec![Step::Welcome, Step::Data];
-    if has_legacy {
-        steps.push(Step::Legacy);
-    }
-    steps.extend([Step::Updates, Step::Notes]);
-    steps
-}
+/// The steps shown, in order.
+const STEPS: [Step; 4] = [Step::Welcome, Step::Data, Step::Updates, Step::Notes];
 
 /// True when the backend reports the first node starting or running.
 async fn already_running(state: AppState) -> bool {
@@ -109,12 +96,6 @@ struct Wizard {
     /// True while the free space of a folder chosen in an earlier run is being read.
     probing: RwSignal<bool>,
     network: RwSignal<Network>,
-    /// Legacy step: the user says nothing uses the old state.
-    legacy_ack: RwSignal<bool>,
-    moved: RwSignal<Option<ImportOutcome>>,
-    /// The bytes freed by deleting the alpha.4 state (0 when unknown).
-    deleted: RwSignal<Option<u64>>,
-    confirm_delete: RwSignal<bool>,
     /// Updates step: Notify is preselected.
     update_mode: RwSignal<UpdateMode>,
     /// Set when the settings were saved but zebrad did not start.
@@ -132,10 +113,6 @@ impl Wizard {
             chosen: RwSignal::new(None),
             probing: RwSignal::new(false),
             network: RwSignal::new(Network::Mainnet),
-            legacy_ack: RwSignal::new(false),
-            moved: RwSignal::new(None),
-            deleted: RwSignal::new(None),
-            confirm_delete: RwSignal::new(false),
             update_mode: RwSignal::new(UpdateMode::Notify),
             start_error: RwSignal::new(None),
         }
@@ -181,24 +158,6 @@ impl Wizard {
             });
             self.probing.set(false);
         });
-    }
-
-    /// True when alpha.4 leftovers were found, tracked.
-    fn has_legacy(self) -> bool {
-        self.info.with(|info| {
-            matches!(
-                info,
-                Some(Ok(FirstRunInfo {
-                    legacy: Some(_),
-                    ..
-                }))
-            )
-        })
-    }
-
-    /// Something was done with the alpha.4 state, so moving on no longer means leaving it.
-    fn legacy_done(self) -> bool {
-        self.moved.with(Option::is_some) || self.deleted.with(Option::is_some)
     }
 
     /// The data directory in use, its free space and whether it is the default, tracked.
@@ -257,39 +216,6 @@ impl Wizard {
         });
     }
 
-    /// Moves the alpha.4 chain state into the data folder.
-    fn import_legacy_state(self) {
-        self.busy.set(true);
-        self.error.set(None);
-        spawn_local(async move {
-            match api::import_legacy_state().await {
-                Ok(outcome) => self.moved.set(Some(outcome)),
-                Err(failure) => self
-                    .error
-                    .set(Some(format!("Could not move it: {failure}"))),
-            }
-            self.busy.set(false);
-        });
-    }
-
-    /// Deletes the alpha.4 chain state, closing the confirmation when it is gone.
-    fn delete_legacy_state(self) {
-        self.busy.set(true);
-        self.error.set(None);
-        spawn_local(async move {
-            match api::delete_legacy_state().await {
-                Ok(freed) => {
-                    self.deleted.set(Some(freed));
-                    self.confirm_delete.set(false);
-                }
-                Err(failure) => self
-                    .error
-                    .set(Some(format!("Could not delete it: {failure}"))),
-            }
-            self.busy.set(false);
-        });
-    }
-
     /// Opens the launcher's log folder.
     fn open_logs(self) {
         spawn_local(async move {
@@ -332,20 +258,18 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
         }
     });
 
-    let step_list = Memo::new(move |_| steps(wizard.has_legacy()));
     let position = move || {
         let current = step.get();
-        step_list.with(|list| list.iter().position(|s| *s == current).unwrap_or(0))
+        STEPS.iter().position(|s| *s == current).unwrap_or(0)
     };
     let go = move |offset: isize| {
-        let list = step_list.get_untracked();
-        let current = list
+        let current = STEPS
             .iter()
             .position(|s| *s == step.get_untracked())
             .unwrap_or(0);
         if let Some(next) = current
             .checked_add_signed(offset)
-            .and_then(|index| list.get(index))
+            .and_then(|index| STEPS.get(index))
         {
             error.set(None);
             step.set(*next);
@@ -422,12 +346,10 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
     let body = move || match step.get() {
         Step::Welcome => welcome_step().into_any(),
         Step::Data => data_step(wizard).into_any(),
-        Step::Legacy => legacy_step(wizard),
         Step::Updates => updates_step(wizard).into_any(),
         Step::Notes => notes_step(wizard).into_any(),
     };
 
-    let legacy_done = move || wizard.legacy_done();
     let footer = move || {
         if let Some(failure) = start_error.get() {
             return view! {
@@ -446,7 +368,7 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
             .into_any();
         }
         let current = step.get();
-        let is_last = step_list.with(|list| list.last() == Some(&current));
+        let is_last = STEPS.last() == Some(&current);
         // Next waits for the first-run info on the data step, since the next steps use it.
         let blocked =
             move || current == Step::Data && !info.with(|info| matches!(info, Some(Ok(_))));
@@ -469,19 +391,6 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                             on:click=finish
                         >
                             {move || if busy.get() { "Finishing…" } else { "Finish and start the node" }}
-                        </button>
-                    }
-                        .into_any()
-                } else if current == Step::Legacy {
-                    // Until the state was moved or deleted, moving on means leaving it where it is.
-                    view! {
-                        <button
-                            type="button"
-                            class:primary=legacy_done
-                            disabled=move || busy.get()
-                            on:click=next
-                        >
-                            {move || if legacy_done() { "Next" } else { "Leave it" }}
                         </button>
                     }
                         .into_any()
@@ -518,7 +427,7 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                                 format!(
                                     "Step {} of {}",
                                     position() + 1,
-                                    step_list.with(Vec::len),
+                                    STEPS.len(),
                                 )
                             }}
                         </p>
@@ -540,28 +449,5 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                 </div>
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_step_only_when_something_was_found() {
-        assert_eq!(
-            steps(false),
-            [Step::Welcome, Step::Data, Step::Updates, Step::Notes]
-        );
-        assert_eq!(
-            steps(true),
-            [
-                Step::Welcome,
-                Step::Data,
-                Step::Legacy,
-                Step::Updates,
-                Step::Notes
-            ]
-        );
     }
 }

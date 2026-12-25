@@ -16,17 +16,15 @@ use std::{
 
 use launcher_core::{
     apply::{apply_error, apply_gated},
-    config, diagnostics,
-    firstrun::{self, LegacyLocations},
-    impls,
+    config, diagnostics, firstrun, impls,
     perf::summary::page_since,
     supervisor::StartOptions,
     tick::Visibility,
 };
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate,
-    OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, LogLine, Network,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
+    PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
@@ -40,10 +38,7 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use tracing::Instrument;
 
-use crate::{
-    app_state::{AppState, legacy_cache_dir},
-    bridge, docs, logging, sidecar,
-};
+use crate::{app_state::AppState, bridge, docs, logging, sidecar};
 
 /// The page `open_path` opens for [`OpenTarget::ReleasesPage`].
 pub const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
@@ -546,20 +541,13 @@ pub fn open_path<R: Runtime>(
     result.map_err(message)
 }
 
-/// What the first-run flow shows: whether it is due, the default data
-/// directory with its free space, and any alpha.4 leftovers. The alpha.4
-/// state is measured on the first call only (see [`AppState::sizes`]).
+/// What the first-run flow shows: whether it is due, and the default data
+/// directory with its free space.
 #[tauri::command]
 pub async fn get_first_run_info(state: State<'_, AppState>) -> Result<FirstRunInfo, String> {
     let paths = state.paths.clone();
     let settings = state.settings.current();
-    let sizes = state.sizes.clone();
-    let state_dir = state.first_node()?.state_dir();
-    blocking(move || {
-        let legacy = firstrun::detect_legacy(&LegacyLocations::current(), &state_dir, &sizes);
-        firstrun::first_run_info(&paths, &settings, legacy)
-    })
-    .await
+    blocking(move || firstrun::first_run_info(&paths, &settings)).await
 }
 
 /// The free space, in bytes, on the volume that holds `path` (as given, not
@@ -707,49 +695,6 @@ pub async fn choose_data_dir(
         .await
         .map_err(message)?;
     Ok(NodeDataDirChoice { node, free_bytes })
-}
-
-/// Moves the alpha.4 chain state from zebrad's default cache directory into
-/// the first node's state directory. Only while that node is stopped; fails
-/// without copying anything when the two are on different volumes.
-#[tauri::command]
-pub async fn import_legacy_state(state: State<'_, AppState>) -> Result<ImportOutcome, String> {
-    let first = state.first_node()?;
-    let _data = first.gates.data_change_permit()?;
-    let state_dir = first.state_dir();
-    on_node(
-        &first.id,
-        blocking(move || {
-            let legacy = legacy_cache_dir()?;
-            firstrun::import_legacy_state(&legacy, &state_dir).map_err(message)
-        }),
-    )
-    .await?
-}
-
-/// Deletes the alpha.4 chain state in zebrad's default cache directory
-/// (`dirs::cache_dir()/zebra/state`; the peer cache next to it stays) and
-/// returns the bytes freed, from the size `get_first_run_info` measured, or 0
-/// (unknown). Only while the first node is stopped; refuses when a node's
-/// own state directory is inside the zebra cache directory. The UI asks for
-/// confirmation first.
-#[tauri::command]
-pub async fn delete_legacy_state(state: State<'_, AppState>) -> Result<u64, String> {
-    let first = state.first_node()?;
-    let _data = first.gates.data_change_permit()?;
-    let state_dirs: Vec<PathBuf> = state
-        .registry
-        .nodes()
-        .iter()
-        .map(|node| node.state_dir())
-        .collect();
-    let sizes = state.sizes.clone();
-    blocking(move || {
-        let legacy = legacy_cache_dir()?;
-        let state_dirs: Vec<&Path> = state_dirs.iter().map(PathBuf::as_path).collect();
-        firstrun::delete_legacy_state(&legacy, &state_dirs, &sizes).map_err(message)
-    })
-    .await?
 }
 
 /// Deletes the node's chain state and returns the bytes freed

@@ -1,6 +1,6 @@
 //! A confirmation that asks the user to type a word: the warning, the field, the action
 //! button (disabled until the word is typed) and Cancel. The markup of the Settings page's
-//! "Delete node data" and the wizard's alpha.4 clean-up, which the second phase moves onto it.
+//! "Delete node data", which the second phase moves onto it.
 //!
 //! To adopt it: the caller keeps its `confirming` signal and shows `<TypedConfirm>` inside a
 //! `<Show>`; `on_confirm` runs the action, `on_cancel` closes it. The children are the

@@ -14,7 +14,7 @@
 //!
 //! | Flag | Effect |
 //! | --- | --- |
-//! | `?firstrun` | The first run is not done: the wizard opens, zebrad stays stopped until Finish, and alpha.4 leftovers are offered. |
+//! | `?firstrun` | The first run is not done: the wizard opens and zebrad stays stopped until Finish. |
 //! | `?storeddir` | With `?firstrun`: a data folder was chosen in an earlier, unfinished first run. |
 //! | `?running` | zebrad runs from the start, even with `?firstrun`, and Start fails while it runs. |
 //! | `?stale` | A zebrad from an earlier launcher run is still running: Start fails until "Stop it and start". |
@@ -78,11 +78,10 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, ImportOutcome, LegacyInstall,
-    LogCounts, LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network,
-    NodeDataDirChoice, NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase,
-    RpcProblem, RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure,
-    UpdateInfo, UpdateMode, UpdateState,
+    ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, LogCounts, LogLevel, LogLine,
+    LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice, NodeDetails, NodeId,
+    NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem, RpcProblemKind, Settings,
+    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
     history::{CompareReply, NodeRange},
     metrics::METRICS_INTERVAL,
 };
@@ -165,16 +164,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(20);
 const PANIC_LINE: &str =
     "thread 'tokio-rt-worker' (210439) panicked at zebra-network/src/peer/connection.rs:1313:23:";
 const PANIC_DETAIL: &str = "(mock) called `Option::unwrap()` on a `None` value";
-
-/// The alpha.4 leftovers `?firstrun` simulates.
-fn sample_legacy() -> LegacyInstall {
-    LegacyInstall {
-        config_file: Some("/opt/zebra.app/zebrad.toml".into()),
-        state_dir: Some("/home/user/.cache/zebra".into()),
-        state_bytes: 96_700_000_000,
-        state_bytes_is_lower_bound: true,
-    }
-}
 
 /// A query string such as `?firstrun&eos=halt` as `(key, value)` pairs.
 fn query_params(search: &str) -> Vec<(String, String)> {
@@ -402,8 +391,6 @@ struct Mock {
     next_pid: Arc<AtomicU32>,
     /// Makes the next `read_config` fail, see `config::READ_FAILURE_MARKER`.
     fail_next_read: Arc<AtomicBool>,
-    /// The alpha.4 leftovers, until they are moved.
-    legacy: ArcRwSignal<Option<LegacyInstall>>,
     /// The size of the chain state, freed by `delete_node_data`.
     state_bytes: Arc<AtomicU64>,
     /// The URL flags the page was loaded with.
@@ -437,7 +424,7 @@ pub fn force_beta_unavailable() -> bool {
 
 impl Mock {
     fn new(flags: Flags) -> Self {
-        // `?firstrun` shows the first-run flow, with alpha.4 leftovers to move. Like the real
+        // `?firstrun` shows the first-run flow. Like the real
         // backend, zebrad is then not started until the flow is finished.
         let first_run = flags.first_run;
         let update_mode = flags.update.map_or(UpdateMode::Off, UpdateFlag::mode);
@@ -481,7 +468,6 @@ impl Mock {
             next_pid: Arc::new(AtomicU32::new(4242)),
             // `?configfail`: the first `read_config` fails, as for an unreadable file.
             fail_next_read: Arc::new(AtomicBool::new(flags.config_fail)),
-            legacy: ArcRwSignal::new(first_run.then(sample_legacy)),
             state_bytes: Arc::new(AtomicU64::new(if first_run {
                 0
             } else {
@@ -1178,14 +1164,13 @@ pub async fn set_settings(settings: Settings) -> Settings {
 }
 
 pub async fn get_first_run_info() -> FirstRunInfo {
-    // The real backend sizes the leftovers here, which takes a moment.
+    // The real backend reads the free space here, which takes a moment.
     sleep(600).await;
     let mock = mock();
     FirstRunInfo {
         is_first_run: !mock.settings.with_untracked(|s| s.first_run_done),
         default_data_dir: DEFAULT_DATA_DIR.into(),
         free_bytes_at_default: Some(FREE_AT_DEFAULT),
-        legacy: mock.legacy.get_untracked(),
     }
 }
 
@@ -1230,48 +1215,6 @@ pub async fn free_space(path: String) -> Option<u64> {
     } else {
         None
     }
-}
-
-pub async fn import_legacy_state() -> Result<ImportOutcome, String> {
-    sleep(800).await;
-    let mock = mock();
-    mock.require_stopped()?;
-    let Some(LegacyInstall {
-        state_dir: Some(state_dir),
-        state_bytes,
-        ..
-    }) = mock.legacy.get_untracked()
-    else {
-        return Err("no alpha.4 chain state was found".into());
-    };
-    mock.legacy.set(None);
-    mock.state_bytes.fetch_add(state_bytes, Ordering::Relaxed);
-    Ok(ImportOutcome {
-        from: format!("{state_dir}/state"),
-        to: mock.state_dir(),
-    })
-}
-
-pub async fn delete_legacy_state() -> Result<u64, String> {
-    sleep(700).await;
-    let mock = mock();
-    mock.require_stopped()?;
-    let Some(LegacyInstall {
-        state_dir: Some(_),
-        state_bytes,
-        ..
-    }) = mock.legacy.get_untracked()
-    else {
-        return Err("no alpha.4 chain state was found".into());
-    };
-    // The old config next to the old app stays.
-    mock.legacy.update(|legacy| {
-        if let Some(legacy) = legacy {
-            legacy.state_dir = None;
-            legacy.state_bytes = 0;
-        }
-    });
-    Ok(state_bytes)
 }
 
 async fn delete_node_data() -> Result<u64, String> {

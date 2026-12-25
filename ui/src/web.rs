@@ -518,7 +518,6 @@ pub fn first_run_info() -> FirstRunInfo {
         is_first_run: false,
         default_data_dir: session(|s| s.default_data_dir.clone()),
         free_bytes_at_default: None,
-        legacy: None,
     }
 }
 

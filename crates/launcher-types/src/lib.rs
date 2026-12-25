@@ -1308,34 +1308,6 @@ pub struct FirstRunInfo {
     /// Free space on the volume holding [`Self::default_data_dir`], if it
     /// could be read. Mainnet state needs hundreds of GB.
     pub free_bytes_at_default: Option<u64>,
-    /// Files left by the v0.0.0-alpha.4 prototype, if any were found.
-    pub legacy: Option<LegacyInstall>,
-}
-
-/// Files left by the v0.0.0-alpha.4 prototype.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyInstall {
-    /// A `zebrad.toml` next to the launcher executable, if present. It is
-    /// only reported; the launcher never reads it.
-    pub config_file: Option<String>,
-    /// zebrad's default cache directory (`~/.cache/zebra` on Linux,
-    /// `~/Library/Caches/zebra` on macOS, `%LOCALAPPDATA%\zebra` on Windows),
-    /// when it holds a `state` directory. A zebrad run from a terminal uses
-    /// the same directory.
-    pub state_dir: Option<String>,
-    /// The size of `<state_dir>/state` in bytes, as far as it was counted.
-    pub state_bytes: u64,
-    /// True when counting stopped early, so [`Self::state_bytes`] is a lower bound.
-    pub state_bytes_is_lower_bound: bool,
-}
-
-/// What `import_legacy_state` moved.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportOutcome {
-    /// The directory that was moved.
-    pub from: String,
-    /// Where it is now.
-    pub to: String,
 }
 
 /// The result of `choose_data_dir` for a node.

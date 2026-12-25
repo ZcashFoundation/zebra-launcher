@@ -3,17 +3,14 @@
 //! signals and calls its actions; moving between steps, and saving what a step chose, is the
 //! shell's.
 
-use launcher_types::{FirstRunInfo, Network};
+use launcher_types::Network;
 use leptos::prelude::*;
 
 use super::Wizard;
 use crate::{
-    components::{
-        radio_choice::RadioChoice, rows::Rows, typed_confirm::TypedConfirm,
-        update_mode_choice::UpdateModeChoice,
-    },
+    components::{radio_choice::RadioChoice, rows::Rows, update_mode_choice::UpdateModeChoice},
     format::{bytes, is_low_space, state_dir},
-    pages::settings::{DELETE_WORD, free_space_text},
+    pages::settings::free_space_text,
     update_text::update_mode_text,
 };
 
@@ -52,7 +49,6 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
         busy,
         chosen,
         probing,
-        moved,
         network,
         ..
     } = wizard;
@@ -107,7 +103,7 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
                     <div class="buttons">
                         <button
                             type="button"
-                            disabled=move || busy.get() || moved.with(Option::is_some)
+                            disabled=move || busy.get()
                             on:click=move |_| wizard.choose(None)
                         >
                             "Choose another folder…"
@@ -120,9 +116,7 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
                                     view! {
                                         <button
                                             type="button"
-                                            disabled=move || {
-                                                busy.get() || moved.with(Option::is_some)
-                                            }
+                                            disabled=move || busy.get()
                                             on:click=move |_| wizard.choose(Some(default_dir.clone()))
                                         >
                                             "Use the default"
@@ -131,17 +125,6 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
                                 })
                         }}
                     </div>
-                    {move || {
-                        moved
-                            .with(Option::is_some)
-                            .then(|| {
-                                view! {
-                                    <p class="muted">
-                                        "The earlier chain state was already moved into this folder, so it stays fixed here. You can change it later in Settings."
-                                    </p>
-                                }
-                            })
-                    }}
                 }
                     .into_any()
             }
@@ -164,186 +147,6 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
             />
         </fieldset>
     }
-}
-
-/// The legacy step: the alpha.4 leftovers found, and whether to move, delete or leave the old
-/// chain state.
-pub(super) fn legacy_step(wizard: Wizard) -> AnyView {
-    let Wizard {
-        info,
-        busy,
-        error,
-        moved,
-        deleted,
-        legacy_ack,
-        confirm_delete,
-        ..
-    } = wizard;
-    let Some(Ok(FirstRunInfo {
-        legacy: Some(legacy),
-        ..
-    })) = info.get()
-    else {
-        return view! { <p class="muted">"Nothing was found."</p> }.into_any();
-    };
-    let size = if legacy.state_bytes_is_lower_bound {
-        format!(
-            "at least {} (counting stopped early)",
-            bytes(legacy.state_bytes)
-        )
-    } else {
-        bytes(legacy.state_bytes)
-    };
-    let has_state = legacy.state_dir.is_some();
-    let old_state = legacy
-        .state_dir
-        .as_deref()
-        .map(state_dir)
-        .unwrap_or_default();
-    let delete_size = size.clone();
-    let mut found = Vec::new();
-    if let Some(path) = legacy.config_file {
-        found.push((
-            "Old config",
-            view! {
-                <code>{path}</code>
-                <br />
-                <span class="muted">
-                    "Not used: this launcher writes its own zebrad.toml. It goes away when you delete the old app."
-                </span>
-            }
-            .into_any(),
-        ));
-    }
-    if let Some(dir) = legacy.state_dir {
-        found.push((
-            "Chain state",
-            view! {
-                <code>{state_dir(&dir)}</code>
-                <br />
-                <span>{size}</span>
-            }
-            .into_any(),
-        ));
-    }
-    view! {
-        <p>
-            "This computer has files from Zebra Launcher v0.0.0-alpha.4, or from a zebrad you ran yourself:"
-        </p>
-        <Rows rows=found />
-        {if has_state {
-            view! {
-                <p>
-                    "Moving it here saves syncing the chain again. It is moved, not copied, into "
-                    <code>{move || wizard.current_dir().map(|(dir, _, _)| state_dir(&dir))}</code>
-                    ". If you do not need it, delete it to free the space, or leave it where it is."
-                </p>
-                <div class="banner banner-warn" role="note">
-                    "Quit the old launcher, and any zebrad you started yourself, first. After the move they no longer find this state. The move only works when both folders are on the same drive; otherwise move the folder by hand."
-                </div>
-                {move || match (moved.get(), deleted.get()) {
-                    (Some(outcome), _) => {
-                        view! {
-                            <div class="banner banner-ok" role="status">
-                                {format!("Moved {} to {}.", outcome.from, outcome.to)}
-                            </div>
-                        }
-                            .into_any()
-                    }
-                    (None, Some(freed)) => {
-                        let text = if freed > 0 {
-                            format!("Deleted {}, freeing {}.", old_state, bytes(freed))
-                        } else {
-                            format!("Deleted {}.", old_state)
-                        };
-                        view! {
-                            <div class="banner banner-ok" role="status">
-                                {text}
-                            </div>
-                        }
-                            .into_any()
-                    }
-                    (None, None) => {
-                        let old_state = old_state.clone();
-                        let delete_size = delete_size.clone();
-                        view! {
-                            <label class="check">
-                                <input
-                                    type="checkbox"
-                                    prop:checked=move || legacy_ack.get()
-                                    on:change=move |event| {
-                                        legacy_ack.set(event_target_checked(&event))
-                                    }
-                                />
-                                "The old launcher is not running, and no zebrad uses this folder"
-                            </label>
-                            <div class="buttons">
-                                <button
-                                    type="button"
-                                    class="primary"
-                                    disabled=move || {
-                                        busy.get() || !legacy_ack.get() || confirm_delete.get()
-                                    }
-                                    on:click=move |_| wizard.import_legacy_state()
-                                >
-                                    {move || {
-                                        if busy.get() && !confirm_delete.get() {
-                                            "Moving…"
-                                        } else {
-                                            "Move it here"
-                                        }
-                                    }}
-                                </button>
-                                <button
-                                    type="button"
-                                    disabled=move || {
-                                        busy.get() || !legacy_ack.get() || confirm_delete.get()
-                                    }
-                                    on:click=move |_| {
-                                        error.set(None);
-                                        confirm_delete.set(true);
-                                    }
-                                >
-                                    "Delete it…"
-                                </button>
-                            </div>
-                            <Show when=move || confirm_delete.get()>
-                                {
-                                    // The confirmation's text is its own; the step's copies
-                                    // stay for the next time it opens.
-                                    let old_state = old_state.clone();
-                                    let delete_size = delete_size.clone();
-                                    view! {
-                                        <TypedConfirm
-                                            word=DELETE_WORD
-                                            action="Delete"
-                                            busy_label="Deleting…"
-                                            busy=busy
-                                            on_confirm=Callback::new(move |()| wizard.delete_legacy_state())
-                                            on_cancel=Callback::new(move |()| confirm_delete.set(false))
-                                            class="delete-confirm"
-                                        >
-                                            <p>
-                                                "This deletes the old chain state in "
-                                                <code>{old_state}</code> " for good, freeing "
-                                                {delete_size}
-                                                ". Only do this if you do not want to keep it: syncing it again takes a day or more on Mainnet."
-                                            </p>
-                                        </TypedConfirm>
-                                    }
-                                }
-                            </Show>
-                        }
-                            .into_any()
-                    }
-                }}
-            }
-                .into_any()
-        } else {
-            view! { <p class="muted">"There is no chain state to move."</p> }.into_any()
-        }}
-    }
-    .into_any()
 }
 
 /// The updates step: how the launcher keeps itself up to date.

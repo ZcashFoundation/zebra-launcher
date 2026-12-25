@@ -130,21 +130,8 @@ you; remove it in Configure if you don't want the endpoint.
 
 ## Leftovers from v0.0.0-alpha.4
 
-The old prototype kept its files in different places:
-
-- `zebrad.toml` next to the app (inside the `zebra.app` bundle or install folder).
-- Chain state in zebrad's default cache dir: `~/.cache/zebra` (Linux),
-  `~/Library/Caches/zebra` (macOS), `%LOCALAPPDATA%\zebra` (Windows).
-
-The new launcher's first run detects a `zebrad.toml` next to its own executable and a
-`state` directory in that cache dir, shows the state's size, and offers to move the
-state into its own state directory ("Move it here", after you confirm that the old
-launcher is not running) or to leave it ("Leave it"). The move is a rename, so it only works
-when both are on the same drive; otherwise the launcher asks you to move the folder by
-hand and never copies it itself. It runs only while the launcher's zebrad is stopped.
-
-To remove the leftovers by hand, delete the old app and that cache directory, but only
-if no terminal zebrad uses it: a zebrad you run yourself uses the same default directory,
-and moving it into the launcher takes it away from that zebrad. These alpha.4 paths are
-what the old prototype's code used; they have not been checked against a real alpha.4
-install on each OS.
+The old prototype kept a `zebrad.toml` next to the app and its chain state in zebrad's
+default cache dir: `~/.cache/zebra` (Linux), `~/Library/Caches/zebra` (macOS),
+`%LOCALAPPDATA%\zebra` (Windows). Zeal does not import or delete them; see
+[Troubleshooting](TROUBLESHOOTING.md#a-chain-state-from-v000-alpha4). Delete the old app and
+that cache directory by hand, but only if no zebrad you run yourself uses it.

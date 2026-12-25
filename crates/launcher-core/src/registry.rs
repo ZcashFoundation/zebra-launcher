@@ -48,8 +48,7 @@ use tracing::Instrument;
 
 use crate::{
     alerts::Forget,
-    config,
-    firstrun::{self, SizeCache},
+    config, firstrun,
     gates::NodeGates,
     impls,
     monitor::Cadence,
@@ -129,8 +128,6 @@ pub struct RegistryConfig {
     /// Whether another program holds a port, or the system refuses it, for the ports a node is
     /// given or changed to.
     pub port_in_use: PortProbe,
-    /// The sizes measured this session, so a deleted state reports what it held.
-    pub sizes: Arc<SizeCache>,
     /// Resolves the links in a folder for the data folder checks.
     pub resolve_links: LinkResolver,
     /// How long the data folder checks wait for the folders they resolve.
@@ -174,7 +171,6 @@ impl RegistryConfig {
             alerts: None,
             perf: None,
             port_in_use: Arc::new(port_refusal),
-            sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
             folder_read_limit: FOLDER_READ_LIMIT,
             #[cfg(target_os = "linux")]
@@ -806,8 +802,6 @@ pub struct RegistryHandle {
     links: LinkCheck,
     hub: HubHandle,
     spawner: Spawner,
-    /// The sizes measured this session ([`RegistryConfig::sizes`]).
-    sizes: Arc<SizeCache>,
     /// The history Recorder's sender ([`RegistryConfig::recorder`]).
     recorder: Option<RecorderSender>,
     /// The Alerts task's sender ([`RegistryConfig::alerts`]).
@@ -997,7 +991,6 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         links: LinkCheck::new(&actor.config),
         hub: actor.hub.clone(),
         spawner: actor.spawner.clone(),
-        sizes: actor.config.sizes.clone(),
         recorder: actor.config.recorder.clone(),
         alerts: actor.config.alerts.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
@@ -1111,8 +1104,7 @@ impl RegistryHandle {
     /// runtime.
     ///
     /// zebrad keeps its database in `state` in its `state.cache_dir`, the
-    /// node's [`NodeHandle::state_dir`], and a legacy import moves the old
-    /// one there too. Measuring that folder follows a link or a mount that
+    /// node's [`NodeHandle::state_dir`]. Measuring that folder follows a link or a mount that
     /// puts the chain on another disk at either level; before the chain
     /// exists, [`crate::firstrun::volume_within`] measures the nearest folder
     /// that does, up to the data folder.
@@ -1344,9 +1336,8 @@ impl RegistryHandle {
     /// ([`forget_if_moved_aside`]). A node whose data folder is missing (its
     /// disk unplugged) fails it with nothing deleted, its history included.
     ///
-    /// The state is not walked just to count it: the bytes come from a size
-    /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
-    /// when none was, which the UI should show as "unknown".
+    /// The state is not walked just to count it: the bytes are 0, which the UI
+    /// should show as "unknown".
     pub async fn delete_data(&self, id: &NodeId) -> Result<u64, NodeError> {
         let handle = self.node(id)?;
         let _data = handle
@@ -1386,12 +1377,11 @@ impl RegistryHandle {
             .collect();
         let state = handle.state_dir();
         let dir = state.clone();
-        let sizes = self.sizes.clone();
         let deleted = blocking(move || {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
             let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
             let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
-            firstrun::delete_node_data_excluding(&dir, &roots, &forbidden, &other_states, &sizes)
+            firstrun::delete_node_data_excluding(&dir, &roots, &forbidden, &other_states)
         })
         .await;
         let freed = match deleted {
@@ -2572,7 +2562,6 @@ impl Actor {
             self.deleting.push((serial, spec.clone()));
         }
         self.publish();
-        let sizes = self.config.sizes.clone();
         let recorder = self.config.recorder.clone();
         let nodes_dir = self.config.paths.nodes_dir();
         let other_states: Vec<PathBuf> = self
@@ -2600,7 +2589,6 @@ impl Actor {
                         &spec,
                         &nodes_dir,
                         &other_states,
-                        &sizes,
                         recorder.as_ref(),
                     )
                     .await;
@@ -2683,7 +2671,6 @@ async fn delete_files(
     spec: &NodeSpec,
     nodes_dir: &Path,
     other_states: &[PathBuf],
-    sizes: &Arc<SizeCache>,
     recorder: Option<&RecorderSender>,
 ) -> Result<u64, NodeError> {
     let left_behind = |path: &Path, err: io::Error| {
@@ -2698,13 +2685,12 @@ async fn delete_files(
     let roots = node.data_roots();
     let forbidden = node.forbidden_data_roots();
     let other_states = other_states.to_vec();
-    let sizes = sizes.clone();
     let target = state.clone();
     let deleted = blocking(move || {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
         let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
-        firstrun::delete_node_data_excluding(&target, &roots, &forbidden, &other_states, &sizes)
+        firstrun::delete_node_data_excluding(&target, &roots, &forbidden, &other_states)
     })
     .await;
     let freed = match deleted {
