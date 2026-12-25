@@ -253,6 +253,16 @@ cargo nextest run -p launcher-core --test alerts <name>
 - a `ci` profile: it runs every test after a failure, and writes
   `target/nextest/ci/junit.xml`, which CI uploads.
 
+Two hazards to keep out of tests:
+
+- A paused clock (`start_paused = true`) over a real socket. The clock jumps to the next
+  timer whenever the runtime waits, so a socket's bytes still in flight can arrive after a
+  timeout fired. Serve an in-memory stream instead (`tokio::io::duplex`, with
+  `http::serve_connection` for the HTTP server), or a URL scheme the client refuses at once
+  (`zeal-test://nowhere`) for a fetch that must fail.
+- A port bound and freed to get one nobody listens on: another test can bind it meanwhile.
+  Use `127.0.0.1:1`, which no test can bind without root.
+
 A local run without the WebKitGTK packages excludes the `zeal` crate
 (`--exclude zeal`, above), so the app crate's tests then run only in CI.
 

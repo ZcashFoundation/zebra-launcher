@@ -303,10 +303,9 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
     let kept = [BUDGET, Close::Codec(CodecError::Checksum), Close::Handshake];
     assert!(kept.iter().all(|close| !close.dropped()));
 
-    // A port nobody listens on.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let at = gone.local_addr().expect("a bound address");
-    drop(gone);
+    // Port 1, which no test can bind without root, so the dial is refused at once. A port bound
+    // and freed again could go to another test's listener meanwhile, which answered the dial.
+    let at = "127.0.0.1:1".parse().expect("an address");
     let (counters, (events, _)) = (P2pCounters::default(), mpsc::channel(1));
     let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events, None).await;
     assert_eq!(end.err(), Some(Close::Connect));
