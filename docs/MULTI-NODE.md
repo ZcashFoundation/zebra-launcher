@@ -302,7 +302,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
   it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
-  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays.
+  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays. A release
+  folder that holds anything besides its program and `verified.json` (a node's data folder
+  chosen as it, or inside it) loses only those two files, at cleanup and when the release is
+  downloaded again, so the chain beside them stays.
 - **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
   newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
   `refresh_releases` fetches the lists now, and fails with each kind whose list was not
@@ -495,7 +498,7 @@ picks the columns:
 | Group | Columns |
 |---|---|
 | Now | height (and how far below the herd's top), blocks a minute or "at tip", peers with inbound and outbound, CPU, memory now and its run's peak, data size and writes, reads, network in and out |
-| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
+| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it; while it syncs, the wall time from its first start "so far"), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
 | Peers | TCP peers turned away per hour (by reason in the tooltip), mean TCP handshake time, ping p50 · p90 with the stalled pings, bytes and CPU-ms per peer·minute at the tip with the mean peers, open files against the soft limit |
 
 A header sorts its column, a second click the other way, empty values last; Zeal's row stays
@@ -516,14 +519,16 @@ All); or the CPU-seconds and bytes written against the height, each line from 0 
 all of them have reached, so the cursor reads each node's cost over the same blocks. The lines
 are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
 differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
-and every 30 s, each time only for the rows after those it holds, as the Dashboard does.
+and every 30 s, each time only for the rows after those it holds, as the Dashboard does; by
+height, whose x is no time, it asks for the whole range each time.
 
 "Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
 network's nodes only when its Compare button is pressed, as it reads every stored row of each
 node's chain ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Common range"): the block
 range all of them synced, and per node its two rows' heights, CPU-seconds per 1,000 blocks,
 bytes written and received per block, wall and running time, and the load beside it; no
-figures under 10,000 blocks in common.
+figures under 10,000 blocks in common. The answer shows only on the network it was asked on:
+after a switch, Compare asks again.
 
 Start all starts the nodes side by side, since each start
 waits for its node's RPC (up to 30 s); Stop all stops them one after the other.

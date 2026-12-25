@@ -139,6 +139,12 @@ impl Paths {
         self.data_dir.join("programs")
     }
 
+    /// The chain states removals are deleting, until each deletion ends (see
+    /// `crate::registry`'s `sweep_trash`).
+    pub fn deleting_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("deleting.json")
+    }
+
     /// The release lists Zeal fetched last (Linux only; see `crate::releases`).
     pub fn releases_file(&self) -> PathBuf {
         self.data_dir.join("zeal").join("releases.json")

@@ -284,12 +284,37 @@ pub fn check_writable_dir(dir: &Path) -> io::Result<()> {
     fs::remove_file(&probe)
 }
 
+/// What zebrad and Zakura keep in their `state.cache_dir`, the node's `state`
+/// folder, besides the `lost+found` of a disk of its own mounted there.
+const STATE_ENTRIES: [&str; 3] = [STATE_DIR_NAME, "non_finalized_state", LOST_FOUND];
+
 /// Checks a data directory the user chose: it is created if needed and must
-/// be writable ([`check_writable_dir`]). Returns the free space there, if it
+/// be writable ([`check_writable_dir`]), and a `state` in it must be a
+/// folder holding only what a node keeps there ([`STATE_ENTRIES`]), as
+/// deleting the node's data deletes that folder whole: in `~/.local`, it is
+/// other programs' `XDG_STATE_HOME`. Returns the free space there, if it
 /// could be read, and whether it is `default`.
 pub fn check_chosen_dir(dir: &Path, default: &Path) -> Result<(Option<u64>, bool), String> {
-    check_writable_dir(dir)
-        .map_err(|err| format!("cannot use {} as the data folder: {err}", dir.display()))?;
+    let refuse = |why: String| format!("cannot use {} as the data folder: {why}", dir.display());
+    check_writable_dir(dir).map_err(|err| refuse(err.to_string()))?;
+    let state = dir.join(STATE_DIR_NAME);
+    match fs::read_dir(&state) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(refuse(format!("cannot read {}: {err}", state.display()))),
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry.map_err(|err| refuse(err.to_string()))?.file_name();
+                if !STATE_ENTRIES.iter().any(|known| name == *known) {
+                    return Err(refuse(format!(
+                        "{} holds {}, which is not a node's chain state, and deleting the node's \
+                         data would delete it; choose another folder",
+                        state.display(),
+                        name.to_string_lossy()
+                    )));
+                }
+            }
+        }
+    }
     let free = free_space(dir).ok();
     Ok((free, same_dir(dir, default)))
 }
@@ -1362,6 +1387,34 @@ mod tests {
         assert!(!is_cross_device(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn chosen_dir_refuses_a_state_folder_that_holds_other_files() {
+        let dir = tempdir();
+        let default = dir.path().join("default");
+        // ~/.local, whose `state` is XDG_STATE_HOME: other programs' files.
+        let local = dir.path().join("local");
+        write_file(&local.join("state/bash/history"), 3);
+        let err = check_chosen_dir(&local, &default).expect_err("another program's state");
+        assert!(err.contains("bash"), "{err}");
+        assert!(local.join("state/bash/history").is_file());
+
+        // A chain of zebrad or Zakura, on a disk of its own or not, is fine.
+        let chain = dir.path().join("chain");
+        write_file(&chain.join("state/state/v27/mainnet/a.sst"), 1);
+        write_file(&chain.join("state/non_finalized_state/mainnet/b"), 1);
+        fs::create_dir_all(chain.join("state/lost+found")).expect("dir");
+        check_chosen_dir(&chain, &default).expect("a chain state");
+        let empty = dir.path().join("empty");
+        fs::create_dir_all(empty.join("state")).expect("dir");
+        check_chosen_dir(&empty, &default).expect("an empty state");
+        check_chosen_dir(&dir.path().join("new"), &default).expect("no state yet");
+
+        // A file named `state` is not a state either.
+        let file = dir.path().join("file");
+        write_file(&file.join("state"), 1);
+        check_chosen_dir(&file, &default).expect_err("a file named state");
     }
 
     #[test]

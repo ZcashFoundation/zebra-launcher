@@ -27,7 +27,7 @@ use launcher_types::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking};
 
-use crate::config::Config;
+use crate::config::{Config, clash};
 
 /// The most `log_history` answers, in bytes of JSON: at least one line, though.
 const LOG_ANSWER: usize = 256 * 1024;
@@ -179,8 +179,9 @@ fn kind<T: DeserializeOwned>(kind: Option<serde_json::Value>) -> Result<T, Fail>
 /// What answers a command once it has run: its value's JSON, or why not.
 pub type Done = Result<Vec<u8>, Fail>;
 
-/// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths` and whose
-/// follow mode runs `follow`, with `file` the `headless.toml` applied.
+/// Runs `cmd` with `a` for a session of `role` on `zeal`, whose directories are `paths`, with
+/// `file` the `headless.toml` applied and `started` the one Zeal started with, whose follow mode
+/// and GeoIP table run until a restart.
 pub async fn run(
     cmd: WebCmd,
     a: Args,
@@ -188,13 +189,14 @@ pub async fn run(
     zeal: &Zeal,
     paths: &Paths,
     file: Arc<Config>,
-    follow: &FollowConfig,
+    started: &Config,
 ) -> Done {
     use WebCmd::*;
     let (registry, recorder) = (&zeal.registry, &zeal.recorder);
     let id = || a.node.as_ref().ok_or(Fail::Bad);
     let node = || Ok::<_, Fail>(registry.node(id()?)?);
     let unanswered = "the history recorder did not answer";
+    let follow = &started.zeal.follow;
     match cmd {
         ListNodes => json(registry.infos()),
         GetStatus => json(node()?.supervisor.status()),
@@ -202,7 +204,7 @@ pub async fn run(
         // whole ring for a `since` past its newest line (a node made again).
         LogHistory => {
             let subscription = node()?.supervisor.subscribe().await?;
-            Ok(cut(&subscription.from_seq(has(a.since)?).history))
+            Ok(cut(&subscription.from_seq(has(a.since)?).history, role))
         }
         ReadConfig => {
             let paths = node()?.paths;
@@ -282,13 +284,14 @@ pub async fn run(
             if update.program.as_ref().is_some_and(|p| *p != spec.program)
                 || update.ports.as_ref().is_some_and(|p| *p != spec.ports)
                 || update.network.is_some_and(|n| n != spec.network)
+                || update.autostart.is_some_and(|on| !on && spec.autostart)
             {
-                owned(&spec, follow)?;
+                owned(&spec, &file.zeal, follow)?;
             }
             json(registry.update(id()?, update).await?)
         }
         RemoveNode => {
-            owned(&node()?.spec(), follow)?;
+            owned(&node()?.spec(), &file.zeal, follow)?;
             json(registry.remove(id()?, has(a.delete_data)?).await?)
         }
         StartNode | StartNodeKillingStale => {
@@ -323,6 +326,7 @@ pub async fn run(
             json(blank(saved.await?))
         }
         ChooseDataDir => {
+            owned(&node()?.spec(), &file.zeal, follow)?;
             let (node, free_bytes) = registry.choose_data_dir(id()?, &has(a.path)?).await?;
             json(NodeDataDirChoice { node, free_bytes })
         }
@@ -333,7 +337,7 @@ pub async fn run(
         }
         RefreshReleases => ok(zeal.releases.refresh().await),
         Geoip => match has(a.action)? {
-            GeoCmd::Cancel if file.geoip => Err(DECLARED.into()),
+            GeoCmd::Cancel if started.geoip => Err(DECLARED.into()),
             action => match zeal.geo.cmds.try_send(action) {
                 Err(TrySendError::Closed(_)) => Err("the GeoIP task has stopped".into()),
                 // Full only while the table builds, which drops the commands sent meanwhile.
@@ -357,11 +361,13 @@ fn bundled(channel: Option<impl Sized>) -> Result<(), Fail> {
     channel.map_or(Ok(()), |_| Err(BUNDLED_REFUSED.into()))
 }
 
-/// Refuses removing `node`, or changing its program, ports or network, when the file made it,
-/// or `follow` made it and still runs its kind on its network.
-fn owned(node: &NodeSpec, follow: &FollowConfig) -> Result<(), Fail> {
+/// Refuses removing `node`, moving its data folder, changing its program, ports or network, or
+/// turning off its start at launch, when the file made it and the applied `file` still names it (a reload's removal may
+/// have failed), or `follow` made it and still runs its kind on its network.
+fn owned(node: &NodeSpec, file: &Headless, follow: &FollowConfig) -> Result<(), Fail> {
     let runs = follow.kinds.contains(&node.kind) && follow.network == node.network;
-    match (node.from_file, node.followed && runs) {
+    let named = node.from_file && file.nodes.iter().any(|n| n.id == node.id);
+    match (named, node.followed && runs) {
         (true, _) => Err(DECLARED.into()),
         (_, true) => Err(FOLLOWED.into()),
         _ => Ok(()),
@@ -376,7 +382,8 @@ fn check_settings(file: &Config, current: &Settings, incoming: &Settings) -> Res
         return Err(DECLARED.into());
     }
     let to = incoming.status_addr;
-    if to.is_some() && to == file.web.listen && to != current.status_addr {
+    let clashes = to.zip(file.web.listen).is_some_and(|(a, b)| clash(a, b));
+    if clashes && to != current.status_addr {
         return Err(LISTENS.into());
     }
     Ok(())
@@ -425,11 +432,21 @@ fn names(nodes: Option<Vec<String>>) -> Result<Vec<String>, Fail> {
     Ok(nodes)
 }
 
-/// `lines` as a JSON list of at most [`LOG_ANSWER`] bytes, but at least one line.
-fn cut(lines: &[Arc<LogLine>]) -> Vec<u8> {
+/// `lines` as a JSON list of at most [`LOG_ANSWER`] bytes, but at least one line. A viewer's
+/// lines have their credentials redacted, as diagnostics redacts a log: a TOML parse error
+/// quotes the line of the config it refused, which may hold Zakura's node key.
+fn cut(lines: &[Arc<LogLine>], role: Role) -> Vec<u8> {
     let mut list = b"[".to_vec();
     for line in lines {
-        let json = json_of(&**line);
+        let json = if role == Role::Viewer {
+            let message = diagnostics::redact_lines(&line.message);
+            json_of(&LogLine {
+                message,
+                ..LogLine::clone(line)
+            })
+        } else {
+            json_of(&**line)
+        };
         if list.len() > 1 {
             if list.len() + json.len() + 2 > LOG_ANSWER {
                 break;
@@ -490,13 +507,41 @@ mod tests {
             list.iter().map(|line| line.seq).collect()
         };
         let three = [line(1, 100), line(2, 100), line(3, 100)];
-        let answer = cut(&three);
+        let answer = cut(&three, Role::Admin);
         assert!(answer.len() <= LOG_ANSWER, "{}", answer.len());
         assert_eq!(lines(answer), [1, 2]);
-        assert_eq!(lines(cut(&three[2..])), [3]);
+        assert_eq!(lines(cut(&three[2..], Role::Admin)), [3]);
         let large = [line(4, 300), line(5, 1)];
-        assert_eq!(lines(cut(&large)), [4]);
-        assert_eq!(cut(&[]), b"[]");
+        assert_eq!(lines(cut(&large, Role::Admin)), [4]);
+        assert_eq!(cut(&[], Role::Admin), b"[]");
+    }
+
+    /// A viewer sees no credential a node's log quotes, such as the line of its config a TOML
+    /// parse error prints; an admin sees the lines as the node printed them.
+    #[test]
+    fn a_viewer_gets_node_logs_with_credentials_redacted() {
+        let line = |seq, message: &str| {
+            let mut line = LogLine::gap_marker(0, seq);
+            line.message = message.into();
+            Arc::new(line)
+        };
+        let ring = [
+            line(1, "3 | zakura_node_secret_key = \"SECRET\""),
+            line(2, "x secret=s3"),
+            line(3, "synced"),
+        ];
+        let text = |role| String::from_utf8(cut(&ring, role)).expect("JSON is UTF-8");
+        let viewer = text(Role::Viewer);
+        assert!(
+            !viewer.contains("SECRET") && !viewer.contains("s3"),
+            "{viewer}"
+        );
+        assert!(
+            viewer.contains("synced") && viewer.contains("[redacted]"),
+            "{viewer}"
+        );
+        let admin = text(Role::Admin);
+        assert!(admin.contains("SECRET") && admin.contains("s3"), "{admin}");
     }
 
     /// The error a refusal gives, as text.
@@ -513,15 +558,16 @@ mod tests {
     #[test]
     fn a_node_of_the_file_or_of_follow_mode_is_the_files() {
         let mut node = NodeSpec::first(Network::Testnet);
+        let named = Headless::default();
         let follow = FollowConfig {
             kinds: vec![NodeKind::Zebrad],
             network: Network::Testnet,
             ..FollowConfig::default()
         };
-        assert_eq!(said(owned(&node, &follow)), "accepted");
+        assert_eq!(said(owned(&node, &named, &follow)), "accepted");
         node.followed = true;
         assert_eq!(
-            said(owned(&node, &follow)),
+            said(owned(&node, &named, &follow)),
             "made by headless.toml's [releases] follow, which removes it when its release leaves \
              the window"
         );
@@ -534,15 +580,42 @@ mod tests {
             ..follow.clone()
         };
         for orphaned in [FollowConfig::default(), elsewhere, zakura] {
-            assert_eq!(said(owned(&node, &orphaned)), "accepted", "{orphaned:?}");
+            assert_eq!(
+                said(owned(&node, &named, &orphaned)),
+                "accepted",
+                "{orphaned:?}"
+            );
         }
         node.from_file = true;
+        let named = Headless {
+            nodes: vec![node.clone()],
+            ..Headless::default()
+        };
         for follow in [follow, FollowConfig::default()] {
             assert_eq!(
-                said(owned(&node, &follow)),
+                said(owned(&node, &named, &follow)),
                 "declared in headless.toml: edit the file and reload"
             );
         }
+    }
+
+    /// A node the applied file no longer names is the website's, though the reload that dropped
+    /// it could not remove it (it was starting): the edit is made, and the website may finish it.
+    #[test]
+    fn a_node_the_applied_file_no_longer_names_is_the_websites() {
+        let mut node = NodeSpec::first(Network::Testnet);
+        node.from_file = true;
+        let follow = FollowConfig::default();
+        let named = Headless {
+            nodes: vec![node.clone()],
+            ..Headless::default()
+        };
+        assert_eq!(
+            said(owned(&node, &named, &follow)),
+            "declared in headless.toml: edit the file and reload"
+        );
+        let dropped = Headless::default();
+        assert_eq!(said(owned(&node, &dropped, &follow)), "accepted");
     }
 
     /// The `headless.toml` of `text`, from a folder that is gone once it is read.
@@ -600,6 +673,32 @@ mod tests {
             said(check_settings(&file(""), &current, &elsewhere)),
             "accepted"
         );
+    }
+
+    /// The status server cannot listen on the website's port where either listens on every
+    /// address: Linux refuses a wildcard beside a specific address on one port.
+    #[test]
+    fn a_status_addr_on_the_websites_port_through_a_wildcard_is_refused() {
+        let listens = "the website listens there: give the status server another address";
+        let current = Settings::default();
+        let to = |addr: &str| Settings {
+            status_addr: addr.parse().ok(),
+            ..current.clone()
+        };
+        let wildcard = file("[web]\nlisten = \"0.0.0.0:9901\"\n");
+        for addr in ["127.0.0.1:9901", "0.0.0.0:9901", "[::]:9901"] {
+            let refused = check_settings(&wildcard, &current, &to(addr));
+            assert_eq!(said(refused), listens, "{addr}");
+        }
+        // `[web] listen` is 127.0.0.1:9901 by default.
+        for addr in ["0.0.0.0:9901", "[::]:9901"] {
+            let refused = check_settings(&file(""), &current, &to(addr));
+            assert_eq!(said(refused), listens, "{addr}");
+        }
+        for (web, addr) in [("", "127.0.0.2:9901"), ("", "0.0.0.0:9902")] {
+            let accepted = check_settings(&file(web), &current, &to(addr));
+            assert_eq!(said(accepted), "accepted", "{addr}");
+        }
     }
 
     #[test]

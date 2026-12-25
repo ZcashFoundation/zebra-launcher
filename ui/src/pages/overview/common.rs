@@ -3,7 +3,7 @@
 //! (`compare_nodes`), so every figure covers the same blocks.
 
 use launcher_types::{
-    NodeId,
+    Network, NodeId,
     history::{CompareReply, MIN_COMPARED_BLOCKS, NodeRange},
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -75,19 +75,26 @@ pub fn common(reply: &CompareReply, name: impl Fn(&str) -> String) -> (String, R
     (caption, reply.nodes.iter().map(row).collect())
 }
 
+/// The comparison `held`, with the network it was asked on, while that is `network`, the one
+/// shown: after a switch it is of the other network's nodes.
+fn of_network(held: &Option<(Network, CompareReply)>, network: Network) -> Option<&CompareReply> {
+    held.as_ref()
+        .filter(|(asked, _)| *asked == network)
+        .map(|(_, reply)| reply)
+}
+
 /// Compares the network's nodes over the blocks all of them synced, when asked.
 #[component]
 pub fn CommonRange() -> impl IntoView {
     let state = AppState::get();
-    let reply = RwSignal::new(None::<CompareReply>);
+    // With the network it was asked on, shown only on that one.
+    let reply = RwSignal::new(None::<(Network, CompareReply)>);
     let ask = move |_| {
-        let ids: Vec<String> = untrack(|| state.scoped_nodes())
-            .iter()
-            .map(|n| n.id().to_string())
-            .collect();
+        let (network, ids) = untrack(|| (state.network.get(), state.scoped_nodes()));
+        let ids: Vec<String> = ids.iter().map(|n| n.id().to_string()).collect();
         spawn_local(async move {
             match api::compare_nodes(&ids).await {
-                Ok(answer) => reply.set(Some(answer)),
+                Ok(answer) => reply.set(Some((network, answer))),
                 Err(error) => state.report("Comparing the nodes", Err(error)),
             }
         });
@@ -95,7 +102,8 @@ pub fn CommonRange() -> impl IntoView {
     let name =
         move |id: &str| NodeId::new(id).map_or_else(|| id.to_owned(), |id| node_name(state, &id));
     let shown = move || {
-        let (caption, rows) = reply.with(|r| Some(common(r.as_ref()?, name)))?;
+        let network = state.network.get();
+        let (caption, rows) = reply.with(|r| Some(common(of_network(r, network)?, name)))?;
         let columns = COLUMNS.map(str::to_owned).to_vec();
         Some(view! {
             <p class="muted">{caption}</p>
@@ -165,5 +173,19 @@ mod tests {
             common(&none, |id| id.to_owned()).0,
             "No range: a node named has no height yet."
         );
+    }
+
+    /// Sweep 5, W23: a comparison asked on Mainnet stayed on the Testnet Overview after a
+    /// switch, Mainnet's nodes and costs under "which every node synced", until Compare was
+    /// clicked again. It shows only on the network it was asked on.
+    #[test]
+    fn a_comparison_shows_only_on_the_network_it_was_asked_on() {
+        let held = Some((Network::Mainnet, CompareReply::default()));
+        assert_eq!(
+            of_network(&held, Network::Mainnet),
+            Some(&CompareReply::default())
+        );
+        assert_eq!(of_network(&held, Network::Testnet), None);
+        assert_eq!(of_network(&None, Network::Mainnet), None);
     }
 }

@@ -28,6 +28,7 @@ use crate::{
         status_strip::StatusStrip,
         updates::{HealthFailureBanner, UpdateBanner},
     },
+    format,
     health::{machine_history, memory_carrier},
     insights::{
         RunEvent,
@@ -52,6 +53,7 @@ use crate::{
     },
     theme,
     update_text::update_needs_attention,
+    web,
 };
 
 /// The pages: the eight of the tab bar, and the overview and the Performance page of a launcher
@@ -1182,12 +1184,22 @@ pub fn App() -> impl IntoView {
     // (the window minimized or hidden to the tray), where no one sees them. Shown again, the
     // backend sends a tick with every current value, and the clock moves with it.
     let page_clock = PageClock::new(state.now, state.shown, state.woke_at);
+    // On the website: since when the page has heard nothing from the server (`web::lost_contact`).
+    let lost = RwSignal::new(None::<SystemTime>);
     set_interval(
         move || {
             let now = clock::now();
             // No wake on the website: the server never slept, and its times say what is stale.
             (!backend::is_web()).then(|| page_clock.wake_check(now, clock::mono()));
-            page_clock.second(now);
+            let gone = backend::is_web().then(web::lost_contact).flatten();
+            if lost.get_untracked() != gone {
+                lost.set(gone);
+            }
+            // The page's values are as old as the server's last answer: its clock waits with
+            // them, so no node reads "RPC not answering" for the server's silence.
+            if !(backend::is_web() && web::holds_clock()) {
+                page_clock.second(now);
+            }
         },
         Duration::from_secs(1),
     );
@@ -1479,6 +1491,17 @@ pub fn App() -> impl IntoView {
                 <StaleBanner />
                 // The website's server updates on its own: no browser installs it.
                 {(!backend::is_web()).then(|| view! { <UpdateBanner /><HealthFailureBanner /> })}
+                {move || lost.get().map(|since| view! {
+                    <div class="banner banner-error" role="alert">
+                        <span>
+                            {format!(
+                                "Lost contact with Zeal on the server: no answer since {}. \
+                                 The page shows the nodes as they were then.",
+                                format::local_datetime_short(since),
+                            )}
+                        </span>
+                    </div>
+                })}
                 {move || {
                     state
                         .backend_error

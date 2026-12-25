@@ -1068,7 +1068,7 @@ async fn a_data_folder_reached_through_a_link_is_the_folder_it_leads_to() {
         matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
         "{err}"
     );
-    let err = refused(zcash.join("zebra-b").join("state").join("x"), "A").await;
+    let err = refused(zcash.join("zebra-b").join("state").join("state"), "A").await;
     assert!(
         matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
         "{err}"
@@ -2787,6 +2787,138 @@ async fn a_launch_deletes_what_a_cut_short_deletion_left() {
     within(registry.shutdown()).await;
 }
 
+/// Sweep 5 W21: a removal with data of a node in a chosen data folder, cut
+/// short once its chain state was moved aside, leaves `state.deleting` in that
+/// folder, which no listed node names. The next launch deletes it all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_deletes_what_a_cut_short_removal_left_in_a_chosen_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    let big = fx.dir.path().join("big-disk");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "Old")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    // A folder in the chain state whose files cannot be removed: the deletion
+    // stops once the state was moved aside, as a quit there would.
+    let locked = node.state_dir().join("v29").join("testnet");
+    fs::create_dir_all(&locked).expect("a chain");
+    fs::write(locked.join("000001.sst"), b"blocks").expect("a block file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+    if fs::write(locked.join("probe"), b"").is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+    let err = within(fx.registry.remove(&added.id, true))
+        .await
+        .expect_err("the locked folder stays");
+    assert!(matches!(&err, NodeError::LeftBehind { .. }), "{err}");
+    let trash = firstrun::trash_dir(&node.state_dir());
+    fs::set_permissions(
+        trash.join("v29").join("testnet"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("unlock");
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while fs::symlink_metadata(&trash).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(big.exists(), "the chosen folder stays");
+    // Its entry leaves `deleting.json` once the trash is empty.
+    within(async {
+        while fs::read_to_string(fx.paths.deleting_file()).is_ok_and(|json| json.trim() != "[]") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+}
+
+/// Sweep 5 W21: a launch while the chosen data folder of a cut-short removal is
+/// missing (its disk unplugged, or the mount it is in not mounted) keeps that
+/// removal in `deleting.json`: its trash is still on that disk. The launch once
+/// the folder is back deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_keeps_a_removal_whose_chosen_folder_is_missing() {
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+    let away = fx.dir.path().join("unplugged");
+    let here = fx.dir.path().join("plugged");
+    let state = |folder: &Path| folder.join("state");
+    let entry = |folder: &Path| serde_json::json!({ "state": state(folder), "roots": [folder] });
+    fs::create_dir_all(firstrun::trash_dir(&state(&here)).join("v29")).expect("trash here");
+    fs::create_dir_all(fx.paths.deleting_file().parent().expect("in a folder")).expect("folder");
+    fs::write(
+        fx.paths.deleting_file(),
+        serde_json::to_vec(&[entry(&away), entry(&here)]).expect("json"),
+    )
+    .expect("deleting.json");
+    let saved = || fs::read_to_string(fx.paths.deleting_file()).expect("deleting.json reads");
+    // Compares parsed paths: JSON doubles every backslash of a Windows path.
+    let noted = |folder: &Path| {
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&saved()).expect("deleting.json parses");
+        entries
+            .iter()
+            .any(|e| e["state"] == serde_json::json!(state(folder)))
+    };
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    // The sweep took out the entry it emptied.
+    within(async {
+        while noted(&here) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        noted(&away),
+        "the removal on the missing disk stays noted: {}",
+        saved()
+    );
+    within(registry.shutdown()).await;
+    drop(registry);
+    drop(settings);
+
+    // The disk is back.
+    let trash = firstrun::trash_dir(&state(&away));
+    fs::create_dir_all(trash.join("v29")).expect("trash on the disk");
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while fs::symlink_metadata(&trash).is_ok() || saved().trim() != "[]" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+}
+
 /// A `state` link whose folder was deleted by hand does not keep its node's
 /// folder, and so its id, from going with the node.
 #[cfg(unix)]
@@ -2829,7 +2961,7 @@ async fn a_data_folder_stays_out_of_reach_while_a_removal_deletes_it() {
     .await
     .expect("add");
     let node = fx.registry.node(&added.id).expect("lookup");
-    let chain = big.join("state").join("v29").join("testnet");
+    let chain = big.join("state").join("state").join("v29").join("testnet");
     fs::create_dir_all(&chain).expect("a chain");
     fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
     // The deletion takes a while: the node's own folder holds a folder whose files
@@ -3705,6 +3837,48 @@ async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
             .is_empty()
     );
     within(stop).await.expect("the stop task").expect("stopped");
+    within(fx.registry.shutdown()).await;
+}
+
+/// While an update installs, no start (the tray's, the UI's) runs a node: on Windows the
+/// installer could not replace a bundled zebrad that runs. A failed install lets starts again,
+/// whether it brings nodes back or none ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_refuses_starts_until_its_install_ended() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("first");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    let refused = within(node.start(&done(), StartOptions::default())).await;
+    assert!(
+        matches!(refused, Err(StartError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    // The failed install brings the node back.
+    within(fx.registry.take_stopped_for_update()).await;
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start after the failed install");
+
+    // No node ran: the failed install only lets starts again.
+    within(node.supervisor.stop()).await.expect("stop");
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    let refused = within(node.start(&done(), StartOptions::default())).await;
+    assert!(
+        matches!(refused, Err(StartError::Refused(_))),
+        "{refused:?}"
+    );
+    within(fx.registry.allow_starts()).await;
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start after the failed install");
     within(fx.registry.shutdown()).await;
 }
 

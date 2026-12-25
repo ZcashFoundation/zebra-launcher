@@ -46,7 +46,7 @@ use crate::{
     log_span,
     nodes::NodeSpec,
     process::TreeProbe,
-    recorder::{MemoryReading, RecMsg, RecorderSender, Whose},
+    recorder::{self, MemoryReading, RecMsg, RecorderSender, Whose},
 };
 
 /// Every how many ticks the hub asks for the open files: every 30 s at the 5 s interval.
@@ -582,14 +582,17 @@ impl Hub {
                     .filter(|sample| sample.run == number)
             })
             .map(Box::new);
-        // A Recorder that has ended takes nothing more.
-        let _ = recorder.send(RecMsg::RunClosed {
-            node: spec.borrow().id.clone(),
-            run: number,
-            spawned_at: run.probe.spawned_at,
-            totals,
-            exact,
-        });
+        // A Recorder that has ended takes nothing more, nor one that hangs.
+        recorder::offer(
+            recorder,
+            RecMsg::RunClosed {
+                node: spec.borrow().id.clone(),
+                run: number,
+                spawned_at: run.probe.spawned_at,
+                totals,
+                exact,
+            },
+        );
     }
 
     /// Sends the memory of the samples published since the last call, if any.
@@ -599,7 +602,7 @@ impl Hub {
         }
         let memory = std::mem::take(&mut self.memory);
         if let Some(recorder) = &self.recorder {
-            let _ = recorder.send(RecMsg::Memory(memory));
+            recorder::offer(recorder, RecMsg::Memory(memory));
         }
     }
 

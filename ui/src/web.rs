@@ -8,6 +8,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, SystemTime},
 };
 
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
@@ -41,6 +42,49 @@ const FED: [(&str, &str, bool); 4] = [
 /// An event and its value's JSON: one part of a `web_poll` answer.
 type Part = (&'static str, String);
 
+/// How long the shown page goes without a `web_poll` answer before it says it lost contact
+/// with the server: three polls' time.
+const LOST_AFTER: Duration = Duration::from_secs(15);
+
+/// When the page last heard from the server: the last `web_poll` answer by the wall clock, and
+/// by the page's monotonic clock the time its wait for one counts from, that answer or the
+/// polls' last start since.
+#[derive(Default)]
+struct Contact {
+    mono: Duration,
+    wall: Option<SystemTime>,
+    /// An answer came since the polls' last start.
+    answered: bool,
+}
+
+impl Contact {
+    /// A `web_poll` answer at `mono` and `wall`.
+    fn heard(&mut self, mono: Duration, wall: SystemTime) {
+        (self.mono, self.wall, self.answered) = (mono, Some(wall), true);
+    }
+
+    /// The polls start at `mono` and `wall`: the page is shown again, or signed in again. The
+    /// wait counts from now, but the values are still the last answer's, as old as its time;
+    /// with no answer yet, the start is that time.
+    fn shown(&mut self, mono: Duration, wall: SystemTime) {
+        self.mono = mono;
+        self.wall.get_or_insert(wall);
+        self.answered = false;
+    }
+
+    /// Whether the page's clock waits at `mono`: no answer came since the polls' start, or
+    /// none for [`LOST_AFTER`]. Moved on, it would read the values as that old.
+    fn holds(&self, mono: Duration) -> bool {
+        !self.answered || self.lost(mono).is_some()
+    }
+
+    /// Since when the page has heard nothing, once its wait is [`LOST_AFTER`] or more at `mono`.
+    fn lost(&self, mono: Duration) -> Option<SystemTime> {
+        self.wall
+            .filter(|_| mono.saturating_sub(self.mono) >= LOST_AFTER)
+    }
+}
+
 /// The page's polls. `polls` and `logs` are bumped at each start: a loop of an older one ends.
 #[derive(Default)]
 struct Feed {
@@ -57,6 +101,8 @@ struct Feed {
     last: HashSet<Part>,
     /// The server's clock less the browser's at the last 12 answers, in ms.
     offsets: VecDeque<i64>,
+    /// When the page last heard from the server ([`lost_contact`]).
+    contact: Contact,
     /// The sign-in page is up: nothing more is asked.
     signed_out: bool,
     /// `GET /api/v1/session`'s answer, once the app is mounted.
@@ -87,13 +133,55 @@ pub async fn start() {
     }
 }
 
-/// Shows the sign-in page over the app, which turns inert, once, and stops asking the server.
+/// Shows the sign-in page over the app, which turns inert, once, and stops asking the server
+/// until a sign-in [`resume`]s.
 fn signed_out(note: Option<&'static str>) {
     if !with(|feed| std::mem::replace(&mut feed.signed_out, true)) {
         let app = web_sys::window().and_then(|w| w.document()?.query_selector(".app").ok()?);
         let _ = app.map(|app| app.set_attribute("inert", ""));
         leptos::mount::mount_to_body(move || leptos::view! { <SignIn note /> });
     }
+}
+
+/// Whether a sign-in that gave `after` may carry on in the page mounted for `before`, keeping
+/// what the pages hold (an unsaved Configure or Settings draft): the same session but for its
+/// time left. A page with no app yet, or one for another role or another server, reloads.
+fn resumes(before: Option<&WebSession>, after: &WebSession) -> bool {
+    before.is_some_and(|before| {
+        let before = WebSession {
+            expires_in: after.expires_in,
+            ..before.clone()
+        };
+        before == *after
+    })
+}
+
+/// After a sign-in over the app: carries on in the page, which turns live again and polls,
+/// when the new session [`resumes`] the one it was mounted for, and returns whether it did; the
+/// caller reloads otherwise.
+pub async fn resume() -> bool {
+    let session = match fetch("GET", "/api/v1/session", None).await {
+        Ok((200, text)) => js_sys::JSON::parse(&text).and_then(tauri::from_js::<WebSession>),
+        _ => return false,
+    };
+    let Ok(session) = session else {
+        return false;
+    };
+    let resumed = with(|feed| {
+        let resumed = resumes(feed.session.as_ref(), &session);
+        if resumed {
+            (feed.session, feed.signed_out) = (Some(session), false);
+        }
+        resumed
+    });
+    if resumed {
+        let app = web_sys::window().and_then(|w| w.document()?.query_selector(".app").ok()?);
+        let _ = app.map(|app| app.remove_attribute("inert"));
+        if let Some(loops) = with(|feed| feed.shown.then(|| next_loops(feed))) {
+            spawn_loops(loops);
+        }
+    }
+    resumed
 }
 
 /// Sends `body` as JSON to the server's `path`, and returns the answer's status and text.
@@ -116,7 +204,7 @@ pub async fn fetch(method: &str, path: &str, body: Option<&str>) -> Result<(u16,
 
 /// What an invoke's status gives its caller: the value (200); the command's error as Tauri
 /// rejects with it, which `ApiError` and `ApplyError` read (422); the sign-in page (401); or a
-/// fixed message, never the answer's body.
+/// fixed message, never the answer's body (a proxy's 504 says the command may still be at work).
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Value,
@@ -132,6 +220,11 @@ fn outcome(status: u16) -> Outcome {
         401 => Outcome::SignedOut,
         403 => Outcome::Refused("this session may not do that"),
         503 => Outcome::Refused("Zeal is busy: try again in a moment"),
+        // The proxy in front stopped waiting: a start that downloads its release, or a stop
+        // with a long grace, goes on on the server.
+        504 => Outcome::Refused(
+            "the proxy stopped waiting, but Zeal may still be at it: watch the node's status",
+        ),
         _ => Outcome::Refused("Zeal did not answer the request"),
     }
 }
@@ -176,14 +269,26 @@ pub fn set_shown(shown: bool) {
     let start = with(|feed| {
         let start = shown && !feed.shown;
         (feed.shown, feed.due) = (shown, !start);
-        feed.polls = feed.polls.wrapping_add(start.into());
-        feed.logs = feed.logs.wrapping_add(start.into());
-        start.then_some((feed.polls, feed.logs))
+        start.then(|| next_loops(feed))
     });
-    if let Some((polls, logs)) = start {
-        spawn_local(poll_loop(polls));
-        spawn_local(log_loop(logs));
+    if let Some(loops) = start {
+        spawn_loops(loops);
     }
+}
+
+/// Ends the polls' loops under way, and returns the generations of the next.
+fn next_loops(feed: &mut Feed) -> (u32, u32) {
+    feed.polls = feed.polls.wrapping_add(1);
+    feed.logs = feed.logs.wrapping_add(1);
+    (feed.polls, feed.logs)
+}
+
+/// Starts the polls' loops of generations `polls` and `logs`, with one poll at once.
+fn spawn_loops((polls, logs): (u32, u32)) {
+    // A page shown again, or signed in again, counts its wait for an answer from now.
+    with(|feed| feed.contact.shown(clock::mono(), clock::now()));
+    spawn_local(poll_loop(polls));
+    spawn_local(log_loop(logs));
 }
 
 fn running(feed: &Feed, loop_of: u32, current: u32) -> bool {
@@ -202,7 +307,28 @@ async fn poll_loop(generation: u32) {
     }
 }
 
-/// Asks for `web_poll` and feeds what changed. A refusal or a failure waits for the next poll.
+/// Since when the shown page has heard nothing from the server, once that is [`LOST_AFTER`] or
+/// more: Zeal on the server stopped, the network dropped, or the proxy answers an error. `None`
+/// while the page is hidden or signed out, which asks nothing.
+pub fn lost_contact() -> Option<SystemTime> {
+    let mono = clock::mono();
+    with(|feed| {
+        (feed.shown && !feed.signed_out)
+            .then(|| feed.contact.lost(mono))
+            .flatten()
+    })
+}
+
+/// Whether the shown page's clock waits for the server: no `web_poll` answer came since the
+/// page was shown or signed in again, or none for a while ([`lost_contact`]). Its values are
+/// as old as the last answer.
+pub fn holds_clock() -> bool {
+    let mono = clock::mono();
+    with(|feed| feed.shown && !feed.signed_out && feed.contact.holds(mono))
+}
+
+/// Asks for `web_poll` and feeds what changed. A refusal or a failure waits for the next poll;
+/// with none answered for a while the page has lost contact ([`lost_contact`]).
 async fn poll(generation: u32) {
     let text = call("web_poll", &js_sys::Object::new()).await;
     let Some(answer) = text.ok().and_then(|text| js_sys::JSON::parse(&text).ok()) else {
@@ -225,6 +351,7 @@ async fn poll(generation: u32) {
         if !running(feed, generation, feed.polls) {
             return Vec::new();
         }
+        feed.contact.heard(clock::mono(), clock::now());
         for server in [get(&answer, "server_now_ms"), get(&tick, "at_ms")] {
             if let Some(server) = server.as_f64() {
                 // The difference of two times in ms is far inside i64; a float saturates anyway.
@@ -424,6 +551,101 @@ mod tests {
             assert!(matches!(outcome(status), Outcome::Refused(_)), "{status}");
         }
         assert_ne!(outcome(403), outcome(503));
+    }
+
+    /// W24 (bug sweep 5): a `web_poll` that failed (Zeal on the server stopped, the network
+    /// dropped, the proxy answered 502) or never answered went unnoticed: the page showed its
+    /// last poll as live while its clock ran on, so every running node read "RPC not answering",
+    /// then a Problem with a Restart that could not reach the server. Three polls' time with no
+    /// answer is now lost contact, since the last answer, until the next.
+    #[test]
+    fn a_page_that_hears_nothing_says_since_when() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.heard(mono(100), wall(1_000));
+        assert_eq!(contact.lost(mono(105)), None);
+        assert_eq!(contact.lost(mono(114)), None);
+        assert_eq!(contact.lost(mono(115)), Some(wall(1_000)));
+        assert_eq!(contact.lost(mono(400)), Some(wall(1_000)));
+        contact.heard(mono(401), wall(1_301));
+        assert_eq!(contact.lost(mono(402)), None);
+    }
+
+    /// W24 (bug sweep 5, review): a page shown again with the server down said "no answer
+    /// since" the show, and its clock ran on from 2 s after the show over values from before
+    /// the hide, so every running node read "RPC not answering" until the banner came. A show
+    /// counts the wait from then but keeps the last answer's time, and holds the clock until an
+    /// answer comes. A first start, with no answer yet, counts from the start.
+    #[test]
+    fn a_page_shown_again_waits_for_an_answer() {
+        let wall = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mono = Duration::from_secs;
+        let mut contact = Contact::default();
+        contact.shown(mono(0), wall(900));
+        assert!(contact.holds(mono(1)), "no answer yet");
+        assert_eq!(contact.lost(mono(15)), Some(wall(900)));
+        contact.heard(mono(16), wall(1_000));
+        assert!(!contact.holds(mono(17)));
+        // Hidden, then shown again 10 minutes on, with the server down.
+        contact.shown(mono(616), wall(1_600));
+        assert!(contact.holds(mono(620)), "the clock waits for an answer");
+        assert_eq!(contact.lost(mono(630)), None);
+        assert_eq!(
+            contact.lost(mono(631)),
+            Some(wall(1_000)),
+            "since the last answer"
+        );
+        assert!(contact.holds(mono(700)));
+        contact.heard(mono(701), wall(1_685));
+        assert!(!contact.holds(mono(702)));
+        assert_eq!(contact.lost(mono(702)), None);
+    }
+
+    /// W26 (bug sweep 5): a sign-in after the session ended mid-use (its 8 h passed, a newer
+    /// sign-in ended it, or the token was rotated) reloaded the page, which dropped unsaved
+    /// Configure, Node settings and Settings drafts. The same session but for its time left now
+    /// carries on in the page; another role or another server still reloads.
+    #[test]
+    fn a_sign_in_to_the_same_session_keeps_the_page() {
+        let admin = WebSession {
+            role: launcher_types::web::Role::Admin,
+            expires_in: 10,
+            name: "zeal".into(),
+            version: "1.0.0".into(),
+            ui_build: Some("abc".into()),
+            default_data_dir: "/var/lib/zeal".into(),
+            releases_offered: true,
+        };
+        let renewed = WebSession {
+            expires_in: 28_800,
+            ..admin.clone()
+        };
+        assert!(resumes(Some(&admin), &renewed));
+        assert!(!resumes(None, &renewed), "no app was mounted");
+        let viewer = WebSession {
+            role: launcher_types::web::Role::Viewer,
+            ..renewed.clone()
+        };
+        assert!(!resumes(Some(&admin), &viewer));
+        let upgraded = WebSession {
+            ui_build: Some("def".into()),
+            ..renewed
+        };
+        assert!(!resumes(Some(&admin), &upgraded));
+    }
+
+    /// W27 (bug sweep 5): a proxy that stopped waiting (504) for a Start that downloads its
+    /// release, or a Stop with a long grace, said Zeal "did not answer the request", while the
+    /// command went on and succeeded on the server. It now says the command may still be at
+    /// work there.
+    #[test]
+    fn a_proxy_timeout_says_the_command_may_still_be_at_work() {
+        let Outcome::Refused(message) = outcome(504) else {
+            panic!("504 is refused with a fixed message");
+        };
+        assert_ne!(outcome(504), outcome(502));
+        assert!(message.contains("may still be"), "{message}");
     }
 
     fn parts(parts: &[(&'static str, &str)]) -> Vec<Part> {

@@ -742,6 +742,12 @@ enum Cmd {
     TakeStoppedForUpdate {
         reply: oneshot::Sender<Vec<NodeId>>,
     },
+    HoldStarts {
+        blocks: Vec<OwnedSemaphorePermit>,
+    },
+    AllowStarts {
+        reply: oneshot::Sender<()>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -765,9 +771,13 @@ enum Event {
     /// A removal deleted its node's files, or could not.
     Deleted {
         serial: u64,
+        /// The [`trash::Trash::id`] of its chain state.
+        trash: u64,
         result: Result<u64, NodeError>,
         reply: Reply<u64>,
     },
+    /// The sweep at launch emptied these [`trash::Trash`] entries' trash ([`sweep_trash`]).
+    Swept(Vec<u64>),
     /// An add's check of the data folder the user chose ended: the node to
     /// add, or why Zeal cannot use the folder.
     Checked {
@@ -936,8 +946,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes: Vec::new(),
         adding: Vec::new(),
         deleting: Vec::new(),
+        trash: Vec::new(),
+        next_trash: 1,
         next_serial: 1,
         stopped_for_update: Vec::new(),
+        update_blocks: Vec::new(),
         closed: false,
         cmd_rx,
         events_tx,
@@ -945,6 +958,9 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes_tx: watch::channel(Arc::new(Vec::new())).0,
         summaries_tx: watch::channel(Vec::new()).0,
     };
+    actor.trash = trash::load(&actor.config.paths);
+    // `load` numbers its entries from 1, and a list's length fits in a u64.
+    actor.next_trash = actor.trash.len() as u64 + 1;
     let mut specs = actor.settings.nodes();
     let refusal = actor.config.port_in_use.clone();
     let probe = |role, port| refusal(role, port).is_some();
@@ -968,7 +984,12 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
             }
         });
     }
-    sweep_trash(&actor.config.paths, &actor.nodes);
+    sweep_trash(
+        &actor.config.paths,
+        &actor.nodes,
+        actor.trash.clone(),
+        actor.events_tx.clone(),
+    );
     let handle = RegistryHandle {
         cmd: cmd_tx,
         nodes: actor.nodes_tx.subscribe(),
@@ -1396,7 +1417,10 @@ impl RegistryHandle {
 
     /// Stops every node that is not stopped, side by side, and remembers the
     /// ones that were running, for [`Self::take_stopped_for_update`]. Each
-    /// stop waits for its node's exit (a kill after its grace period).
+    /// stop waits for its node's exit (a kill after its grace period). From
+    /// then on, until [`Self::take_stopped_for_update`] or [`Self::allow_starts`],
+    /// every start is refused ([`NodeGates::block_starts`]), so none runs a node
+    /// while the update installs: a start under way when the stop came ends first.
     pub async fn stop_for_update(&self) -> Result<(), NodeError> {
         let (reply, response) = oneshot::channel();
         self.cmd
@@ -1404,11 +1428,32 @@ impl RegistryHandle {
             .await
             .map_err(|_| NodeError::Closed)?;
         let nodes = response.await.map_err(|_| NodeError::Closed)?;
-        stop_each(nodes).await
+        // The stops are chosen first: a start under way is one to stop.
+        let stops = begin_stops(nodes.clone());
+        let mut blocks = Vec::new();
+        let mut waits = JoinSet::new();
+        for node in nodes {
+            match node.gates.block_starts() {
+                Ok(block) => blocks.push(block),
+                Err(_) => {
+                    waits.spawn(async move { node.gates.wait_block_starts().await });
+                }
+            }
+        }
+        let (stopped, ()) = tokio::join!(join_stops(stops), async {
+            while let Some(waited) = waits.join_next().await {
+                blocks.extend(waited.ok().flatten());
+            }
+        });
+        self.cmd
+            .send(Cmd::HoldStarts { blocks })
+            .await
+            .map_err(|_| NodeError::Closed)?;
+        stopped
     }
 
     /// The nodes the last [`Self::stop_for_update`] found running, once: a
-    /// second call returns none.
+    /// second call returns none. Lets the nodes start again ([`Self::allow_starts`]).
     pub async fn take_stopped_for_update(&self) -> Vec<NodeId> {
         let (reply, response) = oneshot::channel();
         if self
@@ -1420,6 +1465,15 @@ impl RegistryHandle {
             return Vec::new();
         }
         response.await.unwrap_or_default()
+    }
+
+    /// Lets the nodes start again after [`Self::stop_for_update`]: an install that failed, or
+    /// never began, while no node ran. [`Self::take_stopped_for_update`] does it too.
+    pub async fn allow_starts(&self) {
+        let (reply, response) = oneshot::channel();
+        if self.cmd.send(Cmd::AllowStarts { reply }).await.is_ok() {
+            let _ = response.await;
+        }
     }
 
     /// Stops every node that is not stopped, side by side.
@@ -1584,12 +1638,24 @@ impl RegistryHandle {
 /// Stops each node that is not settled ([`launcher_types::Status::is_settled`]: a revive to come
 /// counts) or has an in-flight start, side by side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
+    join_stops(begin_stops(nodes)).await
+}
+
+/// Stops, each in a task of the set, every node that is not stopped or has a start under way.
+fn begin_stops(nodes: Vec<NodeHandle>) -> JoinSet<Result<(), supervisor::SupervisorError>> {
     let mut stops = JoinSet::new();
     for node in nodes {
         if !node.supervisor.status().is_settled() || node.gates.start_in_flight() {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }
+    stops
+}
+
+/// Waits for the stops of [`begin_stops`]: the error of a failed one.
+async fn join_stops(
+    mut stops: JoinSet<Result<(), supervisor::SupervisorError>>,
+) -> Result<(), NodeError> {
     let mut result = Ok(());
     while let Some(stopped) = stops.join_next().await {
         if let Err(err) = stopped
@@ -1617,8 +1683,15 @@ struct Actor {
     /// Removed nodes whose files a removal is deleting, by serial: no node
     /// may take their folders until it has ended.
     deleting: Vec<(u64, NodeSpec)>,
+    /// The chain states removals with data are deleting, or left in their trash, as
+    /// `deleting.json` has them ([`trash`]).
+    trash: Vec<trash::Trash>,
+    /// The next [`trash::Trash::id`].
+    next_trash: u64,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
+    /// Every node's start permits, held from an update's stop until its install failed.
+    update_blocks: Vec<OwnedSemaphorePermit>,
     /// A shutdown was asked for: no more changes.
     closed: bool,
     cmd_rx: mpsc::Receiver<Cmd>,
@@ -1859,6 +1932,19 @@ impl Actor {
         }
     }
 
+    /// Takes the entries `ids` out of `deleting.json`: their trash is empty.
+    async fn forget_trash(&mut self, ids: &[u64]) {
+        let before = self.trash.len();
+        self.trash.retain(|entry| !ids.contains(&entry.id));
+        if self.trash.len() == before {
+            return;
+        }
+        if let Err(err) = trash::save(&self.config.paths, &self.trash).await {
+            // The entries stay in the file: the next launch finds their trash empty.
+            tracing::warn!(%err, "could not update deleting.json");
+        }
+    }
+
     async fn save(&self, specs: Vec<NodeSpec>) -> Result<(), NodeError> {
         self.settings
             .save_nodes(specs)
@@ -1904,7 +1990,13 @@ impl Actor {
                 let _ = reply.send(self.nodes.iter().map(|r| r.handle.clone()).collect());
             }
             Cmd::TakeStoppedForUpdate { reply } => {
+                self.update_blocks.clear();
                 let _ = reply.send(std::mem::take(&mut self.stopped_for_update));
+            }
+            Cmd::HoldStarts { blocks } => self.update_blocks = blocks,
+            Cmd::AllowStarts { reply } => {
+                self.update_blocks.clear();
+                let _ = reply.send(());
             }
             Cmd::Shutdown { reply } => self.shutdown_all(Some(reply)),
         }
@@ -1925,12 +2017,19 @@ impl Actor {
             }
             Event::Deleted {
                 serial,
+                trash,
                 result,
                 reply,
             } => {
                 self.deleting.retain(|(deleting, _)| *deleting != serial);
+                // What a deletion that failed left waits in `deleting.json` for the next
+                // launch.
+                if result.is_ok() {
+                    self.forget_trash(&[trash]).await;
+                }
                 let _ = reply.send(result);
             }
+            Event::Swept(swept) => self.forget_trash(&swept).await,
             Event::Checked { id, result, reply } => {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
@@ -2437,10 +2536,32 @@ impl Actor {
             let _ = reply.send(Err(err));
             return;
         }
+        // The chain state goes in `deleting.json` before the node leaves the list: a quit
+        // during its deletion leaves its trash where no listed node may name it.
+        let trash_id = self.next_trash;
+        if delete_data {
+            let node = &self.nodes[index].handle;
+            self.next_trash += 1;
+            self.trash.push(trash::Trash {
+                state: node.state_dir(),
+                roots: node.data_roots(),
+                id: trash_id,
+            });
+            if let Err(err) = trash::save(&self.config.paths, &self.trash).await {
+                self.trash.pop();
+                self.nodes[index].removing = false;
+                let why = format!("could not note the deletion in deleting.json: {err}");
+                let _ = reply.send(Err(NodeError::Failed(why)));
+                return;
+            }
+        }
         let mut specs = self.specs();
         let spec = specs.remove(index);
         if let Err(err) = self.save(specs).await {
             self.nodes[index].removing = false;
+            if delete_data {
+                self.forget_trash(&[trash_id]).await;
+            }
             let _ = reply.send(Err(err));
             return;
         }
@@ -2488,6 +2609,7 @@ impl Actor {
                     let _ = events
                         .send(Event::Deleted {
                             serial,
+                            trash: trash_id,
                             result,
                             reply,
                         })
@@ -2709,8 +2831,20 @@ async fn remove_history(paths: &NodePaths) -> Result<(), (PathBuf, io::Error)> {
 /// the nodes that are no longer listed (the launcher's own and every folder
 /// under the nodes folder), within the launcher's data folder only. The rest
 /// of a state can be hundreds of GB that nothing else would name or delete.
+/// So are the states `deleting.json` names (`trash`), within the roots it
+/// keeps for each: those of removed nodes in data folders of their own
+/// choosing; the actor hears which of them were emptied (`events`). One
+/// whose data folder is missing was not: like a deletion, the sweep cannot
+/// tell an unplugged disk from an empty trash, so it waits for a launch
+/// that finds the folder. A data folder that is itself a mount point is an
+/// empty folder while unmounted, so that one is not caught.
 /// What cannot be deleted is logged and waits for the next launch.
-fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
+fn sweep_trash(
+    paths: &Paths,
+    nodes: &[Runtime],
+    trash: Vec<trash::Trash>,
+    events: mpsc::Sender<Event>,
+) {
     let mut states: Vec<(PathBuf, Vec<PathBuf>)> = nodes
         .iter()
         .map(|runtime| (runtime.handle.state_dir(), runtime.handle.data_roots()))
@@ -2741,16 +2875,26 @@ fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
                 states.push((state, vec![data_dir.clone()]));
             }
         }
-        for (state, roots) in states {
+        let noted = trash
+            .into_iter()
+            .map(|entry| (entry.state, entry.roots, Some(entry.id)));
+        let mut swept = Vec::new();
+        for (state, roots, id) in states.into_iter().map(|(s, r)| (s, r, None)).chain(noted) {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            if let Err(err) = firstrun::empty_state_trash(&state, &roots) {
-                tracing::warn!(
+            match firstrun::empty_state_trash(&state, &roots) {
+                // A removal whose data folder is missing (its disk unplugged, or the mount
+                // it is in not mounted) keeps its entry: its trash is still on that disk.
+                Ok(()) if id.is_some() && !state.parent().is_some_and(Path::exists) => {}
+                Ok(()) => swept.extend(id),
+                Err(err) => tracing::warn!(
                     %err,
                     dir = %firstrun::trash_dir(&state).display(),
                     "could not delete what an earlier deletion left"
-                );
+                ),
             }
         }
+        // An actor that ended keeps the entries for the next launch.
+        let _ = events.blocking_send(Event::Swept(swept));
     });
 }
 
@@ -2786,6 +2930,8 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(io::Error::other)?
 }
+
+mod trash;
 
 #[cfg(test)]
 mod tests {

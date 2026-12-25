@@ -896,10 +896,14 @@ rows.
 #### The Recorder thread
 
 `recorder.rs` runs one OS thread, `zeal-recorder`, that owns every series' files and
-publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
+publishes `watch<Arc<Latest>>`. A slow disk delays only that thread. A folder that hangs (a
+node's history on a network mount gone away) blocks it: every series stops, the Alerts task
+takes a `Latest` unchanged for a minute (`recorder::STALLED_AFTER`) as a failing Recorder
+(ZEAL ERROR `recorder` 5 minutes later), and its channel, which holds at most `recorder::QUEUE` (1,024)
+messages, drops what comes past that (`recorder::offer`) rather than growing.
 
 - **Wiring** (`start` in `crates/launcher-core/src/zeal.rs`, and the footprint test): `recorder::channel()`
-  makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
+  makes the bounded std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
   registry's hub can hold it. After the registry, the machine sampler and PeerWatch,
   `recorder::spawn` starts the thread on the receiver with
   `Sources::of(&registry, machine, peers.samples, counters)`: the node list (a `NodeFeed` per

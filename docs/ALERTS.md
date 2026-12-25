@@ -56,7 +56,7 @@ are about no one network.
 |---|---|---|
 | DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min. A volume that has held no node's folder for 5 min is forgotten: its DISK LOW closes with no alert, and a later one on it is raised again |
 | VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
-| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`: a herd's checks, PeerWatch, the Alerts task or the Notifier), the Recorder's history or perf-record writes have failed for 5 min, or the Recorder has published no row for 6 min (1 min to count as failing, then the 5: its thread hangs, as on a folder on a mount that hangs), or it or the resource hub that feeds it ended after a panic, which a restart of Zeal mends (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
 
 ### Peer sets
 
@@ -107,8 +107,8 @@ consmon counts it.
 ## Sync record
 
 Zeal keeps one record per node from the first time it sees the node start: when that was,
-the height at its first answer (above 0, the sync is partial), its lifetime counters then and
-at its sync, the load on the computer then and at its sync (the computer's busy CPU-seconds and
+the height at its first answer (above 0, the sync is partial), its lifetime counters at its first
+recorded row with a height and at its sync, the load on the computer then and at its sync (the computer's busy CPU-seconds and
 recorded seconds, and every other series' lifetime CPU-seconds by name, from the Recorder's
 newest rows), and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
@@ -208,12 +208,15 @@ that gives other users access 0600 and logs that once, with its path, not the UR
   answer's body is never read.
 - **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
   `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
-  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`; a 4xx that
-  drops an alert neither starts nor ends that hour.
+  have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`. Any answer
+  proves the webhook reachable, so a 4xx that drops an alert ends a failure; but a webhook that
+  refuses 3 alerts in a row, or answers 401, 403, 404 or 410 (revoked or deleted), fails until
+  it takes one again or its URL changes.
 - **Heartbeat.** Every 5 minutes Zeal logs a `zeal::heartbeat` line with the outbox's counts,
-  and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s and no alert has
-  waited over 30 min for the webhook: a monitor on the other end then hears of a Zeal that
-  hangs or cannot deliver as well as of one that stopped. The alerts kept after the
+  and GETs `heartbeat_url` only while the Alerts task ticked in the last 90 s, no alert has
+  waited over 30 min for the webhook and the webhook does not refuse every alert, as above: a
+  monitor on the other end then hears of a Zeal that hangs or cannot deliver as well as of one
+  that stopped. The refusals are counted in memory, so a restart of Zeal forgets them. The alerts kept after the
   `webhook_url` is removed wait for nothing, so they do not stop the GETs.
 - **After a panic**, or when no HTTP client can be built, a task beside the Notifier starts it
   again 30 s later from `outbox.json`, with the alerts that came in between, and adds the

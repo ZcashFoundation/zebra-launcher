@@ -187,6 +187,7 @@ pub(crate) fn try_state<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<AppStat
 /// Starts everything. A failure is logged, shown in an error dialog, and ends
 /// the app with exit code 1 rather than panicking inside the event loop.
 fn setup(app: &AppHandle, visibility: &Visibility) {
+    quit_on_signals(app);
     match tauri::async_runtime::block_on(start(app)) {
         Ok(state) => {
             app.manage(state.clone());
@@ -214,6 +215,26 @@ fn setup(app: &AppHandle, visibility: &Visibility) {
             show_startup_error(app, &err);
         }
     }
+}
+
+/// Quits through the exit flow ([`exit::on_run_event`]) at SIGTERM, SIGINT and SIGHUP
+/// ([`launcher_core::exit::QuitSignals`]), as the tray's Quit does: a logout, a shutdown or a
+/// `kill` would otherwise end Zeal without stopping its nodes or writing their history.
+fn quit_on_signals(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut signals = match launcher_core::exit::QuitSignals::new() {
+            Ok(signals) => signals,
+            Err(err) => {
+                tracing::warn!(%err, "could not handle SIGTERM, SIGINT and SIGHUP; they end Zeal at once");
+                return;
+            }
+        };
+        while let Some(signal) = signals.next().await {
+            tracing::info!(signal, "quitting on a signal; the nodes stop first");
+            app.exit(0);
+        }
+    });
 }
 
 /// How long the startup error dialog may stay unanswered before the launcher

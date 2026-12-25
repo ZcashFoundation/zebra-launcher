@@ -42,6 +42,8 @@ const MAX_FREE_GB: u64 = 1_000_000;
 /// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
 /// and a margin.
 const STOP_MARGIN: Duration = Duration::from_secs(30);
+/// The website's writes in flight, which end before the nodes stop: up to 10 s.
+const WEB_DRAIN: Duration = Duration::from_secs(10);
 /// Where the website listens by default.
 const LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9901);
 /// The warnings `check` prints and a start logs ([`Config::warnings`]).
@@ -196,6 +198,12 @@ pub fn load(path: &Path) -> Result<Config, String> {
     check(path, file).map_err(at)
 }
 
+/// Whether listeners at `a` and `b` would refuse each other: the same port, on the same address
+/// or with either on every address (Linux refuses a wildcard beside a specific address).
+pub fn clash(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
 /// `err` with its line and column, but not toml's excerpt of that line, which may hold a URL:
 /// `line 5, column 1: unknown field ...`. A URL in the message itself, such as a string given
 /// where a boolean goes, shows as `<url>`.
@@ -268,7 +276,9 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
             format!("[web] listen {addr:?} is not an address and port, such as {LISTEN}")
         })?),
     };
-    if listen.is_some() && status_addr == Some(listen) {
+    if let (Some(listen), Some(Some(status))) = (listen, status_addr)
+        && clash(listen, status)
+    {
         return Err("[web] listen must differ from status_addr".into());
     }
     // A mistake never shows the text given for a token.
@@ -407,8 +417,9 @@ fn hostname() -> String {
 }
 
 impl Config {
-    /// The plan `check` prints. URLs show as the first 8 hex digits of their sha256.
-    pub fn plan(&self) -> String {
+    /// The plan `check` prints, with `grace` the longest stop grace of the nodes a start would
+    /// have. URLs show as the first 8 hex digits of their sha256.
+    pub fn plan(&self, grace: Duration) -> String {
         let (saved, z) = ("as launcher.json has it".to_string(), &self.zeal);
         let addr = z.status_addr.map_or(saved.clone(), |addr| {
             addr.map_or("off".into(), |addr| addr.to_string())
@@ -470,9 +481,14 @@ impl Config {
             let program = node.program.label(node.kind);
             format!("node          {id}: {kind} on {network}{pruned}, {program}{ports}")
         }));
-        // The nodes stop side by side, each within its cap; then the history and the outbox.
-        let cap = supervisor::shutdown_cap(Duration::from_secs(DEFAULT_STOP_GRACE_SECS));
-        let stop = cap.saturating_add(STOP_MARGIN).as_secs();
+        // The website's writes end first; then the nodes stop side by side, each within its cap;
+        // then the history and the outbox.
+        let drain = self.web.listen.map_or(Duration::ZERO, |_| WEB_DRAIN);
+        let cap = supervisor::shutdown_cap(grace);
+        let stop = drain
+            .saturating_add(cap)
+            .saturating_add(STOP_MARGIN)
+            .as_secs();
         lines.push(format!("TimeoutStopSec={stop} or more"));
         lines.join("\n")
     }
@@ -488,7 +504,7 @@ impl Config {
         let warnings = [
             (loose(&self.path) || loose(folder.unwrap_or(Path::new(".")))).then_some(LOOSE),
             (listen.is_some_and(|addr| !addr.ip().is_loopback())).then_some(PUBLIC),
-            (listen.is_some() && listen == status_addr).then_some(SHARED),
+            (listen.zip(status_addr).is_some_and(|(a, b)| clash(a, b))).then_some(SHARED),
             (listen.is_some() && self.web.admin.is_none()).then_some(OFF),
         ];
         warnings.into_iter().flatten().collect()
@@ -541,6 +557,57 @@ mod tests {
             Some("zakura-b")
         );
         assert_eq!(perf.baseline.mainnet, None);
+    }
+
+    /// The unit's `systemctl reload` sends SIGHUP before it runs `check`, so a file `check`
+    /// refuses (a node whose network changed) still applies its tokens, as SIGHUP applies them
+    /// (docs/WEB.md, "Rotation"); the reload still fails on what `check` refuses.
+    #[test]
+    fn the_units_reload_sends_sighup_before_check_can_fail_it() {
+        let unit = include_str!("../../../dist/zeal-headless.service");
+        let reloads: Vec<&str> = (unit.lines())
+            .filter_map(|line| line.strip_prefix("ExecReload="))
+            .collect();
+        assert_eq!(
+            reloads,
+            [
+                "/bin/kill -HUP $MAINPID",
+                "/usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml",
+            ]
+        );
+    }
+
+    /// `[web] listen` and `status_addr` clash on one port where either is a wildcard, as Linux
+    /// refuses the second listener there: the load refuses it, and the start warns of it.
+    #[test]
+    fn listen_and_status_addr_clash_through_a_wildcard() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let loaded = |status: &str, listen: &str| {
+            let text = format!("{data}status_addr = {status:?}\n[web]\nlisten = {listen:?}\n");
+            std::fs::write(&path, text).expect("the config");
+            load(&path)
+        };
+        for (status, listen) in [
+            ("127.0.0.1:9901", "0.0.0.0:9901"),
+            ("[::]:9901", "127.0.0.1:9901"),
+            ("0.0.0.0:9901", "[::1]:9901"),
+        ] {
+            let err = loaded(status, listen).err().unwrap_or_default();
+            let refused = "[web] listen must differ from status_addr";
+            assert!(err.ends_with(refused), "{status} {listen}: {err}");
+        }
+        let apart = loaded("127.0.0.2:9901", "127.0.0.1:9901").expect("two addresses");
+        let wildcard = loaded("127.0.0.1:9900", "0.0.0.0:9901").expect("two ports");
+        let shared = |config: &Config, addr: &str| {
+            let warnings = config.warnings(addr.parse().ok());
+            warnings.contains(&SHARED)
+        };
+        assert!(shared(&wildcard, "127.0.0.1:9901"));
+        assert!(shared(&wildcard, "[::]:9901"));
+        assert!(!shared(&wildcard, "127.0.0.1:9900"));
+        assert!(!shared(&apart, "127.0.0.2:9901"));
     }
 
     /// `[map] crawl` goes to launcher.json's Network crawling setting, which keeps its own

@@ -9,46 +9,86 @@ use launcher_core::{
     settings::SettingsHandle,
     zeal::Zeal,
 };
-use launcher_types::NodeUpdate;
+use launcher_types::{NodeUpdate, Phase};
 use tokio::{signal::unix::Signal, sync::watch, task::JoinSet};
 
 use crate::config::{self, Config};
 
 /// Reads the config again at each SIGHUP and applies it over the one `applied` holds. Each file
-/// loaded goes to `loaded` at once, so the website's tokens change before a new data_dir or the
-/// nodes can hold them up; `applied` gets it once it applied. One that cannot be read or applied
-/// is logged, and the one before stays.
+/// loaded goes to `loaded` at once, even while an earlier reload still applies (its nodes take
+/// their stop grace), so the website's tokens change before a new data_dir or the nodes can hold
+/// them up; `applied` gets it once its settings keys applied, before its nodes wait on their
+/// stops, so the website refuses changing them from then on. Reloads apply one at a time, each
+/// the newest file loaded. One that cannot be read or applied is logged, and the one before
+/// stays.
 pub async fn on_sighup(
     zeal: Zeal,
-    mut hup: Signal,
+    hup: Signal,
     loaded: watch::Sender<Arc<Config>>,
     applied: watch::Sender<Arc<Config>>,
 ) {
-    while hup.recv().await.is_some() {
-        tracing::info!("SIGHUP: reading the config again");
-        let config = Arc::clone(&applied.borrow());
-        let path = config.path.clone();
-        let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
-        let outcome = match next.map_err(|err| err.to_string()).flatten().map(Arc::new) {
-            Ok(next) => {
-                let old = loaded.send_replace(Arc::clone(&next));
-                if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
-                    tracing::info!("web: tokens reloaded");
+    let owns = applied.clone();
+    let apply = |old: Arc<Config>, next| {
+        let (zeal, owns) = (zeal.clone(), owns.clone());
+        async move { apply(&zeal, &old, next, &owns).await }
+    };
+    reload(hup, loaded, applied, apply).await
+}
+
+/// [`on_sighup`], with `apply` the change of the running config.
+async fn reload<F, A>(
+    mut hup: Signal,
+    loaded: watch::Sender<Arc<Config>>,
+    applied: watch::Sender<Arc<Config>>,
+    mut apply: F,
+) where
+    F: FnMut(Arc<Config>, Arc<Config>) -> A,
+    A: Future<Output = Result<Arc<Config>, String>>,
+{
+    let path = applied.borrow().path.clone();
+    // The newest file read, for the applier: one read while it applies replaces any before it.
+    let (files, mut newest) = watch::channel(None::<Arc<Config>>);
+    let reads = async move {
+        while hup.recv().await.is_some() {
+            tracing::info!("SIGHUP: reading the config again");
+            let path = path.clone();
+            let next = tokio::task::spawn_blocking(move || config::load(&path)).await;
+            match next.map_err(|err| err.to_string()).flatten() {
+                Ok(next) => {
+                    let next = Arc::new(next);
+                    let old = loaded.send_replace(Arc::clone(&next));
+                    if (&old.web.admin, &old.web.viewer) != (&next.web.admin, &next.web.viewer) {
+                        tracing::info!("web: tokens reloaded");
+                    }
+                    files.send_replace(Some(next));
                 }
-                if next.data_dir == config.data_dir {
-                    apply(&zeal, &config, next).await
-                } else {
-                    let dir = next.data_dir.display();
-                    Err(format!("a new data_dir, {dir}, waits for a restart"))
+                Err(err) => {
+                    tracing::error!(%err, "the config was not applied: the running one stays")
                 }
             }
-            Err(err) => Err(err),
-        };
-        match outcome {
-            Ok(next) => drop(applied.send_replace(next)),
-            Err(err) => tracing::error!(%err, "the config was not applied: the running one stays"),
         }
-    }
+    };
+    let applies = async move {
+        while newest.changed().await.is_ok() {
+            let Some(next) = Option::clone(&newest.borrow_and_update()) else {
+                continue;
+            };
+            let config = Arc::clone(&applied.borrow());
+            let outcome = if next.data_dir == config.data_dir {
+                apply(config, next).await
+            } else {
+                let dir = next.data_dir.display();
+                Err(format!("a new data_dir, {dir}, waits for a restart"))
+            };
+            match outcome {
+                Ok(next) => drop(applied.send_replace(next)),
+                Err(err) => {
+                    tracing::error!(%err, "the config was not applied: the running one stays")
+                }
+            }
+        }
+    };
+    tokio::join!(reads, applies);
 }
 
 /// The file's keys, over the settings as the actor holds them then: a key the website set
@@ -60,10 +100,16 @@ async fn file_keys(settings: &SettingsHandle, file: Arc<Config>) -> Result<(), S
     saved.await.map(drop).map_err(|err| err.to_string())
 }
 
-/// Applies `next` over `old`. A node that cannot be added, changed or removed is logged, and
-/// the rest still applies. The ports of the nodes removed or moved are free before any node
-/// is added or changed.
-async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Config>, String> {
+/// Applies `next` over `old`, sending it to `owns` once its settings keys applied: what it names
+/// is the file's on the website from then on. A node that cannot be added, changed or removed is
+/// logged, and the rest still applies. The ports of the nodes removed or moved are free before
+/// any node is added or changed.
+async fn apply(
+    zeal: &Zeal,
+    old: &Config,
+    next: Arc<Config>,
+    owns: &watch::Sender<Arc<Config>>,
+) -> Result<Arc<Config>, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
     next.zeal.reconcile(&mut settings, &mut nodes)?;
@@ -78,6 +124,7 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
         );
     }
     file_keys(&zeal.settings, Arc::clone(&next)).await?;
+    owns.send_replace(Arc::clone(&next));
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();
@@ -95,6 +142,7 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
                 spec,
                 update: None,
                 stopped: false,
+                runs: true,
             });
             continue;
         };
@@ -115,7 +163,15 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
         if program.is_none() && !stopped {
             continue;
         }
-        if let (true, Ok(node)) = (stopped, zeal.registry.node(&spec.id)) {
+        let node = zeal.registry.node(&spec.id).ok();
+        let runs = node.as_ref().is_some_and(|node| {
+            let phase = node.supervisor.status().phase;
+            matches!(
+                phase,
+                Phase::Starting | Phase::Running | Phase::Backoff { .. }
+            )
+        });
+        if let (true, Some(node)) = (stopped, node) {
             stops.spawn(async move { (node.supervisor.stop().await, node.id) });
         }
         let update = NodeUpdate {
@@ -127,6 +183,7 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
             spec,
             update: Some(update),
             stopped,
+            runs,
         });
     }
     while let Some(Ok((removed, node))) = removals.join_next().await {
@@ -169,16 +226,18 @@ async fn apply(zeal: &Zeal, old: &Config, next: Arc<Config>) -> Result<Arc<Confi
     }
 }
 
-/// A node of the file to add (no `update`) or change, and whether it was stopped for its new
-/// ports.
+/// A node of the file to add (no `update`) or change, whether it was stopped for its new
+/// ports, and whether it starts once changed: a new node, or one that ran before the reload.
 struct Change {
     spec: NodeSpec,
     update: Option<NodeUpdate>,
     stopped: bool,
+    runs: bool,
 }
 
-/// Starts the node `change` added or changed: one with only a new program is restarted, and one
-/// stopped for its new ports starts, on its old ones if the change was refused.
+/// Starts the node `change` added or changed, if it ran before: one with only a new program is
+/// restarted, and one stopped for its new ports starts, on its old ones if the change was
+/// refused. A node stopped before the reload keeps its changes and stays stopped.
 fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
     let id = &change.spec.id;
     if let Err(err) = &made {
@@ -186,6 +245,9 @@ fn finish(zeal: &Zeal, change: &Change, made: Result<(), NodeError>) {
         if !change.stopped {
             return;
         }
+    }
+    if !change.runs {
+        return;
     }
     match zeal.registry.node(id) {
         Ok(node) => node.start_detached(
@@ -245,5 +307,62 @@ mod tests {
         let after = settings.current();
         assert!(!after.perf.enabled, "the website's change stays");
         assert_eq!(after.crawl_network, crawl, "the file's key applies");
+    }
+    /// A SIGHUP while an earlier reload still applies (a removed node's stop takes its grace)
+    /// reads the file and publishes it to `loaded` at once, so a rotated token ends the leaked
+    /// one's sessions then, not once the earlier reload's nodes stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sighup_publishes_its_file_while_an_earlier_reload_still_applies() {
+        use std::time::Duration;
+
+        use nix::sys::signal::{Signal::SIGHUP, raise};
+        use tokio::{
+            signal::unix::{SignalKind, signal},
+            sync::Semaphore,
+            time::timeout,
+        };
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let write = |geoip: bool| {
+            let text = format!("{data}[map]\ngeoip = {geoip}\n");
+            std::fs::write(&path, text).expect("the test's folder is writable");
+        };
+        write(false);
+        let first = Arc::new(config::load(&path).expect("the file keeps the rules"));
+        let (loaded, mut newest) = watch::channel(Arc::clone(&first));
+        let (applied, running) = watch::channel(first);
+        // Each apply waits on a gate that never opens: the first reload never finishes.
+        let gate = Arc::new(Semaphore::new(0));
+        let apply = move |_old, next| {
+            let gate = Arc::clone(&gate);
+            async move {
+                let _ = gate.acquire().await;
+                Ok(next)
+            }
+        };
+        let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
+        let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
+        let published = Duration::from_secs(10);
+
+        raise(SIGHUP).expect("the test can raise SIGHUP");
+        let first = timeout(published, newest.changed()).await;
+        assert!(
+            matches!(first, Ok(Ok(()))),
+            "the first reload publishes its file"
+        );
+        assert!(!newest.borrow().geoip);
+
+        write(true);
+        raise(SIGHUP).expect("the test can raise SIGHUP");
+        let second = timeout(published, newest.changed()).await;
+        assert!(
+            matches!(second, Ok(Ok(()))),
+            "the second reload publishes its file while the first still applies"
+        );
+        assert!(newest.borrow().geoip);
+        assert!(!running.has_changed().expect("the reloads hold `applied`"));
+        reloads.abort();
     }
 }

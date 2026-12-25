@@ -12,6 +12,10 @@
 //! thread until the shutdown finishes or the caps expire, with a short wait
 //! for an install on macOS ([`LOOP_END_INSTALL_CAP`]).
 //!
+//! SIGTERM (a logout, a shutdown, `kill`), SIGINT and SIGHUP ask for an exit as the tray's
+//! Quit does ([`crate::quit_on_signals`]), so they run the same flow instead of ending Zeal
+//! at once.
+//!
 //! Tauri does not let a restart request be prevented, so a restart (the
 //! updater's after an install, or a second launch while quitting) goes
 //! through [`restart`]: the same flow, which asks Tauri for the restart once

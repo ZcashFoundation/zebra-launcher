@@ -269,7 +269,7 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
         "follow        off",
         "perf          as launcher.json has it",
         "map           crawl as launcher.json has it, geoip off",
-        "TimeoutStopSec=100",
+        "TimeoutStopSec=110",
     ] {
         assert!(stdout.contains(line), "{line}:\n{stdout}");
     }
@@ -1026,6 +1026,115 @@ fn sighup_moves_ports_between_nodes_in_one_reload() {
         "{}",
         setup.stderr()
     );
+}
+
+/// Sweep 5's W22: a reload that changes a stopped node's ports or program saves them, and the
+/// node stays stopped: the change restarts only a node that runs.
+#[test]
+fn sighup_leaves_a_stopped_node_stopped_when_its_ports_or_program_change() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(13);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    let (a, b) = (&ports[1..5], &ports[5..9]);
+    setup.write(&format!("{web}{}{}", node(0, a), node(1, b)));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let state = |phase: &str| {
+        let both = ["fake-0", "fake-1"].map(|id| (id.to_string(), phase.to_string()));
+        move |doc: &serde_json::Value| states(doc) == both
+    };
+    setup.status_until(state("running"));
+    let cookie = signed_in(port, &admin);
+    for id in ["fake-0", "fake-1"] {
+        let body = serde_json::json!({ "node": id }).to_string();
+        let (status, body) = invoke(port, &cookie, "stop_node", &body);
+        assert_eq!(status, "200", "{body}");
+    }
+    setup.status_until(state("stopped"));
+
+    // fake-0 moves to new ports, and fake-1 runs a copy of the program.
+    let copy = setup.dir.path().join("fake-zebrad-copy");
+    fs::copy(fake_zebrad(), &copy).expect("the program can be copied");
+    let fake1 = node(1, b).replace(&format!("{:?}", fake_zebrad()), &format!("{copy:?}"));
+    setup.write(&format!("{web}{}{fake1}", node(0, &ports[9..])));
+    sighup(&child);
+    let new_port = serde_json::json!(ports[9]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let saved = setup.saved_nodes();
+        let saved = |id: &str| saved.iter().find(|node| node["id"] == id).cloned();
+        let moved = saved("fake-0").is_some_and(|node| {
+            let ports = node["ports"].as_array().cloned().unwrap_or_default();
+            ports.iter().any(|p| p["port"] == new_port)
+        });
+        let copied = saved("fake-1")
+            .is_some_and(|node| node["program"]["path"] == *copy.to_str().expect("utf-8"));
+        if moved && copied {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{:?}\n{}",
+            setup.saved_nodes(),
+            setup.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The reload saved its changes before any start: a start would show within 2 s.
+    std::thread::sleep(Duration::from_secs(2));
+    for id in ["fake-0", "fake-1"] {
+        let body = serde_json::json!({ "node": id }).to_string();
+        let (status, body) = invoke(port, &cookie, "get_status", &body);
+        let doc: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let phase = &doc["phase"]["phase"];
+        assert_eq!(
+            (status.as_str(), phase),
+            ("200", &"stopped".into()),
+            "{id}: {body}"
+        );
+    }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+/// A node's stop grace, as the website may raise it in launcher.json, and the website's drain
+/// lengthen the stop that `check`'s TimeoutStopSec must cover.
+#[test]
+fn check_covers_the_longest_stop_grace_and_the_website_drain() {
+    let setup = Setup::new(1, "");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(100)).code(), Some(0));
+    let file = setup.dir.path().join("data/launcher.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).expect("saved")).expect("json");
+    saved["nodes"][0]["stop_grace_secs"] = 300.into();
+    fs::write(&file, saved.to_string()).expect("launcher.json can be written");
+    let stop = |setup: &Setup| {
+        let plan = setup.check();
+        let stdout = String::from_utf8_lossy(&plan.stdout).into_owned();
+        assert!(plan.status.success(), "{plan:?}");
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="));
+        let secs = line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+        secs.unwrap_or_else(|| panic!("no TimeoutStopSec:\n{stdout}"))
+    };
+    // The website's writes drain first, up to 10 s; then 300 s of grace and the 10 s past it,
+    // the history's flush and the outbox's drain, and a margin.
+    assert_eq!(stop(&setup), 350);
+    // Without the website, no drain.
+    let config = fs::read_to_string(&setup.config).expect("the config");
+    let off = format!("{config}\n[web]\nlisten = \"\"\n");
+    fs::write(&setup.config, off).expect("the config can be written");
+    assert_eq!(stop(&setup), 340);
 }
 
 /// A node follow mode made that a reload's file names becomes the file's at once, in the running
@@ -1882,15 +1991,28 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
         .map(|(role, port)| serde_json::json!({"role": role, "port": port}))
         .collect();
     let fake0 = |update: serde_json::Value| serde_json::json!({"node": "fake-0", "update": update});
+    // Stopped, so only its owner refuses the move of its data folder.
+    let (status, body) = call(&a, "stop_node", serde_json::json!({"node": "fake-0"}));
+    assert_eq!(status, "200", "{body}");
+    let elsewhere = setup.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("the folder can be made");
     for (name, body) in [
         (
             "remove_node",
             serde_json::json!({"node": "fake-0", "deleteData": false}),
         ),
+        (
+            "choose_data_dir",
+            serde_json::json!({"node": "fake-0", "path": elsewhere}),
+        ),
         ("update_node", fake0(serde_json::json!({ "ports": moved }))),
         (
             "update_node",
             fake0(serde_json::json!({"network": "mainnet"})),
+        ),
+        (
+            "update_node",
+            fake0(serde_json::json!({"autostart": false})),
         ),
     ] {
         assert_eq!(call(&a, name, body), declared, "{name}");
@@ -1999,6 +2121,101 @@ fn the_website_leaves_what_headless_toml_names_to_the_file() {
         let (status, body) = remove(id);
         assert_eq!(status, "200", "{id}: {body}");
     }
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+/// A setting the reloaded file sets is the file's once the reload applied it, though the reload
+/// still waits on a dropped node's stop: the website cannot overwrite it meanwhile.
+#[test]
+fn a_reloads_settings_are_the_files_while_it_still_stops_a_node() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(5);
+    let port = ports[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&format!("{web}{}", node(0, &ports[1..])));
+    let stop = [("FAKE_ZEBRAD_STOP_DELAY_MS", "15000")];
+    let (mut child, notify) = setup.run_with("ok", &stop);
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    setup.status_until(|doc| states(doc) == [("fake-0".into(), "running".into())]);
+    let a = signed_in(port, &admin);
+    let (_, body) = invoke(port, &a, "get_settings", "{}");
+    let mut settings: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(settings["perf"]["enabled"], true);
+
+    // The reload turns perf off and drops fake-0, whose stop takes 15 s.
+    setup.write(&format!("{web}[perf]\nenabled = false\n"));
+    sighup(&child);
+    let launcher_json = setup.dir.path().join("data/launcher.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if saved["perf"]["enabled"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let ids: Vec<_> = (setup.saved_nodes().iter())
+        .filter_map(|node| node["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids, ["fake-0"], "the reload still stops it");
+    settings["perf"]["enabled"] = true.into();
+    let body = serde_json::json!({ "settings": settings }).to_string();
+    let declared = "\"declared in headless.toml: edit the file and reload\"";
+    assert_eq!(
+        invoke(port, &a, "set_settings", &body),
+        ("422".into(), declared.into())
+    );
+    sigterm(&child);
+    assert_eq!(
+        wait(&mut child, Duration::from_secs(100)).code(),
+        Some(0),
+        "{}",
+        setup.stderr()
+    );
+}
+
+/// `[map] geoip` waits for a restart, and so does its Cancel: Zeal keeps the table current as the
+/// file it started with says, so a reload that turns geoip on leaves Cancel to the website.
+#[test]
+fn geoip_cancel_follows_the_file_zeal_started_with() {
+    let setup = Setup::new(0, "");
+    let port = free_ports(1)[0];
+    let (admin, _, web) = web_table(port);
+    setup.write(&web);
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let a = signed_in(port, &admin);
+    let cancel = || invoke(port, &a, "geoip", r#"{"action":"cancel"}"#);
+    assert_eq!(cancel(), ("200".into(), "null".into()));
+
+    // `[perf]` shows when the reload applied.
+    setup.write(&format!(
+        "{web}[map]\ngeoip = true\n[perf]\nenabled = false\n"
+    ));
+    sighup(&child);
+    let launcher_json = setup.dir.path().join("data/launcher.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if saved["perf"]["enabled"] == false {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(setup.stderr().contains("[map] geoip"), "{}", setup.stderr());
+    assert_eq!(cancel(), ("200".into(), "null".into()));
     sigterm(&child);
     assert_eq!(
         wait(&mut child, Duration::from_secs(100)).code(),

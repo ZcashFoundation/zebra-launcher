@@ -3984,3 +3984,15 @@ fn a_perf_write_that_fails_is_a_failing_recorder() {
     recorder.tick_at(at(T0 + 10));
     assert_eq!(failing(&recorder), None);
 }
+
+/// A Recorder whose thread hangs (a node's history on a mount that hangs) takes nothing from
+/// its channel: the channel holds at most `recorder::QUEUE` messages, and refuses the next
+/// rather than growing for as long as the hang lasts.
+#[test]
+fn the_channel_of_a_hung_recorder_stays_bounded() {
+    let (tx, _hung) = recorder::channel();
+    let queued = (0..recorder::QUEUE + 10)
+        .filter(|_| recorder::offer(&tx, RecMsg::Memory(Vec::new())))
+        .count();
+    assert_eq!(queued, recorder::QUEUE);
+}

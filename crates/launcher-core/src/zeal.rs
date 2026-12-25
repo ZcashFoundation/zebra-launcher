@@ -364,8 +364,11 @@ async fn reconcile(
 /// Whether a headless start takes `headless` (`zeal-headless check`): applies it to what
 /// `launcher.json` holds ([`crate::settings::peek`]) as [`start`] does, checks its baseline,
 /// and checks the node list and the settings as their save would, saving nothing. The settings
-/// the start would have.
-pub fn check_headless(paths: &Paths, headless: &Headless) -> Result<Settings, StartupError> {
+/// and the nodes the start would have.
+pub fn check_headless(
+    paths: &Paths,
+    headless: &Headless,
+) -> Result<(Settings, Vec<NodeSpec>), StartupError> {
     let (mut current, mut nodes) = crate::settings::peek(paths, Mode::Headless)?;
     apply(headless, &mut current, &mut nodes)?;
     let baseline = headless.check_baseline(&nodes);
@@ -373,7 +376,7 @@ pub fn check_headless(paths: &Paths, headless: &Headless) -> Result<Settings, St
     let checked = crate::settings::check(&nodes, Mode::Headless);
     checked.map_err(crate::settings::SettingsError::from)?;
     crate::settings::validate(&current)?;
-    Ok(current)
+    Ok((current, nodes))
 }
 
 /// Applies `headless` to `settings` and `nodes`, refusing a bundled program.

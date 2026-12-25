@@ -58,11 +58,11 @@ fn main() -> ExitCode {
     };
     match cmd {
         "check" => match headless::check(&config) {
-            Ok((saved, status_addr)) => {
+            Ok((saved, status_addr, grace)) => {
                 for warning in config.warnings(status_addr) {
                     eprintln!("zeal-headless: {warning}");
                 }
-                println!("{}\n{saved}", config.plan());
+                println!("{}\n{saved}", config.plan(grace));
                 ExitCode::SUCCESS
             }
             Err(code) => ExitCode::from(code),
@@ -92,7 +92,7 @@ mod headless {
         settings::{self, SettingsError},
         zeal::{self, StartupError, Zeal, ZealConfig},
     };
-    use launcher_types::{Settings, alerts::AlertSettings, status::Mode};
+    use launcher_types::{DEFAULT_STOP_GRACE_SECS, Settings, alerts::AlertSettings, status::Mode};
     use nix::{
         sys::signal::{Signal, kill},
         unistd::Pid,
@@ -157,17 +157,20 @@ mod headless {
     /// `check`'s test of `launcher.json`: the config applied to it as a start applies it, saving
     /// nothing. The plan's last line and the status address in use, or the exit code once the
     /// mistake is printed. A file this user cannot read is only noted: the service's user may.
-    pub fn check(config: &Config) -> Result<(String, Option<SocketAddr>), u8> {
+    pub fn check(config: &Config) -> Result<(String, Option<SocketAddr>, Duration), u8> {
         let err = match zeal::check_headless(&paths(&config.data_dir), &config.zeal) {
-            Ok(settings) => {
+            Ok((settings, nodes)) => {
+                let grace = nodes.iter().map(|node| node.stop_grace_secs).max();
+                let grace = grace.unwrap_or(DEFAULT_STOP_GRACE_SECS);
                 return Ok((
                     "launcher.json takes the config".into(),
                     settings.status_addr,
+                    Duration::from_secs(grace),
                 ));
             }
             Err(StartupError::Settings(SettingsError::Io(err))) => {
                 let line = format!("launcher.json not read ({err}): a start may refuse it");
-                return Ok((line, None));
+                return Ok((line, None, Duration::from_secs(DEFAULT_STOP_GRACE_SECS)));
             }
             // The settings' own words, without a start's "could not load the launcher settings".
             Err(StartupError::Settings(err)) => err.to_string(),

@@ -92,10 +92,11 @@ pub async fn spawn(
         }
     };
     tracing::info!(%addr, "the website listens");
-    // Follow mode runs the file Zeal started with, which `config` holds before any SIGHUP: a
-    // `[releases]` change waits for a restart.
-    let follow = config.borrow().zeal.follow.clone();
-    let core = Arc::new((zeal, paths, running, follow));
+    // Follow mode and the GeoIP table's monthly fetch run as the file Zeal started with says,
+    // which `config` holds before any SIGHUP: a `[releases]` or `[map] geoip` change waits for a
+    // restart.
+    let started = Arc::clone(&config.borrow());
+    let core = Arc::new((zeal, paths, running, started));
     let run: Run = Arc::new(move |cmd, args, role| {
         let core = Arc::clone(&core);
         Box::pin(async move {

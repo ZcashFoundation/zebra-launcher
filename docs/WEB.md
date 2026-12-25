@@ -38,7 +38,7 @@ listens only once `admin_token` is set, and binds at the start: the first token 
 - **Rotation.** Run the command again, replace the line, and `systemctl reload zeal-headless`.
   The reload applies the tokens as soon as it reads the file, even one whose new `data_dir`
   waits for a restart or whose node it refuses ([HEADLESS.md](HEADLESS.md#reloading)), and logs
-  `web: tokens reloaded`. Every session signed in with a hash that its role's key no longer
+  `web: tokens reloaded`; `systemctl reload` still fails on a file `check` refuses. Every session signed in with a hash that its role's key no longer
   holds ends at once, for good, even if a later reload puts the hash back: a new `admin_token`
   ends the admin sessions only, removing `viewer_token` ends every viewer's, and swapping the two
   ends both.
@@ -62,6 +62,9 @@ keeps it nowhere but its field. The server never takes a token in a URL: `?token
 - **Sessions** live in memory only: a restart signs everyone out. A sign-in always makes a new
   id (32 random bytes); a cookie it presents is never reused, so no one can plant one.
 - **Lifetimes** are absolute: 8 hours for an admin, 24 for a viewer, whatever the session does.
+  When a session ends while its page is open, the sign-in page shows over it. Signing in again
+  with the same role on the same server carries on in the page, keeping unsaved drafts; another
+  role, or a server since upgraded, reloads it.
 - **At most 8 admin and 32 viewer sessions.** A sign-in past them ends its own role's oldest
   session, so a viewer token never signs an admin out.
 - **Audit.** The log says `web: s3 admin signed in` and `web: s3 admin signed out`: the
@@ -118,7 +121,11 @@ out.
 The interface runs the desktop's commands as `POST /api/v1/invoke/<command>`, with the
 argument object the desktop's interface sends (camelCase keys; others are ignored). Its log
 comes from `log_history` every second, and the node list, statuses, herds and a full tick from
-`web_poll` every 5 s, only while its page is shown.
+`web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
+the network dropped, or the proxy answers an error) the page says it lost contact since its
+last answer, and holds its clock there, so no node reads "RPC not answering" for the server's
+silence, until an answer comes. A page shown again, or signed in again, holds its clock from the
+show until its first answer, and counts its 15 s from the show.
 
 | Role | Commands |
 |---|---|
@@ -176,16 +183,20 @@ owner of their own.
 
 | What | Owner | What an admin may do on the website |
 |---|---|---|
-| A node of a `[[node]]` table | The file | Start, stop and restart it, rename it, edit its zebrad.toml, delete its data. Removing it, or changing its program, ports or network, gets 422 "declared in headless.toml: edit the file and reload" |
+| A node of a `[[node]]` table | The file | Start, stop and restart it, rename it, edit its zebrad.toml, delete its data. Removing it, moving its data folder, changing its program, ports or network, or turning off its start at launch, gets 422 "declared in headless.toml: edit the file and reload" |
 | A node follow mode made, while it runs the node's kind on its network | `[releases] follow` | The same, with 422 "made by headless.toml's [releases] follow, which removes it when its release leaves the window". Follow mode keeps the `[releases]` keys Zeal started with: a change waits for a restart |
 | A node added on the website, or one follow mode made and no longer runs | The website | Everything. Neither a start nor a reload touches it |
 | `status_addr`, `[alerts]`, `[perf]` and `[map] crawl`, when the file sets them | The file | See them. A change gets the same 422 as a file node |
 | The same settings, when the file leaves them out | The website | Change them: a reload keeps them |
-| `[map] geoip = true` | The file | Fetch the newest table. Cancel gets 422 |
+| `[map] geoip = true` in the file Zeal started with (a change waits for a restart) | The file | Fetch the newest table. Cancel gets 422 |
 | The webhook and heartbeat URLs | The file, the environment or `launcher.json` | Neither see nor change them |
 
-`set_settings` also refuses a `status_addr` that is `[web] listen` (422): the status server
-could not listen there.
+`set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
+`0.0.0.0` or `[::]` (422): one of the two could not listen there.
+
+Settings' Save reads the settings again first and sends the fields changed on the page over
+them, so a Save from a tab opened earlier does not undo another admin's change or the reloaded
+file's keys.
 
 ### What an admin token can do
 
@@ -211,7 +222,7 @@ sees what the desktop shows. A viewer token is as sensitive as that data.
 | Peer IPs, ports and user agents; the Peers page's prefixes and counts; address books; the map | yes | yes | no |
 | Node logs, which hold peer IPs and paths | yes | yes | no |
 | zebrad.toml, data and program paths, pids, process names | yes | yes | no |
-| The credentials in a node's config file, such as Zakura's `zakura_node_secret_key` | yes | no | no |
+| The credentials in a node's config file, such as Zakura's `zakura_node_secret_key`, also where a node's log quotes them | yes | no | no |
 | `check_program`, `free_space` | yes | no | no |
 | Tokens, session ids, webhook and heartbeat URLs, diagnostics | never | never | never |
 | The page and its files, which hold no data | yes | yes | yes |
@@ -269,7 +280,7 @@ server {
     # The browser's Host as sent, port included: nginx sends 127.0.0.1:9901 without this
     # line, and $host drops a port other than 443. Either way every sign-in gets 403.
     proxy_set_header Host $http_host;
-    proxy_read_timeout 180s;            # apply_config waits for a stop, then a start
+    proxy_read_timeout 75m;             # a Stop waits up to its grace (at most 1 h), a Start may download
     proxy_max_temp_file_size 0;         # peer lists and logs never spill to the proxy's disk
     limit_conn zeal_conn 16;            # request bodies are buffered by default (proxy_request_buffering)
     limit_req_status 429;               # the sign-in page says "Too many sign-ins" for 429, not 503
@@ -278,6 +289,11 @@ server {
 }
 ```
 
+- **Long commands.** A Start or Configure save waits for a release to download and for the
+  node's RPC; a Stop waits up to the node's stop grace, at most an hour. Caddy waits as long as
+  it takes; nginx's `proxy_read_timeout` above covers an hour's grace and a quarter hour's
+  download. A proxy that stops waiting answers 504: the page then says the command may still be
+  at work, and the node's status shows how it ended.
 - **Rate limits.** Limits per client address belong at the proxy. Caddy's core has none: use
   fail2ban on its log, or nginx's `limit_req` above.
 - **Access logs.** Caddy leaves `Cookie` and `Set-Cookie` out of its access log by default, and

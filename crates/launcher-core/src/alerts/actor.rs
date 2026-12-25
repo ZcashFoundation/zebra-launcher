@@ -44,7 +44,7 @@ use crate::{
         tracker::{Member, Now, PerfTracker, Timing, index},
         wall_ms,
     },
-    recorder::{Latest, MACHINE, RecorderHandle},
+    recorder::{self, Latest, MACHINE, RecorderHandle},
     registry::{NodeHandle, RegistryHandle},
     resources::HubHandle,
 };
@@ -87,6 +87,9 @@ pub struct AlertsConfig {
     pub thresholds: Thresholds,
     /// The restarts of Zeal's tasks after a panic, which the rules read and this task adds to.
     pub restarts: Arc<AtomicU64>,
+    /// How long the Recorder's `latest` may stay as it was before its thread counts as hung:
+    /// [`recorder::STALLED_AFTER`].
+    pub recorder_stall: Duration,
 }
 
 impl AlertsConfig {
@@ -100,6 +103,7 @@ impl AlertsConfig {
             every,
             thresholds,
             restarts,
+            recorder_stall: recorder::STALLED_AFTER,
         }
     }
 }
@@ -250,6 +254,7 @@ async fn supervise(
             recent: saved.recent,
             ticks: 0,
             stepped: Instant::now(),
+            recorder_seen: (sources.latest.borrow().clone(), Instant::now()),
             tracker: perf.as_ref().map(|(ends, _)| {
                 let (tick, th) = (ends.plans[0].borrow().tick, &config.thresholds);
                 PerfTracker::new(Timing::of(tick, th.perf_warmup, th.perf_close))
@@ -297,6 +302,10 @@ struct Actor<'a> {
     ticks: u64,
     /// The monotonic time the rules have been given up to.
     stepped: Instant,
+    /// The Recorder's newest `Latest` and when this task first saw it: the Recorder publishes
+    /// a new one every tick, so one that stays past [`AlertsConfig::recorder_stall`] is a
+    /// thread that hangs.
+    recorder_seen: (Arc<Latest>, Instant),
     perf: Option<&'a mut Perf>,
     probe: [ProbeSet; 2],
     tracker: Option<PerfTracker>,
@@ -354,6 +363,10 @@ impl Actor<'_> {
             .iter()
             .flat_map(|h| h.splits.iter().map(|s| (h.network, s.clone())));
         let machine = sources.machine.borrow().clone();
+        if !Arc::ptr_eq(&self.recorder_seen.0, &latest) {
+            self.recorder_seen = (Arc::clone(&latest), Instant::now());
+        }
+        let stalled = self.recorder_seen.1.elapsed() >= self.config.recorder_stall;
         let observe = |node| observe(node, &latest, &samples);
         let (nodes, seen): (Vec<_>, Vec<_>) = handles.iter().map(observe).unzip();
         let obs = Observation {
@@ -363,8 +376,10 @@ impl Actor<'_> {
             releases: sources.releases.borrow().to_vec(),
             zeal: ZealObs {
                 restarts: self.config.restarts.load(Ordering::Relaxed),
-                // A Recorder or a hub that ended after a panic writes no row again.
+                // A Recorder or a hub that ended after a panic writes no row again, nor
+                // does one whose thread hangs on a folder.
                 recorder_failing: latest.failing_since.is_some()
+                    || stalled
                     || sources.latest.has_changed().is_err()
                     || sources.hub.as_ref().is_some_and(HubHandle::ended),
                 webhook_failing: notifier.failing,
@@ -756,6 +771,83 @@ mod tests {
         let sent = tokio::time::timeout(Duration::from_secs(10), raised.recv()).await;
         let alert = sent.expect("raised").expect("the task runs");
         assert_eq!(alert.text, "ZEAL ERROR recorder: failing for 0s");
+    }
+
+    /// A Recorder whose thread hangs in the kernel (a node's history on a mount that hangs)
+    /// neither ends nor fails a write: a `latest` that stays as it was past
+    /// `recorder_stall` is a failing Recorder all the same.
+    #[tokio::test]
+    async fn a_recorder_that_stopped_ticking_is_a_zeal_error() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = AlertsConfig {
+            every: Duration::from_millis(10),
+            recorder_stall: Duration::from_millis(50),
+            thresholds: Thresholds {
+                recorder_failing: 0,
+                ..Thresholds::default()
+            },
+            ..AlertsConfig::new(Paths::under(dir.path()), Mode::Headless, Arc::default())
+        };
+        // Its sender lives, but nothing is published again.
+        let (_hung, latest) = watch::channel(Arc::default());
+        let sources = Sources {
+            nodes: Arc::new(Arc::<Vec<NodeHandle>>::default),
+            herd: HerdHandle::default(),
+            latest,
+            machine: watch::channel(None).1,
+            peers: watch::channel(Samples::default()).1,
+            releases: watch::channel(Arc::default()).1,
+            notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
+            hub: None,
+            crawl: watch::channel(Arc::new(None)).1,
+        };
+        let (_forget, forgets) = channel();
+        let (_doc, mut raised, _) = spawn(config, sources, forgets, None);
+        let sent = tokio::time::timeout(Duration::from_secs(10), raised.recv()).await;
+        let alert = sent.expect("raised").expect("the task runs");
+        assert_eq!(alert.text, "ZEAL ERROR recorder: failing for 0s");
+    }
+
+    /// A Recorder that publishes every tick is not failing, however long the task runs.
+    #[tokio::test]
+    async fn a_recorder_that_ticks_is_no_zeal_error() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = AlertsConfig {
+            every: Duration::from_millis(10),
+            recorder_stall: Duration::from_millis(200),
+            thresholds: Thresholds {
+                recorder_failing: 0,
+                ..Thresholds::default()
+            },
+            ..AlertsConfig::new(Paths::under(dir.path()), Mode::Headless, Arc::default())
+        };
+        let (ticks, latest) = watch::channel(Arc::<Latest>::default());
+        let sources = Sources {
+            nodes: Arc::new(Arc::<Vec<NodeHandle>>::default),
+            herd: HerdHandle::default(),
+            latest,
+            machine: watch::channel(None).1,
+            peers: watch::channel(Samples::default()).1,
+            releases: watch::channel(Arc::default()).1,
+            notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
+            hub: None,
+            crawl: watch::channel(Arc::new(None)).1,
+        };
+        let (_forget, forgets) = channel();
+        let (_doc, mut raised, _) = spawn(config, sources, forgets, None);
+        let quiet = async {
+            loop {
+                ticks.send_replace(Arc::default());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            alert = raised.recv() => panic!("no alert expected: {alert:?}"),
+            () = quiet => {}
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 
     /// Follow mode's VERSIONS goes where the rules' alerts go: the newest alerts, `events.jsonl`

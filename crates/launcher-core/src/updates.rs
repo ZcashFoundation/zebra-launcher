@@ -419,6 +419,12 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     fn before_install(&self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+    /// Lets zebrad start again after [`Self::stop`], which may refuse starts until the install
+    /// ends: called when the install failed or never began, before [`Self::start`] brings
+    /// back what ran. Nothing by default.
+    fn allow_starts(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
     /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT) with
     /// zebrad still `Starting`.

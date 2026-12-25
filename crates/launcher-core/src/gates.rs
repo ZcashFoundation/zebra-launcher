@@ -46,10 +46,12 @@ impl NodeGates {
 
     /// Held while zebrad is being started (or stopped and started again), so
     /// the node data cannot change underneath it. Fails while a data change
-    /// is running.
+    /// is running, and while an update installs ([`crate::registry::RegistryHandle::stop_for_update`]).
     pub fn start_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         self.data_gate.clone().try_acquire_owned().map_err(|_| {
-            "the node data is being changed; start zebrad when that has finished".to_string()
+            "the node data is being changed, or an update is being installed; start zebrad when \
+             that has finished"
+                .to_string()
         })
     }
 
@@ -82,6 +84,16 @@ impl NodeGates {
             .clone()
             .try_acquire_many_owned(DATA_GATE_PERMITS)
             .map_err(|_| "zebrad is starting, or another data change is running".to_string())
+    }
+
+    /// Like [`Self::block_starts`], but waits for a start or data change that runs to end
+    /// (a stop ends a start). None once the gates are gone.
+    pub async fn wait_block_starts(&self) -> Option<OwnedSemaphorePermit> {
+        self.data_gate
+            .clone()
+            .acquire_many_owned(DATA_GATE_PERMITS)
+            .await
+            .ok()
     }
 
     /// Held while `zebrad.toml` is written by a command that does not wait

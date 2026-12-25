@@ -295,6 +295,41 @@ fn failed(err: reqwest_tls::Error) -> ReleaseError {
     ReleaseError::Failed(why)
 }
 
+/// Whether the release folder `dir` of a `kind` holds anything besides the release's own
+/// files, its program and `verified.json`: a node's data folder chosen as it, or inside it,
+/// whose chain must not go with the release. True when it cannot be listed.
+fn holds_more_than_a_release(dir: &Path, kind: NodeKind) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.into_iter().any(|entry| match entry {
+        Ok(entry) => {
+            let name = entry.file_name();
+            name != kind.program() && name != VERIFIED_FILE
+        }
+        Err(_) => true,
+    })
+}
+
+/// Removes the file at `path`; one already gone is no error.
+fn remove_existing(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the kept release in `dir`, of a `kind`: the whole folder, or when it holds more
+/// than the release ([`holds_more_than_a_release`]) only the release's own files,
+/// `verified.json` first.
+fn remove_release(dir: &Path, kind: NodeKind) -> io::Result<()> {
+    if !holds_more_than_a_release(dir, kind) {
+        return fs::remove_dir_all(dir);
+    }
+    remove_existing(&dir.join(VERIFIED_FILE))?;
+    remove_existing(&dir.join(kind.program()))
+}
+
 /// `verified.json`, beside a verified program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verified {
@@ -920,6 +955,17 @@ impl Task {
         let dest = programs.join(kind.slug()).join(tag);
         // A folder there without a readable `verified.json` is not a kept release.
         match fs::symlink_metadata(&dest) {
+            // A node's data folder chosen as the release's, or inside it: only the release's own
+            // files are replaced, `verified.json` gone first and back last, so a power cut leaves
+            // no record of another program.
+            Ok(meta) if meta.is_dir() && holds_more_than_a_release(&dest, kind) => {
+                remove_existing(&dest.join(VERIFIED_FILE))?;
+                for name in [kind.program(), VERIFIED_FILE] {
+                    fs::rename(temp.path().join(name), dest.join(name))?;
+                }
+                fs::File::open(&dest)?.sync_all()?;
+                return Ok(verified);
+            }
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(&dest)?,
             Ok(_) => fs::remove_file(&dest)?,
             Err(_) => {}
@@ -1093,7 +1139,9 @@ impl Task {
     /// forgets the failed or unsupported fetches of the others. A kind whose list was never
     /// fetched keeps all of its releases, and nothing goes before the nodes' releases are known.
     /// A kept release is a folder named as a tag with a readable `verified.json`: anything else
-    /// in `<data>/programs/<kind>`, such as a node's data folder chosen there, stays.
+    /// in `<data>/programs/<kind>`, such as a node's data folder chosen there, stays. A release
+    /// folder that holds more than the release (a node's data folder chosen as it, or inside
+    /// it) loses only the release's own files ([`remove_release`]).
     fn clean_up(&mut self) {
         let now = Instant::now();
         self.unclaimed.send_if_modified(|unclaimed| {
@@ -1136,7 +1184,7 @@ impl Task {
                 {
                     continue;
                 }
-                match fs::remove_dir_all(entry.path()) {
+                match remove_release(&entry.path(), list.kind) {
                     Ok(()) => {
                         tracing::info!(kind = list.kind.slug(), tag = key.1, "release removed");
                         self.states.remove(&key);

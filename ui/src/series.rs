@@ -134,7 +134,8 @@ impl Kind {
     }
 
     /// Takes `reply`, an answer of `kind` over a span `reach` seconds long ([`DashSeries::apply`]),
-    /// and says whether a point changed.
+    /// and says whether a point changed. By height x is no time, so nothing is cut by `reach`:
+    /// the backend's answer already holds only the span's rows.
     pub fn take(&mut self, kind: SeriesKind, reply: SeriesReply, reach: Option<u64>) -> bool {
         let before = self.clone();
         match reply.since {
@@ -171,7 +172,7 @@ impl Kind {
             }
         }
         self.at = Some(reply.at);
-        if let Some(reach) = reach {
+        if let Some(reach) = reach.filter(|_| !kind.x_is_height()) {
             // As the backend's span: the rows newer than its length before the newest.
             // Unix seconds are below 2^53, exact in an f64.
             let cutoff = reply.at.saturating_sub(reach) as f64;

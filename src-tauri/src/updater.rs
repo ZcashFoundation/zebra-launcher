@@ -281,6 +281,10 @@ impl<R: Runtime> NodeControl for Herd<R> {
         let _ = self.state.recorder.checkpoint().await;
     }
 
+    async fn allow_starts(&self) {
+        self.state.registry.allow_starts().await;
+    }
+
     async fn start(&self) -> Result<(), String> {
         let stopped = self.state.registry.take_stopped_for_update().await;
         let mut starts = Vec::new();
