@@ -493,6 +493,18 @@ impl<S: BuildHasher> Crawl<S> {
         }
     }
 
+    /// The UTC day [`budget`](Self::budget) counts and the bytes in and out at its start, which
+    /// the next crawl takes up ([`resume_budget`](Self::resume_budget)).
+    pub fn budget_day(&self) -> (u64, [u64; 2]) {
+        (self.day, self.base)
+    }
+
+    /// Counts the budget from a day an earlier crawl started ([`budget_day`](Self::budget_day)):
+    /// turning crawling off and on the same day gives no new budget.
+    pub fn resume_budget(&mut self, (day, base): (u64, [u64; 2])) {
+        (self.day, self.base) = (day, base);
+    }
+
     /// Counts `total`, Zeal's P2P bytes in and out so far, against the [`DAILY`] budget from 00:00
     /// UTC, or from the crawl's start on its first day, and gives the day's bytes in and out. While
     /// their sum is spent, it pauses every dial and closes the sample until the next 00:00 UTC.
@@ -1270,6 +1282,27 @@ mod tests {
         assert!(crawl.next(midnight).is_some(), "resumed");
         let today = crawl.budget([4_500 + DAILY, 1_201], midnight + SECOND);
         assert_eq!(today, [500, 200], "the day's bytes");
+    }
+
+    /// A crawl started again the same day, as when crawling is turned off and on, counts
+    /// against the day's budget its last one spent instead of a new one (review wave R8).
+    #[test]
+    fn a_crawl_started_again_the_same_day_keeps_the_spent_budget() {
+        let counters = crate::p2p::P2pCounters::default();
+        let mut first = Test::default();
+        first.resume_budget(counters.budget_day());
+        first.budget([4_000, 1_000], T0);
+        first.budget([4_000 + DAILY, 1_000], T0 + HOUR);
+        assert!(first.paused);
+        counters.keep_budget_day(first.budget_day());
+
+        let mut again = Test::default();
+        again.resume_budget(counters.budget_day());
+        let today = again.budget([4_000 + DAILY, 1_000], T0 + 2 * HOUR);
+        assert_eq!((today, again.paused), ([DAILY, 0], true), "still spent");
+        let midnight = T0 - HOUR + DAY;
+        again.budget([4_000 + DAILY, 1_000], midnight);
+        assert!(!again.paused, "until 00:00 UTC");
     }
 
     // Listener.

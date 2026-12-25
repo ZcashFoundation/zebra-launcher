@@ -44,7 +44,8 @@ const RESEED: u64 = 6 * 3_600_000;
 const PUBLISH: u64 = 10_000;
 
 /// Zeal's P2P counts since it started, which outlive the crawler: bytes, dials, connections open
-/// now, and the `getheaders`, `getblocks` and `getdata` requests that remotes sent.
+/// now, and the `getheaders`, `getblocks` and `getdata` requests that remotes sent; and the day
+/// the daily budget counts, so a crawl started again that day takes it up.
 #[derive(Debug, Default)]
 pub struct P2pCounters {
     pub bytes_in: AtomicU64,
@@ -52,6 +53,26 @@ pub struct P2pCounters {
     pub dials: AtomicU64,
     pub open: AtomicU64,
     pub asked: AtomicU64,
+    /// The UTC day of the daily budget and the bytes in and out at its start
+    /// ([`Crawl::budget_day`]). Only the one crawl thread running writes them.
+    budget_day: AtomicU64,
+    budget_base: [AtomicU64; 2],
+}
+
+impl P2pCounters {
+    /// The day of the daily budget the last crawl counted, and its starting bytes.
+    fn budget_day(&self) -> (u64, [u64; 2]) {
+        let base = [0, 1].map(|i| self.budget_base[i].load(Relaxed));
+        (self.budget_day.load(Relaxed), base)
+    }
+
+    /// Keeps the crawl's budget day for the next crawl.
+    fn keep_budget_day(&self, (day, base): (u64, [u64; 2])) {
+        self.budget_day.store(day, Relaxed);
+        for (kept, bytes) in self.budget_base.iter().zip(base) {
+            kept.store(bytes, Relaxed);
+        }
+    }
 }
 
 /// The crawl as the map shows it: `None` while crawling is off.
@@ -259,6 +280,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     let clock = || clocks(start, config.ahead.load(Relaxed));
     let mut crawl = Crawl::<RandomState>::default();
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
+    crawl.resume_budget(io.counters.budget_day());
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
     let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
     let (keep_tx, mut keep): (conn::Keep, _) = mpsc::channel(4);
@@ -320,6 +342,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 }
                 let total = totals(&io.counters);
                 let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], wall);
+                io.counters.keep_budget_day(crawl.budget_day());
                 let paused = crawl.paused;
                 // Mainnet with no version (no Running own node, or one with no list) is paused too.
                 crawl.paused |= mainnet.is_none();
