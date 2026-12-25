@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -124,6 +124,36 @@ enum ChildEvent {
         run: u64,
         build: io::Result<BuildId>,
     },
+    /// Launch `id`'s preparation and spawn ended ([`Actor::launch`]).
+    Launched {
+        id: u64,
+        outcome: Launched,
+    },
+}
+
+/// How a launch's preparation and spawn ended, off the actor loop.
+enum Launched {
+    Spawned {
+        spawned: SpawnedChild,
+        listeners: Vec<Listener>,
+        commit: Option<String>,
+        expected_sha256: Option<String>,
+    },
+    /// A port zebrad would listen on is taken or denied: why, as the status says it.
+    PortRefused(String),
+    /// The preparation or the spawn failed.
+    Failed(io::Error),
+}
+
+/// A start whose preparation and spawn run off the actor loop ([`Actor::launch`]), so a
+/// program or data folder on a share that stopped answering holds no command; never set while
+/// `run` or `pending_stale` is.
+struct PendingLaunch {
+    id: u64,
+    start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+    /// The stops sent meanwhile: the zebrad it spawns is stopped at once, and they are answered
+    /// once it has exited, or at once when nothing was spawned.
+    stop: Option<Vec<oneshot::Sender<()>>>,
 }
 
 /// A start waiting for a stale zebrad to exit after it was terminated; see
@@ -373,6 +403,9 @@ pub(super) struct Actor {
     backoff_until: Option<Instant>,
     /// A start waiting for a stale zebrad to exit; never set while `run` is.
     pending_stale: Option<PendingStale>,
+    /// A start being prepared and spawned off the loop, and the last launch's id.
+    pending_launch: Option<PendingLaunch>,
+    last_launch: u64,
     /// The task that reports when the stale zebrad the status shows exits, with its pid.
     stale_watch: Option<(u32, JoinHandle<()>)>,
     /// Starts requested while a stop is in progress; served once zebrad has exited, unless a
@@ -457,6 +490,8 @@ impl Actor {
             next_run_id: 1,
             backoff_until: None,
             pending_stale: None,
+            pending_launch: None,
+            last_launch: 0,
             stale_watch: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
@@ -479,7 +514,10 @@ impl Actor {
         const MAX_CHILD_STREAK: usize = 64;
         let mut child_streak = 0usize;
         loop {
-            if self.shutdown_replies.is_some() && self.run.is_none() {
+            if self.shutdown_replies.is_some()
+                && self.run.is_none()
+                && self.pending_launch.is_none()
+            {
                 break;
             }
             let deadline = self.next_deadline();
@@ -623,6 +661,15 @@ impl Actor {
             self.note("a start was cancelled by a stop sent while it was prepared".to_string());
             return;
         }
+        if let Some(pending) = self.pending_launch.as_mut() {
+            // The last command wins: a stop sent while zebrad was being started no longer
+            // stops the zebrad it spawns, and is answered now.
+            for reply in pending.stop.take().into_iter().flatten() {
+                let _ = reply.send(());
+            }
+            pending.start_replies.push(reply);
+            return;
+        }
         if let Some(run) = self.run.as_mut() {
             match &run.state {
                 // zebrad has exited, its exit not in yet: served once the run is finalized,
@@ -687,6 +734,11 @@ impl Actor {
             pending.start_replies.extend(start_replies);
             return;
         }
+        if let Some(pending) = self.pending_launch.as_mut() {
+            // An earlier start is being prepared.
+            pending.start_replies.extend(start_replies);
+            return;
+        }
         if let Some(path) = &self.config.pidfile {
             match pidfile::check(path) {
                 Ok(Some(stale)) => {
@@ -701,7 +753,7 @@ impl Actor {
                 Err(err) => tracing::warn!(?err, "could not read the zebrad pid file"),
             }
         }
-        self.launch(options, start_replies, Duration::ZERO).await;
+        self.launch(options, start_replies, Duration::ZERO);
     }
 
     /// Fails `start_replies` with the stale zebrad and shows it in the status
@@ -830,8 +882,7 @@ impl Actor {
         self.note(format!(
             "terminated a zebrad left behind by an earlier run (pid {pid})"
         ));
-        self.launch(pending.options, pending.start_replies, STALE_PORT_WAIT)
-            .await;
+        self.launch(pending.options, pending.start_replies, STALE_PORT_WAIT);
     }
 
     /// Spawns zebrad for a start with `options`; the stale check has passed.
@@ -841,9 +892,11 @@ impl Actor {
     /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would,
     /// and so does a release's program that is no longer the file Zeal verified
     /// ([`check_release`]). A port in use is probed again for up to `port_wait`
-    /// ([`STALE_PORT_WAIT`] once a stale zebrad was terminated) before it fails the start; the
-    /// actor waits for that as for the rest of the start's preparation.
-    async fn launch(
+    /// ([`STALE_PORT_WAIT`] once a stale zebrad was terminated) before it fails the start. The
+    /// preparation, the port check and the spawn run off the actor loop, which answers commands
+    /// meanwhile ([`PendingLaunch`]); [`ChildEvent::Launched`] brings the outcome to
+    /// [`Self::on_launched`].
+    fn launch(
         &mut self,
         options: StartOptions,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
@@ -874,73 +927,81 @@ impl Actor {
             _ => None,
         };
         let step = self.config.before_spawn.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            let (commit, expected_sha256) = match release {
-                Some((binary, tag)) => {
-                    let (commit, sha256) = check_release(&binary, &tag)?;
-                    (commit, Some(sha256))
-                }
-                None => (None, None),
-            };
-            // The step logs what fails in it; zebrad starts all the same.
-            let listeners = step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options));
-            Ok((listeners, commit, expected_sha256))
-        })
-        .await
-        .unwrap_or_else(|err| {
-            Err(io::Error::other(format!(
-                "the start could not be prepared: {err}"
-            )))
+        let (spawner, command) = (self.spawner.clone(), self.config.command.clone());
+        self.last_launch = self.last_launch.wrapping_add(1);
+        let (id, tx) = (self.last_launch, self.child_tx.clone());
+        tokio::spawn(async move {
+            let outcome = prepare_and_spawn(release, step, options, port_wait, spawner, command);
+            let outcome = outcome.await;
+            // The actor waits for every launch before it ends, so the send fails only if it
+            // panicked; the child is then dropped, which kills it.
+            let _ = tx.send(ChildEvent::Launched { id, outcome }).await;
         });
-        let taken = match &prepared {
-            Ok((listeners, ..)) => first_taken(listeners, port_wait, super::refusal).await,
-            Err(_) => None,
+        self.pending_launch = Some(PendingLaunch {
+            id,
+            start_replies,
+            stop: None,
+        });
+    }
+
+    /// Launch `id` ended: the run it spawned is installed, stopped at once if a stop came
+    /// meanwhile, or its refusal fails its starts as [`Self::refuse`] does.
+    fn on_launched(&mut self, id: u64, outcome: Launched) {
+        let Some(pending) = self.pending_launch.take_if(|pending| pending.id == id) else {
+            return;
         };
-        if let Some((taken, refusal)) = taken {
-            let (role, addr) = (taken.role.label(), taken.addr);
-            let detail = match refusal {
-                Refusal::InUse => {
-                    format!("the {role} port {addr} is already in use by another program")
+        let PendingLaunch {
+            start_replies,
+            stop,
+            ..
+        } = pending;
+        let (class, what, detail, refused): (_, _, _, Box<dyn Fn() -> SupervisorError>) =
+            match outcome {
+                Launched::Spawned {
+                    spawned,
+                    listeners,
+                    commit,
+                    expected_sha256,
+                } => {
+                    self.install_run(spawned, &listeners, commit, expected_sha256, start_replies);
+                    if let Some(replies) = stop {
+                        self.on_stop(replies);
+                    }
+                    return;
                 }
-                Refusal::Denied => {
-                    format!("the system does not let Zeal's nodes use the {role} port {addr}")
+                Launched::PortRefused(detail) => {
+                    let refused = {
+                        let detail = detail.clone();
+                        Box::new(move || SupervisorError::PortInUse(detail.clone()))
+                    };
+                    (ExitClass::PortInUse, "not starting", detail, refused)
+                }
+                Launched::Failed(err) => {
+                    let (kind, text) = (err.kind(), err.to_string());
+                    let refused = Box::new(move || {
+                        SupervisorError::Spawn(io::Error::new(kind, text.clone()))
+                    });
+                    (
+                        ExitClass::SpawnFailed,
+                        "could not start",
+                        err.to_string(),
+                        refused,
+                    )
                 }
             };
-            let refused = || SupervisorError::PortInUse(detail.clone());
-            let class = ExitClass::PortInUse;
-            return self.refuse(
-                class,
-                "not starting",
-                detail.clone(),
-                start_replies,
-                refused,
-            );
-        }
-
-        let spawned = match prepared {
-            Err(err) => Err(err),
-            Ok(prepared) => self
-                .spawner
-                .spawn(self.config.command.clone())
-                .await
-                .map(|spawned| (spawned, prepared)),
-        };
-        match spawned {
-            Ok((spawned, (listeners, commit, expected_sha256))) => {
-                self.install_run(spawned, &listeners, commit, expected_sha256, start_replies)
+        match stop {
+            // Nothing ran, and the stop sent meanwhile is done: the node stays as it was.
+            Some(replies) => {
+                let program = self.program();
+                self.note(format!("{what} {program}: {detail}"));
+                for reply in start_replies {
+                    let _ = reply.send(Err(SupervisorError::Cancelled));
+                }
+                for reply in replies {
+                    let _ = reply.send(());
+                }
             }
-            Err(err) => {
-                let refused =
-                    || SupervisorError::Spawn(io::Error::new(err.kind(), err.to_string()));
-                let class = ExitClass::SpawnFailed;
-                self.refuse(
-                    class,
-                    "could not start",
-                    err.to_string(),
-                    start_replies,
-                    refused,
-                );
-            }
+            None => self.refuse(class, what, detail, start_replies, refused),
         }
     }
 
@@ -1107,6 +1168,19 @@ impl Actor {
             }
             self.note("a start waiting for a stale zebrad was cancelled by a stop".to_string());
         }
+        if let Some(pending) = self.pending_launch.as_mut() {
+            // The last command wins here too: the starts end now, and the zebrad the launch
+            // spawns is stopped at once.
+            for reply in pending.start_replies.drain(..) {
+                let _ = reply.send(Err(SupervisorError::Cancelled));
+            }
+            let first = pending.stop.is_none();
+            pending.stop.get_or_insert_with(Vec::new).extend(replies);
+            if first {
+                self.note("a start being prepared was cancelled by a stop".to_string());
+            }
+            return;
+        }
         if let Some(run) = self.run.as_mut() {
             match &mut run.state {
                 RunState::Starting | RunState::Running if run.exit_seen => {
@@ -1202,12 +1276,19 @@ impl Actor {
         self.shutdown_replies
             .get_or_insert_with(Vec::new)
             .extend(reply);
-        let waiting = self.pending_start.drain(..).map(|(_, reply)| reply).chain(
-            self.pending_stale
-                .take()
-                .into_iter()
-                .flat_map(|p| p.start_replies),
-        );
+        let launching = (self.pending_launch.as_mut())
+            .map(|pending| std::mem::take(&mut pending.start_replies));
+        let waiting = self
+            .pending_start
+            .drain(..)
+            .map(|(_, reply)| reply)
+            .chain(
+                self.pending_stale
+                    .take()
+                    .into_iter()
+                    .flat_map(|p| p.start_replies),
+            )
+            .chain(launching.into_iter().flatten());
         for reply in waiting {
             let _ = reply.send(Err(SupervisorError::Closed));
         }
@@ -1296,7 +1377,8 @@ impl Actor {
                 let _ = reply.send(Err(SupervisorError::Spawn(io::Error::other(why))));
             }
         }
-        if self.run.is_none() && self.revive.is_none() {
+        // A launch under way schedules its own revive if it is refused (`Self::refuse`).
+        if self.run.is_none() && self.pending_launch.is_none() && self.revive.is_none() {
             let class = match self.status.borrow().phase {
                 Phase::Failed { class } => class,
                 _ => ExitClass::Crash,
@@ -1353,6 +1435,7 @@ impl Actor {
                 self.on_stale_terminated(pid, alive).await
             }
             ChildEvent::StaleGone { pid } => self.on_stale_gone(pid),
+            ChildEvent::Launched { id, outcome } => self.on_launched(id, outcome),
             // The status names run `run` until the next spawn, also once it has exited.
             ChildEvent::Built { run, build } => match build {
                 Ok(build) => {
@@ -1723,6 +1806,62 @@ impl Actor {
 /// `refusal` ([`super::refusal`] outside tests), and why. While one is in use and `wait` has not
 /// passed, they are probed again every [`PORT_RETRY_INTERVAL`]; a port the system refuses is
 /// not waited for.
+/// A launch's work off the actor loop ([`Actor::launch`]): checks a release's program
+/// (`release`, its binary and tag) is still the one Zeal verified and runs the pre-spawn `step`,
+/// both on a blocking thread; fails when a port it gives is taken, probed again for up to
+/// `port_wait`; then spawns `command` on `spawner`.
+async fn prepare_and_spawn(
+    release: Option<(PathBuf, String)>,
+    step: Option<BeforeSpawn>,
+    options: StartOptions,
+    port_wait: Duration,
+    spawner: Spawner,
+    command: crate::process::ZebradCommand,
+) -> Launched {
+    let prepared = tokio::task::spawn_blocking(move || {
+        let (commit, expected_sha256) = match release {
+            Some((binary, tag)) => {
+                let (commit, sha256) = check_release(&binary, &tag)?;
+                (commit, Some(sha256))
+            }
+            None => (None, None),
+        };
+        // The step logs what fails in it; zebrad starts all the same.
+        let listeners = step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options));
+        Ok((listeners, commit, expected_sha256))
+    })
+    .await
+    .unwrap_or_else(|err| {
+        Err(io::Error::other(format!(
+            "the start could not be prepared: {err}"
+        )))
+    });
+    let (listeners, commit, expected_sha256) = match prepared {
+        Ok(prepared) => prepared,
+        Err(err) => return Launched::Failed(err),
+    };
+    if let Some((taken, refusal)) = first_taken(&listeners, port_wait, super::refusal).await {
+        let (role, addr) = (taken.role.label(), taken.addr);
+        return Launched::PortRefused(match refusal {
+            Refusal::InUse => {
+                format!("the {role} port {addr} is already in use by another program")
+            }
+            Refusal::Denied => {
+                format!("the system does not let Zeal's nodes use the {role} port {addr}")
+            }
+        });
+    }
+    match spawner.spawn(command).await {
+        Ok(spawned) => Launched::Spawned {
+            spawned,
+            listeners,
+            commit,
+            expected_sha256,
+        },
+        Err(err) => Launched::Failed(err),
+    }
+}
+
 async fn first_taken(
     listeners: &[Listener],
     wait: Duration,

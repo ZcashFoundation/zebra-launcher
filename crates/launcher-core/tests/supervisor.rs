@@ -1329,6 +1329,61 @@ fn the_port_probe_sees_a_socket_that_holds_the_address() {
     drop(holder);
 }
 
+/// A start's preparation that hangs (here its pre-spawn step, as a program or data folder on a
+/// share that stopped answering does) no longer holds the supervisor: its history and a stop
+/// are answered meanwhile. The stop cancels the start, and the zebrad spawned once the step
+/// returns is stopped at once (review wave R43).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_start_preparation_does_not_hold_the_supervisor() {
+    let mut fx = fixture("ok");
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (released, rpc) = (Arc::clone(&release), fx.rpc);
+    fx.config.before_spawn = Some(BeforeSpawn(Arc::new(move |_| {
+        let until = std::time::Instant::now() + LIMIT;
+        while !released.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vec![rpc]
+    })));
+    let handle = fx.spawn();
+    let start = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.start().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Far within the step's hang.
+    let soon = Duration::from_secs(2);
+    let history = tokio::time::timeout(soon, handle.history_since(0)).await;
+    history
+        .expect("the history is answered while the start prepares")
+        .expect("the supervisor runs");
+    let stop = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.stop().await }
+    });
+    let started = tokio::time::timeout(soon, start)
+        .await
+        .expect("the stop cancels the start at once")
+        .expect("the start task ends");
+    assert!(
+        matches!(started, Err(SupervisorError::Cancelled)),
+        "{started:?}"
+    );
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    within(stop)
+        .await
+        .expect("the stop task ends")
+        .expect("stopped");
+    let status = wait_phase(&handle, |phase| *phase == Phase::Stopped).await;
+    assert!(
+        status.last_exit.as_ref().is_some_and(|exit| exit.requested),
+        "{status:?}"
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     let mut fx = fixture("ok");
