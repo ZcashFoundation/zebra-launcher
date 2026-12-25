@@ -41,7 +41,7 @@ pub enum NodeLayout {
 #[serde(rename_all = "snake_case")]
 pub enum PeerCache {
     /// Not decided yet: the node was saved before Zeal set the key. Loading
-    /// the list decides (`crate::herd::peers::adopt`), and until then the key
+    /// the list decides (`crate::settings::peer_cache::adopt`), and until then the key
     /// stays as written.
     #[default]
     Undecided,

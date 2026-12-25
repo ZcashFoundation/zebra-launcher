@@ -207,10 +207,10 @@ files are brought up to date and its actors started in
   file among every zebrad of the user, so each node's `network.cache_dir` is managed: the
   node's own folder (`NodePaths::data_dir`: the launcher's data directory for the first
   node, `<data>/nodes/<id>` for the others), where zebra-network keeps
-  `network/<net>.peers` (`herd::peers::peer_file`). `NodeSpec.peer_cache` says who sets the
+  `network/<net>.peers` (`settings::peer_cache::peer_file`). `NodeSpec.peer_cache` says who sets the
   key: Zeal (`own`), or the node's own `zebrad.toml` (`kept`) for a node saved before Zeal
   set it whose file said `false` or named a folder. Loading the node list decides once for
-  every node saved without the field (`herd::peers::adopt`): no key or `true` becomes the
+  every node saved without the field (`settings::peer_cache::adopt`): no key or `true` becomes the
   node's own folder, starting from a copy of the shared file in zebrad's default cache
   folder (made once, never over an existing file; the app passes that folder to
   `SettingsStore::open_in`), and the decision is written back. A node with an

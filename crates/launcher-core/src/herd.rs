@@ -1,9 +1,7 @@
 //! The nodes Zeal runs together (docs/HERD.md): the agreement actors that compare the nodes'
-//! chains ([`agreement`]), the probes they ask ([`tips`]) and each node's own peer files
-//! ([`peers`]).
+//! chains ([`agreement`]) and the probes they ask ([`tips`]).
 
 pub mod agreement;
-pub mod peers;
 pub mod tips;
 
 #[cfg(test)]

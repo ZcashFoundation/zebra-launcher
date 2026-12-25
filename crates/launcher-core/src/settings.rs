@@ -24,8 +24,10 @@ pub use launcher_types::{MAX_STOP_GRACE_SECS, MIN_STOP_GRACE_SECS, STOP_GRACE_SE
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub mod peer_cache;
+
 use crate::{
-    config, fsutil, herd,
+    config, fsutil,
     http::DEFAULT_ADDR,
     nodes::{self, NodeListError, NodeSpec, PeerCache},
     paths::Paths,
@@ -236,7 +238,7 @@ impl SettingsStore {
     ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
-    /// ([`herd::peers::adopt`]); [`Self::open_in`] also copies zebrad's
+    /// ([`peer_cache::adopt`]); [`Self::open_in`] also copies zebrad's
     /// shared peer file into the node's own folder.
     pub fn open(paths: &Paths) -> Result<SettingsHandle, SettingsError> {
         Self::open_in(paths, None, Mode::Desktop)
@@ -455,7 +457,7 @@ fn parse(
     drop_bad_ports(&mut nodes);
     check(&nodes, mode)?;
     for node in &mut nodes {
-        let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
+        let decided = peer_cache::adopt(node, paths, zebra_cache_dir);
         if decided != node.peer_cache {
             node.peer_cache = decided;
             migrated = true;
@@ -992,7 +994,7 @@ mod tests {
     async fn nodes_saved_before_get_their_own_peer_cache_unless_their_file_says_otherwise() {
         let (dir, paths) = paths();
         let shared = dir.path().join("cache/zebra");
-        let shared_file = herd::peers::peer_file(&shared, Network::Mainnet);
+        let shared_file = peer_cache::peer_file(&shared, Network::Mainnet);
         fs::create_dir_all(shared_file.parent().expect("parent")).expect("mkdir");
         fs::write(&shared_file, "[\"192.0.2.7:8233\"]").expect("shared peers");
         // A version 2 node whose zebrad.toml turns the peer cache off keeps it off.
@@ -1043,7 +1045,7 @@ mod tests {
             Some(folder.as_path())
         );
         assert_eq!(
-            fs::read_to_string(herd::peers::peer_file(&folder, Network::Mainnet)).expect("copied"),
+            fs::read_to_string(peer_cache::peer_file(&folder, Network::Mainnet)).expect("copied"),
             "[\"192.0.2.7:8233\"]"
         );
         // The decision is written back, so it is made once.
