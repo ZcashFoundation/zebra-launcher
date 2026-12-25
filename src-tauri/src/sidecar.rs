@@ -27,8 +27,11 @@ pub const SIDECAR_NAME: &str = "zeal-zebrad";
 /// wrong the supervisor reports the spawn failure to the user. Found, and in
 /// an AppImage copied out, once per channel while Zeal runs: the bundled files
 /// do not change meanwhile and the app has one data directory, so a start
-/// does not compare the sidecar with its copy again. Callers that ask at once
-/// wait for the first one's answer.
+/// does not compare the sidecar with its copy again. Callers that ask before
+/// the first answer is kept each find it, and in an AppImage each copy out and
+/// prune older copies: safe, as each copy writes a temporary file of its own
+/// and renames it over an identical binary ([`copy_out`]), and the pruning
+/// keeps this version's folder.
 pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
     let resolved = &RESOLVED[index(channel)];
     if let Some(cached) = resolved.get() {
