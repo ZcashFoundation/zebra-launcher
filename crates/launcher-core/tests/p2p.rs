@@ -731,6 +731,37 @@ mod crawler {
         crawler.off().await;
     }
 
+    /// An own node restarting leaves no Mainnet version for a poll or so. The crawl pauses,
+    /// but its listener connections stay open: closing them rested each sampled IP for 6 h
+    /// (review wave R49). Only the daily budget closes them.
+    #[tokio::test]
+    async fn a_short_gap_in_the_own_nodes_keeps_the_listener_connections() {
+        let a = fake::node(at(32, 0), zebra).await;
+        let port = a.at.port();
+        let b = fake::node(at(33, port), zebra).await;
+        let peers: Vec<SocketAddr> = (40..47).map(|x| at(x, port)).collect();
+        let mut crawler = start(&[a.at, b.at], port, mainnet(fake::HEIGHT, &peers));
+        crawler.view(|layer| layer.sample[0] == 2).await;
+        let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
+        until("the probes kept as listener connections", listening).await;
+
+        crawler.own.send_replace(Arc::new(OwnNet::default()));
+        sleep(ms(500)).await;
+        crawler
+            .own
+            .send_replace(Arc::new(mainnet(fake::HEIGHT, &peers)));
+        sleep(ms(300)).await;
+        assert!(
+            listening(),
+            "open: A {}, B {}; accepted: A {}, B {}",
+            a.open(),
+            b.open(),
+            a.accepted(),
+            b.accepted()
+        );
+        crawler.off().await;
+    }
+
     #[tokio::test]
     async fn mainnet_is_crawled_only_while_an_own_node_runs_there() {
         let a = fake::node(at(50, 0), zebra).await;

@@ -86,8 +86,9 @@ nodes, starts at most one connection, and closes the listener connections that a
 publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
 table changes. Its schedule keeps a monotonic clock, so a step of the system clock (an NTP or
 VM resync) moves no due time; the UTC day of the daily budget, the times that answers claim and
-the times shown follow the system clock. While it may not run, it dials nothing and the
-listener closes.
+the times shown follow the system clock. While it may not run, it dials nothing; the
+listener connections close only for the daily budget, since a closed one rests its IP for
+6 h and an own node restarting leaves its peer list empty for a poll or so.
 Turning crawling off stops and joins the thread, and drops everything it found; only the counts
 of Zeal's own P2P bytes, dials and requests stay. Off and on again, however quickly, starts a
 fresh crawl.

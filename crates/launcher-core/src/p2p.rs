@@ -344,13 +344,15 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], wall);
                 io.counters.keep_budget_day(crawl.budget_day());
                 let paused = crawl.paused;
-                // Mainnet with no version (no Running own node, or one with no list) is paused too.
-                crawl.paused |= mainnet.is_none();
+                // Before the pause below: only the budget closes the listener connections, as a
+                // closed one rests its IP 6 h, and an own node restarting leaves a short gap.
                 let gone = crawl.close(now);
                 dials.retain(|_, (dial, task)| match dial {
                     Dial::Listen { id, .. } if gone.contains(id) => { task.abort(); false }
                     _ => true,
                 });
+                // Mainnet with no version (no Running own node, or one with no list) is paused too.
+                crawl.paused |= mainnet.is_none();
                 if let Some((version, start_height)) = mainnet {
                     if seeded.is_none_or(|at: u64| now >= at.saturating_add(RESEED)) {
                         seeded = Some(now);
