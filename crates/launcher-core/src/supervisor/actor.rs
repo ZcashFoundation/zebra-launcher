@@ -70,7 +70,8 @@ fn check_release(_: &Path, _: &str) -> io::Result<(Option<String>, String)> {
 
 /// Longer lines are truncated; zebrad's are a few hundred bytes.
 const MAX_LINE_BYTES: usize = 64 * 1024;
-/// How long to wait for a stale zebrad to exit after terminating it.
+/// How long to wait for a stale zebrad to exit after killing it, once it outlived the stop
+/// grace period after its termination request ([`Actor::terminate_stale`]).
 const STALE_KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long a start that terminated a stale zebrad gives the ports it held to be released before
 /// one still in use fails the start ([`first_taken`]). Windows only: there a port a process
@@ -108,8 +109,8 @@ enum ChildEvent {
         run: u64,
         status: io::Result<std::process::ExitStatus>,
     },
-    /// The stale zebrad `pid` was asked to stop [`STALE_KILL_WAIT`] ago;
-    /// `alive` says whether it is still there.
+    /// The stale zebrad `pid` was asked to stop, and killed if it outlived the stop grace
+    /// period; `alive` says whether it is still there.
     StaleTerminated {
         pid: u32,
         alive: bool,
@@ -723,7 +724,7 @@ impl Actor {
     /// Checks off the actor loop, every [`STALE_WATCH_INTERVAL`], whether the
     /// stale zebrad `pid` is still alive; once it is gone,
     /// [`ChildEvent::StaleGone`] takes it off the status. It can exit by
-    /// itself, be ended outside the launcher, or outlive [`STALE_KILL_WAIT`].
+    /// itself, be ended outside the launcher, or outlive its kill ([`STALE_KILL_WAIT`]).
     fn watch_stale(&mut self, pid: u32) {
         if let Some((watched, task)) = &self.stale_watch {
             if *watched == pid && !task.is_finished() {
@@ -778,8 +779,9 @@ impl Actor {
     }
 
     /// Asks the stale zebrad to stop and waits for it off the actor loop, so
-    /// commands keep being answered meanwhile; the outcome arrives as
-    /// [`ChildEvent::StaleTerminated`].
+    /// commands keep being answered meanwhile: for the stop grace period, as a
+    /// stop gives zebrad to shut down, then it is killed and waited for up to
+    /// [`STALE_KILL_WAIT`]. The outcome arrives as [`ChildEvent::StaleTerminated`].
     fn terminate_stale(
         &mut self,
         stale: StaleProcess,
@@ -791,10 +793,20 @@ impl Actor {
             tracing::warn!(?err, pid, "could not terminate stale zebrad");
         }
         let tx = self.child_tx.clone();
+        let grace = self.config.stop_grace;
         tokio::spawn(async move {
-            let deadline = Instant::now() + STALE_KILL_WAIT;
-            while pidfile::is_alive(pid) && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let gone_within = async |wait: Duration| {
+                let deadline = Instant::now() + wait;
+                while pidfile::is_alive(pid) && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                !pidfile::is_alive(pid)
+            };
+            if !gone_within(grace).await {
+                if let Err(err) = pidfile::kill(pid) {
+                    tracing::warn!(?err, pid, "could not kill stale zebrad");
+                }
+                gone_within(STALE_KILL_WAIT).await;
             }
             let alive = pidfile::is_alive(pid);
             let _ = tx.send(ChildEvent::StaleTerminated { pid, alive }).await;

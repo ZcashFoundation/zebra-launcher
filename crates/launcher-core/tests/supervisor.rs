@@ -1778,12 +1778,16 @@ fn an_unreadable_process_of_the_same_user_is_not_stale() {
     assert!(!path.exists(), "the entry is removed");
 }
 
+/// R18: a stale zebrad that took more than 5 s to exit after `SIGTERM` failed the start
+/// with `StaleProcess`, and the user had to click again. It now gets the node's stop grace
+/// period, as a stop gives zebrad, and is then killed, and the start goes ahead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
-    let fx = fixture("ok");
+    let mut fx = fixture("ok");
+    fx.config.stop_grace = Duration::from_secs(3);
     // A left-behind zebrad that ignores the termination request, so the
-    // supervisor waits the whole stale-kill period for it (on Unix; Windows
-    // terminates it outright).
+    // supervisor waits the whole grace period for it, then kills it (on Unix;
+    // Windows terminates it outright).
     let mut orphan = Command::new(fake_zebrad())
         .args([
             "-c",
@@ -1815,6 +1819,10 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         &fake_zebrad(),
     )
     .expect("write pidfile");
+    // The test process is the orphan's parent: reap it once it dies, or it would linger as a
+    // zombie that `is_alive` still reports. On a thread of its own, killed if the test fails,
+    // so a failure cannot leave the runtime waiting for it.
+    let mut orphan = Reaped::new(orphan);
 
     let handle = fx.spawn();
     let starter = {
@@ -1830,7 +1838,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
-    // orphan (which ignores SIGTERM) and must answer well within STALE_KILL_WAIT; on Windows
+    // orphan (which ignores SIGTERM) and must answer well within the grace period; on Windows
     // the termination is immediate and the actor may be busy starting zebrad, which a cold
     // process spawn can make slow, after probing the RPC port the orphan held until the
     // system released it (up to 2 s).
@@ -1857,31 +1865,53 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     #[cfg(windows)]
     let _ = &history;
 
+    // Killed after the grace period on Unix; on Windows not refused for the RPC port the
+    // orphan held: the start waited for it to be released.
     let result = within(starter).await.expect("task");
-    if cfg!(unix) {
-        assert!(
-            matches!(result, Err(SupervisorError::StaleProcess(ref s)) if s.pid == orphan_pid),
-            "{result:?}"
-        );
-        assert_eq!(
-            handle.status().stale.as_ref().map(|s| s.pid),
-            Some(orphan_pid)
-        );
-    } else {
-        // Not refused for the RPC port the orphan held: the start waited for it to be released.
-        result.expect("the stale zebrad was terminated");
-    }
-    // It exits after the wait gave up on it: no longer shown as running.
-    orphan.kill().expect("kill orphan");
-    orphan.wait().expect("reap orphan");
-    wait_status(
-        &handle,
-        STALE_GONE_LIMIT,
-        "the exited stale zebrad to be forgotten",
-        |s| s.stale.is_none(),
-    )
-    .await;
+    result.expect("the stale zebrad was terminated and the start went ahead");
+    assert_eq!(handle.status().phase, Phase::Running);
+    assert_eq!(handle.status().stale, None);
+    orphan.join().expect("orphan reaped");
+    assert!(!pidfile::is_alive(orphan_pid));
     within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A child reaped on a thread of its own, and killed when dropped before it ended.
+struct Reaped {
+    pid: u32,
+    reaper: Option<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>>,
+}
+
+impl Reaped {
+    fn new(mut child: std::process::Child) -> Self {
+        let pid = child.id();
+        let reaper = std::thread::spawn(move || child.wait());
+        Reaped {
+            pid,
+            reaper: Some(reaper),
+        }
+    }
+
+    /// Waits for the child, which has ended or is ending, to be reaped.
+    fn join(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let reaper = self.reaper.take().expect("joined once");
+        reaper.join().expect("the reaper thread does not panic")
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // Still unreaped, so the pid is still the child's.
+        if self.reaper.as_ref().is_some_and(|reaper| !reaper.is_finished()) {
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(self.pid) {
+                let pid = nix::unistd::Pid::from_raw(pid);
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            #[cfg(windows)]
+            let _ = pidfile::terminate(self.pid);
+        }
+    }
 }
 
 /// On Windows a port a terminated stale zebrad listened on can still be refused for a moment

@@ -89,6 +89,19 @@ pub(crate) fn terminate_pid(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Ends a process the launcher did not start outright: `SIGKILL` on Unix, `TerminateProcess`
+/// on Windows, as [`terminate_pid`] already does there.
+pub(crate) fn kill_pid(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::kill_pid(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows::terminate_pid(pid)
+    }
+}
+
 /// How many running zebrads [`launched_here`] knows at once: far more than a
 /// launcher runs, with room for the tests, which run many supervisors in one
 /// process. Beyond it a zebrad is not known, as before the table existed.
