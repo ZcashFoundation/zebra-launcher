@@ -41,7 +41,7 @@ pub enum Outcome<T> {
 
 /// The block hashes known of each node's best chain. Answers well below a node's old and new
 /// tips outlive the round; the rest are dropped when the node's tip changes, and all of them
-/// when the node is left out of a round.
+/// when the node is left out of a round or starts a run no round saw ([`Answers::forget`]).
 #[derive(Clone, Debug, Default)]
 pub struct Answers {
     hashes: BTreeMap<(NodeId, u32), String>,
@@ -89,6 +89,13 @@ impl Answers {
         if self.hashes.len() > MAX_ANSWERS {
             self.hashes.clear();
         }
+    }
+
+    /// Drops every answer kept for `node`, whose run changed with no round to see it: its
+    /// chain may differ deep down, as with another data folder.
+    pub fn forget(&mut self, node: &NodeId) {
+        self.hashes.retain(|(owner, _), _| owner != node);
+        self.read_under.remove(node);
     }
 
     /// Records an answer. A hash is kept; anything else fails the probe for this round.

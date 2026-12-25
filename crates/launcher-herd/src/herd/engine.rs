@@ -284,10 +284,12 @@ impl Engine {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
                 // Another run than the last round saw: the one before ended with no round to
                 // see it, while the network had too few running nodes for rounds or within
-                // one round's coalescing. It ends now.
+                // one round's coalescing. It ends now, with the answers kept for it.
                 if memory.run != fact.started_at {
                     if memory.run.is_some() {
                         memory.end_unseen_run();
+                        self.answers.forget(&fact.id);
+                        self.split_answers.forget(&fact.id);
                     }
                     memory.run = fact.started_at;
                 }

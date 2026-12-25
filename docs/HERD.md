@@ -366,7 +366,8 @@ probes never queue behind the monitor's poll. In the steady state a round costs 
 tip changes, an answer stays only if it is that far below the old tip too: between two rounds
 a node can reorganize and then climb past an answer it gave on the chain it left. A node left
 out of a round (stopped, restarting, not answering or set aside) loses its answers, since its
-chain may change while it is away, for example with another data folder.
+chain may change while it is away, for example with another data folder; so does a node whose
+run started with no round to see it (its start time changed).
 
 ### The fork search
 
