@@ -159,7 +159,8 @@ impl Series {
         }
     }
 
-    /// Notes how a write went: a failure starts a streak, logged once; a success ends it.
+    /// Notes how an append of the tier files (or their opening) went: a failure starts a
+    /// streak, logged once; a success ends it.
     ///
     /// A file or folder not found means the history was deleted behind the store (by hand, or
     /// by a forget the Recorder never got): the store and the rings are dropped, so the next
@@ -178,6 +179,15 @@ impl Series {
                 }
                 self.failed(err, now);
             }
+        }
+    }
+
+    /// Notes how a write of `node.json` or `runs.jsonl` went: a failure starts a streak, or
+    /// joins it, as [`Self::wrote`]'s; a success does not end it, since the tier appends,
+    /// which hold the rows, may still fail.
+    pub fn noted(&mut self, result: io::Result<()>, now: u64) {
+        if let Err(err) = result {
+            self.wrote(Err(err), now);
         }
     }
 
@@ -789,7 +799,7 @@ impl NodeSeries {
             && let Some(store) = &mut self.series.store
             && let Some(noted) = store.note_network(self.feed.network, t)
         {
-            self.series.wrote(noted, t);
+            self.series.noted(noted, t);
         }
         for message in closed {
             self.on_closed(message, t);
@@ -966,7 +976,7 @@ impl NodeSeries {
                 started_at: unix_secs(live.spawned_at),
                 h0: self.last_height,
             });
-            self.series.wrote(result, now);
+            self.series.noted(result, now);
         }
     }
 
@@ -991,7 +1001,7 @@ impl NodeSeries {
             exact: live.closing.unwrap_or(false),
             build: std::mem::take(&mut self.run_build),
         });
-        self.series.wrote(ended.map(|_| ()), now);
+        self.series.noted(ended.map(|_| ()), now);
         self.last_closed = Some(live.run);
         self.last_closed_spawn = self.last_closed_spawn.max(Some(live.spawned_at));
         self.rq_mark = self.view.requests;
@@ -1111,7 +1121,7 @@ impl ZealSeries {
                         started_at: unix_secs(started),
                         h0: None,
                     });
-                    self.series.wrote(result, t);
+                    self.series.noted(result, t);
                 }
                 Live::new(0, started)
             }
@@ -1163,7 +1173,7 @@ impl ZealSeries {
             exact: true,
             build: RunBuild::default(),
         });
-        self.series.wrote(result.map(|_| ()), now);
+        self.series.noted(result.map(|_| ()), now);
         self.live = None;
     }
 }

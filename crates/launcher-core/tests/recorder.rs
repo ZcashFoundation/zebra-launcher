@@ -3541,6 +3541,38 @@ fn write_failures_are_logged_once_per_streak() {
     assert!(failing_since(&recorder).is_some());
 }
 
+/// Review wave R25: a `node.json` write that worked, at each run's start or end, cleared the
+/// streak of failed tier appends, so a node that restarted more often than ZEAL ERROR
+/// `recorder`'s hold never raised it while its rows were dropped. Only an append that works
+/// ends the streak now.
+#[test]
+fn a_node_json_write_that_works_does_not_end_a_streak_of_failed_appends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let blocker = node.files.dir.join(Tier::TenSeconds.file_name(T0));
+    let failing_since = |recorder: &Recorder| recorder.latest().borrow().failing_since;
+    recorder.tick_at(at(T0));
+    assert_eq!(failing_since(&recorder), None);
+
+    // The day's 10 s file cannot be written: a folder took its name.
+    fs::remove_file(&blocker).expect("the day's file was written");
+    fs::create_dir(&blocker).expect("a folder in its place");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(failing_since(&recorder), Some(T0 + 10));
+
+    // A run starts: its note in `node.json` is written.
+    node.probe.send_replace(Some(probe(1, T0 + 15)));
+    node.sample(sample(1, T0 + 15, T0 + 20, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 20));
+    let open: serde_json::Value =
+        serde_json::from_slice(&fs::read(&node.files.node_json).expect("node.json"))
+            .expect("node.json parses");
+    assert!(!open["open_run"].is_null(), "{open}");
+    assert_eq!(failing_since(&recorder), Some(T0 + 10));
+}
+
 /// `len` bytes that do not compress, written and synced to `path`, whose folders are made.
 fn write_incompressible(path: &Path, offset: u64, len: usize) {
     use std::io::{Seek, SeekFrom, Write};

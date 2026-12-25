@@ -947,7 +947,8 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
      day before (`Recent`), each node's ready window (`ready`, below), and `failing_since`,
-     the start of the oldest streak of failed writes, for an alert. The rows from before are picked by their times, and only among
+     the start of the oldest streak of failed writes, for an alert: only an append of a
+     series' tier files that works ends its streak, not a write of its `node.json`. The rows from before are picked by their times, and only among
      those taken since the clock last stepped back: after a step back the older rows'
      times no longer tell their age, so each is empty until the rows since reach that far.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
