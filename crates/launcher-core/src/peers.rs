@@ -102,7 +102,7 @@ pub struct PeerSample {
     pub churn: [u32; 4],
     /// The last [`STALE_AFTER`] polls failed: the counts are old, and the list is dropped.
     pub stale: bool,
-    /// The last good list in numbers, which the website may serve.
+    /// The last good list in numbers.
     pub counts: PeerCounts,
     /// The p50 and p90 of the last good list's ping times, in ms; `None` when no peer has one.
     pub rtt_ms: Option<[u16; 2]>,
