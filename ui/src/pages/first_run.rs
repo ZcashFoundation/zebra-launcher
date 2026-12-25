@@ -3,9 +3,10 @@
 //! which the backend does not start at launch until then. The network and the data folder
 //! chosen here are the first node's (`update_node`, `choose_data_dir`).
 //!
-//! Steps: welcome, data location and network, update mode, and notes (firewall prompt, logs). [`Wizard`] holds the choices and makes the backend calls; each step's body is
-//! a plain function over it, and [`FirstRun`] is the shell: the step count, the title, the
-//! error line and the Back, Next and Finish footer, which saves what a step chose.
+//! Steps: welcome, data location and network, update mode, and notes (firewall prompt, logs).
+//! [`Wizard`] holds the choices and makes the backend calls; each step's body is a plain
+//! function over it, and [`FirstRun`] is the shell: the step count, the title, the error line
+//! and the Back, Next and Finish footer, which saves what a step chose.
 
 use launcher_types::{FirstRunInfo, Network, NodeUpdate, OpenTarget, Phase, Settings, UpdateMode};
 use leptos::{prelude::*, task::spawn_local};

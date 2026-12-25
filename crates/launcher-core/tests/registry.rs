@@ -1259,8 +1259,8 @@ fn measured(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// A user who keeps the chain on another disk through a link at `<data folder>/state`, or
-/// whose legacy import moved a linked `state` to `<data folder>/state/state`: the machine
-/// sampler reads the volume the chain is on, not the data folder's.
+/// who moved a linked `state` to `<data folder>/state/state` by hand: the machine sampler
+/// reads the volume the chain is on, not the data folder's.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_volume_read_for_a_node_is_the_one_its_chain_state_is_on() {
