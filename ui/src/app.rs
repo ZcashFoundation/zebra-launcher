@@ -784,6 +784,8 @@ struct PageClock {
     hidden_by_zeal: StoredValue<bool>,
     /// When the page was shown again, until a tick lands or [`SHOW_HOLD`] passes.
     shown_at: StoredValue<Option<SystemTime>>,
+    /// When the page was hidden, until it is shown again.
+    hidden_at: StoredValue<Option<SystemTime>>,
     /// When the computer last woke from a sleep: [`AppState::woke_at`].
     woke_at: RwSignal<Option<SystemTime>>,
     /// The clocks at the last [`PageClock::wake_check`].
@@ -801,6 +803,7 @@ impl PageClock {
             shown,
             hidden_by_zeal: StoredValue::new(false),
             shown_at: StoredValue::new(None),
+            hidden_at: StoredValue::new(None),
             woke_at,
             read: StoredValue::new(None),
         }
@@ -811,7 +814,8 @@ impl PageClock {
     /// sleep makes `now` the wake, as the herd's `wake_check` finds one: a step much longer by
     /// the wall clock than by the monotonic clock, which stops in a sleep on Linux and macOS;
     /// or, the page shown throughout, a step of [`WAKE_GAP`] or more by the monotonic clock,
-    /// which counts a sleep on Windows. A sleep while the page is hidden goes unnoticed there.
+    /// which counts a sleep on Windows. A sleep while the page is hidden goes unnoticed there:
+    /// [`Self::set`] takes a show after a hide of [`WAKE_GAP`] or more as a wake instead.
     fn wake_check(self, now: SystemTime, mono: Duration) {
         let shown = !self.hidden();
         if let Some(last) = self.read.get_value() {
@@ -861,6 +865,8 @@ impl PageClock {
     }
 
     /// Shown at `now` unless either report says hidden: the clock then waits for the tick.
+    /// Shown after a hide of [`WAKE_GAP`] or more, the computer may have slept meanwhile where
+    /// the monotonic clock counts a sleep (Windows), which no step can tell: `now` is a wake.
     fn set(self, page_hidden: bool, hidden_by_zeal: bool, now: SystemTime) {
         let shown = !page_hidden && !hidden_by_zeal;
         if self.shown.get_untracked() != shown {
@@ -868,7 +874,19 @@ impl PageClock {
         }
         if shown {
             self.shown_at.set_value(Some(now));
+            let hidden_at = self.hidden_at.get_value();
+            self.hidden_at.set_value(None);
+            if hidden_at.is_some_and(|hidden| {
+                now.duration_since(hidden)
+                    .is_ok_and(|hidden_for| hidden_for >= WAKE_GAP)
+            }) {
+                self.woke_at.set(Some(now));
+            }
         } else {
+            // No wake on the website, whose server never slept ([`Self::wake_check`]'s caller).
+            if self.hidden_at.get_value().is_none() && !backend::is_web() {
+                self.hidden_at.set_value(Some(now));
+            }
             // A hidden page's steps are far apart, which is no sleep.
             self.read.update_value(|read| {
                 if let Some(read) = read {
@@ -1819,14 +1837,26 @@ pub(crate) mod tests {
             clock.wake_check(at(woke), mono(12 + 2 * HOUR));
             assert_eq!(woke_at.get_untracked(), Some(at(woke)));
 
-            // Minimized for an hour without a sleep, the hidden page's steps far apart: no wake.
+            // Minimized for under a minute: the hidden page's steps far apart are no wake.
             let mono_base = 12 + 2 * HOUR;
             clock.page(true, at(woke + 1));
+            clock.wake_check(at(woke + 30), mono(mono_base + 30));
+            clock.page(false, at(woke + 50));
+            clock.wake_check(at(woke + 50), mono(mono_base + 50));
+            clock.wake_check(at(woke + 51), mono(mono_base + 51));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke)));
+            // R16: hidden to the tray on Windows for an hour, where the monotonic clock counts
+            // a sleep and a hidden page's steps tell nothing: the show is a wake, as a sleep
+            // may have passed (a long hide without one only restarts the silence timers).
+            let woke = woke + 51;
+            let mono_base = mono_base + 51;
+            clock.window(false, false, at(woke + 1));
             clock.wake_check(at(woke + 600), mono(mono_base + 600));
-            clock.page(false, at(woke + HOUR));
+            clock.window(true, false, at(woke + HOUR));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke + HOUR)));
             clock.wake_check(at(woke + HOUR), mono(mono_base + HOUR));
             clock.wake_check(at(woke + HOUR + 1), mono(mono_base + HOUR + 1));
-            assert_eq!(woke_at.get_untracked(), Some(at(woke)));
+            assert_eq!(woke_at.get_untracked(), Some(at(woke + HOUR)));
             // Hidden through a sleep where the monotonic clock stops: its first step finds it.
             clock.page(true, at(woke + HOUR + 2));
             clock.wake_check(at(woke + 9 * HOUR), mono(mono_base + HOUR + 60));
