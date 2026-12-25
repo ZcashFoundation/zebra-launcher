@@ -667,8 +667,9 @@ and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
 
 - **No graceful stop on Windows:** zebrad there only handles Ctrl-C, which a
   console-less GUI parent cannot deliver reliably, so a stop is a hard stop: zebrad is
-  terminated without running its shutdown (no `stopping zebrad` lines), and the UI does
-  not label it differently.
+  terminated without running its shutdown (no `stopping zebrad` lines). The supervisor
+  reports it as `Status::stop_is_graceful` false, and the UI marks it "hard stop: zebrad gets
+  no shutdown" in the Stopping verdict, the events and the node's details.
 - **Windows Job Object:** one per zebrad, created with `CREATE_SUSPENDED` → assign →
   resume, as `zebra-test`'s `process_group/windows.rs` does. The launcher itself is never
   in a job (that would kill the NSIS updater and browsers it opened). `KILL_ON_JOB_CLOSE`
