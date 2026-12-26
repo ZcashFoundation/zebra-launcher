@@ -412,36 +412,7 @@ jobs:
 
       - name: Install and check all zebrad sidecars and resources
         run: |
-          set -euo pipefail
-          die() { echo "::error::$*"; exit 1; }
-          # shellcheck disable=SC1091 # version checks live in scripts/lib.sh
-          . scripts/lib.sh
-          for channel in stable beta nightly; do
-            suffix=""
-            [ "${channel}" = stable ] || suffix="-${channel}"
-            prefix="$(tr '[:lower:]' '[:upper:]' <<< "${channel}")"
-            version_var="${prefix}_ZEBRAD_VERSION"
-            commit_var="${prefix}_ZEBRAD_COMMIT"
-            artifact="${RUNNER_TEMP}/sidecars/${channel}/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            sidecar="src-tauri/binaries/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            info="${RUNNER_TEMP}/sidecars/${channel}/zebrad-build-info.txt"
-            mkdir -p "$(dirname "${sidecar}")"
-            cp "${artifact}" "${sidecar}"
-            chmod +x "${sidecar}"
-            if [ "${channel}" = nightly ]; then
-              test -s "${info}" || die "the zebrad-nightly-${TARGET} artifact has no zebrad-build-info.txt"
-            fi
-            if [ -f "${info}" ]; then
-              grep -qx "zebrad_commit=${!commit_var}" "${info}" \
-                || die "${channel} zebrad-build-info.txt is not for Zebra commit ${!commit_var}"
-            fi
-            check_reported_version "${sidecar}" "${!version_var}"
-            "${sidecar}" --version | head -n 1
-            for page in book/index.html config.html changes.html; do
-              resource="src-tauri/resources/zebra-docs/${channel}/${page}"
-              test -s "${resource}" || die "missing offline documentation ${resource}"
-            done
-          done
+          scripts/install-sidecars.sh --target "${TARGET}" --exe-suffix "${EXE_SUFFIX}"
 
       - name: Check Cargo.lock is up to date
         run: cargo fetch --locked
@@ -649,36 +620,7 @@ jobs:
 
       - name: Install and check all zebrad sidecars and resources
         run: |
-          set -euo pipefail
-          die() { echo "::error::$*"; exit 1; }
-          # shellcheck disable=SC1091 # version checks live in scripts/lib.sh
-          . scripts/lib.sh
-          for channel in stable beta nightly; do
-            suffix=""
-            [ "${channel}" = stable ] || suffix="-${channel}"
-            prefix="$(tr '[:lower:]' '[:upper:]' <<< "${channel}")"
-            version_var="${prefix}_ZEBRAD_VERSION"
-            commit_var="${prefix}_ZEBRAD_COMMIT"
-            artifact="${RUNNER_TEMP}/sidecars/${channel}/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            sidecar="src-tauri/binaries/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            info="${RUNNER_TEMP}/sidecars/${channel}/zebrad-build-info.txt"
-            mkdir -p "$(dirname "${sidecar}")"
-            cp "${artifact}" "${sidecar}"
-            chmod +x "${sidecar}"
-            if [ "${channel}" = nightly ]; then
-              test -s "${info}" || die "the zebrad-nightly-${TARGET} artifact has no zebrad-build-info.txt"
-            fi
-            if [ -f "${info}" ]; then
-              grep -qx "zebrad_commit=${!commit_var}" "${info}" \
-                || die "${channel} zebrad-build-info.txt is not for Zebra commit ${!commit_var}"
-            fi
-            check_reported_version "${sidecar}" "${!version_var}"
-            "${sidecar}" --version | head -n 1
-            for page in book/index.html config.html changes.html; do
-              resource="src-tauri/resources/zebra-docs/${channel}/${page}"
-              test -s "${resource}" || die "missing offline documentation ${resource}"
-            done
-          done
+          scripts/install-sidecars.sh --target "${TARGET}" --exe-suffix "${EXE_SUFFIX}"
 
       # Put the compiled binary where `cargo tauri bundle --target` looks for
       # it, and restore the executable bit that artifacts drop.

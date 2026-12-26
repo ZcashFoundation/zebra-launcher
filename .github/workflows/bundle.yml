@@ -279,85 +279,16 @@ jobs:
           name: zebra-docs
           path: src-tauri/resources
 
-      # Artifacts lose the executable bit. Check each binary against its own
-      # channel pin. A custom-ref stable build has no expected Cargo version;
-      # its resolved commit comes from zebrad-build-info.txt instead.
+      # scripts/install-sidecars.sh restores the executable bit artifacts drop,
+      # checks each binary against its own channel pin and the offline
+      # documentation. A custom-ref stable build has no expected Cargo version;
+      # its resolved commit comes from zebrad-build-info.txt instead. Outputs
+      # `runs` (and `short` for a custom-ref build).
       - id: sidecars
         name: Install and check all zebrad sidecars
         run: |
-          set -euo pipefail
-          die() { echo "::error::$*"; exit 1; }
-          # shellcheck disable=SC1091 # version checks live in scripts/lib.sh
-          . scripts/lib.sh
-          runs=true
-          for channel in stable beta nightly; do
-            suffix=""
-            [ "${channel}" = stable ] || suffix="-${channel}"
-            prefix="$(tr '[:lower:]' '[:upper:]' <<< "${channel}")"
-            version_var="${prefix}_ZEBRAD_VERSION"
-            commit_var="${prefix}_ZEBRAD_COMMIT"
-            expected_version="${!version_var}"
-            expected_commit="${!commit_var}"
-            custom=false
-            if [ "${channel}" = stable ] && [ -n "${ZEBRAD_REF}" ]; then
-              custom=true
-              expected_commit="${DEV_ZEBRAD_COMMIT}"
-            fi
-            artifact="${RUNNER_TEMP}/sidecars/${channel}/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            sidecar="src-tauri/binaries/zeal-zebrad${suffix}-${TARGET}${EXE_SUFFIX}"
-            info="${RUNNER_TEMP}/sidecars/${channel}/zebrad-build-info.txt"
-            mkdir -p "$(dirname "${sidecar}")"
-            cp "${artifact}" "${sidecar}"
-            chmod +x "${sidecar}"
-            if [ "${custom}" = true ] || [ "${channel}" = nightly ]; then
-              test -s "${info}" || die "the zebrad-${channel}-${TARGET} artifact has no zebrad-build-info.txt"
-            fi
-            if [ -f "${info}" ]; then
-              cat "${info}"
-              grep -qx "zebrad_commit=${expected_commit}" "${info}" \
-                || die "${channel} zebrad-build-info.txt is not for Zebra commit ${expected_commit}"
-            fi
-            if [ "${custom}" = false ]; then
-              check_reported_version "${sidecar}" "${expected_version}"
-              "${sidecar}" --version | head -n 1
-              continue
-            fi
-
-            version_file="${RUNNER_TEMP}/zebrad-version-${channel}.txt"
-            if "${sidecar}" --version > "${version_file}" 2>&1; then
-              cat "${version_file}"
-              grep -q '^zebrad ' "${version_file}" \
-                || die "the custom stable sidecar does not report 'zebrad <version>'"
-            elif [ "${RUNNER_OS}" = Linux ]; then
-              cat "${version_file}"
-              echo "::warning::the custom stable zebrad does not run in this ubuntu:22.04 container (probably a newer glibc); the Linux install smoke tests are skipped"
-              runs=false
-            else
-              cat "${version_file}"
-              die "the custom stable zebrad does not run"
-            fi
-          done
-          echo "runs=${runs}" >> "${GITHUB_OUTPUT}"
-          if [ -n "${ZEBRAD_REF}" ]; then
-            info="${RUNNER_TEMP}/sidecars/stable/zebrad-build-info.txt"
-            version_string="$(sed -n 's/^zebrad_version=//p' "${info}")"
-            echo "short=${DEV_ZEBRAD_COMMIT:0:7}" >> "${GITHUB_OUTPUT}"
-            echo "::warning title=Development build::stable zebrad from ${ZEBRAD_REF} @ ${DEV_ZEBRAD_COMMIT} (${version_string}); beta and nightly remain pinned; unsigned and unverified, never release it"
-            {
-              echo "## DEV BUILD (${TARGET}): unsigned and unverified"
-              echo
-              echo "| | |"
-              echo "| --- | --- |"
-              echo "| stable zebrad ref | \`${ZEBRAD_REF}\` |"
-              echo "| stable Zebra commit | [\`${DEV_ZEBRAD_COMMIT}\`](https://github.com/ZcashFoundation/zebra/commit/${DEV_ZEBRAD_COMMIT}) |"
-              echo "| stable zebrad --version | \`${version_string}\` |"
-              echo "| beta zebrad | \`${BETA_ZEBRAD_VERSION}\` at \`${BETA_ZEBRAD_COMMIT}\` |"
-              echo "| nightly zebrad | \`${NIGHTLY_ZEBRAD_VERSION}\` at \`${NIGHTLY_ZEBRAD_COMMIT}\` |"
-              echo
-              echo "> [!WARNING]"
-              echo "> Stable was built from a Zebra git ref, not from a verified Zebra release, and nothing in this build is signed. Beta and nightly remain pinned. Use this build for testing only; never release or distribute it."
-            } >> "${GITHUB_STEP_SUMMARY}"
-          fi
+          scripts/install-sidecars.sh --target "${TARGET}" --exe-suffix "${EXE_SUFFIX}" \
+            --custom-ref "${ZEBRAD_REF}" --custom-commit "${DEV_ZEBRAD_COMMIT}"
 
       # Unsigned: no updater artifacts (they would need TAURI_SIGNING_PRIVATE_KEY),
       # and an ad-hoc signature on macOS so the app opens via "Open Anyway".
@@ -382,16 +313,6 @@ jobs:
           unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           cargo tauri build --target "${TARGET}" --ci \
             --config "${RUNNER_TEMP}/tauri.unsigned.json"
-
-      - name: Check the offline documentation resources
-        run: |
-          set -euo pipefail
-          for channel in stable beta nightly; do
-            for page in book/index.html config.html changes.html; do
-              resource="src-tauri/resources/zebra-docs/${channel}/${page}"
-              test -s "${resource}" || { echo "::error::missing offline documentation ${resource}"; exit 1; }
-            done
-          done
 
       # Only a custom-ref stable sidecar is exempt: beta and pinned nightly are
       # release-channel binaries and must meet the same floor as the launcher.
