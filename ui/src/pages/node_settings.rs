@@ -3,6 +3,8 @@
 //! its next start ("Restart now" while it runs), and removing it, keeping or deleting its data
 //! (Zeal keeps at least one node).
 
+pub(crate) mod fields;
+
 use launcher_types::{NodeInfo, NodePort, NodeProgram, NodeUpdate, Status};
 use leptos::{prelude::*, task::spawn_local};
 
@@ -20,7 +22,7 @@ use crate::{
     },
     format::state_dir,
     node_state::NodeState,
-    pages::settings::DELETE_WORD,
+    pages::node_settings::fields::DELETE_WORD,
 };
 
 /// What the form edits.

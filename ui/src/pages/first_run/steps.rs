@@ -10,7 +10,7 @@ use super::Wizard;
 use crate::{
     components::{radio_choice::RadioChoice, rows::Rows, update_mode_choice::UpdateModeChoice},
     format::{bytes, is_low_space, state_dir},
-    pages::settings::free_space_text,
+    pages::node_settings::fields::free_space_text,
     update_text::update_mode_text,
 };
 

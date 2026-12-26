@@ -19,7 +19,7 @@ use crate::{
         program_picker::{ProgramChoice, ProgramPicker},
         zebrad_channel::{ZebradChannelChip, availability_note, channel_build, channel_warning},
     },
-    pages::settings::{free_space_text, free_space_view},
+    pages::node_settings::fields::{free_space_text, free_space_view},
 };
 
 /// A new node's own folder in the launcher's data folder `base`, `<base>/nodes/<id>`, with the
