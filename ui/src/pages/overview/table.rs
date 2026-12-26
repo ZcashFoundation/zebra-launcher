@@ -856,7 +856,11 @@ mod tests {
             ["3,160,000 −10", "at tip", "8 · 0 in · 8 out"]
         );
         assert_eq!(texts(&now[1])[0], "—");
-        assert_eq!(texts(&now[0])[4], "4 GiB · peak 6 GiB");
+        assert_eq!(texts(&now[0])[4], "3.2 GiB · peak 4.5 GiB");
+        // Each node's figures now are its own: the pruned Zakura uses less, and keeps less data.
+        for k in [3, 4, 5] {
+            assert_ne!(texts(&now[0])[k], texts(&now[1])[k], "column {k}");
+        }
         let ids = |order: Vec<NodeId>| order.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         let names = ["zebrad-mainnet", "zakura-mainnet", "zebrad-testnet"];
         assert_eq!(ids(order(&now, None)), names);
@@ -876,7 +880,7 @@ mod tests {
                 "180 ms",
                 "95 · 310 ms · stalled 1",
                 "520.8 kB/peer·min · 3,750 CPU-ms · 8.0 peers",
-                "400 / 16,384"
+                "412 / 16,384"
             ]
         );
         assert!(
@@ -885,7 +889,7 @@ mod tests {
                 .title
                 .ends_with("3 QUIC (P2P v2) connections are not counted here.")
         );
-        assert_eq!(texts(&peers[1])[4], "400 / 1,024");
+        assert_eq!(texts(&peers[1])[4], "310 / 1,024");
         assert_eq!(
             ids(order(&peers, Some((2, true)))),
             [names[0], names[1], names[2]]

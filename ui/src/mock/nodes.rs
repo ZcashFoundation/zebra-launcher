@@ -34,7 +34,7 @@ use launcher_types::{
 };
 use leptos::prelude::*;
 
-use super::{DEFAULT_DATA_DIR, herd, mock, resources, resources::OsFlag, sleep};
+use super::{DEFAULT_DATA_DIR, herd, mock, resources, resources::OsFlag, sleep, status::Live};
 use crate::{clock, components::zebrad_channel::channel_available, format};
 
 type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
@@ -366,10 +366,29 @@ pub async fn get_node_peers(node: &NodeId) -> Result<Option<Vec<PeerInfo>>, Stri
         .ok_or_else(|| not_found(node))
 }
 
-/// The status document `get_status_doc` gives: [`status_doc`] of every node now.
+/// The status document `get_status_doc` gives: [`status_doc_with`] of every node now, with the
+/// figures each node's Dashboard shows.
 pub async fn get_status_doc(alerts: bool) -> StatusDoc {
     sleep(50).await;
-    let mut doc = status_doc(&list(), clock::now());
+    let mock = mock();
+    let live: Vec<(NodeId, Live)> = snapshot()
+        .into_iter()
+        .map(|(info, status, stats)| {
+            let sample =
+                herd::resources(&info.id).unwrap_or_else(|| mock.resources.get_untracked());
+            let mut live = Live::of(&status, sample.as_ref(), stats.as_ref());
+            if is_main(&info.id) {
+                live.data_bytes = Some(mock.state_bytes.load(Ordering::Relaxed));
+            }
+            (info.id, live)
+        })
+        .collect();
+    let of = |node: &NodeStatus| {
+        live.iter()
+            .find(|(id, _)| *id == node.id)
+            .map_or_else(Live::default, |(_, live)| live.clone())
+    };
+    let mut doc = status_doc_with(&list(), clock::now(), &of);
     if !alerts {
         doc.alerts.clear();
     }
@@ -381,7 +400,17 @@ pub async fn get_status_doc(alerts: bool) -> StatusDoc {
 /// peers and the main zebrad has had none in 6 h (a sibling may hold the slots), and no Testnet
 /// node has had one, so Testnet is UNREACHABLE; any other node is not known yet. The alerts are
 /// a STALLED and RECOVERED of the first node, and the UNREACHABLE of each node it holds for.
+/// Every node runs at the tip with its kind's typical figures ([`Live::typical`]).
 pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
+    status_doc_with(nodes, now, &|node| Live::typical(node.kind, node.network))
+}
+
+/// [`status_doc`] with each node's phase and figures now from `live` of it.
+fn status_doc_with(
+    nodes: &[NodeInfo],
+    now: SystemTime,
+    live: &dyn Fn(&NodeStatus) -> Live,
+) -> StatusDoc {
     let now = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -499,7 +528,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
         nodes: nodes.iter().map(node).collect(),
         alerts,
     };
-    super::status::fill(&mut doc);
+    super::status::fill(&mut doc, live);
     doc
 }
 

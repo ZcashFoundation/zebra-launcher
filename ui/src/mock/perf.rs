@@ -92,12 +92,17 @@ fn block(seq: u64, nodes: usize) -> Block {
 
 /// A page's `rev`. The blocks follow from their seq alone, so only the node list (the baseline
 /// first, with each node's kind) and measuring change the page otherwise, as the backend's
-/// `Store::changed` notes them.
+/// `Store::changed` notes them. The hash keeps its low 53 bits: the page crosses to the UI as
+/// JSON-compatible JavaScript, where a `u64` above 2^53 - 1 is refused (the backend's `rev`
+/// starts at a clock in ms and counts up, far below that).
 fn rev(ids: &[(NodeId, NodeKind)], measuring: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     (ids, measuring).hash(&mut hasher);
-    hasher.finish()
+    hasher.finish() & MAX_SAFE_INTEGER
 }
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, 2^53 - 1.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The mock's clock in ms since 1970.
 pub(super) fn clock_ms() -> Option<u64> {
@@ -367,5 +372,24 @@ mod tests {
             rev(&[a, node("zakura-b", NodeKind::Zebrad)], true),
         ];
         assert!(!revs.contains(&rev(&two, true)), "{revs:?}");
+    }
+
+    /// The `rev` crosses to the page as a JavaScript number, so it stays at or below 2^53 - 1
+    /// whatever the node list.
+    #[test]
+    fn the_rev_is_a_safe_javascript_integer() {
+        let kinds = [NodeKind::Zebrad, NodeKind::Zakura];
+        for n in 0..64_usize {
+            let ids: Vec<_> = (0..n % 7)
+                .map(|i| {
+                    let id = NodeId::new(format!("node-{n}-{i}")).expect("a valid id");
+                    (id, kinds[(n + i) % 2])
+                })
+                .collect();
+            for measuring in [false, true] {
+                let r = rev(&ids, measuring);
+                assert!(r <= MAX_SAFE_INTEGER, "{n} nodes: {r}");
+            }
+        }
     }
 }

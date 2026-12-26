@@ -111,8 +111,8 @@ struct PerfPage {
     answers: RwSignal<Vec<(Network, bool)>>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
     out: StoredValue<bool>,
-    /// The last ask failed: only the first failure of a streak goes to the banner.
-    failing: StoredValue<bool>,
+    /// Why the last ask failed, shown on the page until an ask succeeds; `None` after a success.
+    failed: RwSignal<Option<String>>,
 }
 
 impl PerfPage {
@@ -123,7 +123,7 @@ impl PerfPage {
             held: RwSignal::new(None),
             answers: RwSignal::new(Vec::new()),
             out: StoredValue::new(false),
-            failing: StoredValue::new(false),
+            failed: RwSignal::new(None),
         }
     }
 
@@ -156,23 +156,21 @@ impl PerfPage {
     /// Asks with `call` for the wanted network's page, with the `since` of the points held, and
     /// lands the answer: at once again without `since` when its `rev` is new, and for the
     /// network wanted now when it changed meanwhile. Nothing is asked while an ask is out, nor
-    /// once the page went. The text for the banner, for the first failure of a streak only.
-    async fn ask(
-        self,
-        call: impl AsyncFn(Network, Option<u64>) -> ApiResult<Option<PerfView>>,
-    ) -> Option<String> {
+    /// once the page went. A failure stays on the page, in [`Self::failed`], until an ask
+    /// succeeds: it concerns this page only, so it does not take the app's error banner.
+    async fn ask(self, call: impl AsyncFn(Network, Option<u64>) -> ApiResult<Option<PerfView>>) {
         if self.out.try_get_value() != Some(false) {
-            return None;
+            return;
         }
         self.out.set_value(true);
-        let (mut banner, mut fresh) = (None, false);
+        let mut fresh = false;
         while let Some(network) = self.wanted.try_get_untracked().flatten() {
             let held = |held: &Held| since_of(held, network).filter(|_| !fresh);
             let since = self.held.with_untracked(held);
             let result = call(network, since).await;
-            let was_failing = self
-                .failing
-                .try_update_value(|f| std::mem::replace(f, result.is_err()));
+            let failed = result.as_ref().err().map(ToString::to_string);
+            self.failed
+                .try_maybe_update(|was| (*was != failed, *was = failed));
             let landed = match result {
                 Ok(answer) => {
                     self.note(network, answer.is_some());
@@ -182,12 +180,7 @@ impl PerfPage {
                     };
                     self.held.try_maybe_update(land)
                 }
-                Err(error) => {
-                    if was_failing == Some(false) {
-                        banner = Some(format!("Reading the Performance page: {error}"));
-                    }
-                    None
-                }
+                Err(_) => None,
             };
             fresh = landed == Some(Landed::AskAgain);
             let moved = self.wanted.try_get_untracked().flatten() != Some(network);
@@ -196,7 +189,6 @@ impl PerfPage {
             }
         }
         self.out.try_set_value(false);
-        banner
     }
 }
 
@@ -473,12 +465,21 @@ pub fn Performance() -> impl IntoView {
     let ask = move |_: &Network| {
         spawn_local(async move {
             let call = async |network, since| api::get_perf_view(network, since).await;
-            if let Some(error) = page.ask(call).await {
-                state.backend_error.set(Some(error));
-            }
+            page.ask(call).await;
         });
     };
     ask_while(page.wanted, ASK_EVERY, ask, ask);
+    // A failed read concerns this page only: it stays here, with a retry, not in the app's banner.
+    let failed = move || {
+        let error = page.failed.get()?;
+        let retry = move |_| ask(&state.network.get_untracked());
+        Some(view! {
+            <div class="banner banner-error" role="alert" title=error>
+                "Could not read block timings · "
+                <button type="button" class="link" on:click=retry>"Retry"</button>
+            </div>
+        })
+    };
     // A pick that was not stored (a viewer of the website, who may not write the settings): the
     // picker goes back to the baseline stored, which no signal it follows changed.
     let unsaved = Trigger::new();
@@ -549,6 +550,7 @@ pub fn Performance() -> impl IntoView {
             <div class="overview-head">
                 <div>{updated}{head}</div>
             </div>
+            {failed}
             {warning}
             <section class="card" aria-labelledby="perf-headline">
                 <h3 id="perf-headline">"Headline (24 h)"</h3>
@@ -710,10 +712,10 @@ mod tests {
             view(7, 3, &[]),
         ]);
         let call = async |_, _| Ok(Some(answers.borrow_mut().remove(0)));
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
         assert_eq!((seq.get(), renders.get_untracked()), (Some(3), 1));
-        assert_eq!(ready(page.ask(call)), None);
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
+        ready(page.ask(call));
         assert_eq!(
             (seq.get(), renders.get_untracked()),
             (Some(3), 1),
@@ -740,7 +742,7 @@ mod tests {
             };
             Ok(Some(view(8, 4, points)))
         };
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
         assert_eq!(
             asked.take(),
             [(Network::Mainnet, Some(3)), (Network::Mainnet, None)]
@@ -749,16 +751,19 @@ mod tests {
             .with_untracked(|held| assert_eq!(seqs(held), [2, 4]));
         // No record on the network: the page held goes.
         let none = async |_, _| Ok(None);
-        assert_eq!(ready(page.ask(none)), None);
+        ready(page.ask(none));
         assert_eq!(page.held.get_untracked(), None);
         assert_eq!(page.answers.get_untracked(), [(Network::Mainnet, false)]);
-        // Only the first failure of a streak reaches the banner.
+        // A failure stays on the page, not in the app's banner, until an ask succeeds; the
+        // page held stays too.
+        assert_eq!(page.failed.get_untracked(), None);
         let failing = async |_, _| Err(api::ApiError("down".into()));
-        assert_eq!(
-            ready(page.ask(failing)),
-            Some("Reading the Performance page: down".into())
-        );
-        assert_eq!(ready(page.ask(failing)), None);
+        ready(page.ask(failing));
+        assert_eq!(page.failed.get_untracked().as_deref(), Some("down"));
+        ready(page.ask(failing));
+        assert_eq!(page.failed.get_untracked().as_deref(), Some("down"));
+        ready(page.ask(none));
+        assert_eq!(page.failed.get_untracked(), None, "a success clears it");
     }
 
     /// Audit of M6: the per-block charts draw the page's points, a pair of lines per node in its

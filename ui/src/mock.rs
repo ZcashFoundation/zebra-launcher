@@ -976,8 +976,9 @@ impl Mock {
             .stats
             .with_untracked(|stats| stats.as_ref().map(|stats| stats.height))
             .unwrap_or_else(|| self.height_base.load(Ordering::Relaxed));
+        let version = self.info.with_untracked(herd::version);
         let (stream, level, spans, target, message) =
-            sample_line(seq_in_run, height, self.flags.scenario());
+            sample_line(seq_in_run, height, self.flags.scenario(), &version);
         let has_prefix = level.is_some();
         LogLine {
             seq,
