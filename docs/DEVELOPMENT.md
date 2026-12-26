@@ -261,8 +261,12 @@ cargo nextest run -p launcher-core --test alerts <name>
   On a small runner one test slot always stays free for the light tests while these
   wait on their fakes. A smaller fixed cap makes these tests the whole run's critical
   path: together they take about 750 s.
-  `perf` (one at a time) holds `alerts_perf`, whose tests measure the fakes' CPU and
-  memory, which other perf tests' fakes would disturb.
+  `perf` (one at a time) holds `alerts_perf`, whose tests probe the fakes over seconds,
+  which other perf tests' fakes would disturb. Its one test that asserts timing figures
+  (`perf_figures_compare_the_synced_nodes_with_the_baseline`: a lag mean, a `getblock`
+  ratio) takes every test slot (`threads-required = "num-test-threads"`), so no test runs
+  beside it, as under `cargo test`, which runs one binary at a time: on a 3-CPU runner the
+  fake-heavy tests' fakes would skew its figures.
 - a `ci` profile: it runs every test after a failure, and writes
   `target/nextest/ci/junit.xml`, which CI uploads.
 
