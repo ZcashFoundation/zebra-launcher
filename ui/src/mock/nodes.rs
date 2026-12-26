@@ -400,12 +400,15 @@ pub async fn get_status_doc(alerts: bool) -> StatusDoc {
 /// peers and the main zebrad has had none in 6 h (a sibling may hold the slots), and no Testnet
 /// node has had one, so Testnet is UNREACHABLE; any other node is not known yet. The alerts are
 /// a STALLED and RECOVERED of the first node, and the UNREACHABLE of each node it holds for.
-/// Every node runs at the tip with its kind's typical figures ([`Live::typical`]).
+/// Every node runs at the tip with its kind's typical figures ([`Live::typical`]): for the
+/// native tests, which have no mock running.
+#[cfg(test)]
 pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
     status_doc_with(nodes, now, &|node| Live::typical(node.kind, node.network))
 }
 
-/// [`status_doc`] with each node's phase and figures now from `live` of it.
+/// The status document of `nodes` at `now`, as `status_doc` describes it, with each node's phase
+/// and figures now from `live` of it.
 fn status_doc_with(
     nodes: &[NodeInfo],
     now: SystemTime,

@@ -83,6 +83,7 @@ impl Live {
     /// A running node of `kind` on `network` at the tip, with figures that follow from those
     /// alone, near the herd's at the tip (`resources::herd_load`) without jitter: for the
     /// native tests, which have no mock running.
+    #[cfg(test)]
     pub fn typical(kind: NodeKind, network: Network) -> Self {
         let (cores, memory, read, written, fds) = match (kind, network) {
             (NodeKind::Zakura, Network::Testnet) => (0.1, 1.2, 50_000, 200_000, 260),
