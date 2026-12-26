@@ -79,7 +79,7 @@ fi
 if grep -R -n -i -E --include='*.html' '<(frame|iframe|object|embed|video|audio)([[:space:]]|>)' "${root}"; then
     die "documentation HTML contains a prohibited frame, object, or media element"
 fi
-if grep -R -n -i -E --include='*.html' --include='*.css' "(@import|url\()[^;]*[\"']?(https?:)?//" "${root}"; then
+if grep -R -n -i -E --include='*.html' --include='*.css' "(@import|url\()[[:space:]]*[\"']?(https?:)?//" "${root}"; then
     die "documentation CSS loads a remote or protocol-relative style, font, or image"
 fi
 
