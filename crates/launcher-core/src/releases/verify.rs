@@ -386,6 +386,159 @@ mod tests {
         rejects(zakura_sums(&sums, &real, ZAKURA_KEY, "v1.9.2"));
     }
 
+    /// v7.3.0's bundle with its log entry's `integratedTime` moved to `to`.
+    fn bundle_integrated_at(to: &str) -> Vec<u8> {
+        let bundle = String::from_utf8(fixture("zebra-v7.3.0/SHA256SUMS.sigstore.json"))
+            .expect("the bundle is text");
+        let from = "\"integratedTime\":\"1796683112\"";
+        assert!(bundle.contains(from), "the fixture's log entry time");
+        bundle
+            .replace(from, &format!("\"integratedTime\":\"{to}\""))
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_bundle_over_the_bound_or_not_json_is_refused_before_it_is_parsed() {
+        let sums = fixture("zebra-v7.3.0/SHA256SUMS");
+        let why = rejects(zebra_sums(&sums, &vec![b' '; MAX_SIGNED + 1], "v7.3.0"));
+        assert_eq!(why, "the Sigstore bundle is over 64 KiB");
+        let why = rejects(zebra_sums(&vec![b'\n'; MAX_SIGNED + 1], b"{}", "v7.3.0"));
+        assert_eq!(why, "SHA256SUMS is over 64 KiB");
+        let why = rejects(zebra_sums(&sums, b"not json", "v7.3.0"));
+        assert!(why.contains("does not parse"), "{why}");
+    }
+
+    /// A log entry time before any trusted Rekor key is reported as `LogKeyNotValidAt`, the
+    /// error a clock behind a new log key also gives, so it is retried rather than rejected. A
+    /// time in the far future fails the log's signature over it instead, and is rejected.
+    #[test]
+    fn a_log_key_not_valid_at_the_entry_time_is_clock_skew() {
+        let sums = fixture("zebra-v7.3.0/SHA256SUMS");
+        match zebra_sums(&sums, &bundle_integrated_at("1"), "v7.3.0") {
+            Err(VerifyError::ClockSkew(why)) => {
+                assert!(why.contains("sync the system clock"), "{why}")
+            }
+            other => panic!("expected clock skew, got {other:?}"),
+        }
+        let why = rejects(zebra_sums(
+            &sums,
+            &bundle_integrated_at("4102444800"),
+            "v7.3.0",
+        ));
+        assert!(why.contains("does not verify"), "{why}");
+    }
+
+    #[test]
+    fn only_a_late_entry_or_a_key_not_yet_valid_is_clock_skew() {
+        let future = SigstoreError::TransparencyLog(TransparencyLogError::IntegratedTimeInFuture {
+            time: Default::default(),
+            now: Default::default(),
+        });
+        assert!(is_clock_skew(&future));
+        let log_id = serde_json::from_str("\"AAAA\"").expect("a base64 log ID");
+        let not_yet = SigstoreError::TransparencyLog(TransparencyLogError::LogKeyNotValidAt {
+            log_id,
+            time: Default::default(),
+        });
+        assert!(is_clock_skew(&not_yet));
+        for other in [
+            SigstoreError::TransparencyLog(TransparencyLogError::MissingInclusionPromise),
+            SigstoreError::TransparencyLog(
+                TransparencyLogError::IntegratedTimeOutsideCertificate {
+                    time: Default::default(),
+                    not_before: Default::default(),
+                    not_after: Default::default(),
+                },
+            ),
+            SigstoreError::TransparencyLog(TransparencyLogError::InclusionProof("bad".into())),
+        ] {
+            assert!(!is_clock_skew(&other), "{other:?}");
+        }
+    }
+
+    const ZEBRA_COMMIT: &str = "9dbdddd62cf305d36bfd1940189e03b3e9291d98";
+
+    /// The claims Zebra's release workflow's certificate carries.
+    fn zebra_claims() -> sigstore_verify::crypto::x509::FulcioCiClaims {
+        let mut claims = sigstore_verify::crypto::x509::FulcioCiClaims::default();
+        claims.runner_environment = Some("github-hosted".into());
+        claims.source_repository_identifier = Some(ZEBRA_REPO_ID.into());
+        claims.source_repository_owner_identifier = Some(ZFND_OWNER_ID.into());
+        claims.source_repository_digest = Some(ZEBRA_COMMIT.into());
+        claims
+    }
+
+    #[test]
+    fn zebras_ci_claims_are_accepted_and_their_commit_normalised() {
+        assert_eq!(
+            check_zebra_ci_claims(&zebra_claims()).expect("Zebra's claims"),
+            Some(ZEBRA_COMMIT.into())
+        );
+        let mut upper = zebra_claims();
+        upper.source_repository_digest = Some(ZEBRA_COMMIT.to_ascii_uppercase());
+        assert_eq!(
+            check_zebra_ci_claims(&upper).expect("an uppercase digest"),
+            Some(ZEBRA_COMMIT.into())
+        );
+        // An older certificate names the commit only in the deprecated GitHub claim.
+        let mut deprecated = zebra_claims();
+        deprecated.source_repository_digest = None;
+        deprecated.deprecated_github.workflow_sha = Some(ZEBRA_COMMIT.into());
+        assert_eq!(
+            check_zebra_ci_claims(&deprecated).expect("the deprecated claim"),
+            Some(ZEBRA_COMMIT.into())
+        );
+        // Claims a certificate does not carry are not checked, and no commit is named.
+        let none = sigstore_verify::crypto::x509::FulcioCiClaims::default();
+        assert_eq!(check_zebra_ci_claims(&none).expect("no claims"), None);
+    }
+
+    #[test]
+    fn a_certificate_from_another_runner_repository_or_owner_or_a_bad_commit_is_refused() {
+        type Claims = sigstore_verify::crypto::x509::FulcioCiClaims;
+        type Change = fn(&mut Claims);
+        let cases: [(Change, &str); 7] = [
+            (
+                |c| c.runner_environment = Some("self-hosted".into()),
+                "runner \"self-hosted\", not \"github-hosted\"",
+            ),
+            (
+                |c| c.source_repository_identifier = Some("1".into()),
+                "repository ID \"1\", not Zebra's",
+            ),
+            (
+                |c| c.source_repository_owner_identifier = Some("2".into()),
+                "owner ID \"2\", not ZcashFoundation's",
+            ),
+            (
+                |c| c.source_repository_digest = Some(ZEBRA_COMMIT[..39].into()),
+                "malformed commit digest",
+            ),
+            (
+                |c| c.source_repository_digest = Some(format!("{ZEBRA_COMMIT}0")),
+                "malformed commit digest",
+            ),
+            (
+                |c| c.source_repository_digest = Some(format!("{}g", &ZEBRA_COMMIT[..39])),
+                "malformed commit digest",
+            ),
+            // The current claim wins over the deprecated one, even when only it is bad.
+            (
+                |c| {
+                    c.source_repository_digest = Some("main".into());
+                    c.deprecated_github.workflow_sha = Some(ZEBRA_COMMIT.into());
+                },
+                "malformed commit digest \"main\"",
+            ),
+        ];
+        for (change, expected) in cases {
+            let mut claims = zebra_claims();
+            change(&mut claims);
+            let why = rejects(check_zebra_ci_claims(&claims));
+            assert!(why.contains(expected), "{expected}: {why}");
+        }
+    }
+
     #[test]
     fn exactly_one_checksum_line_names_the_asset() {
         let zebra = fixture("zebra-v7.3.0/SHA256SUMS");

@@ -1,6 +1,8 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
-//! rejected for good, a program that does not run here unsupported, as a release not published
+//! rejected for good, Zebra's real Sigstore-signed checksums verified through the task with an
+//! oversize bundle refused and a clock-skew error left to retry, a program that does not run
+//! here unsupported, as a release not published
 //! or not signed is, failed downloads a node uses retried later, a refresh whose list is not
 //! fetched saying why and fetched again 5 minutes later, a list refresh or a retry that
 //! came due while the computer slept run soon after it wakes, the size bound, a stalled
@@ -34,7 +36,7 @@ use std::{
 use launcher_core::{
     clock,
     geo::Sending,
-    impls::ZAKURA,
+    impls::{self, ZAKURA},
     monitor::Cadence,
     nodes::NodeSpec,
     paths::Paths,
@@ -439,6 +441,204 @@ async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again_by_t
         assert_eq!(again, Err(ReleaseError::Rejected(why)));
         assert!(counts.downloads.load(Ordering::SeqCst) > downloads);
     }
+}
+
+/// Zebra's v7.3.0, really signed with Sigstore (`tests/fixtures/releases/zebra-v7.3.0`).
+const ZEBRA_TAG: &str = "v7.3.0";
+
+/// This computer's archive name in Zebra's v7.3.0.
+fn zebra_asset() -> String {
+    let arch = std::env::consts::ARCH;
+    format!("zebrad-7.3.0-{arch}-unknown-linux-gnu.tar.gz")
+}
+
+/// Serves Zebra's v7.3.0, published 2 days ago, from its real `SHA256SUMS` with `bundle` as its
+/// Sigstore bundle, and a small archive that is not the one those checksums name. Counts the
+/// archive's requests.
+async fn serve_zebra(bundle: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let published = UNIX_EPOCH + Duration::from_secs(now() - 2 * DAY);
+    let assets: Vec<_> = [
+        zebra_asset(),
+        "SHA256SUMS".into(),
+        "SHA256SUMS.sigstore.json".into(),
+    ]
+    .into_iter()
+    .map(|name| serde_json::json!({ "name": name }))
+    .collect();
+    let list = serde_json::json!([{
+        "tag_name": ZEBRA_TAG,
+        "draft": false,
+        "prerelease": false,
+        "published_at": clock::rfc3339(published),
+        "body": "Release notes",
+        "assets": assets,
+    }])
+    .to_string();
+    let files = Arc::new([
+        (
+            "/repos/ZcashFoundation/zebra/releases".to_owned(),
+            list.into_bytes(),
+        ),
+        (
+            format!("/ZcashFoundation/zebra/releases/download/{ZEBRA_TAG}/SHA256SUMS"),
+            fixture("zebra-v7.3.0", "SHA256SUMS"),
+        ),
+        (
+            format!(
+                "/ZcashFoundation/zebra/releases/download/{ZEBRA_TAG}/SHA256SUMS.sigstore.json"
+            ),
+            bundle,
+        ),
+        (
+            format!(
+                "/ZcashFoundation/zebra/releases/download/{ZEBRA_TAG}/{}",
+                zebra_asset()
+            ),
+            b"not the zebrad these checksums name".to_vec(),
+        ),
+    ]);
+    let archives = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("bound");
+    let counted = archives.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (files, counted) = (files.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let target = head.split_whitespace().nth(1).unwrap_or_default();
+                let path = target.split('?').next().unwrap_or_default();
+                if path.ends_with(".tar.gz") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                let found = files.iter().find(|(served, _)| served == path);
+                let (status, body) = found.map_or(("404 Not Found", &[][..]), |(_, body)| {
+                    ("200 OK", body.as_slice())
+                });
+                let len = body.len();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+    (addr, archives)
+}
+
+/// Zebra's releases, checked with Sigstore as the product checks them, from `addr`.
+fn zebra_config(root: &Path, addr: SocketAddr) -> ReleasesConfig {
+    ReleasesConfig {
+        api: format!("http://{addr}"),
+        downloads: format!("http://{addr}"),
+        sources: vec![(NodeKind::Zebrad, impls::ZEBRAD.release.clone())],
+        ..ReleasesConfig::new(&Paths::under(root))
+    }
+}
+
+/// v7.3.0's listed state, as the releases task publishes it.
+fn zebra_state(handle: &ReleasesHandle) -> ReleaseState {
+    let releases = handle.watch().borrow().clone();
+    (releases.iter())
+        .find(|release| (release.kind, release.tag.as_str()) == (NodeKind::Zebrad, ZEBRA_TAG))
+        .map(|release| release.state.clone())
+        .expect("v7.3.0 is listed")
+}
+
+/// Zebra's real signed checksums pass Sigstore through the releases task; an archive that is not
+/// the one they name is then rejected for good, and `releases.json` keeps why.
+#[tokio::test]
+async fn zebras_sigstore_signed_checksums_verify_and_a_wrong_archive_is_rejected() {
+    assert_eq!(impls::ZEBRAD.release.verifier, Verifier::Sigstore);
+    let bundle = fixture("zebra-v7.3.0", "SHA256SUMS.sigstore.json");
+    let (addr, archives) = serve_zebra(bundle).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(zebra_config(root.path(), addr));
+    within(handle.refresh()).await.expect("listed");
+
+    let fetched = within(handle.fetch(NodeKind::Zebrad, ZEBRA_TAG)).await;
+    let Err(ReleaseError::Rejected(why)) = fetched else {
+        panic!("{fetched:?}");
+    };
+    let expected = format!("{} does not match its signed checksum", zebra_asset());
+    assert_eq!(why, expected);
+    assert_eq!(archives.load(Ordering::SeqCst), 1, "the signature verified");
+    assert_eq!(
+        zebra_state(&handle),
+        ReleaseState::Rejected { why: why.clone() }
+    );
+    let stored =
+        std::fs::read_to_string(Paths::under(root.path()).releases_file()).expect("releases.json");
+    assert!(stored.contains(&expected), "{stored}");
+    assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+}
+
+/// A Sigstore bundle over the 64 KiB bound is not read whole, and the archive is never asked for.
+/// The bound fires while the answer is read, as a failed download tried again later: a release
+/// is only rejected for good on what was read and checked.
+#[tokio::test]
+async fn a_sigstore_bundle_over_the_bound_is_refused_before_the_archive() {
+    let mut bundle = fixture("zebra-v7.3.0", "SHA256SUMS.sigstore.json");
+    bundle.resize(releases::verify::MAX_SIGNED + 1, b' ');
+    let (addr, archives) = serve_zebra(bundle).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(zebra_config(root.path(), addr));
+    within(handle.refresh()).await.expect("listed");
+
+    let fetched = within(handle.fetch(NodeKind::Zebrad, ZEBRA_TAG)).await;
+    let Err(ReleaseError::Failed(why)) = fetched else {
+        panic!("{fetched:?}");
+    };
+    assert!(why.contains("over 64 KiB"), "{why}");
+    assert_eq!(archives.load(Ordering::SeqCst), 0);
+    assert!(matches!(zebra_state(&handle), ReleaseState::Failed { .. }));
+    assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+}
+
+/// A Sigstore error that a clock behind the transparency log gives is not a rejection: the
+/// release in the window is tried again later, and nothing about it is stored as rejected. The
+/// bundle's log entry time is moved before any trusted Rekor key, which Sigstore reports as it
+/// reports a clock behind a log key that just started (`LogKeyNotValidAt`): Sigstore reads the
+/// system clock itself, so a lagging clock cannot be played here directly.
+#[tokio::test]
+async fn a_clock_skew_verify_error_leaves_the_release_to_retry_not_rejected() {
+    let bundle = String::from_utf8(fixture("zebra-v7.3.0", "SHA256SUMS.sigstore.json"))
+        .expect("the bundle is text");
+    let from = "\"integratedTime\":\"1796683112\"";
+    assert!(bundle.contains(from), "the fixture's log entry time");
+    let bundle = bundle.replace(from, "\"integratedTime\":\"1\"");
+    let (addr, archives) = serve_zebra(bundle.into_bytes()).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(zebra_config(root.path(), addr));
+    within(handle.refresh()).await.expect("listed");
+
+    let fetched = within(handle.fetch(NodeKind::Zebrad, ZEBRA_TAG)).await;
+    let Err(ReleaseError::Failed(why)) = fetched else {
+        panic!("{fetched:?}");
+    };
+    assert!(why.contains("sync the system clock"), "{why}");
+    assert_eq!(archives.load(Ordering::SeqCst), 0);
+    let ReleaseState::Failed {
+        why: shown,
+        retry_at: Some(retry_at),
+    } = zebra_state(&handle)
+    else {
+        panic!("not retried: {:?}", zebra_state(&handle));
+    };
+    assert_eq!(shown, why);
+    // The first retry comes after 5 minutes.
+    assert!(retry_at.abs_diff(now() + 5 * 60) <= 5, "{retry_at}");
+    let stored =
+        std::fs::read_to_string(Paths::under(root.path()).releases_file()).unwrap_or_default();
+    assert!(!stored.contains("sync the system clock"), "{stored}");
 }
 
 /// S12 review: a kept release whose folder went, or whose program changed, was still answered

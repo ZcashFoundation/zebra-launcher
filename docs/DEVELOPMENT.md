@@ -430,6 +430,13 @@ weekly run opens an issue labelled `release-blocker` "Release verification faile
 on the open one. A release the test prints as `Rejected` failed verification; `Failed` is a
 network error, worth a re-run first.
 
+Without the network, `crates/launcher-core/tests/releases.rs` runs Zebra's real v7.3.0
+`SHA256SUMS` and Sigstore bundle (`tests/fixtures/releases/zebra-v7.3.0`) through the releases
+task from a local server: the signature verifies and a wrong archive is rejected for good, a
+bundle over 64 KiB fails before the archive is asked for, and a clock-skew error stays a
+`Failed` with a retry time, never a rejection. The unit tests in `releases/verify.rs` cover the
+Fulcio CI claims (runner, repository and owner IDs, commit digest) one refusal at a time.
+
 ## Footprint
 
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
