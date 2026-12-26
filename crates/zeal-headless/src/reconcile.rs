@@ -287,6 +287,14 @@ mod tests {
 
     use super::*;
 
+    /// One permit for the tests that raise SIGHUP. A signal goes to the whole process, and
+    /// tokio's signal registry is global, so each test's listener takes every SIGHUP of the
+    /// process: under libtest's threads (`cargo test`), one test's signals would start extra
+    /// reloads in the other. Each holds the permit from before its listener to its end, so they
+    /// run one after the other there too. Under nextest each test has its own process anyway.
+    /// Every SIGHUP a test raises is taken in before it goes on, so none is left for the next.
+    static SIGHUP_TESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     /// A website change the settings actor runs after a reload read the settings, but before the
     /// reload's change, survives it: the reload applies the file's keys over the settings as the
     /// actor holds them, not over a copy. The file's keys still apply.
@@ -357,6 +365,7 @@ mod tests {
                 Ok(next)
             }
         };
+        let _alone = SIGHUP_TESTS.acquire().await.expect("never closed");
         let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
         let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
         let published = Duration::from_secs(10);
@@ -420,6 +429,7 @@ mod tests {
                 }
             }
         };
+        let _alone = SIGHUP_TESTS.acquire().await.expect("never closed");
         let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
         let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
         let limit = Duration::from_secs(10);
