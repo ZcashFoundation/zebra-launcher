@@ -925,6 +925,11 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
         }
     };
 
+    // Each reload that applies says so once done; the first one's line is in before the next.
+    let done = "SIGHUP: config applied";
+    logged(done);
+    let applies = || setup.stderr().matches(done).count();
+
     // A config that does not parse changes nothing.
     setup.write("colour = \"blue\"\n");
     sighup(&child);
@@ -940,8 +945,17 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
 
     // A file with no node left removes them all, their folders kept. Its new `[web] listen`
     // waits for no restart: with no admin token, the website is off before and after.
-    setup.write("[web]\nlisten = \"\"\n");
-    sighup(&child);
+    let applied = |text: &str| {
+        let before = applies();
+        setup.write(text);
+        sighup(&child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while applies() == before {
+            assert!(Instant::now() < deadline, "{}", setup.stderr());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    applied("[web]\nlisten = \"\"\n");
     setup.status_until(|doc| states(doc).is_empty());
     let restart = "waits for a restart";
     assert!(!setup.stderr().contains(restart), "{}", setup.stderr());
@@ -957,31 +971,10 @@ fn sighup_reconciles_the_nodes_and_the_alerts_and_keeps_them_on_a_bad_config() {
     let waits = "a new name, status_addr, revive, [releases], [map] geoip, [web] listen, or an \
                  admin_token added or removed, waits for a restart";
     let warned = || setup.stderr().matches(waits).count();
-    setup.write(&format!("[web]\nadmin_token = \"{admin}\"\n"));
-    sighup(&child);
-    logged(waits);
+    applied(&format!("[web]\nadmin_token = \"{admin}\"\n"));
+    assert_eq!(warned(), 1, "{}", setup.stderr());
     // The warnings compare with what runs, not with the file applied last (review wave R54):
     // the token, still not served, waits again; taken out again, it waits for nothing.
-    let applied = |text: &str| {
-        let before = setup
-            .stderr()
-            .matches("SIGHUP: reading the config again")
-            .count();
-        setup.write(text);
-        sighup(&child);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        // Read, then applied: the next reload's read waits for no apply, so sleep a moment.
-        while setup
-            .stderr()
-            .matches("SIGHUP: reading the config again")
-            .count()
-            == before
-        {
-            assert!(Instant::now() < deadline, "{}", setup.stderr());
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    };
     applied(&format!(
         "[alerts]\nwebhook_format = \"json\"\n[web]\nadmin_token = \"{admin}\"\n"
     ));
@@ -1116,8 +1109,12 @@ fn sighup_leaves_a_stopped_node_stopped_when_its_ports_or_program_change() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The reload saved its changes before any start: a start would show within 2 s.
-    std::thread::sleep(Duration::from_secs(2));
+    // The reload saved its changes, and any start it makes is under way once it says it is done.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !setup.stderr().contains("SIGHUP: config applied") {
+        assert!(Instant::now() < deadline, "{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
     for id in ["fake-0", "fake-1"] {
         let body = serde_json::json!({ "node": id }).to_string();
         let (status, body) = invoke(port, &cookie, "get_status", &body);
@@ -1939,7 +1936,21 @@ fn the_websites_config_writes_run_as_the_desktops_and_outlive_their_client() {
         body.len()
     )
     .expect("the request is sent");
-    std::thread::sleep(Duration::from_millis(500));
+    // The save holds the apply slot from before its stop until zebrad's RPC answers after the
+    // start: once the node is no longer running, the slot is taken.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let doc: serde_json::Value =
+            serde_json::from_str(&invoke(port, &one, "get_status", node).1).unwrap_or_default();
+        if doc["phase"]["phase"]
+            .as_str()
+            .is_some_and(|phase| phase != "running")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{doc}\n{}", setup.stderr());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(stream);
     let (status, said) = invoke(
         port,
@@ -2230,21 +2241,18 @@ fn a_reloads_settings_are_the_files_while_it_still_stops_a_node() {
     let mut settings: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(settings["perf"]["enabled"], true);
 
-    // The reload turns perf off and drops fake-0, whose stop takes 15 s.
+    // The reload turns perf off and drops fake-0, whose stop takes 15 s. Its settings apply,
+    // and the website takes them as the file's, before that stop begins.
     setup.write(&format!("{web}[perf]\nenabled = false\n"));
     sighup(&child);
-    let launcher_json = setup.dir.path().join("data/launcher.json");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
-        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        if saved["perf"]["enabled"] == false {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(setup.stderr()).contains("SIGHUP: the file's settings apply; its nodes follow") {
         assert!(Instant::now() < deadline, "{}", setup.stderr());
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::thread::sleep(Duration::from_millis(500));
+    let (_, body) = invoke(port, &a, "get_settings", "{}");
+    let now: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(now["perf"]["enabled"], false, "{body}");
     let ids: Vec<_> = (setup.saved_nodes().iter())
         .filter_map(|node| node["id"].as_str().map(str::to_string))
         .collect();
@@ -2279,23 +2287,19 @@ fn geoip_cancel_follows_the_file_zeal_started_with() {
     let cancel = || invoke(port, &a, "geoip", r#"{"action":"cancel"}"#);
     assert_eq!(cancel(), ("200".into(), "null".into()));
 
-    // `[perf]` shows when the reload applied.
+    // The reload says when it applied; `[perf]` off shows that its keys did.
     setup.write(&format!(
         "{web}[map]\ngeoip = true\n[perf]\nenabled = false\n"
     ));
     sighup(&child);
-    let launcher_json = setup.dir.path().join("data/launcher.json");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let text = fs::read_to_string(&launcher_json).unwrap_or_default();
-        let saved: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        if saved["perf"]["enabled"] == false {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !setup.stderr().contains("SIGHUP: config applied") {
         assert!(Instant::now() < deadline, "{}", setup.stderr());
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::thread::sleep(Duration::from_millis(500));
+    let (_, body) = invoke(port, &a, "get_settings", "{}");
+    let now: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(now["perf"]["enabled"], false, "{body}");
     assert!(setup.stderr().contains("[map] geoip"), "{}", setup.stderr());
     assert_eq!(cancel(), ("200".into(), "null".into()));
     sigterm(&child);
