@@ -225,8 +225,9 @@ the host runner's newer glibc is acceptable.
 
 **Development builds are never released or signed.** `release.yml` has no
 `zebrad_ref` input and always ships the verified Stable, Beta and Nightly pins.
-`bundle.yml` uses no secrets and signs nothing. macOS bundles are ad-hoc signed
-and Windows binaries are unsigned. The sidecars still get a build-provenance
+`bundle.yml` uses no secrets and signs nothing with a key anyone keeps. macOS
+bundles are ad-hoc signed and Windows binaries are unsigned; a development build
+makes no updater artifacts. The sidecars still get a build-provenance
 attestation from `zebrad-sidecars.yml`. Its recorded workflow inputs include
 `zebrad_ref`, so it shows where the binary was built, not that Zebra released
 it.

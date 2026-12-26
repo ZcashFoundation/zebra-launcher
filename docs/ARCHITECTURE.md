@@ -1723,8 +1723,9 @@ clippy for `wasm32-unknown-unknown` and `trunk build --release`, `cargo deny`, a
 shellcheck and actionlint over the scripts and workflows; clippy and tests on
 `windows-2025` and `macos-15`; on pushes to `main` and on pull requests that change
 the stable zebrad pin, the real-zebrad contract tests against the verified release binary.
-`bundle.yml` builds unsigned bundles with all three real zebrad sidecars and their offline
-documentation for all five targets.
+`bundle.yml` builds bundles with all three real zebrad sidecars and their offline
+documentation for all five targets, by `release.yml`'s compile, bundle and re-sign path
+with a stand-in updater key, and checks the `latest.json` made from them.
 
 ## Footprint
 

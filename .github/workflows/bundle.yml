@@ -1,26 +1,36 @@
-# Unsigned bundles with real stable, beta and nightly zebrads on all five
-# targets, so a broken build or bundle shows up before release day. Runs on
-# every push to `main`, weekly, and on dispatch.
+# Bundles with real stable, beta and nightly zebrads on all five targets, made
+# the way release.yml makes them, so a broken build, bundle or updater manifest
+# shows up before release day. Runs on every push to `main`, weekly, and on
+# dispatch.
 #
 # - sidecars: three zebrad-sidecars.yml calls upload zebrad-<channel>-<triple>
 #   artifacts at the exact channel pins.
 # - docs: zebrad-docs.yml renders the offline book, config and changes for all
 #   channels after every sidecar job succeeds.
-# - bundle: `cargo tauri build` per target with all sidecars and docs, then on
-#   Linux a glibc floor check, and on Linux x86_64 an install smoke test of the
-#   .deb and the AppImage under Xvfb.
+# - bundle: release.yml's path per target: `cargo tauri build --no-bundle`, the
+#   compiled app staged and placed again as the build-to-bundle_sign artifact
+#   handoff leaves it, `cargo tauri bundle` with a throwaway updater key, then
+#   scripts/sign-updater-artifacts.sh and collect-bundles.sh
+#   --require-updater-sigs. Then on Linux a glibc floor check, and on Linux
+#   x86_64 an install smoke test of the .deb and the AppImage under Xvfb.
+# - latest-json: scripts/assemble-latest-json.sh over all five targets'
+#   bundles, as release.yml's manifest job runs it, with every signature
+#   checked by minisign.
 # - headless: zeal-headless for Linux x86_64 with its UI, packed by
 #   scripts/pack-headless.sh as release.yml packs it, its unit checked by
 #   systemd-analyze, and installed with the tarball's install-headless.sh.
 #   Skipped for development builds, which change only zebrad.
 #
-# Nothing here is signed and no secrets are used: macOS bundles are ad-hoc
-# signed, updater artifacts are disabled, Windows binaries are unsigned. The
-# signed pipeline is release.yml.
+# No secrets are used and nothing is signed with a key anyone keeps: macOS
+# bundles are ad-hoc signed, Windows binaries are unsigned, and the updater
+# artifacts are signed with a stand-in key generated in each bundle job, whose
+# public half replaces plugins.updater.pubkey. The signed pipeline is
+# release.yml.
 #
 # Development builds (dispatch only): `zebrad_ref` replaces stable with that
 # Zebra branch, tag or full commit SHA; beta and nightly remain pinned. `targets`
 # selects bundle targets, with Linux x86_64 added to sidecar builds for docs.
+# A zebrad_ref build bundles with one `cargo tauri build`, without updater artifacts.
 # Artifacts hold the bundles, raw launcher and all sidecars, plus build info.
 # Only custom stable is exempt from the glibc floor, and Linux smoke tests run
 # only if it runs in the ubuntu:22.04 container. Such builds are never released.
@@ -195,7 +205,7 @@ jobs:
       nightly_commit: ${{ needs.sidecars-nightly.outputs.commit }}
 
   # ---------------------------------------------------------------------------
-  # Unsigned bundles, five targets.
+  # Bundles for five targets, by release.yml's build, bundle and re-sign path.
   # ---------------------------------------------------------------------------
   bundle:
     name: Bundle (${{ matrix.target }})
@@ -294,29 +304,105 @@ jobs:
           scripts/install-sidecars.sh --target "${TARGET}" --exe-suffix "${EXE_SUFFIX}" \
             --custom-ref "${ZEBRAD_REF}" --custom-commit "${DEV_ZEBRAD_COMMIT}"
 
-      # Unsigned: no updater artifacts (they would need TAURI_SIGNING_PRIVATE_KEY),
-      # and an ad-hoc signature on macOS so the app opens via "Open Anyway".
-      - name: Write the unsigned bundle config
+      # Both configs sign macOS ad hoc, so the app opens via "Open Anyway".
+      #
+      # Release path (no zebrad_ref): the stand-in updater key B takes the real
+      # key's place. Its public half becomes plugins.updater.pubkey, compiled
+      # into the app as release.yml compiles the real one. Only the public half
+      # leaves the runner (for the latest-json job), so an app from these
+      # bundles trusts no key anyone keeps and refuses every real update, as
+      # with the placeholder key.
+      #
+      # Development build: no updater artifacts (they would need a key).
+      - name: Write the bundle config
         run: |
           set -euo pipefail
-          if [ "${RUNNER_OS}" = macOS ]; then
-            echo '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          config="${RUNNER_TEMP}/tauri.bundle.json"
+          macos=false
+          [ "${RUNNER_OS}" != macOS ] || macos=true
+          if [ -z "${ZEBRAD_REF}" ]; then
+            cargo tauri signer generate --ci -w "${RUNNER_TEMP}/dryrun-updater.key" > /dev/null
+            jq -n --argjson macos "${macos}" --rawfile pubkey "${RUNNER_TEMP}/dryrun-updater.key.pub" '{
+              bundle: ({createUpdaterArtifacts: true}
+                + if $macos then {macOS: {signingIdentity: "-"}} else {} end),
+              plugins: {updater: {pubkey: ($pubkey | rtrimstr("\n"))}}
+            }'
           else
-            echo '{"bundle":{"createUpdaterArtifacts":false}}'
-          fi > "${RUNNER_TEMP}/tauri.unsigned.json"
-          cat "${RUNNER_TEMP}/tauri.unsigned.json"
+            jq -n --argjson macos "${macos}" '{
+              bundle: ({createUpdaterArtifacts: false}
+                + if $macos then {macOS: {signingIdentity: "-"}} else {} end)
+            }'
+          fi > "${config}"
+          cat "${config}"
 
       - name: Check Cargo.lock is up to date
         run: cargo fetch --locked
 
       # The updater key must be absent, not empty: tauri-cli treats an empty
       # TAURI_SIGNING_PRIVATE_KEY as a key.
-      - name: Build bundles
+      - name: Build bundles (development build)
+        if: env.ZEBRAD_REF != ''
         run: |
           set -euo pipefail
           unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           cargo tauri build --target "${TARGET}" --ci \
-            --config "${RUNNER_TEMP}/tauri.unsigned.json"
+            --config "${RUNNER_TEMP}/tauri.bundle.json"
+
+      # -----------------------------------------------------------------------
+      # Release path, as release.yml runs it: compile in `build`, hand the
+      # binary and UI over as an artifact, bundle with a throwaway key in
+      # `bundle_sign`, then replace the throwaway .sig files.
+      # -----------------------------------------------------------------------
+      - name: Compile (no bundle)
+        if: env.ZEBRAD_REF == ''
+        run: |
+          set -euo pipefail
+          unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          cargo tauri build --target "${TARGET}" --ci --no-bundle \
+            --config "${RUNNER_TEMP}/tauri.bundle.json"
+
+      # release.yml's "Stage the compiled app", then the artifact handoff (the
+      # originals are gone and the executable bit is lost), then its "Place the
+      # compiled app". The bundler sees only what bundle_sign would give it.
+      - name: Stage the compiled app and place it again
+        if: env.ZEBRAD_REF == ''
+        run: |
+          set -euo pipefail
+          staged="${RUNNER_TEMP}/staged"
+          mkdir -p "${staged}/bin" "${staged}/ui-dist"
+          cp "target/${TARGET}/release/${APP_BIN}${EXE_SUFFIX}" "${staged}/bin/"
+          cp -R ui/dist/. "${staged}/ui-dist/"
+
+          rm "target/${TARGET}/release/${APP_BIN}${EXE_SUFFIX}"
+          rm -r ui/dist
+          chmod -x "${staged}/bin/${APP_BIN}${EXE_SUFFIX}"
+
+          out="target/${TARGET}/release"
+          mkdir -p "${out}" ui/dist
+          cp "${staged}/bin/${APP_BIN}${EXE_SUFFIX}" "${out}/"
+          chmod +x "${out}/${APP_BIN}${EXE_SUFFIX}"
+          cp -R "${staged}/ui-dist/." ui/dist/
+
+      # release.yml's "Generate a throwaway updater key" and "Bundle and sign":
+      # key A only marks which files to sign.
+      - name: Bundle with a throwaway updater key
+        if: env.ZEBRAD_REF == ''
+        run: |
+          set -euo pipefail
+          cargo tauri signer generate --ci -w "${RUNNER_TEMP}/throwaway-updater.key" > /dev/null
+          export TAURI_SIGNING_PRIVATE_KEY="${RUNNER_TEMP}/throwaway-updater.key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+          cargo tauri bundle --target "${TARGET}" --ci --config "${RUNNER_TEMP}/tauri.bundle.json"
+
+      # release.yml's "Sign the updater artifacts", with key B for the real key.
+      - name: Sign the updater artifacts with the stand-in key
+        if: env.ZEBRAD_REF == ''
+        run: |
+          set -euo pipefail
+          TAURI_SIGNING_PRIVATE_KEY="$(cat "${RUNNER_TEMP}/dryrun-updater.key")"
+          export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+          pubkey="$(jq -r '.plugins.updater.pubkey // empty' "${RUNNER_TEMP}/tauri.bundle.json")"
+          scripts/sign-updater-artifacts.sh --dir "target/${TARGET}/release/bundle" \
+            --version "$(scripts/workspace-version.sh)" --pubkey "${pubkey}"
 
       # Only a custom-ref stable sidecar is exempt: beta and pinned nightly are
       # release-channel binaries and must meet the same floor as the launcher.
@@ -336,12 +422,21 @@ jobs:
           done
           scripts/check-glibc.sh --floor "${GLIBC_FLOOR}" "${binaries[@]}"
 
+      # The release path must have every updater .sig, as release.yml requires.
+      # Its stand-in public key goes along for the latest-json job.
       - name: Collect bundles
         run: |
           set -euo pipefail
           args=(--target "${TARGET}" --out dist)
-          [ -z "${ZEBRAD_REF}" ] || args+=(--raw)
+          if [ -z "${ZEBRAD_REF}" ]; then
+            args+=(--require-updater-sigs)
+          else
+            args+=(--raw)
+          fi
           scripts/collect-bundles.sh "${args[@]}"
+          if [ -z "${ZEBRAD_REF}" ]; then
+            cp "${RUNNER_TEMP}/dryrun-updater.key.pub" "dist/dryrun-updater-${TARGET}.pub"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.sidecars.outputs.zebrad_ref == ''
@@ -434,6 +529,76 @@ jobs:
       - name: "Smoke: run the AppImage"
         if: steps.smoke.outputs.run == 'true'
         run: scripts/smoke-linux.sh --appimage dist/zeal_*_x86_64.AppImage
+
+  # ---------------------------------------------------------------------------
+  # latest.json as release.yml's manifest job assembles it, from all five
+  # targets' bundles under a dummy tag. Then each platform's signature is
+  # checked with minisign against the stand-in public key its bundle job
+  # compiled into the app. Skipped for targeted and development builds, which
+  # do not have all five updater artifacts.
+  # ---------------------------------------------------------------------------
+  latest-json:
+    name: Dry-run latest.json
+    needs: bundle
+    if: ${{ !inputs.targets && !inputs.zebrad_ref }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: assets
+          merge-multiple: true
+
+      # minisign is not on the runner image; this is the Ubuntu archive package.
+      - name: Install minisign
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      - name: Assemble and check latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(scripts/workspace-version.sh)"
+          scripts/assemble-latest-json.sh --dir assets --version "${version}" --tag v0.0.0-dryrun \
+            --repo "${GITHUB_REPOSITORY}" --out latest.json --notes "Dry run of the release's latest.json"
+          jq -e '(.platforms | keys) == ["darwin-aarch64", "darwin-x86_64", "linux-aarch64", "linux-x86_64", "windows-x86_64"]
+            and all(.platforms[]; (.signature | length) > 0)' latest.json > /dev/null \
+            || { echo "::error::latest.json does not have the five platforms, each with a signature"; exit 1; }
+          check="${RUNNER_TEMP}/minisign"
+          mkdir -p "${check}"
+          for pair in linux-x86_64=x86_64-unknown-linux-gnu linux-aarch64=aarch64-unknown-linux-gnu \
+            darwin-aarch64=aarch64-apple-darwin darwin-x86_64=x86_64-apple-darwin \
+            windows-x86_64=x86_64-pc-windows-msvc; do
+            platform="${pair%%=*}"
+            target="${pair#*=}"
+            asset="$(jq -r --arg p "${platform}" '.platforms[$p].url | sub(".*/"; "")' latest.json)"
+            # Both are base64 of minisign's own files.
+            jq -r --arg p "${platform}" '.platforms[$p].signature' latest.json | base64 -d > "${check}/${asset}.minisig"
+            base64 -d < "assets/dryrun-updater-${target}.pub" > "${check}/${target}.pub"
+            comment="$(minisign -V -Q -p "${check}/${target}.pub" -m "assets/${asset}" -x "${check}/${asset}.minisig")" \
+              || { echo "::error::the latest.json signature of ${asset} does not verify"; exit 1; }
+            case "${comment}" in
+              *$'\t'"file:"*$'\t'"version:${version}") echo "${platform}: ${asset} verified (${comment//$'\t'/ })" ;;
+              *) echo "::error::${asset}: trusted comment '${comment}' does not end with version:${version}"; exit 1 ;;
+            esac
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latest-json-dryrun
+          path: latest.json
+          if-no-files-found: error
+          retention-days: 3
 
   # ---------------------------------------------------------------------------
   # The zeal-headless tarball as release.yml builds and packs it, Linux x86_64

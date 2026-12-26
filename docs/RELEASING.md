@@ -29,8 +29,11 @@ custody are in [SECURITY.md](SECURITY.md).
 
 1. Check that [`bundle.yml`](../.github/workflows/bundle.yml) passed on `main` in the last
    week for Stable, Beta and Nightly on all five targets, including every sidecar's
-   version/commit and Linux glibc checks and the `zebra-docs` resource build. To run it
-   now: `gh workflow run bundle.yml --ref main`.
+   version/commit and Linux glibc checks and the `zebra-docs` resource build. It makes the
+   bundles by `release.yml`'s path (compile, hand over, `cargo tauri bundle`, re-sign the
+   updater artifacts with a stand-in key) and checks the `latest.json` built from them, so
+   its `latest-json` job must be green too. To run it now:
+   `gh workflow run bundle.yml --ref main`.
 2. Open the release PR:
    - set `[workspace.package] version` in `Cargo.toml`, then run
      `cargo update --workspace` so `Cargo.lock` matches;
@@ -267,12 +270,15 @@ at a local copy of `latest.json` served from a scratch directory (for example wi
 ## If bundling the prebuilt binaries fails
 
 `release.yml` compiles the app in the unprivileged `build` job and packages the compiled
-binaries with `cargo tauri bundle` in `bundle_sign`. Whether `cargo tauri bundle` can
-consume those prebuilt binaries is confirmed, per target, by the first release candidate
-that runs the pipeline. If it cannot for some target, fall back to a single job that
-builds, bundles and signs. That gives up the unprivileged/privileged split for that run:
-dependency build scripts then execute in the job that holds the signing secrets, so keep
-it cache-free.
+binaries with `cargo tauri bundle` in `bundle_sign`. `bundle.yml` runs the same path on
+all five targets every week, with a stand-in updater key, and smoke-tests the Linux
+x86_64 bundles it makes from the prebuilt binary, so a break shows up there first. The
+first release candidate still confirms it with the real platform signing (macOS
+notarization, the Windows signCommand), which `bundle.yml` cannot run. If
+`cargo tauri bundle` cannot consume the prebuilt binaries for some target, fall back to a
+single job that builds, bundles and signs. That gives up the unprivileged/privileged split
+for that run: dependency build scripts then execute in the job that holds the signing
+secrets, so keep it cache-free.
 
 To switch:
 
