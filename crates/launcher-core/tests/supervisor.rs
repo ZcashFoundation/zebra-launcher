@@ -698,14 +698,13 @@ async fn a_taken_light_wallet_port_fails_without_restarting() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// Starts a fake in `crash` mode. It exits right after its RPC opens, so the
-/// monitor may find the run ready before the exit reaches the actor: `start`
-/// either succeeds or learns of the exit; the crash is handled the same way
-/// afterwards, which is what these tests check.
+/// Starts a fake in `crash` mode. It exits before its RPC opens, so `start`
+/// learns of the exit; the crash is then handled as any other, which is what
+/// these tests check.
 async fn start_a_crashing_fake(handle: &SupervisorHandle) {
     match within(handle.start()).await {
-        Ok(()) | Err(SupervisorError::ExitedDuringStart(_)) => {}
-        Err(err) => panic!("start: {err}"),
+        Err(SupervisorError::ExitedDuringStart(_)) => {}
+        other => panic!("start: {other:?}"),
     }
 }
 
@@ -772,6 +771,17 @@ fn revive_when_due(handle: &SupervisorHandle) {
             let _ = handle.revive(Ok(StartOptions::default())).await;
         }
     });
+}
+
+/// Once the actor has handled every timer that was due when this was called. Its loop takes
+/// child events, then commands, then its timer, and once it has answered a command it looks at
+/// its timer again before it waits: on a current-thread runtime nothing else runs meanwhile, so
+/// a timer due before the round trip is handled by the time it is answered. A check that a
+/// clock jump changed nothing runs after this, not after a sleep.
+async fn due_timers_handled(handle: &SupervisorHandle) {
+    within(handle.history_since(u64::MAX))
+        .await
+        .expect("the supervisor runs");
 }
 
 /// How long after its give-up the node is revived.
@@ -874,7 +884,7 @@ async fn config_errors_and_end_of_support_halts_are_never_revived() {
         assert_eq!(status.phase, Phase::Failed { class });
         assert_eq!(status.revive_at, None, "{mode}");
         jump(HOUR * 48).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        due_timers_handled(&handle).await;
         let now = handle.status();
         let seen = |s: Status| (s.phase, s.run, s.restarts, s.last_exit, s.revive_at);
         assert_eq!(seen(now), seen(status), "{mode} must not be revived");
@@ -896,7 +906,7 @@ async fn a_stop_cancels_a_pending_revive() {
     let status = handle.status();
     assert_eq!((&status.phase, status.revive_at), (&Phase::Stopped, None));
     jump(HOUR * 2).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    due_timers_handled(&handle).await;
     assert_eq!(handle.status(), status, "a stopped node is not revived");
     let history = within(handle.history_since(0)).await.expect("history");
     assert!(contains(&history, "scheduled revive cancelled"));
@@ -917,7 +927,7 @@ async fn a_due_revive_shows_until_its_node_starts_it() {
     let failed = gave_up_after(&handle, &Status::default()).await;
     jump(HOUR).await;
     within(due.changed()).await.expect("the revive came due");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    due_timers_handled(&handle).await;
     assert_eq!(handle.status(), failed, "the revive shows until it spawns");
 
     let refused = within(handle.revive(Err("a data change runs".into()))).await;
@@ -986,16 +996,20 @@ async fn an_hour_of_running_starts_the_revives_over() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// Waits past every restart `fast_supervisor_config` would schedule, then
-/// checks that the one run of `handle` ended with exit code 0 that nobody in
-/// the launcher asked for, and left the node stopped.
+/// Checks that the one run of `handle` ended with exit code 0 that nobody in
+/// the launcher asked for, and left the node stopped. The actor decides on a
+/// restart as it records the exit, and shows one as `Backoff`: once the status
+/// shows the exit and a phase after it, and the actor has answered a command
+/// since, the decision is in the status.
 async fn assert_stopped_by_itself(handle: &SupervisorHandle) {
-    wait_status(handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
-    // The backoffs are 50 to 200 ms and the third crash gives up: a restart
-    // would show by now.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let status = handle.status();
+    let after_run =
+        |s: &Status| !matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
+    wait_status(handle, LIMIT, "the exit", |s| {
+        s.last_exit.is_some() && after_run(s)
+    })
+    .await;
     let history = within(handle.history_since(0)).await.expect("history");
+    let status = handle.status();
     assert_eq!(status.phase, Phase::Stopped, "{:#?}", messages(&history));
     assert_eq!(status.restarts, 0, "{:#?}", messages(&history));
     assert_eq!(status.pid, None);
@@ -1608,7 +1622,7 @@ async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
     fx.config.restart.max_crashes = 2;
     let handle = fx.spawn();
     let counts = handle.watch_log_counts();
-    // Run 1 crashes once its RPC opens, so the start may learn of the exit.
+    // Run 1 crashes before its RPC opens, so the start learns of the exit.
     let _start = within(handle.send_start(StartOptions::default()))
         .await
         .expect("the start is sent");
@@ -1656,16 +1670,27 @@ async fn invalid_utf8_is_replaced_not_fatal() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stays_running_while_idle() {
-    // Guards the Linux parent-death-signal thread semantics: the spawning
-    // thread must outlive the idle period, or zebrad would receive SIGTERM.
-    let fx = fixture("ok");
-    let handle = fx.spawn();
-    within(handle.start()).await.expect("start");
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    assert_eq!(handle.status().phase, Phase::Running);
-    within(handle.shutdown()).await.expect("shutdown");
+/// Guards the parent-death signal's thread semantics: zebrad gets SIGTERM once the thread that
+/// spawned it ends, so that thread must outlive the idle period. Only Linux has the signal. The
+/// runtime's idle blocking threads end after 200 ms rather than tokio's 10 s, so a spawn moved
+/// onto one of them would end zebrad well within the second this waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn stays_running_while_idle() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_keep_alive(Duration::from_millis(200))
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let fx = fixture("ok");
+        let handle = fx.spawn();
+        within(handle.start()).await.expect("start");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(handle.status().phase, Phase::Running);
+        within(handle.shutdown()).await.expect("shutdown");
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1897,7 +1922,8 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         .spawn()
         .expect("spawn orphan");
     // Its signal handlers are installed before its first line. The rest of its output is
-    // read too: a write to a closed pipe would end it before the start finds it.
+    // read too: a write to a closed pipe would end it before the start finds it. The line it
+    // logs as it ignores the termination request tells the test the start is waiting for it.
     let mut stdout = BufReader::new(orphan.stdout.take().expect("piped stdout"));
     let mut stdout = tokio::task::spawn_blocking(move || {
         let mut first_line = String::new();
@@ -1906,7 +1932,18 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     .await
     .expect("task")
     .expect("the orphan started");
-    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+    let (ignored_tx, ignored) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut ignored_tx, mut line) = (Some(ignored_tx), String::new());
+        while stdout.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if line.contains("shutdown requested, ignoring")
+                && let Some(tx) = ignored_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            line.clear();
+        }
+    });
     let orphan_pid = orphan.id();
     pidfile::write(
         fx.config.pidfile.as_ref().unwrap(),
@@ -1931,7 +1968,14 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // On Unix the start has signalled the orphan once it logs that it ignores the request;
+    // Windows terminates it outright, with no line.
+    #[cfg(unix)]
+    within(ignored)
+        .await
+        .expect("the orphan logs that it ignores the termination request");
+    #[cfg(windows)]
+    drop(ignored);
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
     // orphan (which ignores SIGTERM) and must answer well within the grace period; on Windows
     // the termination is immediate and the actor may be busy starting zebrad, which a cold

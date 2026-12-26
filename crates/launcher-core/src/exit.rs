@@ -164,6 +164,85 @@ impl ExitGuard {
     }
 }
 
+/// What the run-event handler does with an exit request from the event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitRequestAction {
+    /// The flow finished: let Zeal exit.
+    Allow,
+    /// Prevent it: the flow is running and exits once the nodes stopped.
+    Prevent,
+    /// Prevent it and run the flow, which exits with `code` once the nodes stopped.
+    PreventAndRunFlow {
+        /// The requested exit code, 0 when the request carried none.
+        code: i32,
+    },
+    /// A restart asked of Tauri directly, which Tauri does not let be prevented: the event
+    /// loop ends now, and its end stops the nodes.
+    CannotPrevent,
+}
+
+/// What an exit request from the event loop with `code` does: `restart_code` is Tauri's
+/// `RESTART_EXIT_CODE`, which marks a restart request.
+pub fn on_exit_request(
+    guard: &ExitGuard,
+    code: Option<i32>,
+    restart_code: i32,
+) -> ExitRequestAction {
+    match guard.exit_requested(code == Some(restart_code)) {
+        OnExitRequest::Allow => ExitRequestAction::Allow,
+        OnExitRequest::Prevent => ExitRequestAction::Prevent,
+        OnExitRequest::PreventAndStart => ExitRequestAction::PreventAndRunFlow {
+            code: code.unwrap_or(0),
+        },
+        OnExitRequest::CannotPrevent => ExitRequestAction::CannotPrevent,
+    }
+}
+
+/// Where the exit flow ends once the nodes stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowEnd {
+    /// In the exit flow's task, which was asked to exit with `code`.
+    Task {
+        /// The exit code the flow was asked for.
+        code: i32,
+    },
+    /// At the end of the event loop, after which Tauri exits by itself.
+    LoopEnd,
+}
+
+/// What is asked of Tauri once the nodes stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterShutdown {
+    /// Ask for a restart.
+    Restart,
+    /// Exit with `code`.
+    Exit {
+        /// The exit code.
+        code: i32,
+    },
+    /// Nothing: the event loop ended, and Tauri exits once the handler returns.
+    Nothing,
+}
+
+/// What `ending` asks of Tauri where the flow ends (`at`).
+///
+/// A restart asked of the guard alone (an update installed, then the loop ended before the
+/// exit flow asked Tauri) is asked of Tauri at the loop's end too: Tauri restarts after the
+/// handler returns, or at once when the loop can take no exit request.
+pub fn after_shutdown(ending: Ending, at: FlowEnd) -> AfterShutdown {
+    match (ending, at) {
+        (Ending::Restart, _) => AfterShutdown::Restart,
+        (Ending::Exit, FlowEnd::Task { code }) => AfterShutdown::Exit { code },
+        (Ending::Exit, FlowEnd::LoopEnd) => AfterShutdown::Nothing,
+    }
+}
+
+/// Whether closing the main window hides it instead of quitting: only before the exit flow
+/// started, with a tray icon to show it again, and when the settings ask for it.
+pub fn close_hides(guard: &ExitGuard, tray_ready: bool, close_to_tray: bool) -> bool {
+    !guard.started() && tray_ready && close_to_tray
+}
+
 /// SIGTERM (a logout, a shutdown, `kill`), SIGINT and SIGHUP, which end a process at once
 /// unless it handles them: the desktop app quits through its exit flow at each instead, so its
 /// nodes stop gracefully and the history is written. SIGINT and SIGHUP that Zeal was started
@@ -366,5 +445,184 @@ mod tests {
         assert_eq!(guard.relaunch(), Relaunch::RestartAfterExit);
         guard.finish();
         assert_eq!(guard.loop_ended(), OnLoopEnd::Done);
+    }
+
+    /// Tauri's `RESTART_EXIT_CODE`.
+    const RESTART: i32 = i32::MAX;
+
+    /// Each point of the exit flow an exit request can find the guard at.
+    const STATES: [&str; 5] = [
+        "fresh",
+        "quitting",
+        "restarting after an update",
+        "restarting without a prevention",
+        "finished",
+    ];
+
+    /// A new guard at `state`, one of [`STATES`].
+    fn guard_at(state: &str) -> ExitGuard {
+        let guard = ExitGuard::default();
+        match state {
+            "fresh" => {}
+            "quitting" => {
+                guard.exit_requested(false);
+            }
+            "restarting after an update" => {
+                guard.request_restart();
+            }
+            "restarting without a prevention" => {
+                guard.exit_requested(true);
+            }
+            "finished" => {
+                guard.exit_requested(false);
+                guard.finish();
+            }
+            _ => unreachable!("not one of STATES: {state}"),
+        }
+        guard
+    }
+
+    #[test]
+    fn every_exit_request_code_in_every_state_of_the_flow() {
+        use ExitRequestAction::*;
+        let codes = [None, Some(0), Some(3), Some(RESTART)];
+        let expected: [(&str, [ExitRequestAction; 4]); 5] = [
+            (
+                "fresh",
+                [
+                    PreventAndRunFlow { code: 0 },
+                    PreventAndRunFlow { code: 0 },
+                    PreventAndRunFlow { code: 3 },
+                    CannotPrevent,
+                ],
+            ),
+            ("quitting", [Prevent, Prevent, Prevent, CannotPrevent]),
+            (
+                "restarting after an update",
+                [Prevent, Prevent, Prevent, CannotPrevent],
+            ),
+            (
+                "restarting without a prevention",
+                [Prevent, Prevent, Prevent, CannotPrevent],
+            ),
+            ("finished", [Allow, Allow, Allow, Allow]),
+        ];
+        for (state, (name, actions)) in STATES.into_iter().zip(expected) {
+            assert_eq!(state, name);
+            for (code, action) in codes.into_iter().zip(actions) {
+                // A new guard each time: a request changes the state it finds.
+                let guard = guard_at(state);
+                assert_eq!(
+                    on_exit_request(&guard, code, RESTART),
+                    action,
+                    "{state}, code {code:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_ending_in_each_place_the_flow_ends() {
+        assert_eq!(
+            after_shutdown(Ending::Exit, FlowEnd::Task { code: 3 }),
+            AfterShutdown::Exit { code: 3 }
+        );
+        assert_eq!(
+            after_shutdown(Ending::Restart, FlowEnd::Task { code: 3 }),
+            AfterShutdown::Restart
+        );
+        // Tauri exits by itself once the loop's end is handled.
+        assert_eq!(
+            after_shutdown(Ending::Exit, FlowEnd::LoopEnd),
+            AfterShutdown::Nothing
+        );
+        assert_eq!(
+            after_shutdown(Ending::Restart, FlowEnd::LoopEnd),
+            AfterShutdown::Restart
+        );
+    }
+
+    /// Commit 1f4b09be: an update installed, then Cmd+Q ended the event loop before the exit
+    /// flow asked Tauri for the restart; the loop's end must ask for it, or the new version
+    /// does not start.
+    #[test]
+    fn a_loop_end_during_an_update_restart_still_restarts() {
+        let guard = ExitGuard::default();
+        assert_eq!(guard.request_restart(), OnRestart::StartFlow);
+        assert_eq!(guard.loop_ended(), OnLoopEnd::WaitForShutdown);
+        assert_eq!(
+            after_shutdown(guard.finish(), FlowEnd::LoopEnd),
+            AfterShutdown::Restart
+        );
+        // The flow's task, finishing later, asks for the same restart.
+        assert_eq!(
+            after_shutdown(guard.finish(), FlowEnd::Task { code: 0 }),
+            AfterShutdown::Restart
+        );
+    }
+
+    #[test]
+    fn a_second_quit_while_ending_waits_for_the_same_flow() {
+        let guard = ExitGuard::default();
+        assert_eq!(
+            on_exit_request(&guard, Some(2), RESTART),
+            ExitRequestAction::PreventAndRunFlow { code: 2 }
+        );
+        // The tray's Quit again, or a signal: prevented, and no second flow.
+        assert_eq!(
+            on_exit_request(&guard, None, RESTART),
+            ExitRequestAction::Prevent
+        );
+        assert_eq!(
+            after_shutdown(guard.finish(), FlowEnd::Task { code: 2 }),
+            AfterShutdown::Exit { code: 2 }
+        );
+        // The flow's own exit passes through, and so does the loop's end.
+        assert_eq!(
+            on_exit_request(&guard, Some(2), RESTART),
+            ExitRequestAction::Allow
+        );
+        assert_eq!(guard.loop_ended(), OnLoopEnd::Done);
+    }
+
+    #[test]
+    fn a_restart_tauri_cannot_prevent_restarts_at_the_loop_end() {
+        let guard = ExitGuard::default();
+        assert_eq!(
+            on_exit_request(&guard, Some(RESTART), RESTART),
+            ExitRequestAction::CannotPrevent
+        );
+        assert_eq!(guard.loop_ended(), OnLoopEnd::WaitForShutdown);
+        assert_eq!(
+            after_shutdown(guard.finish(), FlowEnd::LoopEnd),
+            AfterShutdown::Restart
+        );
+    }
+
+    #[test]
+    fn a_loop_end_nobody_asked_for_exits_once_the_nodes_stopped() {
+        let guard = ExitGuard::default();
+        assert_eq!(guard.loop_ended(), OnLoopEnd::Unexpected);
+        assert_eq!(
+            after_shutdown(guard.finish(), FlowEnd::LoopEnd),
+            AfterShutdown::Nothing
+        );
+    }
+
+    #[test]
+    fn closing_the_window_hides_it_only_before_quitting_with_a_tray_and_the_setting() {
+        for state in STATES {
+            let guard = guard_at(state);
+            for tray_ready in [false, true] {
+                for close_to_tray in [false, true] {
+                    let hides = state == "fresh" && tray_ready && close_to_tray;
+                    assert_eq!(
+                        close_hides(&guard, tray_ready, close_to_tray),
+                        hides,
+                        "{state}, tray {tray_ready}, setting {close_to_tray}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -21,6 +21,8 @@ All platforms:
   binaries, checked against recorded sha256 hashes; `tauri-cli` must match the minor
   version of the `tauri` crate. See [Bumping the pinned tools](#bumping-the-pinned-tools).
 - `cargo install --locked cargo-deny` to run the license and advisory checks locally.
+- `cargo install --locked cargo-nextest` to run the tests as CI does
+  ([Running the tests](#running-the-tests)).
 
 No Node, npm or pnpm is needed.
 
@@ -182,7 +184,8 @@ run them before pushing:
 ```sh
 cargo fmt --all --check
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc   # nextest runs no doctests
 cargo deny check
 scripts/check-versions.sh
 RUSTFLAGS="-D warnings" cargo clippy -p ui --target wasm32-unknown-unknown --locked
@@ -207,8 +210,115 @@ Windows and macOS CI run clippy and tests too, so `cfg(windows)` and
 `cfg(target_os = "macos")` code is checked; when you change it, run
 `scripts/check-windows.sh` or clippy for that target, or rely on CI.
 
+CI splits these checks into jobs that run in parallel:
+
+| Job | Runs |
+|---|---|
+| `lint-test` | version pins, fmt, the HTML-from-strings check, clippy, the Linux tests (nextest) and doctests |
+| `ui-wasm` | clippy for wasm32, `trunk build --release`, the wasm budget, and a `zeal-headless` build that embeds `ui/dist` |
+| `test-os` | clippy and the tests on macOS and Windows |
+| `real-zebrad` | the contract tests against the pinned zebrad, when they apply |
+| `deny`, `lint-scripts` | `cargo deny`, shellcheck and actionlint |
+
+No job reads another's output: `ui-wasm` builds its own `ui/dist`, and nothing in
+`lint-test` needs it, so the UI build no longer waits for the Linux tests.
+
+Two CI settings keep its builds smaller than local ones:
+
+- CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. Panics and backtraces
+  keep file and line, but the test binaries lose the rest of their DWARF: the
+  `alerts` test binary shrinks from about 270 MB to about 90 MB. `Cargo.toml` leaves
+  the dev profile alone, so local builds keep full debuginfo for a debugger. To build
+  as CI does, set the same variable locally.
+- The Rust cache (`Swatinem/rust-cache`) is saved only from `main`
+  (`save-if`). Pull requests restore `main`'s cache and save none, so they no longer
+  evict each other under the repository's 10 GB cache limit. A PR that changes
+  `Cargo.lock` builds its new dependencies from scratch until it merges.
+
 Tests in `launcher-core` drive the `fake-zebrad` binary (`CARGO_BIN_EXE_fake-zebrad`)
 and put a timeout on every await, so a hang fails the test instead of stalling CI.
+
+### Running the tests
+
+[cargo-nextest](https://nexte.st/) runs the tests, in CI and locally
+(`cargo install cargo-nextest --locked`). It runs each test in its own process, so no
+test sees another's statics, and a test that hangs or crashes takes no other test
+with it. It runs no doctests: `cargo test --doc` runs them after. To run one test:
+
+```sh
+cargo nextest run -p launcher-core --test alerts <name>
+```
+
+[`.config/nextest.toml`](../.config/nextest.toml) sets:
+
+- `retries = 0`: a flaky test fails the run, rather than passing on a rerun and
+  staying flaky. Fix the test (wait on what it observes, not on a time window) rather
+  than adding a retry or a longer timeout.
+- a slow-test report at 30 s, and a stop at 3 minutes.
+- two test groups. `fake-heavy` (all CPUs but one) holds the binaries whose tests
+  each start several `fake-zebrad` processes and wait on them: `launcher-core`'s
+  `alerts`, `footprint`, `registry` and `supervisor`, and `zeal-headless`'s `headless`.
+  On a small runner one test slot always stays free for the light tests while these
+  wait on their fakes. A smaller fixed cap makes these tests the whole run's critical
+  path: together they take about 750 s.
+  `perf` (one at a time) holds `alerts_perf`, whose tests probe the fakes over seconds,
+  which other perf tests' fakes would disturb. Its one test that asserts timing figures
+  (`perf_figures_compare_the_synced_nodes_with_the_baseline`: a lag mean, a `getblock`
+  ratio) takes every test slot (`threads-required = "num-test-threads"`), so no test runs
+  beside it, as under `cargo test`, which runs one binary at a time: on a 3-CPU runner the
+  fake-heavy tests' fakes would skew its figures.
+- a `ci` profile: it runs every test after a failure, and writes
+  `target/nextest/ci/junit.xml`, which CI uploads.
+
+Three hazards to keep out of tests:
+
+- A sleep before an assertion, or before a test moves a clock. Wait on what the actor
+  publishes instead: a status, a history line, a view or a counter. To check that a jump
+  of the supervisor's clock changed nothing, make one round trip to its actor first
+  (`due_timers_handled` in `tests/supervisor.rs`). Before moving the crawl's clock
+  (`ahead`), wait until the crawl has taken in the connection's end or the announcement
+  (`P2pCounters::ended` and `announced`).
+
+- A paused clock (`start_paused = true`) over a real socket. The clock jumps to the next
+  timer whenever the runtime waits, so a socket's bytes still in flight can arrive after a
+  timeout fired. Serve an in-memory stream instead (`tokio::io::duplex`, with
+  `http::serve_connection` for the HTTP server), or a URL scheme the client refuses at once
+  (`zeal-test://nowhere`) for a fetch that must fail.
+- A port bound and freed to get one nobody listens on: another test can bind it meanwhile.
+  Use `127.0.0.1:1`, which no test can bind without root. For ports a node or a server
+  will listen on, use `free_ports` from
+  [`crates/launcher-core/tests/support/ports.rs`](../crates/launcher-core/tests/support/ports.rs).
+  Each test binary reserves a block of ports below every system's ephemeral range and
+  hands out only those, and it probes each port as a node's P2P port is probed, on every
+  address (macOS refuses a bind of a loopback address another socket holds).
+  launcher-core's binaries get it through `support/helpers.rs`, and `zeal-headless`'s
+  `headless` tests include the same file with `#[path]`, so binaries of both crates that
+  run at once never hand out the same port.
+
+The `ui` crate's tests run natively, where there is no page: the backend is always the
+mock (`backend::get`), and anything that touches JavaScript panics, the mock's commands
+included (their payloads take a `serde_wasm_bindgen` round trip), as do `clock::now`,
+`clock::sleep` and Leptos's `set_timeout`. So:
+
+- A function with a website-only branch takes the branch as an argument, and its caller
+  passes `backend::is_web()` (`app::reuse_plan`), so a test can take both branches.
+- A function that needs the clock or the backend takes them as arguments (`now`, a
+  `fetch` closure), as `AppState::apply_nodes_at` does.
+- Effects run on `app::tests::test_tasks` and `run_tasks`, an executor each test thread
+  keeps for itself; dispose of an `Owner` (or a `NodeState`) between runs to check what
+  outlives it.
+
+An `on:` handler's body inside a component is out of reach of these tests: the component
+needs a page to build. Read what an `async` handler needs from a node's state before its
+first await, as the Settings and Node settings handlers do: a poll can dispose of the
+node's state meanwhile, and reading it then aborts the UI.
+
+A local run without the WebKitGTK packages excludes the `zeal` crate
+(`--exclude zeal`, above), so the app crate's tests then run only in CI. So
+decisions the app makes live in `launcher-core` when they can, as plain functions its
+Tauri handlers only carry out: how the event loop's exit requests and end, and closing
+the window, map to actions is in `launcher_core::exit` (`on_exit_request`,
+`after_shutdown`, `close_hides`), and its tests run in the local gate.
 
 ### The wasm budget
 
@@ -366,6 +476,13 @@ cargo test -p launcher-core --test releases_live -- --ignored --nocapture
 weekly run opens an issue labelled `release-blocker` "Release verification failed", or comments
 on the open one. A release the test prints as `Rejected` failed verification; `Failed` is a
 network error, worth a re-run first.
+
+Without the network, `crates/launcher-core/tests/releases.rs` runs Zebra's real v7.3.0
+`SHA256SUMS` and Sigstore bundle (`tests/fixtures/releases/zebra-v7.3.0`) through the releases
+task from a local server: the signature verifies and a wrong archive is rejected for good, a
+bundle over 64 KiB fails before the archive is asked for, and a clock-skew error stays a
+`Failed` with a retry time, never a rejection. The unit tests in `releases/verify.rs` cover the
+Fulcio CI claims (runner, repository and owner IDs, commit digest) one refusal at a time.
 
 ## Footprint
 

@@ -196,6 +196,11 @@ nodes in the same way:
   and an `admin_token` added or removed (the website listens only with one), waits for a
   restart, which the log says. Each reload compares these keys with what Zeal started with,
   so it says so again while the change still waits, and not once the file is changed back.
+- The log says `SIGHUP: reading the config again` at each SIGHUP, `SIGHUP: the file's settings
+  apply; its nodes follow` once the settings applied (the nodes' stops may still take their
+  grace), and `SIGHUP: config applied` once the reload is done: its nodes added, changed and
+  removed, and their starts begun. Reloads sent while one applies take the newest file read: one line
+  each for the reads, and one apply after the current one.
 
 A file that cannot be read or breaks a rule is logged as an error and changes nothing: the
 running config stays. A new `data_dir` (the log names the folder that waits for a restart), or a

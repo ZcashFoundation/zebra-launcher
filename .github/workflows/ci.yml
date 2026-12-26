@@ -15,6 +15,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Line tables keep file:line in panics and backtraces but drop the rest of the
+  # DWARF, which is most of every test binary (docs/DEVELOPMENT.md). Cargo.toml
+  # keeps full debuginfo for local debugging.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   lint-test:
@@ -29,6 +33,10 @@ jobs:
           # The toolchain comes from rust-toolchain.toml.
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Only main saves: PRs restore main's cache instead of each saving its own
+        # and evicting the others under the repository's 10 GB limit.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The one Linux package list, shared with the bundle jobs and DEVELOPMENT.md.
       - name: Install the Linux packages Tauri builds against (LINUX_PACKAGES)
         run: |
@@ -51,9 +59,39 @@ jobs:
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      # --no-fail-fast: one failing test binary must not hide the others. zeal-headless's tests
-      # (Linux only) run launcher-core's fake-zebrad, which --workspace builds beside them.
-      - run: cargo test --workspace --locked --no-fail-fast
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-nextest
+      # One process per test, the groups and limits of .config/nextest.toml; the ci profile
+      # runs every test after a failure, so one failing test must not hide the others.
+      # zeal-headless's tests (Linux only) run launcher-core's fake-zebrad, which --workspace
+      # builds beside them. nextest runs no doctests: cargo test runs them after.
+      - run: cargo nextest run --workspace --locked --profile ci
+      - run: cargo test --workspace --locked --doc
+      - name: Upload the test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-linux
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
+  # The UI as it ships, beside lint-test rather than after its tests: nothing in lint-test
+  # reads ui/dist. No Linux packages: neither the wasm UI nor zeal-headless builds against
+  # WebKitGTK.
+  ui-wasm:
+    name: UI (wasm, trunk, zeal-headless embed)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          # The toolchain and the wasm32 target come from rust-toolchain.toml.
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Only main saves, as in lint-test.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The UI as it ships: compiled for wasm32 (rust-toolchain.toml installs the
       # target), then built by trunk with the pinned wasm-bindgen and wasm-opt.
       # setup-tauri without its bundler half: no tauri-cli, no second toolchain.
@@ -200,6 +238,8 @@ jobs:
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.gate.outputs.run == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The contract tests are `#[ignore]` so plain `cargo test` stays hermetic;
       # --include-ignored runs them here, and they fail loudly without ZEBRAD_BIN.
       - name: Run the contract tests
@@ -221,6 +261,8 @@ jobs:
         with:
           cache: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # tauri-build requires every sidecar named in bundle.externalBin.
       - name: Install fake-zebrad as all channel sidecars (Windows)
         if: runner.os == 'Windows'
@@ -230,5 +272,16 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      # --no-fail-fast: one failing test binary must not hide the others.
-      - run: cargo test --workspace --locked --no-fail-fast
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-nextest
+      # As on Linux: nextest's ci profile, then the doctests.
+      - run: cargo nextest run --workspace --locked --profile ci
+      - run: cargo test --workspace --locked --doc
+      - name: Upload the test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore

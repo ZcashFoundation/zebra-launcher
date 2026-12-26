@@ -86,7 +86,10 @@ async fn reload<F, A>(
                 Err(format!("a new data_dir, {dir}, waits for a restart"))
             };
             match outcome {
-                Ok(next) => drop(applied.send_replace(next)),
+                Ok(next) => {
+                    applied.send_replace(next);
+                    tracing::info!("SIGHUP: config applied");
+                }
                 Err(err) => {
                     tracing::error!(%err, "the config was not applied: the running one stays")
                 }
@@ -140,6 +143,7 @@ async fn apply(
     }
     file_keys(&zeal.settings, Arc::clone(&next)).await?;
     owns.send_replace(Arc::clone(&next));
+    tracing::info!("SIGHUP: the file's settings apply; its nodes follow");
     // The nodes the file drops are removed, and those whose ports change stopped, side by side
     // and first, so that another node may take their ports in this reload.
     let mut removals = JoinSet::new();
@@ -283,6 +287,14 @@ mod tests {
 
     use super::*;
 
+    /// One permit for the tests that raise SIGHUP. A signal goes to the whole process, and
+    /// tokio's signal registry is global, so each test's listener takes every SIGHUP of the
+    /// process: under libtest's threads (`cargo test`), one test's signals would start extra
+    /// reloads in the other. Each holds the permit from before its listener to its end, so they
+    /// run one after the other there too. Under nextest each test has its own process anyway.
+    /// Every SIGHUP a test raises is taken in before it goes on, so none is left for the next.
+    static SIGHUP_TESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     /// A website change the settings actor runs after a reload read the settings, but before the
     /// reload's change, survives it: the reload applies the file's keys over the settings as the
     /// actor holds them, not over a copy. The file's keys still apply.
@@ -353,6 +365,7 @@ mod tests {
                 Ok(next)
             }
         };
+        let _alone = SIGHUP_TESTS.acquire().await.expect("never closed");
         let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
         let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
         let published = Duration::from_secs(10);
@@ -374,6 +387,98 @@ mod tests {
         );
         assert!(newest.borrow().geoip);
         assert!(!running.has_changed().expect("the reloads hold `applied`"));
+        reloads.abort();
+    }
+
+    /// SIGHUPs while a reload applies coalesce: the next apply takes the newest file read, not
+    /// each in turn, and `applied` ends at it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sighups_during_a_reload_coalesce_into_the_newest_file() {
+        use std::time::Duration;
+
+        use nix::sys::signal::{Signal::SIGHUP, raise};
+        use tokio::{
+            signal::unix::{SignalKind, signal},
+            sync::{Semaphore, mpsc},
+            time::timeout,
+        };
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        // Each file has its own name, so the third is told from the first, whose geoip it has.
+        let write = |name: &str, geoip: bool| {
+            let text = format!("{data}name = {name:?}\n[map]\ngeoip = {geoip}\n");
+            std::fs::write(&path, text).expect("the test's folder is writable");
+        };
+        write("zero", false);
+        let zero = Arc::new(config::load(&path).expect("the file keeps the rules"));
+        let (loaded, mut newest) = watch::channel(Arc::clone(&zero));
+        let (applied, mut running) = watch::channel(zero);
+        // Each apply says which file it got, then waits for a permit of its own.
+        let gate = Arc::new(Semaphore::new(0));
+        let (seen, mut got) = mpsc::unbounded_channel::<Arc<Config>>();
+        let apply = {
+            let gate = Arc::clone(&gate);
+            move |_old, next: Arc<Config>| {
+                let (gate, seen) = (Arc::clone(&gate), seen.clone());
+                async move {
+                    let _ = seen.send(Arc::clone(&next));
+                    gate.acquire().await.expect("the gate stays open").forget();
+                    Ok(next)
+                }
+            }
+        };
+        let _alone = SIGHUP_TESTS.acquire().await.expect("never closed");
+        let hup = signal(SignalKind::hangup()).expect("the test can take SIGHUP");
+        let reloads = tokio::spawn(reload(hup, loaded, applied, apply));
+        let limit = Duration::from_secs(10);
+        let name_geoip = |c: &Config| (c.zeal.name.clone(), c.geoip);
+
+        write("one", false);
+        raise(SIGHUP).expect("the test can raise SIGHUP");
+        let first = timeout(limit, got.recv())
+            .await
+            .expect("the first apply starts");
+        let first = first.expect("the reloads hold the sender");
+        assert_eq!(name_geoip(&first), ("one".into(), false));
+        // Published before it went to the applier.
+        assert_eq!(
+            name_geoip(&newest.borrow_and_update()),
+            ("one".into(), false)
+        );
+
+        // Two more, each read and published before the next, while the first still waits.
+        for (name, geoip) in [("two", true), ("three", false)] {
+            write(name, geoip);
+            raise(SIGHUP).expect("the test can raise SIGHUP");
+            let read = timeout(limit, newest.changed()).await;
+            assert!(matches!(read, Ok(Ok(()))), "{name} is read");
+            assert_eq!(
+                name_geoip(&newest.borrow_and_update()),
+                (name.into(), geoip)
+            );
+        }
+        assert!(!running.has_changed().expect("the reloads hold `applied`"));
+
+        gate.add_permits(1);
+        let second = timeout(limit, got.recv())
+            .await
+            .expect("the next apply starts");
+        let second = second.expect("the reloads hold the sender");
+        assert_eq!(
+            name_geoip(&second),
+            ("three".into(), false),
+            "two is skipped"
+        );
+        gate.add_permits(1);
+        let done = timeout(limit, running.wait_for(|c| c.zeal.name == "three")).await;
+        assert!(
+            matches!(done, Ok(Ok(_))),
+            "`applied` ends at the third file"
+        );
+        let third = got.try_recv().map(|c| name_geoip(&c));
+        assert!(third.is_err(), "no third apply: {third:?}");
         reloads.abort();
     }
 }

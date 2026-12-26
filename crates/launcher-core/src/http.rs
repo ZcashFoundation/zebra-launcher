@@ -76,23 +76,36 @@ where
             continue;
         };
         let route = route.clone();
-        let service = service_fn(move |request| {
-            let answer = route(request);
-            async move { Ok::<_, Infallible>(answer.await) }
-        });
-        let connection = http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(HEAD_TIMEOUT)
-            .max_buf_size(MAX_HEAD)
-            .max_headers(MAX_HEADERS)
-            .serve_connection(TokioIo::new(WriteGuard::new(socket, WRITE_STALL)), service);
         tokio::spawn(async move {
-            // A connection's error is its client's (a refused head, a reset, a stalled write):
-            // nothing to log.
-            let _ = connection.await;
+            serve_connection(socket, route).await;
             drop(slot);
         });
     }
+}
+
+/// Serves one connection's stream with `route`, bounded as [`serve`] bounds each, until it ends.
+/// Public so that tests can serve a stream that is not a socket, such as `tokio::io::duplex`.
+#[doc(hidden)]
+pub async fn serve_connection<S, R, F, B>(io: S, route: R)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
+{
+    let service = service_fn(move |request| {
+        let answer = route(request);
+        async move { Ok::<_, Infallible>(answer.await) }
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEAD_TIMEOUT)
+        .max_buf_size(MAX_HEAD)
+        .max_headers(MAX_HEADERS)
+        .serve_connection(TokioIo::new(WriteGuard::new(io, WRITE_STALL)), service);
+    // A connection's error is its client's (a refused head, a reset, a stalled write): nothing
+    // to log.
+    let _ = connection.await;
 }
 
 /// A connection's stream whose writes fail with `TimedOut` once one has made no progress for

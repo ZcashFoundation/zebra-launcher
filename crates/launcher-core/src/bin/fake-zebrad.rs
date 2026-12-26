@@ -13,7 +13,7 @@
 //! | mode | behaviour |
 //! |---|---|
 //! | `ok` (default) | starts, logs a heartbeat, shuts down cleanly on request |
-//! | `crash` | exits with code 2 right after start-up |
+//! | `crash` | exits with code 2 once its database would open (after `FAKE_ZEBRAD_STARTUP_DELAY_MS`), before its RPC opens: it logs the metrics lines without binding the endpoint and binds no listener, so a restart 50 ms later never finds its ports still held |
 //! | `stop-at-height` | exits with code 0 right after start-up, as zebrad does on its own at `state.debug_stop_at_height` |
 //! | `crash-on-stop` | like `ok`, but a shutdown request ends with exit code 3 |
 //! | `config-error` | prints zebrad's config error to stderr and exits 1 |
@@ -457,8 +457,12 @@ async fn run(
     let global = Some("{zebrad=\"fake\" net=\"Regtest\"}");
     // With a configured endpoint the listener is real; otherwise only the
     // lines the log detectors key on are printed.
+    // `crash` binds nothing: a restart moments later must never find the ports
+    // of the run before still held.
+    let listens = mode != "crash";
     let metrics_addr = match config
         .as_deref()
+        .filter(|_| listens)
         .and_then(|path| addr_config(path, "metrics", "endpoint_addr"))
     {
         Some(addr) => match start_page_server(addr, metrics_page).await {
@@ -550,6 +554,10 @@ async fn run(
         return shut_down_on_error(
             "failed to bind 0.0.0.0:18234: Address already in use (os error 98)",
         );
+    }
+    if mode == "crash" {
+        eprintln!("fake-zebrad: simulated crash");
+        return ExitCode::from(2);
     }
     log(
         "INFO",
@@ -652,10 +660,6 @@ async fn run(
     );
 
     match mode.as_str() {
-        "crash" => {
-            eprintln!("fake-zebrad: simulated crash");
-            return ExitCode::from(2);
-        }
         "stop-at-height" => {
             log(
                 "INFO",

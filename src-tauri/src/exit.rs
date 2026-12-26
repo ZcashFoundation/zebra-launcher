@@ -40,7 +40,10 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use launcher_core::{
-    exit::{Ending, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
+    exit::{
+        AfterShutdown, ExitRequestAction, FlowEnd, OnLoopEnd, OnRestart, Relaunch, after_shutdown,
+        close_hides, on_exit_request,
+    },
     recorder,
     updates::UpdaterHandle,
 };
@@ -92,17 +95,14 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            match state
-                .exit
-                .exit_requested(code == Some(tauri::RESTART_EXIT_CODE))
-            {
-                OnExitRequest::Allow => {}
-                OnExitRequest::Prevent => api.prevent_exit(),
-                OnExitRequest::PreventAndStart => {
+            match on_exit_request(&state.exit, code, tauri::RESTART_EXIT_CODE) {
+                ExitRequestAction::Allow => {}
+                ExitRequestAction::Prevent => api.prevent_exit(),
+                ExitRequestAction::PreventAndRunFlow { code } => {
                     api.prevent_exit();
-                    run_exit_flow(app, state.inner().clone(), code.unwrap_or(0));
+                    run_exit_flow(app, state.inner().clone(), code);
                 }
-                OnExitRequest::CannotPrevent => {
+                ExitRequestAction::CannotPrevent => {
                     tracing::info!("Zeal is restarting; the nodes stop first");
                 }
             }
@@ -115,9 +115,11 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            let hide = !state.exit.started()
-                && state.tray_ready.load(Ordering::SeqCst)
-                && state.settings.current().close_to_tray;
+            let hide = close_hides(
+                &state.exit,
+                state.tray_ready.load(Ordering::SeqCst),
+                state.settings.current().close_to_tray,
+            );
             if hide && let Some(window) = app.get_webview_window(&label) {
                 api.prevent_close();
                 match window.hide() {
@@ -152,11 +154,10 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 updater(app).as_ref(),
                 LOOP_END_INSTALL_CAP,
             ));
-            // A restart asked of the guard alone (an update installed, then the loop ended
-            // before the exit flow asked Tauri) is asked of Tauri now: Tauri restarts after
-            // this handler returns, or at once when the loop can take no exit request.
-            if state.exit.finish() == Ending::Restart {
-                app.request_restart();
+            match after_shutdown(state.exit.finish(), FlowEnd::LoopEnd) {
+                AfterShutdown::Restart => app.request_restart(),
+                AfterShutdown::Exit { code } => app.exit(code),
+                AfterShutdown::Nothing => {}
             }
         }
         _ => {}
@@ -170,9 +171,10 @@ fn run_exit_flow<R: Runtime>(app: &AppHandle<R>, state: AppState, code: i32) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         shutdown(&state, updater.as_ref(), UPDATE_INSTALL_CAP).await;
-        match state.exit.finish() {
-            Ending::Restart => app.request_restart(),
-            Ending::Exit => app.exit(code),
+        match after_shutdown(state.exit.finish(), FlowEnd::Task { code }) {
+            AfterShutdown::Restart => app.request_restart(),
+            AfterShutdown::Exit { code } => app.exit(code),
+            AfterShutdown::Nothing => {}
         }
     });
 }

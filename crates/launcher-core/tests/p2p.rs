@@ -303,10 +303,9 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
     let kept = [BUDGET, Close::Codec(CodecError::Checksum), Close::Handshake];
     assert!(kept.iter().all(|close| !close.dropped()));
 
-    // A port nobody listens on.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let at = gone.local_addr().expect("a bound address");
-    drop(gone);
+    // Port 1, which no test can bind without root, so the dial is refused at once. A port bound
+    // and freed again could go to another test's listener meanwhile, which answered the dial.
+    let at = "127.0.0.1:1".parse().expect("an address");
     let (counters, (events, _)) = (P2pCounters::default(), mpsc::channel(1));
     let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events, None).await;
     assert_eq!(end.err(), Some(Close::Connect));
@@ -479,6 +478,18 @@ mod crawler {
 
     const ZAKURA: &str = "/Zakura:1.9.1/";
     const HOUR: u64 = 3_600_000;
+    /// The time between two nodes' announcements of a block: B's lead is at least this.
+    const SPACING: Duration = Duration::from_millis(50);
+
+    /// The least lead [`SPACING`] gives: each sighting's time is whole ms, read from two whole
+    /// ms clocks, so each may be 1 ms off.
+    fn least_lead() -> u32 {
+        u32::try_from(SPACING.as_millis()).expect("a short spacing") - 2
+    }
+
+    /// The lead every check stays under: a sighting settles 10 s after its first announcement, and
+    /// B's counts only within that. A lead in the wrong unit or from the wrong clock lands past it.
+    const MOST_LEAD: u32 = 10_000;
 
     /// 127.`x`.0.1:`port`.
     fn at(x: u8, port: u16) -> SocketAddr {
@@ -616,6 +627,25 @@ mod crawler {
         }
 
         /// Turns crawling off; the view clears once the thread is joined. The counters stay.
+        /// The view last published.
+        fn published(&self) -> CrawlLayer {
+            let view = self.handle.view.borrow();
+            (**view).clone().expect("the crawl published a view")
+        }
+
+        /// Once the crawl has taken in `n` connection ends: a failure is timed at the crawl's
+        /// clock as it was then, not as a later move puts it.
+        async fn ended(&self, n: u64) {
+            let ended = || self.counters.ended.load(Relaxed) >= n;
+            until("the crawl takes in the connection's end", ended).await;
+        }
+
+        /// Once the crawl has taken in `n` block announcements.
+        async fn taken_in(&self, n: u64) {
+            let taken = || self.counters.announced.load(Relaxed) >= n;
+            until("the crawl takes in the announcement", taken).await;
+        }
+
         async fn off(mut self) -> Arc<P2pCounters> {
             self.on.send_replace(false);
             let cleared = self.handle.view.wait_for(|view| view.is_none());
@@ -715,13 +745,15 @@ mod crawler {
             listening,
         )
         .await;
-        sleep(ms(200)).await;
 
+        // Each announcement is taken in before the next is sent and before the crawl's clock
+        // moves, so A's comes first and B's lands within the 10 s the sighting settles after.
         let inv = fake::msg("inv", &fake::inventory(&[(2, [9; 32])]));
         a.announce.send_replace(inv.clone());
-        sleep(ms(300)).await;
+        crawler.taken_in(1).await;
+        sleep(SPACING).await;
         b.announce.send_replace(inv);
-        sleep(ms(300)).await;
+        crawler.taken_in(2).await;
         crawler.ahead.fetch_add(10_000, Relaxed);
         let heard = timeout(LIMIT, crawler.handle.heard.recv()).await;
         let heard = heard.expect("settled 10 s later").expect("the crawl runs");
@@ -729,7 +761,7 @@ mod crawler {
         assert_eq!(heard.implementation, 1, "A, a Zakura, announced it first");
         assert_eq!((heard.heard, heard.sampled), (2, 2));
         let lead = heard.lead_ms.expect("B announced it too");
-        assert!((250..2_000).contains(&lead), "{lead} ms");
+        assert!((least_lead()..MOST_LEAD).contains(&lead), "{lead} ms");
         crawler.off().await;
     }
 
@@ -799,8 +831,7 @@ mod crawler {
         .await;
         let crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
         until("the seed is probed", || a.accepted() == 1).await;
-        until("its probe ends", || a.open() == 0).await;
-        sleep(ms(300)).await;
+        crawler.ended(1).await;
         crawler.ahead.fetch_add(HOUR + 2 * 60_000, Relaxed);
         until("it is probed again", || a.accepted() == 2).await;
         crawler.off().await;
@@ -823,10 +854,15 @@ mod crawler {
         .await;
         let mut crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
         until("the seed is probed", || a.accepted() == 1).await;
-        until("its probe ends", || a.open() == 0).await;
-        sleep(ms(300)).await;
+        crawler.ended(1).await;
+        let before = crawler.published().at;
         crawler.ahead.fetch_add(9 * 60_000, Relaxed);
-        sleep(ms(300)).await;
+        // A view timed after the move comes from a tick that offered the next dial at the moved
+        // clock; the one after it counts what that tick dialed. 20 s more keeps it within 10
+        // minutes.
+        let moved = crawler.view(|layer| layer.at >= before + 9 * 60).await;
+        let next = crawler.view(|layer| layer.at > moved.at).await;
+        assert_eq!(next.cost.dials, 1, "not within 10 minutes");
         assert_eq!(a.accepted(), 1, "not within 10 minutes");
         crawler.ahead.fetch_add(60_000, Relaxed);
         until("it is probed again", || a.accepted() == 2).await;

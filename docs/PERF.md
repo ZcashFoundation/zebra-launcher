@@ -346,7 +346,7 @@ network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
 errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
 `launcher_types::perf::stats`' tests check perf.zfnd.org's own test vectors and the golden fixture
-([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
+([Statistics](#statistics)). `tests/alerts_perf.rs` checks that a syncing fake gets no probe and no
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 
 `perf/summary.rs`'s tests check the comparisons with the baseline, a build change, the flagged
@@ -355,12 +355,21 @@ time, with their trends equal to the statistics' rolling ones; the points' value
 0.01 ms, and their JSON size; `since`; `rev`, which a new record leaves and the baseline, a
 build, a pruned point or a new store change; the bins over the week without the empty ones, and
 built again only after 1 % of new records or a new `rev`; the latest 10 with their flags; the
-headline in the digest's words; and no new page while the figures did not change. In `tests/alerts.rs`, three synced fakes on one
-schedule, a block every 3 s, and a syncing one run on a 250 ms grid with no warm-up for 2
-minutes: the baseline reads about 1,500 ms sooner than the fake 1,500 ms late, "× faster" than
-the one whose `getblock` is 20 ms slow, which then stalls and misses blocks, the syncing one is
-never probed, `/status` has `perf` and `day`, and the network's page has the records' points. With perf off in the settings nothing is
-probed and a synced node gets M3's requests. An ignored test runs the real 1 s grid for 3
+headline in the digest's words; and no new page while the figures did not change. In `tests/alerts_perf.rs`, three synced fakes on one
+schedule, a block every 3 s, and a syncing one run on a 250 ms grid with no warm-up, each phase
+until the status document shows what it checks (about 75 s in all, not a fixed 2 minutes): the
+baseline reads about 1,500 ms sooner than the fake 1,500 ms late, "× faster" than the one whose
+`getblock` is 20 ms slow, which then stalls and misses blocks, the syncing one is never probed,
+`/status` has `perf` and `day` (from two ready 1-minute rows stored before the start, so the
+ready window does not wait for the minutes' edges), and the network's page has the records'
+points. The blocks stay
+3 s apart because a record opens 15 s after its first sighting, with the members of that moment:
+at a block a second the stalled fake would leave the set 6 blocks behind before the record of
+the block it missed opens. A node whose probes keep failing is left out of the records from the
+tick after its probes tell nothing, and one without `getbestblockheightandhash` is not a second
+node: from the tick after its first answer the network is not measured, and its monitor drops
+the other's prober. These tests wait for those events, not for a fixed time. With perf off in
+the settings nothing is probed and a synced node gets M3's requests over 20 s. An ignored test runs the real 1 s grid for 3
 minutes: 60 ± 2 probes a minute per node and one `getblock` per block (run with
 `--include-ignored`).
 

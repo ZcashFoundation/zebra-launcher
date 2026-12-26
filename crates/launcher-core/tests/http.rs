@@ -27,7 +27,7 @@ use launcher_types::status::{Mode, StatusDoc};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::{mpsc, watch},
     time::Instant,
 };
@@ -243,17 +243,17 @@ async fn the_17th_connection_is_closed_while_16_are_open() {
 
 /// A connection is not cut at an age: two requests sent at once, whose answers take 20 s each, are
 /// both answered, 40 s after the connection opened. The second is read with the first, so no head
-/// waits on the paused clock.
+/// waits on the paused clock. The connection is an in-memory stream, not a socket: the paused
+/// clock jumps ahead whenever the runtime waits, and a socket's bytes can arrive late enough
+/// for it to fire the head timeout first.
 #[tokio::test(start_paused = true)]
 async fn a_connection_that_keeps_asking_is_served_past_30_s() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let addr = listener.local_addr().expect("bound");
-    tokio::spawn(http::serve(listener, http::CONNECTIONS, |_request| async {
+    let (mut stream, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(http::serve_connection(server, |_request| async {
         tokio::time::sleep(Duration::from_secs(20)).await;
         Response::new(Full::new(Bytes::from_static(b"ok")))
     }));
     let started = Instant::now();
-    let mut stream = TcpStream::connect(addr).await.expect("connects");
     let first = "GET /a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
     let both = format!("{first}{}", request("GET", "/b"));
     stream.write_all(both.as_bytes()).await.expect("sends");

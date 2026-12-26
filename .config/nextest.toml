@@ -1,0 +1,53 @@
+# cargo-nextest runs each test in its own process (docs/DEVELOPMENT.md, "Quality gate").
+# The gate (work/gate.sh) runs the default profile; CI runs `--profile ci`.
+
+[profile.default]
+# A test still running after 30 s is reported as slow, and stopped after 3 minutes.
+slow-timeout = { period = "30s", terminate-after = 6 }
+# No retries: a flaky test fails the run and shows itself, rather than passing on a rerun.
+retries = 0
+failure-output = "immediate-final"
+
+# Tests that start fake-zebrad processes (several per test, each with its listeners and a log
+# reader) and wait on what they do. They take at most all CPUs but one, so on a small runner
+# (macOS CI has 3) one slot always goes on through the light tests while they wait. A fixed
+# cap of 2 doubled the run: these tests add up to about 750 s, which 2 slots take 6 minutes
+# to get through, where `cargo test` took under 5 for the whole suite.
+[test-groups]
+fake-heavy = { max-threads = -1 }
+# The perf tests probe the fakes over seconds: one at a time, so no other perf test's fakes
+# slow the one it measures.
+perf = { max-threads = 1 }
+
+# A test takes each setting from the first override that sets it, so alerts_perf matches `perf`
+# before it could match `fake-heavy`.
+#
+# The one perf test that asserts timing figures (a lag mean within 250 ms of the fake's 1,500,
+# a `getblock` ratio from a fake only 20 ms slower) takes every test slot: nothing runs beside
+# it, as nothing did under `cargo test`, which ran one binary at a time. Beside fake-heavy
+# tests on a 3-CPU runner, their fakes' load would skew the figures it checks. It waits on
+# fakes for about 75 s, which costs a 3-slot run about 50 s more than a slot of its own.
+[[profile.default.overrides]]
+filter = "package(launcher-core) & binary(alerts_perf) & test(=perf_figures_compare_the_synced_nodes_with_the_baseline)"
+threads-required = "num-test-threads"
+test-group = "perf"
+
+[[profile.default.overrides]]
+filter = "package(launcher-core) & binary(alerts_perf)"
+test-group = "perf"
+
+[[profile.default.overrides]]
+filter = "package(launcher-core) & (binary(alerts) | binary(footprint) | binary(registry) | binary(supervisor))"
+test-group = "fake-heavy"
+
+[[profile.default.overrides]]
+filter = "package(zeal-headless) & binary(headless)"
+test-group = "fake-heavy"
+
+# CI: every test runs even after one fails, and the results go to a JUnit file
+# (target/nextest/ci/junit.xml) that the workflow uploads.
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
