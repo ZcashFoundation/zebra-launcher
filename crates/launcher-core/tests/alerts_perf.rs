@@ -209,13 +209,27 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
     let since = page_since(&pages, Network::Mainnet, newest).expect("Mainnet's page");
     assert!(since.points.is_empty(), "{:?}", since.points);
     assert!(page_since(&pages, Network::Testnet, None).is_none());
-    // From A's ready 1-minute rows before its start (`Opts::ready_minutes`).
+    // The status day's ready window, from A's ready 1-minute rows before its start
+    // (`Opts::ready_minutes`): stored rows reach `/status`.
     within_limit(ALERT_WITHIN, "A's ready window", async {
         let mut status = zeal.status.clone();
         let ready = |doc: &Arc<StatusDoc>| doc.nodes[0].day.is_some_and(|d| d.window.secs > 0);
         status.wait_for(ready).await.expect("the task runs");
     })
     .await;
+    // And the live end: the Recorder's rows of the running synced fake are ready (`rd`), which
+    // its minute rows keep and the window sums (store's and recorder's unit tests), while the
+    // syncing one's are not. A minute row of its own would take up to two minutes' edges.
+    let latest = within_limit(ALERT_WITHIN, "A's live ready row", async {
+        let mut latest = zeal.recorder.latest();
+        let ready = |latest: &Arc<launcher_core::recorder::Latest>| {
+            latest.get(a.as_str()).is_some_and(|recent| recent.now.rd)
+        };
+        latest.wait_for(ready).await.expect("the Recorder runs").clone()
+    })
+    .await;
+    let syncing = latest.get(d.as_str()).expect("the syncing node's rows");
+    assert!(!syncing.now.rd, "{:?}", syncing.now);
 }
 
 /// The status document published by the `n`th tick of the Alerts task from now: from the

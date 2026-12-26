@@ -27,7 +27,7 @@ use launcher_core::{
     perf::summary::PerfPages,
     policy::RestartPolicy,
     recorder::{
-        self, RecorderConfig,
+        self, RecorderConfig, RecorderHandle,
         store::{SeriesFiles, Tier},
     },
     registry::{self, NodeHandle, RegistryConfig, RegistryHandle},
@@ -138,6 +138,8 @@ pub struct Zeal {
     /// Makes the task's next tick panic.
     pub panic: Arc<AtomicBool>,
     pub restarts: Arc<AtomicU64>,
+    /// The Recorder, whose latest rows show what it took from the running fakes.
+    pub recorder: RecorderHandle,
 }
 
 fn ports(free: &mut impl Iterator<Item = u16>) -> Vec<NodePort> {
@@ -420,6 +422,7 @@ pub async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         peer_files,
         panic,
         restarts,
+        recorder,
     };
     for (node, fake) in zeal.nodes.iter().zip(fakes) {
         zeal.start_node(node, fake.mode == "ok").await;
