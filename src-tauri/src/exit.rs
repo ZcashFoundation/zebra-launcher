@@ -40,7 +40,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use launcher_core::{
-    exit::{Ending, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
+    exit::{Ending, ExitGuard, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
     recorder,
     updates::UpdaterHandle,
 };
@@ -92,17 +92,14 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            match state
-                .exit
-                .exit_requested(code == Some(tauri::RESTART_EXIT_CODE))
-            {
-                OnExitRequest::Allow => {}
-                OnExitRequest::Prevent => api.prevent_exit(),
-                OnExitRequest::PreventAndStart => {
+            match on_exit_request(&state.exit, code, tauri::RESTART_EXIT_CODE) {
+                ExitRequestAction::Allow => {}
+                ExitRequestAction::Prevent => api.prevent_exit(),
+                ExitRequestAction::PreventAndRunFlow { code } => {
                     api.prevent_exit();
-                    run_exit_flow(app, state.inner().clone(), code.unwrap_or(0));
+                    run_exit_flow(app, state.inner().clone(), code);
                 }
-                OnExitRequest::CannotPrevent => {
+                ExitRequestAction::CannotPrevent => {
                     tracing::info!("Zeal is restarting; the nodes stop first");
                 }
             }
@@ -115,9 +112,11 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            let hide = !state.exit.started()
-                && state.tray_ready.load(Ordering::SeqCst)
-                && state.settings.current().close_to_tray;
+            let hide = close_hides(
+                &state.exit,
+                state.tray_ready.load(Ordering::SeqCst),
+                state.settings.current().close_to_tray,
+            );
             if hide && let Some(window) = app.get_webview_window(&label) {
                 api.prevent_close();
                 match window.hide() {
@@ -152,11 +151,10 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 updater(app).as_ref(),
                 LOOP_END_INSTALL_CAP,
             ));
-            // A restart asked of the guard alone (an update installed, then the loop ended
-            // before the exit flow asked Tauri) is asked of Tauri now: Tauri restarts after
-            // this handler returns, or at once when the loop can take no exit request.
-            if state.exit.finish() == Ending::Restart {
-                app.request_restart();
+            match after_shutdown(state.exit.finish(), FlowEnd::LoopEnd) {
+                AfterShutdown::Restart => app.request_restart(),
+                AfterShutdown::Exit { code } => app.exit(code),
+                AfterShutdown::Nothing => {}
             }
         }
         _ => {}
@@ -170,9 +168,10 @@ fn run_exit_flow<R: Runtime>(app: &AppHandle<R>, state: AppState, code: i32) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         shutdown(&state, updater.as_ref(), UPDATE_INSTALL_CAP).await;
-        match state.exit.finish() {
-            Ending::Restart => app.request_restart(),
-            Ending::Exit => app.exit(code),
+        match after_shutdown(state.exit.finish(), FlowEnd::Task { code }) {
+            AfterShutdown::Restart => app.request_restart(),
+            AfterShutdown::Exit { code } => app.exit(code),
+            AfterShutdown::Nothing => {}
         }
     });
 }
@@ -195,6 +194,85 @@ const UPDATE_INSTALL_CAP: Duration = Duration::from_secs(120);
 const LOOP_END_INSTALL_CAP: Duration = Duration::from_secs(5);
 #[cfg(not(target_os = "macos"))]
 const LOOP_END_INSTALL_CAP: Duration = UPDATE_INSTALL_CAP;
+
+/// What the run-event handler does with an exit request from the event loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitRequestAction {
+    /// The flow finished: let Zeal exit.
+    Allow,
+    /// Prevent it: the flow is running and exits once the nodes stopped.
+    Prevent,
+    /// Prevent it and run the flow, which exits with `code` once the nodes stopped.
+    PreventAndRunFlow {
+        /// The requested exit code, 0 when the request carried none.
+        code: i32,
+    },
+    /// A restart asked of Tauri directly, which Tauri does not let be prevented: the event
+    /// loop ends now, and its end stops the nodes.
+    CannotPrevent,
+}
+
+/// What an exit request from the event loop with `code` does: `restart_code` is Tauri's
+/// `RESTART_EXIT_CODE`, which marks a restart request.
+pub fn on_exit_request(
+    guard: &ExitGuard,
+    code: Option<i32>,
+    restart_code: i32,
+) -> ExitRequestAction {
+    match guard.exit_requested(code == Some(restart_code)) {
+        OnExitRequest::Allow => ExitRequestAction::Allow,
+        OnExitRequest::Prevent => ExitRequestAction::Prevent,
+        OnExitRequest::PreventAndStart => ExitRequestAction::PreventAndRunFlow {
+            code: code.unwrap_or(0),
+        },
+        OnExitRequest::CannotPrevent => ExitRequestAction::CannotPrevent,
+    }
+}
+
+/// Where the exit flow ends once the nodes stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowEnd {
+    /// In the exit flow's task, which was asked to exit with `code`.
+    Task {
+        /// The exit code the flow was asked for.
+        code: i32,
+    },
+    /// At the end of the event loop, after which Tauri exits by itself.
+    LoopEnd,
+}
+
+/// What is asked of Tauri once the nodes stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterShutdown {
+    /// Ask for a restart.
+    Restart,
+    /// Exit with `code`.
+    Exit {
+        /// The exit code.
+        code: i32,
+    },
+    /// Nothing: the event loop ended, and Tauri exits once the handler returns.
+    Nothing,
+}
+
+/// What `ending` asks of Tauri where the flow ends (`at`).
+///
+/// A restart asked of the guard alone (an update installed, then the loop ended before the
+/// exit flow asked Tauri) is asked of Tauri at the loop's end too: Tauri restarts after the
+/// handler returns, or at once when the loop can take no exit request.
+pub fn after_shutdown(ending: Ending, at: FlowEnd) -> AfterShutdown {
+    match (ending, at) {
+        (Ending::Restart, _) => AfterShutdown::Restart,
+        (Ending::Exit, FlowEnd::Task { code }) => AfterShutdown::Exit { code },
+        (Ending::Exit, FlowEnd::LoopEnd) => AfterShutdown::Nothing,
+    }
+}
+
+/// Whether closing the main window hides it instead of quitting: only before the exit flow
+/// started, with a tray icon to show it again, and when the settings ask for it.
+pub fn close_hides(guard: &ExitGuard, tray_ready: bool, close_to_tray: bool) -> bool {
+    !guard.started() && tray_ready && close_to_tray
+}
 
 /// The updater, once startup started it.
 fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
