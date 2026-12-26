@@ -1,4 +1,4 @@
-//! Pure helpers for the Configure page's file pane: which lines of the draft differ from the
+//! Pure helpers for the config editor's file pane: which lines of the draft differ from the
 //! saved file, where a key is written, how far to scroll to show a line, the words for the
 //! summary, and the TOML highlighting. Tested natively.
 

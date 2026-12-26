@@ -50,7 +50,7 @@ existing state; the old directory stays until you delete it.
 
 ### Delete node data
 
-**Settings → Delete node data…** (only while zebrad is stopped or failed, after you type
+The node's **Settings → Remove → Delete chain data (keep the node)…** (only while the node is stopped or failed, for any number of nodes, after you type
 `delete` to confirm) removes the current chain state directory, `<data dir>/state`, and the
 node's stored history (`history/`, `node.json` and `runs.jsonl`, in `<app_local_data_dir>`
 for the first node and in `nodes/<id>` for the others), which starts again from nothing:
@@ -68,7 +68,7 @@ zebrad from an earlier Zeal run still has the chain open (on macOS, one outlives
 as that would free none of its space: the error names its pid, so stop it and try again. A data dir you chose
 yourself is never removed by an uninstaller; delete it by hand if you no longer want it.
 
-With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
+With several nodes, a node's **Settings → Remove → Remove node…** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
 later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
 launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
@@ -142,7 +142,7 @@ left. With Zeal stopped, delete by hand:
 
 A `zebrad.toml` the light client server changed may keep `rpc.lightwalletd_listen_addr`:
 zebrad then goes on serving its light wallet endpoint on loopback. Zeal leaves the key to
-you; remove it in Configure if you don't want the endpoint.
+you; remove it in the node's Settings → Advanced if you don't want the endpoint.
 
 ## Leftovers from v0.0.0-alpha.4
 

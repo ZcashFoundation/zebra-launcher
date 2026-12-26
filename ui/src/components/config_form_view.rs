@@ -1,4 +1,4 @@
-//! The form pane of the Configure page: the filter, "Show only changed" and the sections with a
+//! The form pane of the config editor: the filter, "Show only changed" and the sections with a
 //! row and a tooltip per key, every row bound to one field of the [`ConfigEditor`] draft
 //! (`crate::config_editor`). The rows follow the schema in `crate::config_form`; the page, the
 //! file view and the action bar are `pages/configure.rs`.

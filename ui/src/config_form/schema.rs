@@ -179,7 +179,7 @@ pub const FIELDS: &[Field] = &[
         doc: "The Zcash network the node joins: Mainnet carries real ZEC, Testnet is for \
               testing with coins that have no value.",
         control: Control::Managed {
-            note: "Set from the Network setting above.",
+            note: "Set in Network and storage above.",
         },
     },
     Field {
@@ -285,7 +285,7 @@ pub const FIELDS: &[Field] = &[
               uses its own cache directory; the launcher always writes this key. Deleting the \
               folder makes the node sync again from the start.",
         control: Control::Managed {
-            note: "Set from the data folder above.",
+            note: "Set in Network and storage above.",
         },
     },
     Field {
@@ -478,8 +478,7 @@ pub const FIELDS: &[Field] = &[
               sets it so that it can talk to the node. Anyone who can reach this port can read \
               the node's state and send transactions through it.",
         control: Control::Managed {
-            note: "The launcher keeps the RPC on 127.0.0.1, on the port it gave the node: 8232 \
-                   on Mainnet and 18232 on Testnet unless another node has it.",
+            note: "Zeal keeps the RPC on 127.0.0.1. Set in Ports above.",
         },
     },
     Field {
@@ -655,8 +654,7 @@ pub const FIELDS: &[Field] = &[
         doc: "The address and port where the node serves Prometheus metrics. Unset, metrics \
               are off; the launcher sets it so that the Grafana tab has data.",
         control: Control::Managed {
-            note: "The launcher keeps metrics on 127.0.0.1, on the port it gave the node: 9999 \
-                   unless another node has it.",
+            note: "Zeal keeps metrics on 127.0.0.1. Set in Ports above.",
         },
     },
     // [tracing]
@@ -815,8 +813,8 @@ pub const FIELDS: &[Field] = &[
               endpoints. Unset by default, so it is off. The launcher requires a loopback \
               address.",
         control: Control::Managed {
-            note: "The launcher keeps the health server on 127.0.0.1, on the port it gave the \
-                   node, and reads /ready from it.",
+            note: "Zeal keeps the health server on 127.0.0.1 and reads /ready from it. Set in \
+                   Ports above.",
         },
     },
     Field {

@@ -619,7 +619,7 @@ pub fn HealthFailureBanner() -> impl IntoView {
     }
 }
 
-/// The node a post-update recovery (a config reset, the config folder, Configure) acts on: the
+/// The node a post-update recovery (a config reset, the config folder, the config editor) acts on: the
 /// node that did not come back, else the selected node, when the update itself did not
 /// complete.
 pub fn recovery_node(failure: &UpdateHealthFailure, selected: &NodeId) -> NodeId {
@@ -671,7 +671,7 @@ fn HealthFailurePanel() -> impl IntoView {
                         .then(|| {
                             view! {
                                 <span>
-                                    "Or reset the zebrad configuration by hand: remove the keys you added on the Configure page, or delete "
+                                    "Or reset the zebrad configuration by hand: remove the keys you added in the node's Settings → Advanced, or delete "
                                     <code>"zebrad.toml"</code>
                                     " from the config folder and restart the launcher, which then writes a fresh default file."
                                 </span>
@@ -680,10 +680,10 @@ fn HealthFailurePanel() -> impl IntoView {
                                         type="button"
                                         on:click=move |_| {
                                             state.selected.set(node);
-                                            state.tab.set(Tab::Configure);
+                                            state.open_config();
                                         }
                                     >
-                                        "Open Configure"
+                                        "Edit the configuration"
                                     </button>
                                     <button
                                         type="button"

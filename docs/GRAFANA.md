@@ -22,9 +22,9 @@ only one):
 | `rpc.enable_cookie_auth` | `true` |
 
 Prometheus only needs the metrics endpoint. The launcher never moves these ports (they are
-read-only in Configure), so the targets in `observability/prometheus.yml` and
+read-only in the config editor), so the targets in `observability/prometheus.yml` and
 `observability/prometheus.linux.yml` always match. A node added later gets ports of its own,
-shown in the add-node dialog and in its Node settings (a Testnet node added beside a Mainnet
+shown in the add-node dialog and in its Settings tab (a Testnet node added beside a Mainnet
 one, for example, has its metrics on `127.0.0.1:19999`); the stack scrapes only the first
 node's.
 

@@ -165,7 +165,7 @@ fn signed_out(note: Option<&'static str>) {
 }
 
 /// Whether a sign-in that gave `after` may carry on in the page mounted for `before`, keeping
-/// what the pages hold (an unsaved Configure or Settings draft): the same session but for its
+/// what the pages hold (an unsaved node Settings or Zeal settings draft): the same session but for its
 /// time left. A page with no app yet, or one for another role or another server, reloads.
 fn resumes(before: Option<&WebSession>, after: &WebSession) -> bool {
     before.is_some_and(|before| {
@@ -674,7 +674,7 @@ mod tests {
 
     /// W26 (bug sweep 5): a sign-in after the session ended mid-use (its 8 h passed, a newer
     /// sign-in ended it, or the token was rotated) reloaded the page, which dropped unsaved
-    /// Configure, Node settings and Settings drafts. The same session but for its time left now
+    /// node Settings (with its config draft) and Zeal settings drafts. The same session but for its time left now
     /// carries on in the page; another role or another server still reloads.
     #[test]
     fn a_sign_in_to_the_same_session_keeps_the_page() {

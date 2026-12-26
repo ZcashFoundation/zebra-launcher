@@ -475,7 +475,7 @@ pub fn update_events(
     events
 }
 
-/// `zebrad.toml` was replaced outside the Configure page's own save (a reset).
+/// `zebrad.toml` was replaced outside the config editor's own save (a reset).
 pub fn config_replaced_event(now: SystemTime) -> RunEvent {
     event(
         now,
@@ -485,7 +485,7 @@ pub fn config_replaced_event(now: SystemTime) -> RunEvent {
     )
 }
 
-/// The outcome of a save on the Configure page.
+/// The outcome of a save on the config editor.
 pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent {
     match outcome {
         // The file is kept either way; a zebrad that did not start has its own events.
@@ -504,7 +504,7 @@ pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent
     }
 }
 
-/// A save on the Configure page that failed while the page showed another node, so it did not
+/// A save on the config editor that failed while the page showed another node, so it did not
 /// show why: `Configuration change failed: <the launcher's message>`.
 pub fn config_failure_event(error: &ApplyError, now: SystemTime) -> RunEvent {
     event(

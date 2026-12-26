@@ -862,6 +862,28 @@ form.settings > .buttons {
   margin-bottom: 16px;
 }
 
+/* A node's Settings tab: its fields, then its config file behind "Advanced", then Remove, with
+   the config editor's sticky save bar (.cfg-footer) under them all. */
+.node-advanced {
+  margin: 4px 0 16px;
+}
+
+.node-advanced > summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+
+.node-advanced[open] > summary {
+  margin-bottom: 8px;
+}
+
+.delete-node-data {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .data-dir-free {
   display: inline-flex;
   align-items: center;

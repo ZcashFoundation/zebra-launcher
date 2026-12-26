@@ -1,7 +1,7 @@
-//! A node's own setting fields: its start at launch, stop grace period and network, its data
-//! folder and "Delete node data".
+//! Parts of a node's Settings tab: the stop grace check, its data folder row and "Delete chain
+//! data".
 
-use launcher_types::{Network, NodeId, NodeInfo, NodeUpdate, STOP_GRACE_SECS};
+use launcher_types::{OpenTarget, STOP_GRACE_SECS};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -17,102 +17,6 @@ use crate::{
 
 /// The word to type before node data is deleted, here and in the first-run wizard.
 pub(crate) const DELETE_WORD: &str = "delete";
-
-/// The node's settings the form edits while the backend runs one node: what its Behaviour and
-/// Node sections showed when they were the launcher's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NodeChoices {
-    pub(crate) autostart: bool,
-    pub(crate) network: Network,
-    pub(crate) stop_grace_secs: u64,
-}
-
-impl NodeChoices {
-    pub(crate) fn of(info: &NodeInfo) -> Self {
-        Self {
-            autostart: info.autostart,
-            network: info.network,
-            stop_grace_secs: info.stop_grace_secs,
-        }
-    }
-
-    /// What `update_node` changes to make `stored` read as `self`; `None` when nothing does.
-    fn update(&self, stored: &NodeChoices) -> Option<NodeUpdate> {
-        let update = NodeUpdate {
-            autostart: (self.autostart != stored.autostart).then_some(self.autostart),
-            network: (self.network != stored.network).then_some(self.network),
-            stop_grace_secs: (self.stop_grace_secs != stored.stop_grace_secs)
-                .then_some(self.stop_grace_secs),
-            ..NodeUpdate::default()
-        };
-        (update != NodeUpdate::default()).then_some(update)
-    }
-}
-
-/// What Save sends to `update_node` for the selected node `selected`, stored as `stored`,
-/// when the form's node fields read `edited` and were filled from `base` (a node's id and
-/// choices then), and are `shown` (one node): the fields the user changed since the form was
-/// filled that still change something. Nothing while the fields are hidden (several nodes keep
-/// them on each node's own page) or were filled from another node, as they are until
-/// [`refill`] fills them from the node picked since. A change made elsewhere does not refill
-/// the form over a pending edit, so a field the user did not touch may hold an older value.
-pub(crate) fn node_update_to_send(
-    shown: bool,
-    base: Option<&(NodeId, NodeChoices)>,
-    edited: &NodeChoices,
-    selected: &NodeId,
-    stored: &NodeChoices,
-) -> Option<NodeUpdate> {
-    let (base_id, base) = base?;
-    if !shown || base_id != selected {
-        return None;
-    }
-    let edits = edited.update(base)?;
-    let changes = edited.update(stored)?;
-    let update = NodeUpdate {
-        autostart: edits.autostart.and(changes.autostart),
-        network: edits.network.and(changes.network),
-        stop_grace_secs: edits.stop_grace_secs.and(changes.stop_grace_secs),
-        ..NodeUpdate::default()
-    };
-    (update != NodeUpdate::default()).then_some(update)
-}
-
-/// The node the form's node fields are for (the selected one) and whether they are shown (one
-/// node).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NodeFieldsFor {
-    pub(crate) id: NodeId,
-    pub(crate) shown: bool,
-}
-
-/// What the form fills again from what is stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refill {
-    Nothing,
-    /// The node fields only, keeping the user's edits to the launcher's.
-    Node,
-    All,
-}
-
-/// What the form fills again when what it shows changes elsewhere (the first-run flow, another
-/// window, the node picked in the sidebar): all of it while the user has not edited it
-/// (`untouched`). Otherwise the node fields, when they are now for another node than `before`
-/// or were shown or hidden since: they belong to the node, not to a pending launcher edit, and
-/// left as they were they would show another node's values, which Save does not send.
-pub(crate) fn refill(
-    untouched: bool,
-    before: Option<&NodeFieldsFor>,
-    now: &NodeFieldsFor,
-) -> Refill {
-    if untouched {
-        Refill::All
-    } else if before != Some(now) {
-        Refill::Node
-    } else {
-        Refill::Nothing
-    }
-}
 
 /// Checks the stop grace field against the range the backend accepts, [`STOP_GRACE_SECS`].
 pub(crate) fn parse_stop_grace(text: &str) -> Result<u64, String> {
@@ -185,7 +89,7 @@ fn take_free_space(
 
 /// Reads the free space at the folder in use with `read` each time the row comes `on_screen`,
 /// and while it is, when the folder changes or a deletion of the node data ends (`deleting`
-/// goes false). Settings stays mounted ([`crate::app::Tab::stays_mounted`]): its first read,
+/// goes false). The node's Settings stays mounted ([`crate::app::Tab::stays_mounted`]): its first read,
 /// while Zeal opens, would otherwise be its last, for days with the window in the tray. A new
 /// folder's figure is unread until its read lands; the same folder's stays until the new one.
 fn read_free_space(
@@ -210,8 +114,9 @@ fn read_free_space(
     });
 }
 
-/// The node's data folder, with "Change…" (folder picker, then `choose_data_dir`). It is saved
-/// right away, not by the form's Save.
+/// The node's data folder with its free space, "Change…" (folder picker, then
+/// `choose_data_dir`) while the node is stopped, and "Open" on the desktop. A change is saved
+/// right away, not by the save bar.
 #[component]
 pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
     let state = AppState::get();
@@ -225,7 +130,7 @@ pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
             .get()
             .then(|| state.node().info.with(|info| info.data_dir.clone()))
     });
-    let on_screen = Memo::new(move |_| state.tab.get() == Tab::Settings && state.shown.get());
+    let on_screen = Memo::new(move |_| state.tab.get() == Tab::NodeSettings && state.shown.get());
     let deleting = Memo::new(move |_| busy.get() == Some(Mutation::DeleteNodeData));
     // `None` while unread; `Some(None)` when the backend could not tell.
     let free_in_use = RwSignal::new(None::<Option<u64>>);
@@ -275,24 +180,28 @@ pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         });
     };
 
+    let open = move |_| {
+        outcome.clear();
+        let id = state.node_untracked().id();
+        spawn_local(async move {
+            if let Err(failure) = api::open_path(OpenTarget::DataDir, Some(&id)).await {
+                outcome.report(Err(format!("Could not open the data folder: {failure}")));
+            }
+        });
+    };
+
     view! {
         <div class="field">
             <span>"Data folder"</span>
-            <code class="readonly">
-                {move || {
-                    state
-                        .chosen_data_dir(state.node())
-                        .unwrap_or_else(|| "default (the launcher's data folder)".into())
-                }}
-            </code>
+            <code class="readonly">{move || state.node().info.with(|info| info.data_dir.clone())}</code>
             {move || {
                 free_in_use
                     .get()
                     .filter(|_| outcome.get().is_none())
                     .map(free_space_view)
             }}
-            {backend::can_write().then(|| view! {
-                <div class="buttons">
+            <div class="buttons">
+                {backend::can_write().then(|| view! {
                     <button
                         type="button"
                         disabled=move || busy.get().is_some() || !allowed()
@@ -300,17 +209,23 @@ pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
                     >
                         "Change…"
                     </button>
+                })}
+                // The website cannot open a folder on the server's screen.
+                {(!backend::is_web()).then(|| view! {
+                    <button type="button" on:click=open>"Open"</button>
+                })}
+                {backend::can_write().then(|| view! {
                     <span class="muted">
                         {move || {
                             if allowed() {
-                                "The chain state goes into its state folder. Changing it does not move the state already synced; that stays in the old folder until you delete it."
+                                "A new folder starts empty: the chain synced so far stays in the old one."
                             } else {
                                 "Stop the node to change it."
                             }
                         }}
                     </span>
-                </div>
-            })}
+                })}
+            </div>
             <OutcomeNote outcome=outcome.signal() />
         </div>
     }
@@ -340,8 +255,8 @@ fn deleted_text(freed: u64) -> String {
     }
 }
 
-/// "Delete node data": deletes the chain state after the user types [`DELETE_WORD`]. Only while
-/// zebrad is stopped or failed.
+/// "Delete chain data (keep the node)": deletes the chain state after the user types
+/// [`DELETE_WORD`]. Only while the node is stopped or failed.
 #[component]
 pub(crate) fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
     let state = AppState::get();
@@ -379,8 +294,7 @@ pub(crate) fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView 
     };
 
     view! {
-        <fieldset>
-            <legend>"Node data"</legend>
+        <div class="delete-node-data">
             <div class="buttons">
                 <button
                     type="button"
@@ -390,14 +304,14 @@ pub(crate) fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView 
                         confirming.set(true);
                     }
                 >
-                    "Delete node data…"
+                    "Delete chain data (keep the node)…"
                 </button>
                 <span class="muted">
                     {move || {
                         if allowed() {
-                            "Frees the disk space the chain uses. The next start syncs from scratch."
+                            "The next start syncs from scratch."
                         } else {
-                            "Stop the node to delete its data."
+                            "Stop the node to delete its chain data."
                         }
                     }}
                 </span>
@@ -422,12 +336,12 @@ pub(crate) fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView 
                 >
                     <p>
                         "This deletes the chain state in " <code>{state_folder}</code>
-                        " and the node's stored history: zebrad.toml, the launcher settings, the logs and the RPC cookie stay. The next start syncs the chain from scratch, which takes a day or more on Mainnet."
+                        " and the node's stored history: its config file, its settings, the logs and the RPC cookie stay. The next start syncs the chain from scratch, which takes a day or more on Mainnet."
                     </p>
                 </TypedConfirm>
             </Show>
             <OutcomeNote outcome=outcome.signal() block=true />
-        </fieldset>
+        </div>
     }
 }
 
@@ -527,154 +441,6 @@ pub(crate) mod tests {
         assert!(parse_stop_grace("3601").is_err());
         assert!(parse_stop_grace("1.5").is_err());
         assert!(parse_stop_grace("").is_err());
-    }
-
-    pub(crate) fn node() -> NodeChoices {
-        NodeChoices {
-            autostart: true,
-            network: Network::Mainnet,
-            stop_grace_secs: 60,
-        }
-    }
-
-    #[test]
-    fn save_sends_only_the_node_fields_the_user_changed_to_the_node_they_were_for() {
-        let id = |text: &str| NodeId::new(text).unwrap();
-        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
-        let on_a = node();
-        let on_b = NodeChoices {
-            autostart: false,
-            network: Network::Testnet,
-            stop_grace_secs: 120,
-        };
-        let base_a = (a.clone(), on_a.clone());
-        // Several nodes: a theme edited on Settings, then B picked in the sidebar. The hidden
-        // node fields still hold A's choices; Save must not move B to Mainnet.
-        assert_eq!(
-            node_update_to_send(false, Some(&base_a), &on_a, &b, &on_b),
-            None
-        );
-        // Several nodes: A's autostart turned off on its Node settings page while a theme
-        // edit waited here. Save must not turn it back on.
-        let a_without_autostart = NodeChoices {
-            autostart: false,
-            ..on_a.clone()
-        };
-        assert_eq!(
-            node_update_to_send(false, Some(&base_a), &on_a, &a, &a_without_autostart),
-            None
-        );
-        // One node whose network changed elsewhere (the first-run wizard) while a launcher
-        // field was edited here: the network field was not touched, so it is not sent back.
-        let a_on_testnet = NodeChoices {
-            network: Network::Testnet,
-            ..on_a.clone()
-        };
-        assert_eq!(
-            node_update_to_send(true, Some(&base_a), &on_a, &a, &a_on_testnet),
-            None
-        );
-        // One node, the user unticked autostart here: that is sent, and only that.
-        assert_eq!(
-            node_update_to_send(true, Some(&base_a), &a_without_autostart, &a, &on_a),
-            Some(NodeUpdate {
-                autostart: Some(false),
-                ..NodeUpdate::default()
-            })
-        );
-        // An edit made for one node is not sent to another.
-        assert_eq!(
-            node_update_to_send(true, Some(&base_a), &a_without_autostart, &b, &on_b),
-            None
-        );
-        assert_eq!(
-            node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
-            None
-        );
-    }
-
-    #[test]
-    fn the_node_fields_follow_their_node_over_a_pending_launcher_edit() {
-        let id = |text: &str| NodeId::new(text).unwrap();
-        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
-        let fields_for = |id: &NodeId, shown| NodeFieldsFor {
-            id: id.clone(),
-            shown,
-        };
-        // An untouched form is filled again whole; an edited one is kept while its node
-        // fields stay with their node.
-        assert_eq!(
-            refill(true, Some(&fields_for(&a, true)), &fields_for(&a, true)),
-            Refill::All
-        );
-        assert_eq!(
-            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, true)),
-            Refill::Nothing
-        );
-        // Two nodes, A picked, Dark chosen and not saved, then B picked: the hidden node
-        // fields take B's values.
-        assert_eq!(
-            refill(false, Some(&fields_for(&a, false)), &fields_for(&b, false)),
-            Refill::Node
-        );
-        // A removed on B's Node settings page: B is the only node and its fields show here.
-        assert_eq!(
-            refill(false, Some(&fields_for(&b, false)), &fields_for(&b, true)),
-            Refill::Node
-        );
-        // The first run changed the one node's id.
-        assert_eq!(
-            refill(false, Some(&fields_for(&a, true)), &fields_for(&b, true)),
-            Refill::Node
-        );
-        // A second node added: the fields leave the page, with an edit they held.
-        assert_eq!(
-            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, false)),
-            Refill::Node
-        );
-        // The fields filled from B, a stop grace typed there is sent to B.
-        let on_b = NodeChoices {
-            autostart: false,
-            network: Network::Testnet,
-            stop_grace_secs: 30,
-        };
-        let edited = NodeChoices {
-            stop_grace_secs: 120,
-            ..on_b.clone()
-        };
-        assert_eq!(
-            node_update_to_send(true, Some(&(b.clone(), on_b.clone())), &edited, &b, &on_b),
-            Some(NodeUpdate {
-                stop_grace_secs: Some(120),
-                ..NodeUpdate::default()
-            })
-        );
-    }
-
-    #[test]
-    fn only_the_node_choices_that_changed_are_sent() {
-        assert_eq!(node().update(&node()), None);
-        let edited = NodeChoices {
-            autostart: false,
-            stop_grace_secs: 120,
-            ..node()
-        };
-        assert_eq!(
-            edited.update(&node()),
-            Some(NodeUpdate {
-                autostart: Some(false),
-                stop_grace_secs: Some(120),
-                ..NodeUpdate::default()
-            })
-        );
-        let testnet = NodeChoices {
-            network: Network::Testnet,
-            ..node()
-        };
-        assert_eq!(
-            testnet.update(&node()).and_then(|update| update.network),
-            Some(Network::Testnet)
-        );
     }
 
     #[test]

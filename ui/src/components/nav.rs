@@ -75,9 +75,9 @@ mod tests {
         assert_eq!(key(Tab::Logs, "Enter"), None);
         assert_eq!(key(Tab::Logs, "Tab"), None);
         // A node without offline docs has no Docs tab, and the arrows step over it.
-        let undocumented = [Tab::Logs, Tab::Configure, Tab::NodeSettings];
+        let undocumented = [Tab::Peers, Tab::Logs, Tab::NodeSettings];
         assert_eq!(
-            tab_for_key_in(&undocumented, Tab::Configure, "ArrowRight"),
+            tab_for_key_in(&undocumented, Tab::Logs, "ArrowRight"),
             Some(Tab::NodeSettings)
         );
     }

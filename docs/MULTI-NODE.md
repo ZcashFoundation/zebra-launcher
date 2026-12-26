@@ -68,7 +68,7 @@ the registry and the UI stay generic:
 | Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101), and one it catches and outlives by 10 s is not how its run ends. Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
 | Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_state_static_files_total_disk_size_bytes` (from 1.9.1 its finalized transactions, most of the chain, are in static files outside RocksDB) added to the database's disk size; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
-| Configure page | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
+| Settings → Advanced (the config editor) | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
 
 A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules and is
 moved to `launcher.json.corrupt`. A port it gives twice, in one node or two, is dropped from
@@ -107,7 +107,7 @@ off Testnet since block 4,726,000. See
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
-in Node settings, where the database format matters, and the UI explains the
+in the node's Settings, where the database format matters, and the UI explains the
 risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
 `state/v30`, which the older Beta and Nightly pins do not read: a node on
 either can be switched to Stable, but not back. In general, a newer Zebra can
@@ -368,7 +368,7 @@ edited, and an edit undone before the node restarts. The node takes them at
 its next start. Zeal writes them into its `zebrad.toml` at once while it is stopped or failed
 and nothing starts it, as for a new network; otherwise its next spawn, a crash restart's
 included, writes them and checks and records the ports from the same reading of the node.
-Node settings edits them, a field per role, and offers "Restart now" while the node runs.
+The node's Settings tab edits them under Ports, a field per role, and offers "Restart now" while the node runs.
 
 ### Data and disk
 
@@ -426,7 +426,7 @@ A sidebar beside the page, for any number of nodes:
 ```text
 +------------------------+------------------------------------------------------------+
 | (zebra) Zeal           |  Zebra · Mainnet  zebrad 8.0.0  [Running] [Stop] [Restart] |
-|                        |  Dashboard   Peers   Logs   Configure   Node settings      |
+|                        |  Dashboard   Peers   Logs   Docs   Settings                 |
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
 |  Overview          2/3 | |                                                        | |
@@ -440,7 +440,7 @@ A sidebar beside the page, for any number of nodes:
 |  + Add node            | |                                                        | |
 |                        | |                                                        | |
 |  Grafana               | |                                                        | |
-|  Settings              | +--------------------------------------------------------+ |
+|  Zeal settings         | +--------------------------------------------------------+ |
 +------------------------+------------------------------------------------------------+
 ```
 
@@ -461,16 +461,21 @@ A sidebar beside the page, for any number of nodes:
   30 s, a problem after 5 min, like the dashboard's verdict). The fact gives way first: a
   long name is cut only once the fact is gone. A badge counts the node's warnings and errors
   since its Logs page was looked at. Under 900 px the sidebar folds to a rail of dots.
-- A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
-  settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
+- A node's page has tabs scoped to it: Dashboard, Peers, Logs, Docs (only for a bundled
+  zebrad) and Settings. Settings holds every field of the node, for any number of nodes:
+  General (name, start when Zeal opens, stop grace), Program and updates, Network and storage
+  (the network while the node is stopped, the data folder with Change… and Open), Ports,
+  "Advanced: zebrad.toml" (the config editor, closed by default; the ports Zeal assigns are
+  read-only there) and Remove (remove the node, or delete its chain data and keep it). One
+  sticky save bar saves the fields and the config draft together. Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
   network. The status strip becomes the page header, and prerelease version, short commit,
   date and warning stay visible with the node's identity.
-- Grafana and Settings stay global, at the foot of the sidebar.
+- Grafana and Zeal settings (the app-wide ones) stay global, at the foot of the sidebar.
 - Ctrl (Cmd on macOS) and a digit follow the sidebar's order: 1 the overview, 2 the
-  Performance page, 3 to 8 the node's tabs (Dashboard, Peers, Logs, Configure, Docs, Node
-  settings). Grafana and Settings have no digit.
+  Performance page, 3 to 7 the node's tabs (Dashboard, Peers, Logs, Docs, Settings). Grafana
+  and Zeal settings have no digit.
 - The pages' breakpoints follow the page's width, not the window's (CSS container queries
   on the page area), so the sidebar narrows them as it narrows the page: a window of
   1,400 px has a page 1,184 px wide, and the dashboard lays out two cards across, not

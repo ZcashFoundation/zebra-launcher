@@ -60,7 +60,7 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   minute, the startup timeline of the current run).
 - **Grafana:** your own Grafana embedded, with a picker for the 14 Zebra dashboards the
   repository ships, a time range and a refresh interval ([GRAFANA.md](docs/GRAFANA.md)).
-- **Configure:** zebrad's settings as a form beside the live `zebrad.toml`, with an
+- **Node settings:** every field of a node on its Settings tab; under Advanced, zebrad's settings as a form beside the live `zebrad.toml`, with an
   explanation of each one; a form edit rewrites only its line in the file, the file can
   also be edited as text, and saving validates, restarts zebrad and rolls back
   automatically when zebrad rejects the change.

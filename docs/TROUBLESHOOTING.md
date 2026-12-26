@@ -55,11 +55,11 @@ not moved, so delete it afterwards if you no longer need it (see
 Before it starts zebrad, the launcher checks the node's ports; zebrad also stops with
 "already in use" when another program holds one of them. Either way the launcher shows
 the node as failed ("a port zebrad needs is already in use", with the port in the log)
-and does not retry. Free the port, or give the node another one in **Node settings →
-Ports**, which refuses a port another node or program holds, then press Start. Configure
-shows the ports read-only: the launcher manages the RPC, metrics and health addresses and
-keeps the P2P port it gave the node (Configure changes only its address). If the port
-was found taken when a save in Configure restarted zebrad, that edit was not saved: free
+and does not retry. Free the port, or give the node another one in the node's **Settings →
+Ports**, which refuses a port another node or program holds, then press Start. The config
+editor (Settings → Advanced) shows the ports read-only: the launcher manages the RPC, metrics
+and health addresses and keeps the P2P port it gave the node (the editor changes only its
+address). If the port was found taken when a config save restarted zebrad, that edit was not saved: free
 the port, save it again, then press Start (see
 [Config change rolled back](#config-change-rolled-back)).
 
@@ -73,7 +73,7 @@ the port, save it again, then press Start (see
 These are a single node's ports. A node added later gets ports no other node has, moved
 up by 10,000 from the defaults and kept off the other network's defaults (28233 and 28232
 for a second Mainnet node, 19999 for a second node's metrics, 28080 for its health port),
-shown in its Node settings.
+shown in its Settings tab.
 
 The usual cause is a second zebrad, for example one started from a terminal. Find it with
 `lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows). The
@@ -84,7 +84,7 @@ proxies and containers, and 18080 is Monero's P2P port.
 
 A node is Starting from the moment the launcher starts zebrad until zebrad's RPC answers on
 the node's RPC port; then it is Running. No log line decides it, so a
-`[tracing] filter = "warn"` set in Configure does not keep a node Starting. A start waits
+`[tracing] filter = "warn"` set in the config editor does not keep a node Starting. A start waits
 at most 30 s for the RPC: then the start returns with the node still Starting, so the node
 can be removed (a start under way refuses that). Stop works meanwhile, and ends the start
 without an error. For those first 30 s the launcher shows no RPC problem while
@@ -129,12 +129,12 @@ cannot write, a full or failing disk, or a broken database. Zeal does not retry.
 no other zakurad runs on the node's data folder (one Zeal started earlier shows the banner
 above), that you can write to the folder the line names, and that the disk has room. If all
 three hold, the database may be broken: remove the node with "Delete its chain state" in
-Node settings and add it again.
+the node's Settings → Remove and add it again.
 
 ## Channel or database version is incompatible
 
 A newer Zebra can upgrade a node's database, after which an older one cannot
-reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
+reopen it. The node's Settings can switch its Stable, Beta or Nightly channel, and
 warns about this. At the current pins Beta and Nightly are older than Stable,
 so neither is offered: Stable 8.0.0 moves a node's database from `state/v29` to
 `state/v30`, which they do not read. A node already on either keeps running it
@@ -248,14 +248,14 @@ error. Fix the key named in the error (or pick a free port) and save again.
 
 If the restart after a save is refused before zebrad runs (a port in use, a zebrad from an
 earlier launcher run, a program that cannot be started), the launcher puts the previous
-file back and leaves zebrad stopped; Configure says so and keeps your edit as an unsaved
+file back and leaves zebrad stopped; the save bar says so and keeps your edit as an unsaved
 draft. Free the port or end the old zebrad, save again (with zebrad stopped, the save only
 writes the file), then press Start. Pressing Start first runs zebrad with the old file.
 
 If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
 exits; if Zeal was killed or the computer shut down then, the next launch restores it.
 Either way the edit is kept as `zebrad.toml.abandoned` next to the node's `zebrad.toml`,
-whose path the Configure page shows; copy what you need from it into Configure.
+whose path the node's Settings → Advanced shows; copy what you need from it there.
 
 ## Peers: "no getnodeaddresses"
 

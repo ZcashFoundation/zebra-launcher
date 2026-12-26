@@ -181,7 +181,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
             return;
         }
         Action::OpenConfigure => {
-            state.tab.set(Tab::Configure);
+            state.open_config();
             return;
         }
         Action::OpenNodeSettings => {

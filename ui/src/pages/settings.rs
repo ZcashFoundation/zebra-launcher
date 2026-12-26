@@ -1,15 +1,12 @@
-//! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
-//! Save reads the settings again and sends `set_settings` them with the launcher fields the user
-//! changed since the form was filled, so it does not undo a change made elsewhere meanwhile (the
-//! Grafana tab's URL, another website tab). With one node the form also holds that node's start at launch, stop grace period
-//! and network, as it did when they were the launcher's, and Save sends those the user changed
-//! to `update_node`; its data folder changes through `choose_data_dir` right away. With several
-//! nodes those fields are each node's and leave this page.
+//! Zeal settings: the launcher's own settings form, diagnostics and About. Save reads the
+//! settings again and sends `set_settings` them with the fields the user changed since the form
+//! was filled, so it does not undo a change made elsewhere meanwhile (the Grafana tab's URL,
+//! another website tab). Each node's own fields are on its Settings tab.
 
 use std::net::SocketAddr;
 
 use launcher_types::{
-    Network, NodeId, OpenTarget, PerfSettings, Phase, STOP_GRACE_SECS, Settings, Theme,
+    Network, OpenTarget, PerfSettings, Phase, Settings, Theme,
     alerts::{AlertSettings, MAX_URL_LEN, WebhookFormat, is_webhook_url},
     is_loopback_http_url,
     map::CrawlLayer,
@@ -28,14 +25,7 @@ use crate::{
         update_mode_choice::UpdateModeChoice, updates::UpdateStatus,
     },
     node_state::NodeState,
-    pages::{
-        dashboard::ask_while,
-        node_settings::fields::{
-            DataDirRow, DeleteNodeData, Mutation, NodeChoices, NodeFieldsFor, Refill,
-            data_change_open, node_update_to_send, parse_stop_grace, refill,
-        },
-        peers::cost_line,
-    },
+    pages::{dashboard::ask_while, peers::cost_line},
     theme::theme_text,
 };
 
@@ -50,7 +40,6 @@ const STATUS_ADDR: &str = "127.0.0.1:9900";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextFields {
     grafana_url: String,
-    stop_grace_secs: String,
     webhook_url: String,
     heartbeat_url: String,
     status_on: bool,
@@ -58,11 +47,10 @@ struct TextFields {
 }
 
 impl TextFields {
-    fn from_stored(settings: &Settings, node: &NodeChoices) -> Self {
+    fn from_stored(settings: &Settings) -> Self {
         let addr = settings.status_addr.as_ref().map(SocketAddr::to_string);
         Self {
             grafana_url: settings.grafana_url.clone().unwrap_or_default(),
-            stop_grace_secs: node.stop_grace_secs.to_string(),
             webhook_url: settings.alerts.webhook_url.clone().unwrap_or_default(),
             heartbeat_url: settings.alerts.heartbeat_url.clone().unwrap_or_default(),
             status_on: addr.is_some(),
@@ -209,45 +197,13 @@ fn parse_grafana_url(input: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// True when the form differs from what is stored (`stored` and the node's `stored_node`): a
-/// choice in `draft` or `node_draft`, or a text field that reads differently. A text that does
-/// not parse differs whatever is stored, even where its parsed value would read as the stored
-/// one (a bad URL where none is stored): the user typed something the form will not save, so
-/// Revert is offered and a change made elsewhere does not refill the form over it.
-fn draft_differs(
-    stored: &Settings,
-    stored_node: &NodeChoices,
-    draft: &Settings,
-    node_draft: &NodeChoices,
-    fields: &TextFields,
-) -> bool {
-    let (Ok(edited), Ok(stop_grace_secs)) = (
-        edited(draft, fields),
-        parse_stop_grace(&fields.stop_grace_secs),
-    ) else {
-        return true;
-    };
-    let edited_node = NodeChoices {
-        stop_grace_secs,
-        ..node_draft.clone()
-    };
-    edited != *stored || edited_node != *stored_node
-}
-
-/// Save's note, from the launcher settings' save (`saved`) and then the node's choices'
-/// (`node_saved`, `None` when none were sent): a node change refused after the launcher
-/// settings were stored says those were saved.
-fn save_note(
-    saved: Result<(), String>,
-    node_saved: Option<Result<(), String>>,
-) -> Result<String, String> {
-    match (saved, node_saved) {
-        (Err(error), _) => Err(format!("Could not save: {error}")),
-        (Ok(()), Some(Err(error))) => Err(format!(
-            "Saved the launcher settings, but not the node's: {error}"
-        )),
-        (Ok(()), _) => Ok("Saved.".to_owned()),
-    }
+/// True when the form differs from what is stored: a choice in `draft`, or a text field that
+/// reads differently. A text that does not parse differs whatever is stored, even where its
+/// parsed value would read as the stored one (a bad URL where none is stored): the user typed
+/// something the form will not save, so Revert is offered and a change made elsewhere does not
+/// refill the form over it.
+fn draft_differs(stored: &Settings, draft: &Settings, fields: &TextFields) -> bool {
+    !edited(draft, fields).is_ok_and(|edited| edited == *stored)
 }
 
 /// The Network crawling setting's text (docs/MAP.md#network-crawling), for the networks it would
@@ -276,87 +232,40 @@ pub fn SettingsPage() -> impl IntoView {
     let draft = RwSignal::new(None::<Settings>);
     // The settings `draft` was filled from: Save sends only the launcher fields edited since.
     let settings_base = RwSignal::new(None::<Settings>);
-    let node_draft = RwSignal::new(None::<NodeChoices>);
-    // The node `node_draft` was filled from, with its choices then: Save sends only the
-    // fields edited since, and only to that node.
-    let node_base = RwSignal::new(None::<(NodeId, NodeChoices)>);
     let fields = RwSignal::new(TextFields::default());
-    let busy = RwSignal::new(None::<Mutation>);
-    let saving = move || busy.get() == Some(Mutation::Save);
+    let busy = RwSignal::new(false);
+    let saving = move || busy.get();
     // The outcome of Save, or why it is refused; the next edit clears it.
     let outcome = Transient::<Result<String, String>>::new();
-    // The node the form's node fields are about, as stored: the selected one, which with one
-    // node is the only one.
-    let stored_node = Memo::new(move |_| {
-        state
-            .nodes_loaded
-            .get()
-            .then(|| state.node().info.with(NodeChoices::of))
-    });
-    // Which node the node fields are for, by id (the first run can change it), and whether
-    // they are shown.
-    let node_fields_for = Memo::new(move |_| NodeFieldsFor {
-        id: state.node().info.with(|info| info.id.clone()),
-        shown: !state.herd(),
-    });
-
-    // Fills the node fields from the selected node.
-    let reset_node = move || {
-        let node = stored_node.get_untracked();
-        let grace = node
-            .as_ref()
-            .map(|node| node.stop_grace_secs.to_string())
-            .unwrap_or_default();
-        fields.update(|fields| fields.stop_grace_secs = grace);
-        let id = state.node_untracked().id();
-        node_base.set(node.clone().map(|node| (id, node)));
-        node_draft.set(node);
-    };
     let reset = move || {
         let loaded = state.settings.get_untracked();
-        let node = stored_node.get_untracked();
-        fields.set(match (&loaded, &node) {
-            (Some(loaded), Some(node)) => TextFields::from_stored(loaded, node),
-            _ => TextFields::default(),
-        });
+        fields.set(
+            loaded
+                .as_ref()
+                .map(TextFields::from_stored)
+                .unwrap_or_default(),
+        );
         settings_base.set(loaded.clone());
         draft.set(loaded);
-        reset_node();
     };
-    // Fill the form when the settings and the node arrive, and again when they change
-    // elsewhere (the first-run flow, another window) while the form is not edited; fill the
-    // node fields again when another node is picked or they are shown or hidden ([`refill`]).
-    // The data folder is not a form field, so it does not count as an edit.
-    Effect::new(
-        move |previous: Option<(Option<Settings>, Option<NodeChoices>, NodeFieldsFor)>| {
-            let loaded = state.settings.get();
-            let node = stored_node.get();
-            let node_for = node_fields_for.get();
-            let untouched = match &previous {
-                Some((Some(previous), Some(previous_node), _)) => draft.with_untracked(|draft| {
-                    node_draft.with_untracked(|node_draft| match (draft, node_draft) {
-                        (Some(draft), Some(node_draft)) => !fields.with_untracked(|fields| {
-                            draft_differs(previous, previous_node, draft, node_draft, fields)
-                        }),
-                        _ => true,
-                    })
-                }),
-                _ => true,
-            };
-            if loaded.is_some() && node.is_some() {
-                match refill(
-                    untouched,
-                    previous.as_ref().map(|(_, _, before)| before),
-                    &node_for,
-                ) {
-                    Refill::All => reset(),
-                    Refill::Node => reset_node(),
-                    Refill::Nothing => {}
+    // Fill the form when the settings arrive, and again when they change elsewhere (the
+    // first-run flow, another window) while the form is not edited.
+    Effect::new(move |previous: Option<Option<Settings>>| {
+        let loaded = state.settings.get();
+        let untouched = match &previous {
+            Some(Some(previous)) => draft.with_untracked(|draft| match draft {
+                Some(draft) => {
+                    !fields.with_untracked(|fields| draft_differs(previous, draft, fields))
                 }
-            }
-            (loaded, node, node_for)
-        },
-    );
+                None => true,
+            }),
+            _ => true,
+        };
+        if loaded.is_some() && untouched {
+            reset();
+        }
+        loaded
+    });
 
     // The Appearance choice shows at once: the shell's theme effect reads the draft's theme
     // while it differs from the stored one. Save stores it; Revert puts the draft back.
@@ -370,8 +279,6 @@ pub fn SettingsPage() -> impl IntoView {
 
     let grafana_error =
         Memo::new(move |_| fields.with(|f| parse_grafana_url(&f.grafana_url).err()));
-    let grace_error =
-        Memo::new(move |_| fields.with(|f| parse_stop_grace(&f.stop_grace_secs).err()));
     let refused = Memo::new(move |_| {
         let refused = |draft: &Settings| fields.with(|f| edited(draft, f).is_err());
         draft.with(|draft| draft.as_ref().is_some_and(refused))
@@ -379,18 +286,12 @@ pub fn SettingsPage() -> impl IntoView {
     // Save and Revert are offered while the form differs from what is stored.
     let dirty = move || {
         draft.with(|draft| {
-            node_draft.with(|node_draft| {
-                let (Some(draft), Some(node_draft)) = (draft, node_draft) else {
-                    return false;
-                };
-                state.settings.with(|stored| {
-                    stored_node.with(|stored_node| match (stored, stored_node) {
-                        (Some(stored), Some(stored_node)) => fields.with(|fields| {
-                            draft_differs(stored, stored_node, draft, node_draft, fields)
-                        }),
-                        _ => true,
-                    })
-                })
+            let Some(draft) = draft else {
+                return false;
+            };
+            state.settings.with(|stored| match stored {
+                Some(stored) => fields.with(|fields| draft_differs(stored, draft, fields)),
+                None => true,
             })
         })
     };
@@ -398,72 +299,29 @@ pub fn SettingsPage() -> impl IntoView {
     let save = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         // Enter in a field submits the form, which a website viewer has no Save for.
-        if busy.get_untracked().is_some() || !backend::can_write() {
+        if busy.get_untracked() || !backend::can_write() {
             return;
         }
-        let (Some(draft), Some(node_choices)) = (draft.get_untracked(), node_draft.get_untracked())
-        else {
+        let Some(draft) = draft.get_untracked() else {
             return;
         };
-        let f = fields.get_untracked();
-        let (settings, stop_grace_secs) =
-            match (edited(&draft, &f), parse_stop_grace(&f.stop_grace_secs)) {
-                (Ok(settings), Ok(secs)) => (settings, secs),
-                _ => {
-                    outcome.report(Err("Fix the highlighted fields first.".into()));
-                    return;
-                }
-            };
-        let edited_node = NodeChoices {
-            stop_grace_secs,
-            ..node_choices
+        let Ok(settings) = fields.with_untracked(|f| edited(&draft, f)) else {
+            outcome.report(Err("Fix the highlighted fields first.".into()));
+            return;
         };
         let base = settings_base.get_untracked();
-        let node = state.node_untracked();
-        // Read before the await: a poll can drop the node meanwhile, and reading a dropped
-        // node's state aborts the UI.
-        let id = node.id();
-        let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
-        let node_update = stored_node.get_untracked().and_then(|stored_node| {
-            node_base.with_untracked(|base| {
-                node_update_to_send(shown, base.as_ref(), &edited_node, &id, &stored_node)
-            })
-        });
-        busy.set(Some(Mutation::Save));
+        busy.set(true);
         outcome.clear();
         spawn_local(async move {
-            let saved = save_settings(base, settings, api::get_settings, api::set_settings).await;
-            let saved = saved
-                .map(|stored| state.settings.set(Some(stored)))
-                .map_err(|error| error.to_string());
-            let node_saved = match (&saved, node_update) {
-                (Ok(()), Some(update)) => Some(
-                    api::update_node(&id, update)
-                        .await
-                        .map(|info| {
-                            node.info.set(info);
-                            state.refresh_nodes();
-                        })
-                        .map_err(|error| error.to_string()),
-                ),
-                _ => None,
-            };
-            let partial = matches!(node_saved, Some(Err(_)));
-            match save_note(saved, node_saved) {
-                Ok(note) => {
+            match save_settings(base, settings, api::get_settings, api::set_settings).await {
+                Ok(stored) => {
+                    state.settings.set(Some(stored));
                     reset();
-                    outcome.report(Ok(note));
+                    outcome.report(Ok("Saved.".to_owned()));
                 }
-                Err(note) => {
-                    // The launcher settings are stored: the next Save sends only what still
-                    // differs from them, and the node fields keep the user's choice.
-                    if partial {
-                        settings_base.set(state.settings.get_untracked());
-                    }
-                    outcome.report(Err(note));
-                }
+                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
             }
-            busy.set(None);
+            busy.set(false);
         });
     };
 
@@ -478,18 +336,6 @@ pub fn SettingsPage() -> impl IntoView {
     let read = move |pick: fn(&Settings) -> bool| {
         move || draft.with(|draft| draft.as_ref().is_some_and(pick))
     };
-    let update_node = move |change: fn(&mut NodeChoices, bool), value: bool| {
-        node_draft.update(|draft| {
-            if let Some(draft) = draft {
-                change(draft, value);
-            }
-        });
-        outcome.clear();
-    };
-    // With several nodes, a node's own settings are on its pages, not here.
-    let one_node = move || !state.herd();
-    // A running node keeps the network it started on, as it keeps its data folder.
-    let network_open = data_change_open(state);
     let (nodes, settings) = (state.nodes, state.settings);
     let running = move || {
         let runs = |node: &&NodeState| node.status.with(|status| status.phase == Phase::Running);
@@ -535,11 +381,10 @@ pub fn SettingsPage() -> impl IntoView {
     };
     view! {
         <Show
-            when=move || draft.with(Option::is_some) && node_draft.with(Option::is_some)
+            when=move || draft.with(Option::is_some)
             fallback=|| view! { <p class="muted">"Loading settings…"</p> }
         >
             <form class="settings" on:submit=save>
-                <h2>"Settings"</h2>
 
                 {(!web).then(|| view! {
                     <fieldset>
@@ -598,36 +443,6 @@ pub fn SettingsPage() -> impl IntoView {
                         />
                         "Measure block arrival while 2 synced nodes share a network"
                     </label>
-                    <Show when=one_node>
-                    <label class="check">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || {
-                                node_draft.with(|draft| draft.as_ref().is_some_and(|d| d.autostart))
-                            }
-                            on:change=move |event| {
-                                update_node(|d, v| d.autostart = v, event_target_checked(&event))
-                            }
-                        />
-                        "Start the node when the launcher opens"
-                    </label>
-                    <label class="field">
-                        <span>"Stop grace period (seconds)"</span>
-                        <input
-                            type="number"
-                            min=*STOP_GRACE_SECS.start()
-                            max=*STOP_GRACE_SECS.end()
-                            class:invalid=move || grace_error.get().is_some()
-                            prop:value=move || fields.with(|f| f.stop_grace_secs.clone())
-                            on:input=move |event| {
-                                fields.update(|f| f.stop_grace_secs = event_target_value(&event));
-                                outcome.clear();
-                            }
-                        />
-                        <span class="muted">"How long zebrad gets to shut down before it is killed."</span>
-                        {move || grace_error.get().map(|e| view! { <span class="error">{e}</span> })}
-                    </label>
-                    </Show>
                 </fieldset>
 
                 <fieldset disabled=!backend::can_write()>
@@ -654,46 +469,6 @@ pub fn SettingsPage() -> impl IntoView {
                     />
                 </fieldset>
 
-                <Show when=one_node>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Node"</legend>
-                    <label class="field">
-                        <span>"Network"</span>
-                        <select
-                            disabled=move || !network_open()
-                            prop:value=move || {
-                                node_draft.with(|d| match d.as_ref().map(|d| d.network) {
-                                    Some(Network::Testnet) => "testnet",
-                                    _ => "mainnet",
-                                })
-                            }
-                            on:change=move |event| {
-                                let network = match event_target_value(&event).as_str() {
-                                    "testnet" => Network::Testnet,
-                                    _ => Network::Mainnet,
-                                };
-                                node_draft.update(|d| {
-                                    if let Some(d) = d {
-                                        d.network = network;
-                                    }
-                                });
-                                outcome.clear();
-                            }
-                        >
-                            <option value="mainnet">"Mainnet"</option>
-                            <option value="testnet">"Testnet"</option>
-                        </select>
-                        {move || {
-                            (!network_open())
-                                .then(|| view! { <span class="muted">"Stop the node to change it."</span> })
-                        }}
-                    </label>
-                    <DataDirRow busy />
-                    <p class="muted cfg-settings-pointer">
-                        "zebrad's own settings are on the Configure tab."
-                    </p>
-                </fieldset>
-                </Show>
 
                 <Nodes />
 
@@ -775,7 +550,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <div class="buttons">
                         <button
                             type="button"
-                            disabled=move || busy.get().is_some() || !dirty()
+                            disabled=move || busy.get() || !dirty()
                             on:click=move |_| {
                                 reset();
                                 outcome.clear();
@@ -787,8 +562,7 @@ pub fn SettingsPage() -> impl IntoView {
                             type="submit"
                             class="primary"
                             disabled=move || {
-                                busy.get().is_some() || !dirty() || refused.get()
-                                    || grace_error.get().is_some()
+                                busy.get() || !dirty() || refused.get()
                             }
                         >
                             {move || if saving() { "Saving…" } else { "Save" }}
@@ -799,9 +573,6 @@ pub fn SettingsPage() -> impl IntoView {
             </form>
             <section class="settings">
                 {(!web).then(|| view! { <Diagnostics /> })}
-                <Show when=move || one_node() && backend::can_write()>
-                    <DeleteNodeData busy />
-                </Show>
                 <About />
             </section>
         </Show>
@@ -1011,7 +782,6 @@ fn Diagnostics() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::node_settings::fields::tests::node;
 
     /// The website's box, ticked by headless' default, said "off by default", the desktop's.
     #[test]
@@ -1106,7 +876,7 @@ mod tests {
         );
         // Measuring turned off here is sent, over a baseline the Performance page set since.
         let mut picked = connected.clone();
-        picked.perf.baseline.mainnet = NodeId::new("zakura-mainnet");
+        picked.perf.baseline.mainnet = launcher_types::NodeId::new("zakura-mainnet");
         let mut off = base.clone();
         off.perf.enabled = false;
         let mut sent = picked.clone();
@@ -1184,68 +954,34 @@ mod tests {
     #[test]
     fn a_draft_differs_by_a_choice_a_text_field_or_a_text_that_does_not_parse() {
         let stored = Settings::default();
-        let stored_node = node();
-        let fields = TextFields::from_stored(&stored, &stored_node);
-        let differs = |draft: &Settings, node_draft: &NodeChoices, fields: &TextFields| {
-            draft_differs(&stored, &stored_node, draft, node_draft, fields)
-        };
-        assert!(!differs(&stored, &stored_node, &fields));
-        // A choice, the launcher's or the node's.
+        let fields = TextFields::from_stored(&stored);
+        let differs = |draft: &Settings, fields: &TextFields| draft_differs(&stored, draft, fields);
+        assert!(!differs(&stored, &fields));
+        // A choice.
         let draft = Settings {
             close_to_tray: !stored.close_to_tray,
             ..stored.clone()
         };
-        assert!(differs(&draft, &stored_node, &fields));
-        let testnet = NodeChoices {
-            network: Network::Testnet,
-            ..node()
-        };
-        assert!(differs(&stored, &testnet, &fields));
+        assert!(differs(&draft, &fields));
         // A text field is read as it would be saved: padding is not a change, a new URL is.
         let padded = TextFields {
-            stop_grace_secs: format!(" {} ", stored_node.stop_grace_secs),
+            grafana_url: "  ".into(),
             ..fields.clone()
         };
-        assert!(!differs(&stored, &stored_node, &padded));
+        assert!(!differs(&stored, &padded));
         let other_url = TextFields {
             grafana_url: "http://127.0.0.1:3000".into(),
             ..fields.clone()
         };
-        assert!(differs(&stored, &stored_node, &other_url));
-        let other_grace = TextFields {
-            stop_grace_secs: "90".into(),
-            ..fields.clone()
-        };
-        assert!(differs(&stored, &stored_node, &other_grace));
+        assert!(differs(&stored, &other_url));
         // A text that does not parse differs whatever is stored, even where its parsed value
         // would read as the stored one: no URL is stored, and a bad URL is not "no URL".
         assert_eq!(stored.grafana_url, None);
         let bad_url = TextFields {
             grafana_url: "http://example.com".into(),
-            ..fields.clone()
-        };
-        assert!(differs(&stored, &stored_node, &bad_url));
-        let bad_grace = TextFields {
-            stop_grace_secs: "0".into(),
             ..fields
         };
-        assert!(differs(&stored, &stored_node, &bad_grace));
-    }
-
-    /// Save's note: the launcher settings are saved before the node's choices, so a node
-    /// change that fails after them is a partial save, not "nothing saved".
-    #[test]
-    fn save_note_reports_a_partial_save() {
-        assert_eq!(save_note(Ok(()), None), Ok("Saved.".to_owned()));
-        assert_eq!(save_note(Ok(()), Some(Ok(()))), Ok("Saved.".to_owned()));
-        assert_eq!(
-            save_note(Err("no backend".into()), None),
-            Err("Could not save: no backend".to_owned())
-        );
-        assert_eq!(
-            save_note(Ok(()), Some(Err("stop the node first".into()))),
-            Err("Saved the launcher settings, but not the node's: stop the node first".to_owned())
-        );
+        assert!(differs(&stored, &bad_url));
     }
 
     /// The alerts' and the status server's fields: what is stored reads back unchanged, an
@@ -1258,7 +994,7 @@ mod tests {
         stored.alerts.heartbeat_url = Some("https://hc-ping.com/0f".into());
         stored.alerts.webhook_format = WebhookFormat::Json;
         stored.status_addr = Some("127.0.0.1:9901".parse().expect("an address"));
-        let fields = TextFields::from_stored(&stored, &node());
+        let fields = TextFields::from_stored(&stored);
         assert_eq!(edited(&stored, &fields), Ok(stored.clone()));
         let off = TextFields {
             status_on: false,
@@ -1270,7 +1006,7 @@ mod tests {
         let alerts = (saved.alerts.webhook_url, saved.alerts.heartbeat_url);
         assert_eq!((saved.status_addr, alerts), (None, (None, None)));
         // Off by default, with headless's address ready for when it is turned on.
-        let fresh = TextFields::from_stored(&Settings::default(), &node());
+        let fresh = TextFields::from_stored(&Settings::default());
         assert_eq!(
             (fresh.status_on, &*fresh.status_addr),
             (false, "127.0.0.1:9900")

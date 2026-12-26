@@ -778,7 +778,7 @@ Zeal writes these so the nodes' views stay independent:
   memory, so the restart clears them too. Refused for a node without its own cache folder.
 - **Removing a node** with its data deletes `<node>/state`, `network`, `identity`, `cache` and
   `run`, with `delete_node_data`'s safety rules (inside the allowed roots, symbolic links
-  resolved), and a node id stays taken while any of them exists. Node settings says what each
+  resolved), and a node id stays taken while any of them exists. The node's Settings says what each
   folder holds: peer addresses, and for Zakura its P2P key.
 - **Never** give an internet-facing node a specific loopback or LAN `listen_addr`, which
   would be gossiped, and never use 8232, 18232, 18344, 8033, 18033, 16125 or 26125 as a P2P
@@ -1232,7 +1232,7 @@ A "Herd" item under the network's Overview in the sidebar.
   line: "Mainnet: 3 of 3 nodes agree", or "Mainnet: nodes disagree — Open…".
 - **Node pages.** Header chips for the role, "not counted" and the trust origin; an "In the
   herd" card on the dashboard (the word and its sentence, the last check, the peer groups,
-  Reset peers); and in Node settings the storage (one-way changes behind `TypedConfirm`), the
+  Reset peers); and in the node's Settings the storage (one-way changes behind `TypedConfirm`), the
   retention as time, the peer target and "Count this node in agreement".
 - **Health verdict.** In `ui/src/health.rs` the first matching rule wins, cause before
   symptom. Forked and the validator's Rejected go right after the silent-RPC rule (7) and
@@ -1271,7 +1271,7 @@ A "Herd" item under the network's Overview in the sidebar.
 | a node may be cut off | problem | "Zakura · Mainnet 2 may be cut off: 40 blocks behind, 3 peers, all in one network" | "Someone may be showing it a different chain." | Reset peers and restart · Show peers |
 | the herd stuck | problem | "No new block on any node for 10 min", with the peer-count sentence | "New payments won't confirm." | Show peers |
 | a deep reorg | problem, once | "Your nodes replaced 12 blocks at H" | "Payments in those blocks are being checked again." | Details |
-| a role mismatch | problem | "This archive deletes old transactions" | "The wallet can't use it." | Node settings |
+| a role mismatch | problem | "This archive deletes old transactions" | "The wallet can't use it." | the node's Settings |
 
 On the panel only, never as alerts: N blocks behind; few peers or relies on one network;
 fewer than 12 networks across the herd; peered with your own node; no node checked from the

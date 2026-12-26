@@ -175,7 +175,7 @@ version) through this runbook rather than moving a pushed tag.
 - [ ] **Every OS**: create and start a node on each available channel. Beta and Nightly
       are each selectable only when semver-newer than Stable; otherwise the channel remains
       visible as unavailable and disabled without blocking the others. Beta and Nightly show their full
-      channel metadata and warnings, also when Node settings switches a node's channel. With
+      channel metadata and warnings, also when a node's Settings switches its channel. With
       networking disabled, open Book, Config and Changes for each channel and confirm that
       their content matches the release's pinned Zebra commits. Every page must retain its
       per-document CSP, and no document should fetch an online replacement.

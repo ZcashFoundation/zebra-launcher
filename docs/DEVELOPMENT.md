@@ -310,7 +310,7 @@ included (their payloads take a `serde_wasm_bindgen` round trip), as do `clock::
 
 An `on:` handler's body inside a component is out of reach of these tests: the component
 needs a page to build. Read what an `async` handler needs from a node's state before its
-first await, as the Settings and Node settings handlers do: a poll can dispose of the
+first await, as the Zeal settings and node Settings handlers do: a poll can dispose of the
 node's state meanwhile, and reading it then aborts the UI.
 
 A local run without the WebKitGTK packages excludes the `zeal` crate

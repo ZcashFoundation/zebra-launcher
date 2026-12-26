@@ -846,7 +846,7 @@ mod tests {
                 .expect_err("not started");
             assert_eq!(err.kind, ApplyErrorKind::NotStarted, "{refusal:?}: {err}");
             assert!(err.message.contains(says), "{refusal:?}: {err}");
-            // Configure shows the message as it is: it must say zebrad is down and the
+            // The config editor shows the message as it is: it must say zebrad is down and the
             // edit unsaved, not only that the old file is back.
             for said in ["zebrad was stopped and did not start again", "not saved"] {
                 assert!(err.message.contains(said), "{refusal:?}: {err}");

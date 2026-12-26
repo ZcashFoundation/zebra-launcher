@@ -1,4 +1,4 @@
-//! Where a node's program comes from, as the add-node dialog and Node settings pick it
+//! Where a node's program comes from, as the add-node dialog and the node's Settings pick it
 //! (docs/MULTI-NODE.md): a bundled Zebra channel, a release that Zeal downloads and verifies
 //! (Linux only), or a file the user picks, which the backend runs with `--version` before a
 //! node takes it.
@@ -264,7 +264,7 @@ fn bundled_offered() -> bool {
 
 /// Reads `kind`'s releases with `read` each time the picker comes `on_screen`, and while it is
 /// on screen, when the kind changes or a start of the node begins or ends the download of its
-/// release (`downloading`). Node settings stays mounted ([`crate::app::Tab::stays_mounted`]):
+/// release (`downloading`). The node's Settings stays mounted ([`crate::app::Tab::stays_mounted`]):
 /// its picker's first read, while Zeal opens, would otherwise be its last.
 fn read_on_screen(
     kind: Signal<NodeKind>,
@@ -535,7 +535,7 @@ mod tests {
         }
     }
 
-    /// Sweep 2's T15: Node settings stays mounted, so its picker read the releases once, while
+    /// Sweep 2's T15: The node's Settings stays mounted, so its picker read the releases once, while
     /// Zeal opened. A release that a start of the node downloaded still said "not downloaded
     /// yet", and the releases listed since never showed.
     #[test]
@@ -552,7 +552,7 @@ mod tests {
             read_on_screen(kind.into(), on_screen.into(), downloading.into(), read);
             run_tasks();
             assert_eq!(reads.get_value(), [NodeKind::Zakura], "the page shows");
-            // The Dashboard, then Node settings again.
+            // The Dashboard, then the node's Settings again.
             on_screen.set(false);
             run_tasks();
             on_screen.set(true);
@@ -670,7 +670,7 @@ mod tests {
         };
         let mine = choice.new_read().expect("the choice lives");
         choice.take_releases(vec![unsupported("v1.9.1"), unsupported("v1.9.0")], mine);
-        // Node settings saves the node's other fields: its release is not sent again.
+        // The node's Settings saves the node's other fields: its release is not sent again.
         assert_eq!(choice.program(NodeKind::Zakura), Ok(own));
         choice.tag.set("v1.9.0".into());
         assert_eq!(
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(choice.file.get_untracked(), None);
     }
 
-    /// M4 review: Node settings keeps its choice across nodes, so a file chosen after another
+    /// M4 review: the node's Settings keeps its choice across nodes, so a file chosen after another
     /// node was picked became that node's edit, checked against its kind.
     #[test]
     fn a_file_picked_after_another_node_was_shown_is_dropped() {

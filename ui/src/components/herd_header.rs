@@ -162,30 +162,23 @@ pub fn HerdHeader() -> impl IntoView {
 mod tests {
     use super::*;
 
-    /// M4 review: a Zakura node had no Configure tab, though Configure edits its zakura.toml,
-    /// and a zebrad node on a release or a picked file had a Docs tab Zeal has nothing for.
+    /// M4 review: a zebrad node on a release or a picked file had a Docs tab Zeal has nothing
+    /// for. Every node has Settings, whose Advanced section edits its config file.
     #[test]
-    fn every_node_has_configure_and_only_a_bundled_zebrad_offline_docs() {
+    fn every_node_has_settings_and_only_a_bundled_zebrad_offline_docs() {
         assert_eq!(
             node_tabs(true),
             [
                 Tab::Dashboard,
                 Tab::Peers,
                 Tab::Logs,
-                Tab::Configure,
                 Tab::Docs,
                 Tab::NodeSettings
             ]
         );
         assert_eq!(
             node_tabs(false),
-            [
-                Tab::Dashboard,
-                Tab::Peers,
-                Tab::Logs,
-                Tab::Configure,
-                Tab::NodeSettings
-            ]
+            [Tab::Dashboard, Tab::Peers, Tab::Logs, Tab::NodeSettings]
         );
     }
 
@@ -203,7 +196,7 @@ mod tests {
     fn node_tabs_keep_the_arrow_key_order() {
         let tabs = node_tabs(true);
         assert_eq!(
-            tab_for_key_in(&tabs, Tab::Configure, "ArrowRight"),
+            tab_for_key_in(&tabs, Tab::Logs, "ArrowRight"),
             Some(Tab::Docs)
         );
         assert_eq!(

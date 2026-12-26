@@ -79,7 +79,7 @@ pub fn srcdoc(channel: ZebradChannel, section: DocsSection, dark: bool) -> Strin
              <tr><td><code>metrics.endpoint_addr</code></td><td>Publishes Prometheus metrics for the Dashboard and Grafana.</td></tr>\
              <tr><td><code>state.cache_dir</code></td><td>Locates this node's chain state and database.</td></tr>\
              </tbody></table>\
-             <p>The Configure page edits the node's actual <code>zebrad.toml</code>; this reference describes the bundled release offline.</p>"
+             <p>The node's Settings → Advanced edits the node's actual <code>zebrad.toml</code>; this reference describes the bundled release offline.</p>"
         ),
         DocsSection::Changes => format!(
             "<h1>Zebra {version} release notes</h1>\

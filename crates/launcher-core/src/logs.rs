@@ -745,7 +745,7 @@ mod tests {
     /// Zakura 1.9.1 refuses some configurations after loading them: its checks of the loaded
     /// file print its fatal error line and exit 1, and its storage mode and verification
     /// limit checks end its start with the `shutting down` line. Both read as crashes, so a
-    /// Configure save kept the refused file and the node was restarted into it.
+    /// config save kept the refused file and the node was restarted into it.
     #[test]
     fn zakura_refusing_a_loaded_config_is_a_config_error() {
         let cases = [

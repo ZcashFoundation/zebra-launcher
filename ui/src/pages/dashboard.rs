@@ -523,7 +523,7 @@ pub(crate) fn eos_banner_text(
 }
 
 /// What moves the selected node past its end of support: a Zeal update for a bundled zebrad,
-/// Node settings for any other program ([`eos_advice`]).
+/// the node's Settings for any other program ([`eos_advice`]).
 #[component]
 fn EosFix() -> impl IntoView {
     let state = AppState::get();
@@ -531,7 +531,7 @@ fn EosFix() -> impl IntoView {
         Action::CheckForUpdates => view! { <CheckForUpdate /> }.into_any(),
         _ => view! {
             <button type="button" on:click=move |_| state.tab.set(Tab::NodeSettings)>
-                "Open Node settings"
+                "Open Settings"
             </button>
         }
         .into_any(),
@@ -741,7 +741,7 @@ pub fn Dashboard() -> impl IntoView {
                     {move || {
                         state.node().info.with(|info| match info.program.channel() {
                             Some(_) => "It refuses to run, and restarting cannot help. A launcher update brings a newer zebrad.",
-                            None => "It refuses to run, and restarting cannot help. Pick a newer release or file in Node settings.",
+                            None => "It refuses to run, and restarting cannot help. Pick a newer release or file in the node's Settings.",
                         })
                     }}
                 </span>
@@ -969,7 +969,7 @@ mod tests {
         };
         assert_eq!(
             eos_banner_text(&zakura, "1.9.0", &eos, "3 Dec 2026", now),
-            "End of support in 12 days. zakurad 1.9.0 stops working at block 3,160,000 (about 3 Dec 2026). Pick a newer release or file in Node settings before then."
+            "End of support in 12 days. zakurad 1.9.0 stops working at block 3,160,000 (about 3 Dec 2026). Pick a newer release or file in the node's Settings before then."
         );
     }
 

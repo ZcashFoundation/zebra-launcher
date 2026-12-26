@@ -16,8 +16,8 @@ describes the code.
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Peers, Logs, Grafana, Configure, Docs, Node         commands,     |
-|   |   settings, Settings                                         tray, updater,    |
+|   |   Overview, Performance, Dashboard, Peers, Logs, Docs,           commands,     |
+|   |   node Settings, Grafana, Zeal settings                      tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
 |  crates/launcher-core  (no Tauri)                                                  |
@@ -735,7 +735,7 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `network.zakura.listen_addr` | Zakura only: `0.0.0.0:<the node's QUIC port>` |
 | `state.storage_mode` | Zakura only: `"pruned"` for a node pruned when it was added, `"archive"` otherwise, so an edit cannot prune a node whose status says it keeps every block |
 
-**Configuration form.** The Configure page shows every key of the bundled zebrad's
+**Configuration form.** The config editor (a node's Settings → Advanced) shows every key of the bundled zebrad's
 `zebrad.toml` as a form beside the file itself (`ui/src/config_form.rs`, schema in
 `ui/src/config_form/schema.rs`: section, kind,
 default, control and a plain-words explanation for the tooltip, derived from zebrad's doc
@@ -790,7 +790,7 @@ Applying an edit:
    rollback runs before the node list is read, and is logged once the list says which
    node uses the launcher's own files: `runtime::recover_launcher_node`).
 
-`reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
+`reset_config` (Settings → Advanced → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one
 `config::ensure` creates, keeping the old file as `zebrad.toml.before-reset` (only the next
 reset replaces it, so the saves that put settings back keep it), and returns the new
@@ -803,7 +803,7 @@ The new file has the node's own peer cache, and a node that kept its own value i
 
 A bundled zebrad version change is not special-cased: the next start runs the existing
 file against the new zebrad, and a key the new version rejects fails that start as
-`ConfigError`, for the user to fix in Configure. `PortInUse` is not remediated either:
+`ConfigError`, for the user to fix in the config editor. `PortInUse` is not remediated either:
 the start fails, the launcher does not retry, and a node's ports cannot be moved in the
 launcher yet (except with its network), so the user frees the port
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-port-is-already-in-use)). The RPC monitor polls
@@ -1215,7 +1215,7 @@ so a minute after a step is still one minute.
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
 level (healthy, neutral, attention, urgent, problem), the rule that fired, a headline, a
 reason sentence and the actions that fix it (Start, Stop it and start, Start now, Restart,
-Show in logs with a filter, Open Configure, Open Node settings (a port in use, and the end of
+Show in logs with a filter, Edit the configuration, Open Settings (a port in use, and the end of
 support of a release or a picked file, which a Zeal update does not replace), Reset the
 configuration, Check for updates, Install, Cancel, Open data folder, and the recovery actions
 of a failed launcher update).
@@ -1812,7 +1812,7 @@ For the three-channel work on 2026-11-03: bundle Stable, Beta and Nightly on eve
 despite the installer growth, so channel selection and documentation are fully offline;
 keep Stable as the default, offer Beta only while semver-newer, and warn with the pin
 metadata on prereleases. A node's channel is immutable because newer Zebra databases
-cannot safely be reopened by Stable (since M4, Node settings switches it with that warning). Package each exact commit's mdBook, default config
+cannot safely be reopened by Stable (since M4, the node's Settings switches it with that warning). Package each exact commit's mdBook, default config
 and changes as local resources in a sandboxed, themed asset iframe. Keep the existing
 launcher-version update gate and add per-channel RPC zebrad-version checks. Beta and
 Nightly have manual bump scripts, not a new automatic bumping bot.

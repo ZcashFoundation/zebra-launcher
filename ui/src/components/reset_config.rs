@@ -1,5 +1,5 @@
 //! "Reset to managed defaults": replaces the node's configuration file (`zebrad.toml`, or a
-//! Zakura node's `zakura.toml`) with the minimal file the launcher writes, after a confirmation. Used on the Configure page and in the post-update recovery
+//! Zakura node's `zakura.toml`) with the minimal file the launcher writes, after a confirmation. Used on the config editor and in the post-update recovery
 //! panel.
 
 use launcher_types::NodeId;
@@ -158,7 +158,7 @@ mod tests {
         let a = NodeId::new("zebrad-mainnet").unwrap();
         let b = NodeId::new("zebrad-testnet").unwrap();
         assert!(confirmation_open(Some(&a), &a));
-        // Opened on A's Configure page, then B picked: B's page shows no confirmation, and
+        // Opened on A's config editor, then B picked: B's page shows no confirmation, and
         // "Reset zebrad.toml" cannot reset B.
         assert!(!confirmation_open(Some(&a), &b));
         assert!(!confirmation_open(None, &a));

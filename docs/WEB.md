@@ -283,7 +283,7 @@ server {
 }
 ```
 
-- **Long commands.** A Start or Configure save waits for a release to download and for the
+- **Long commands.** A Start or config save waits for a release to download and for the
   node's RPC; a Stop waits up to the node's stop grace, at most an hour. Caddy waits as long as
   it takes; nginx's `proxy_read_timeout` above covers an hour's grace and a quarter hour's
   download. A proxy that stops waiting answers 504: the page then says the command may still be

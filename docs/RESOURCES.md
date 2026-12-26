@@ -344,7 +344,7 @@ Windows needs none of this: the job keeps the totals.
 
 | Kind | Tree |
 | --- | --- |
-| zebrad (bundled) | One process, unless `[notify] block_notify_command` is set, which Configure offers and `validate` allows. zebrad 8.0.0, as 7.0.0 before it, then runs the command through `/bin/sh -c` (`cmd /C` on Windows) at each best-tip change once it is near the tip, and reaps it (`zebrad/src/components/notify.rs`). On Unix each run has a process group of its own. A run alive at a sample is found by its parent link on Unix and by the job on Windows. A shorter run is never listed; its CPU still counts, through zebrad's rollup on Unix and in the job's totals on Windows. Zeal forces `[zcashd_compat]` off (`config.rs`), so zebrad starts no zcashd. |
+| zebrad (bundled) | One process, unless `[notify] block_notify_command` is set, which the config editor offers and `validate` allows. zebrad 8.0.0, as 7.0.0 before it, then runs the command through `/bin/sh -c` (`cmd /C` on Windows) at each best-tip change once it is near the tip, and reaps it (`zebrad/src/components/notify.rs`). On Unix each run has a process group of its own. A run alive at a sample is found by its parent link on Unix and by the job on Windows. A shorter run is never listed; its CPU still counts, through zebrad's rollup on Unix and in the job's totals on Windows. Zeal forces `[zcashd_compat]` off (`config.rs`), so zebrad starts no zcashd. |
 | Zebend (MULTI-NODE phase 4) | `python3 -u node/ops/supervise.py run …` → one Python process per enabled service (`sync`, `rpc`, `mempool` and `follow` in Zebend's own `zebend.json`; `live` is disabled), each started as `{python} -u <script>.py` in a new session, so the OS names each after the interpreter. They are found by their parent link and then kept as sticky members. The services run helper programs: `follow` runs Bend binaries from `node/follow/bin` (among them `zebend-p2p`, and `nfb` through `tools/heavy.sh`) from a thread pool, and `rpc` runs `blockdelta`. The supervisor runs `ps`, `lsof`, `osascript` and, on macOS, `memory_pressure -Q`. A helper alive at a sample is listed by its parent link; the CPU of the others is counted through the rollup when they are reaped. |
 | Zakura, Zaino, Zallet, zcashd build | Expected to be one process each (unconfirmed). The same rules apply. |
 | Generic | Whatever the program starts. The same rules apply. |
@@ -866,7 +866,7 @@ rows.
   network with the time of its first row with a height after the network last changed (0 when no
   change was seen). Each tick whose row has a height notes the network the node's spec has
   (`NodeFeed::network`, `SeriesStore::note_network`): the first noted stands for the rows
-  before too, and a change of network (Settings > Network, which keeps the node's folder)
+  before too, and a change of network (the node's Settings → Network and storage, which keeps the node's folder)
   starts its chain's rows at that tick, since the heights before are another chain's
   (Chart series, below). A row with no height is of no chain, so a network saved and saved
   back before the node runs again changes nothing.

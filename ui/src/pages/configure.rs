@@ -1,7 +1,9 @@
-//! The Configure page: zebrad's configuration as one draft with two views, the form beside
-//! `zebrad.toml` (under it when the window is narrow). A change in the form is written into the
-//! file at once, its line marked and brought into view; the file can also be edited as text,
-//! and the form follows. One action bar saves or discards the draft.
+//! The config editor, the "Advanced: zebrad.toml" section of a node's Settings tab: the
+//! node's configuration as one draft with two views, the form beside `zebrad.toml` (under it
+//! when the window is narrow). A change in the form is written into the file at once, its line
+//! marked and brought into view; the file can also be edited as text, and the form follows. The
+//! Settings tab's one save bar saves or discards the draft with the node's other fields
+//! (the node's [`crate::pages::node_settings::NodeSettings`]).
 //!
 //! Saving writes the file and restarts a running zebrad. If zebrad rejects the new config the
 //! backend restores the previous file and answers `RolledBack`; if the file changed on disk
@@ -25,7 +27,7 @@ use crate::{
     components::{config_form_view::ZebradConfigForm, reset_config::ResetConfigButton},
     config_editor::{
         ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, not_started_message,
-        save_label, saved_message, text_only_note,
+        saved_message, text_only_note,
     },
     config_view::{
         LineChange, change_summary, highlight_toml, key_line, line_changes, scroll_to_reveal,
@@ -58,47 +60,47 @@ fn parse_px(value: &str) -> Option<i32> {
     number.is_finite().then(|| number.round() as i32)
 }
 
-#[component]
-pub fn Configure() -> impl IntoView {
-    let state = AppState::get();
-    let editor = ConfigEditor::new();
-    let has_document = move || editor.document.with(Option::is_some);
-    let form_offered = move || editor.form.get();
-    let program = move || editor.program();
-    // Ctrl (or Cmd) + S saves, from anywhere on the page.
-    let on_key = move |event: web_sys::KeyboardEvent| {
-        if (event.ctrl_key() || event.meta_key())
-            && !event.alt_key()
-            && event.key().eq_ignore_ascii_case("s")
-        {
-            event.prevent_default();
-            editor.save();
-        }
-    };
-
-    let load_view = move || {
-        match editor.load.get() {
-        Load::Loading => view! { <p class="muted">"Loading the configuration file…"</p> }.into_any(),
-        Load::Failed(message) => view! {
-            <div class="banner banner-error" role="alert">
-                <span>{message}</span>
-                {editor
-                    .edited
-                    .get()
-                    .then_some(
-                        " Your draft is kept; retry before saving, or the save may be refused because the file changed.",
-                    )}
-                " "
-                <button type="button" class="link" on:click=move |_| editor.retry()>
-                    "Retry"
-                </button>
-            </div>
-        }
-        .into_any(),
-        Load::Ready => ().into_any(),
+/// What the save bar says of the config draft: `(count, detail, is_error)`, with `count` `None`
+/// when the draft holds nothing to save ("No changes" is then the node fields' to say).
+pub fn config_changes(editor: ConfigEditor) -> Option<(String, String, bool)> {
+    let form = editor.form.get();
+    // A field whose text is invalid keeps Save off, so the bar names it instead of counting
+    // changes: "No changes" beside a field with an error leaves Save unexplained.
+    if let Some(fix) = editor.errors.with(|errors| {
+        (!errors.is_empty()).then(|| {
+            let fields: Vec<_> = errors.keys().copied().collect();
+            (fix_text(fields.len()), changed_list(&fields, &[]), true)
+        })
+    }) {
+        return Some(fix);
     }
+    let count = editor.changes.with(Vec::len) + editor.removals.with(Vec::len);
+    let dirty = editor.dirty.get();
+    if count == 0 && !dirty {
+        return None;
+    }
+    // A draft the form cannot write (a forbidden key typed as text, say) is named here as in
+    // the form pane, not called "comments or formatting".
+    let detail = match editor.render_error.get() {
+        Some(error) if count == 0 => error,
+        _ => text_only_note(count, dirty, form)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                editor.changes.with(|changes| {
+                    editor
+                        .removals
+                        .with(|removals| changed_list(changes, removals))
+                })
+            }),
     };
-    let notice_view = move || {
+    Some((changes_text(count, dirty, form), detail, false))
+}
+
+/// The config save's lasting outcome, above the save bar: a rollback, a conflict, a start that
+/// failed or a failed save. A "Saved" is [`config_saved`]'s.
+pub fn config_notice(editor: ConfigEditor) -> impl IntoView {
+    let program = move || editor.program();
+    move || {
         editor.notice.get().and_then(|notice| match notice {
             Notice::Saved { .. } => None,
             Notice::NotStarted(error) => Some(
@@ -141,42 +143,47 @@ pub fn Configure() -> impl IntoView {
                 Some(view! { <div class="banner banner-error" role="alert">{message}</div> }.into_any())
             }
         })
-    };
-    let saved_view = move || {
-        editor.notice.get().and_then(|notice| match notice {
-            Notice::Saved { restarted } => Some(saved_message(restarted, program())),
-            _ => None,
-        })
-    };
-    let change_count = move || editor.changes.with(Vec::len) + editor.removals.with(Vec::len);
-    // A field whose text is invalid keeps Save off, so the bar names it instead of counting
-    // changes: "No changes" beside a field with an error leaves Save unexplained.
-    let to_fix = move || {
-        editor.errors.with(|errors| {
-            (!errors.is_empty()).then(|| {
-                let fields: Vec<_> = errors.keys().copied().collect();
-                (fix_text(fields.len()), changed_list(&fields, &[]))
-            })
-        })
-    };
-    let changes_detail = move || {
-        let dirty = editor.dirty.get();
-        // A draft the form cannot write (a forbidden key typed as text, say) is named here as
-        // in the form pane, not called "comments or formatting".
-        if let Some(error) = editor.render_error.get()
-            && change_count() == 0
-        {
-            return error;
+    }
+}
+
+/// "Saved." after a config save, for a while.
+pub fn config_saved(editor: ConfigEditor) -> Option<String> {
+    editor.notice.get().and_then(|notice| match notice {
+        Notice::Saved { restarted } => Some(saved_message(restarted, editor.program())),
+        _ => None,
+    })
+}
+
+/// The config editor's body: the file's path, the "Edit as text" switch, the form and file
+/// panes, and "Reset to managed defaults". `footer` is the save bar under it, whose height the
+/// file pane leaves free.
+#[component]
+pub fn ConfigSection(editor: ConfigEditor, footer: NodeRef<html::Div>) -> impl IntoView {
+    let state = AppState::get();
+    let has_document = move || editor.document.with(Option::is_some);
+    let form_offered = move || editor.form.get();
+
+    let load_view = move || {
+        match editor.load.get() {
+        Load::Loading => view! { <p class="muted">"Loading the configuration file…"</p> }.into_any(),
+        Load::Failed(message) => view! {
+            <div class="banner banner-error" role="alert">
+                <span>{message}</span>
+                {editor
+                    .edited
+                    .get()
+                    .then_some(
+                        " Your draft is kept; retry before saving, or the save may be refused because the file changed.",
+                    )}
+                " "
+                <button type="button" class="link" on:click=move |_| editor.retry()>
+                    "Retry"
+                </button>
+            </div>
         }
-        text_only_note(change_count(), dirty, form_offered())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                editor.changes.with(|changes| {
-                    editor
-                        .removals
-                        .with(|removals| changed_list(changes, removals))
-                })
-            })
+        .into_any(),
+        Load::Ready => ().into_any(),
+    }
     };
     // Also while the file cannot be read, the main case a reset is for; not over an unsaved
     // draft or rejected text typed into a field, which Discard clears first. A forbidden key
@@ -187,11 +194,10 @@ pub fn Configure() -> impl IntoView {
             || editor.has_invalid_edit()
             || editor.load.with(|load| *load == Load::Loading)
     });
-    // The file pane's height budget: the scrolling page's height minus the stuck footer's (and
-    // its gap, the stylesheet's `--cfg-footer-gap`), measured, so the header's and the footer's
-    // banners shrink the pane instead of hiding its bottom under the footer. A hidden tab
+    // The file pane's height budget: the scrolling page's height minus the stuck save bar's
+    // (and its gap, the stylesheet's `--cfg-footer-gap`), measured, so the header's and the
+    // bar's banners shrink the pane instead of hiding its bottom under the bar. A hidden tab
     // measures 0 and is skipped.
-    let footer = NodeRef::<html::Div>::new();
     let pane_room = RwSignal::new(None::<i32>);
     Effect::new(move |_| {
         let Some(footer) = footer.get() else {
@@ -211,8 +217,8 @@ pub fn Configure() -> impl IntoView {
             }
         };
         // The page is mounted once for the app's lifetime (it holds a draft, so it is hidden, not
-        // dropped: `Tab::stays_mounted`), so the observer lives as long as its targets and the closure is deliberately leaked, as the
-        // theme's media-query listener is.
+        // dropped: `Tab::stays_mounted`), so the observer lives as long as its targets and the
+        // closure is deliberately leaked, as the theme's media-query listener is.
         let callback = Closure::<dyn FnMut()>::new(measure);
         let Ok(observer) = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) else {
             return;
@@ -223,29 +229,13 @@ pub fn Configure() -> impl IntoView {
     });
 
     view! {
-        <div class="configure cfg-page" on:keydown=on_key>
+        <div class="cfg-page">
             <div class="page-head">
                 <div>
-                    <h2>{move || format!("{} configuration", program())}</h2>
                     <p class="muted path">
                         {move || editor.path().map(|path| view! { <code>{path}</code> })}
                     </p>
-                    <p class="muted cfg-lead">
-                        {move || {
-                            let file = file_name(editor.path());
-                            if form_offered() {
-                                format!(
-                                    "Change a setting in the form and {file} follows, with the changed lines marked. The file can also be edited as text.",
-                                )
-                            } else {
-                                format!(
-                                    "Edit {file} as text: the form covers zebrad's settings only.",
-                                )
-                            }
-                        }}
-                    </p>
                     <p class="muted cfg-docs-link" hidden=move || !(form_offered() && Tab::Docs.visible(backend::get()))>
-                        "Need the details of a setting? "
                         <button
                             type="button"
                             class="link"
@@ -256,7 +246,7 @@ pub fn Configure() -> impl IntoView {
                         " for this node's Zebra release."
                     </p>
                 </div>
-                // The first control on the page, so the text editor is a Tab away and not
+                // The first control of the section, so the text editor is a Tab away and not
                 // behind every form control. One label with the pressed state, like the other
                 // toggles in the UI.
                 <div class="buttons" hidden=move || !has_document() || !form_offered()>
@@ -285,64 +275,6 @@ pub fn Configure() -> impl IntoView {
                     <ZebradConfigForm editor />
                 </div>
                 <FilePane editor />
-            </div>
-            // Sticky at the page's bottom under both panes, so the outcome of a save is seen
-            // from wherever Save was pressed.
-            <div class="cfg-footer" hidden=move || !has_document() node_ref=footer>
-                {notice_view}
-                <div class="cfg-bar">
-                    <div class="cfg-changes">
-                        {move || match to_fix() {
-                            Some((count, fields)) => view! {
-                                <span>{count}</span>
-                                <span class="error cfg-changed-list">{fields}</span>
-                            }
-                            .into_any(),
-                            None => view! {
-                                <span>
-                                    {move || {
-                                        changes_text(
-                                            change_count(),
-                                            editor.dirty.get(),
-                                            form_offered(),
-                                        )
-                                    }}
-                                </span>
-                                <span class="muted cfg-changed-list">{changes_detail}</span>
-                            }
-                            .into_any(),
-                        }}
-                    </div>
-                    <p class="cfg-status ok" role="status">{saved_view}</p>
-                    {backend::can_write().then(|| view! {
-                        <div class="buttons">
-                            <button
-                                type="button"
-                                disabled=move || {
-                                    editor.saving()
-                                        || !(editor.edited.get() || editor.has_invalid_edit())
-                                }
-                                on:click=move |_| editor.discard()
-                            >
-                                "Discard"
-                            </button>
-                            <button
-                                type="button"
-                                class="primary"
-                                disabled=move || !editor.can_save()
-                                on:click=move |_| editor.save()
-                            >
-                                {move || {
-                                    if editor.saving() {
-                                        "Saving…".to_owned()
-                                    } else {
-                                        save_label(editor.restarts(), program())
-                                    }
-                                }}
-                            </button>
-                        </div>
-                    })}
-                </div>
             </div>
             <section class="config-reset">
                 <ResetConfigButton disabled=reset_blocked />

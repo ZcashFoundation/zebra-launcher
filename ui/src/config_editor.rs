@@ -1,5 +1,5 @@
 //! The zebrad configuration editor's model: one draft of `zebrad.toml`, shared by the three
-//! parts of the Configure page. [`ConfigEditor`] holds the draft and the form's typing state
+//! parts of the config editor, the Advanced section of a node's Settings tab. [`ConfigEditor`] holds the draft and the form's typing state
 //! and does the reads, saves and reloads; the form pane is `components::config_form_view`, and
 //! `pages/configure.rs` lays out the panes, the file view and the action bar. What each part
 //! shows follows the model: the page shows [`Load`] and [`Notice`] (the outcome of a read, a
@@ -637,7 +637,7 @@ impl ConfigEditor {
     /// node ([`file_read`]), and keeps it re-read: when
     /// another node is picked (its file replaces the draft), when the selected node gets another
     /// id or the file is replaced elsewhere (a reset, which bumps `config_changed`), both around
-    /// a pending draft, and when the Configure tab is opened without pending changes.
+    /// a pending draft, and when the node's Settings tab is opened without pending changes.
     pub fn new() -> Self {
         let state = AppState::get();
         let document = RwSignal::new(None::<ConfigDocument>);
@@ -751,7 +751,7 @@ impl ConfigEditor {
         // no rejected text typed into a field, which the draft does not hold.
         Effect::new(move |previous: Option<Tab>| {
             let tab = state.tab.get();
-            if tab == Tab::Configure
+            if tab == Tab::NodeSettings
                 && previous.is_some_and(|previous| previous != tab)
                 && !untrack(|| editor.saving())
                 && !editor.edited.get_untracked()
@@ -1187,7 +1187,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::{fixtures::*, *};
 
-    /// The Configure page reads no file for the placeholder node (`zebrad-mainnet`), which no
+    /// The config editor reads no file for the placeholder node (`zebrad-mainnet`), which no
     /// list holds and the backend refuses; the first node list then hands that state to a first
     /// node, under its id or another one, whose file is read then, once.
     #[test]

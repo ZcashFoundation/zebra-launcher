@@ -101,7 +101,7 @@ pub enum Action {
     /// Switch to the Logs page with this text filter (empty: no filter).
     ShowInLogs(String),
     OpenConfigure,
-    /// Node settings, where a node's ports and program change.
+    /// The node's Settings tab, where its ports and program change.
     OpenNodeSettings,
     ResetConfig,
     CheckForUpdates,
@@ -122,8 +122,8 @@ impl Action {
             Action::StartNow => "Start now",
             Action::Restart => "Restart",
             Action::ShowInLogs(_) => "Show in logs",
-            Action::OpenConfigure => "Open Configure",
-            Action::OpenNodeSettings => "Open Node settings",
+            Action::OpenConfigure => "Edit the configuration",
+            Action::OpenNodeSettings => "Open Settings",
             Action::ResetConfig => "Reset the configuration",
             Action::CheckForUpdates => "Check for updates",
             Action::Install => "Install",
@@ -241,7 +241,7 @@ pub struct HealthInput<'a> {
 
 /// What a node's end of support asks of the user: its program's name, the advice and the
 /// action. A Zeal update moves only a bundled zebrad on; a release or a picked file, of either
-/// kind, is replaced in Node settings.
+/// kind, is replaced in the node's Settings.
 pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
     match info.program.channel() {
         Some(_) => (
@@ -251,7 +251,7 @@ pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
         ),
         None => (
             info.kind.program(),
-            "Pick a newer release or file in Node settings before then.",
+            "Pick a newer release or file in the node's Settings before then.",
             Action::OpenNodeSettings,
         ),
     }
@@ -649,7 +649,7 @@ impl<'a> Facts<'a> {
                 Action::Start,
                 Action::ShowInLogs(log_filter(detail, "state database")),
             ],
-            // The ports change in Node settings: Configure shows them read-only.
+            // The ports change in the node's Settings; its Advanced section shows them read-only.
             ExitClass::PortInUse => vec![
                 Action::OpenNodeSettings,
                 Action::ShowInLogs(log_filter(detail, "already in use")),
@@ -1035,7 +1035,7 @@ impl<'a> Facts<'a> {
     }
 
     // Rule 15. Only a crash: the supervisor never retries the other classes, so a run after
-    // one of them was started by the user (or by Configure's rollback), not restarted.
+    // one of them was started by the user (or by the config editor's rollback), not restarted.
     fn restarted_after_crash(&self) -> Option<Verdict> {
         let exit = self.status().last_exit.as_ref()?;
         if exit.requested || exit.class != ExitClass::Crash || self.started_at()? <= exit.at {
@@ -1555,8 +1555,8 @@ mod tests {
         }
         let reads = [
             "Show in logs",
-            "Open Configure",
-            "Open Node settings",
+            "Edit the configuration",
+            "Open Settings",
             "Open the releases page",
         ];
         let writes = [
@@ -2115,7 +2115,7 @@ mod tests {
             (
                 ExitClass::PortInUse,
                 "A port zebrad needs is already in use",
-                // M4 review: Configure shows the ports read-only; Node settings changes them.
+                // M4 review: the config editor shows the ports read-only; Ports changes them.
                 vec![
                     Action::OpenNodeSettings,
                     Action::ShowInLogs(
@@ -3169,7 +3169,7 @@ mod tests {
 
     #[test]
     fn rule_15_not_after_an_exit_that_is_never_retried() {
-        // Configure's rollback after zebrad rejected a new file, or Start pressed after a
+        // The config editor's rollback after zebrad rejected a new file, or Start pressed after a
         // port, lock or spawn failure: the supervisor gave up on that exit and the user
         // started zebrad again. Nothing crashed and nothing restarted on its own.
         for (class, code) in [
@@ -3212,7 +3212,7 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in Node settings before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in the node's Settings before then."
         );
         assert_eq!(verdict.actions, vec![Action::OpenNodeSettings]);
         scene.info.program = launcher_types::NodeProgram::Bundled;

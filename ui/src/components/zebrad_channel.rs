@@ -1,4 +1,4 @@
-//! Zebra's bundled release channels: the choice in the add-node dialog and Node settings, and
+//! Zebra's bundled release channels: the choice in the add-node dialog and the node's Settings, and
 //! the compact channel labels used wherever a node is named. A prerelease channel's database
 //! format can differ from Stable's, so switching a node's channel can cost it its chain state,
 //! which the choice warns about.

@@ -38,7 +38,6 @@ use crate::{
     machine_history::MachineHistory,
     node_state::{self, NodeState},
     pages::{
-        configure::Configure,
         dashboard::Dashboard,
         docs::{Docs, DocsSection},
         first_run::FirstRun,
@@ -66,7 +65,6 @@ pub enum Tab {
     Peers,
     Logs,
     Grafana,
-    Configure,
     Docs,
     NodeSettings,
     Settings,
@@ -103,24 +101,22 @@ impl Badge {
 impl Tab {
     /// The pages with a keyboard shortcut, in the sidebar's order: Ctrl (or Cmd) plus 1 shows
     /// the first ([`Tab::number`]). Grafana and Settings, at the sidebar's foot, have none.
-    pub const SHORTCUTS: [Tab; 8] = [
+    pub const SHORTCUTS: [Tab; 7] = [
         Tab::Overview,
         Tab::Performance,
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
-        Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
     ];
 
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
     /// Peers compares it with the other Running nodes on its network.
-    pub const NODE: [Tab; 6] = [
+    pub const NODE: [Tab; 5] = [
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
-        Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
     ];
@@ -157,14 +153,13 @@ impl Tab {
             Tab::Peers => "Peers",
             Tab::Logs => "Logs",
             Tab::Grafana => "Grafana",
-            Tab::Configure => "Configure",
             Tab::Docs => "Docs",
-            Tab::NodeSettings => "Node settings",
-            Tab::Settings => "Settings",
+            Tab::NodeSettings => "Settings",
+            Tab::Settings => "Zeal settings",
         }
     }
 
-    /// The tab's position among [`Tab::SHORTCUTS`], 1 to 8: its keyboard shortcut is Ctrl (or
+    /// The tab's position among [`Tab::SHORTCUTS`], 1 to 7: its keyboard shortcut is Ctrl (or
     /// Cmd) plus this digit. `None` for a page without one.
     pub fn number(self) -> Option<usize> {
         Tab::SHORTCUTS
@@ -174,13 +169,13 @@ impl Tab {
     }
 
     /// Whether the tab's page stays mounted while another page is on screen: the pages that
-    /// hold an unsaved draft do, Configure (the config editor's draft), Node settings and
-    /// Settings (their forms), so the draft survives a switch of tabs. Every other page exists
+    /// hold an unsaved draft do, the node's Settings (its fields and the config editor's
+    /// draft) and Zeal settings (its form), so the draft survives a switch of tabs. Every other page exists
     /// only while it is shown, so a hidden one reads no signal and runs no clock, chart or
     /// frame (M3 §2.7).
     pub fn stays_mounted(self) -> bool {
         match self {
-            Tab::Configure | Tab::NodeSettings | Tab::Settings => true,
+            Tab::NodeSettings | Tab::Settings => true,
             Tab::Overview
             | Tab::Performance
             | Tab::Dashboard
@@ -206,7 +201,6 @@ impl Tab {
             Tab::Peers => "peers",
             Tab::Logs => "logs",
             Tab::Grafana => "grafana",
-            Tab::Configure => "configure",
             Tab::Docs => "docs",
             Tab::NodeSettings => "node-settings",
             Tab::Settings => "settings",
@@ -224,7 +218,7 @@ impl Tab {
     }
 
     /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `8`, or the
-    /// layout-independent `Digit1` to `Digit8`, unless a shell with `nodes` nodes, `scoped` of
+    /// layout-independent `Digit1` to `Digit7`, unless a shell with `nodes` nodes, `scoped` of
     /// them on the network shown, on `backend` shows another page for it ([`Tab::or_home`]).
     /// The caller checks the modifier.
     pub fn from_shortcut(
@@ -267,7 +261,6 @@ impl Tab {
             | Tab::Dashboard
             | Tab::Peers
             | Tab::Grafana
-            | Tab::Configure
             | Tab::Docs
             | Tab::NodeSettings => None,
         }
@@ -278,6 +271,8 @@ impl Tab {
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub tab: RwSignal<Tab>,
+    /// Whether the node Settings tab's "Advanced" section, the config editor, is open.
+    pub config_open: RwSignal<bool>,
     /// The document section shown by the Docs tab and selected by its toolbar or a docs link.
     pub docs_section: RwSignal<DocsSection>,
     /// The nodes the backend runs, in its order: until its list arrives, a placeholder for the
@@ -288,7 +283,7 @@ pub struct AppState {
     /// The launcher's own data folder (`FirstRunInfo::default_data_dir`), where the first
     /// node keeps its chain unless another folder was chosen; `None` until read.
     pub default_data_dir: RwSignal<Option<String>>,
-    /// The node the node pages (Dashboard, Logs, Configure, Docs, Node settings) show and the
+    /// The node the node pages (Dashboard, Peers, Logs, Docs, Settings) show and the
     /// node commands act on; read it with [`AppState::node`].
     pub selected: RwSignal<NodeState>,
     /// The network the shell shows when it runs several nodes: the sidebar, the overview and
@@ -344,6 +339,12 @@ pub struct AppState {
 impl AppState {
     pub fn get() -> Self {
         expect_context()
+    }
+
+    /// Opens the selected node's config editor: the Advanced section of its Settings tab.
+    pub fn open_config(&self) {
+        self.config_open.set(true);
+        self.tab.set(Tab::NodeSettings);
     }
 
     /// Opens the selected node's offline documentation at `section`.
@@ -499,13 +500,13 @@ impl AppState {
         }
     }
 
-    /// The Configure page saved `node`'s config: the outcome joins its timeline
+    /// The config editor (the node's Settings) saved `node`'s config: the outcome joins its timeline
     /// ("Configuration applied", or rolled back when zebrad rejected it).
     pub fn record_config_outcome(&self, node: NodeState, outcome: &ApplyOutcome) {
         node.record_event(config_outcome_event(outcome, clock::now()));
     }
 
-    /// A save of `node`'s config failed where the Configure page did not show it (another node
+    /// A save of `node`'s config failed where the config editor did not show it (another node
     /// was shown when the failure arrived): the failure joins its timeline instead, so it is
     /// not lost.
     pub fn record_config_failure(&self, node: NodeState, error: &ApplyError) {
@@ -1175,6 +1176,7 @@ pub fn App() -> impl IntoView {
     let state = AppState {
         // Home: the overview, for any number of nodes.
         tab: RwSignal::new(Tab::Overview),
+        config_open: RwSignal::new(false),
         docs_section: RwSignal::new(DocsSection::Book),
         nodes,
         nodes_loaded: RwSignal::new(false),
@@ -1597,17 +1599,6 @@ pub fn App() -> impl IntoView {
                         <Grafana />
                     </section>
                 </Show>
-                <Show when=mounted(Tab::Configure)>
-                    <section
-                        class="page"
-                        role="tabpanel"
-                        id=Tab::Configure.page_id()
-                        aria-labelledby=Tab::Configure.button_id()
-                        hidden=hidden(Tab::Configure)
-                    >
-                        <Configure />
-                    </section>
-                </Show>
                 <Show when=mounted(Tab::Docs)>
                     <section
                         class="page page-docs"
@@ -1927,7 +1918,6 @@ pub(crate) mod tests {
         for tab in [
             Tab::Overview,
             Tab::Grafana,
-            Tab::Configure,
             Tab::Docs,
             Tab::NodeSettings,
             Tab::Settings,
@@ -2292,26 +2282,27 @@ pub(crate) mod tests {
                 (Tab::Dashboard, Some(3)),
                 (Tab::Peers, Some(4)),
                 (Tab::Logs, Some(5)),
-                (Tab::Configure, Some(6)),
-                (Tab::Docs, Some(7)),
-                (Tab::NodeSettings, Some(8)),
+                (Tab::Docs, Some(6)),
+                (Tab::NodeSettings, Some(7)),
             ]
         );
         assert_eq!(Tab::Grafana.number(), None);
         assert_eq!(Tab::Settings.number(), None);
         assert!(Tab::Peers.is_node_tab(), "it compares the selected node");
         assert_eq!(Tab::Peers.label(), "Peers");
+        // The node's own Settings tab and Zeal's settings are told apart by name.
+        assert_eq!(Tab::NodeSettings.label(), "Settings");
+        assert_eq!(Tab::Settings.label(), "Zeal settings");
     }
 
     /// Every page.
-    const EVERY: [Tab; 10] = [
+    const EVERY: [Tab; 9] = [
         Tab::Overview,
         Tab::Performance,
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
         Tab::Grafana,
-        Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
         Tab::Settings,
@@ -2319,11 +2310,11 @@ pub(crate) mod tests {
 
     #[test]
     fn ids_link_each_tab_to_its_page() {
+        let mut slugs: Vec<&str> = EVERY.iter().map(|tab| tab.slug()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), EVERY.len(), "every page has an id of its own");
         for tab in EVERY {
-            assert_eq!(
-                tab.slug(),
-                tab.label().to_ascii_lowercase().replace(' ', "-")
-            );
             assert_eq!(tab.button_id(), format!("tab-{}", tab.slug()));
             assert_eq!(tab.page_id(), format!("page-{}", tab.slug()));
         }
@@ -2333,8 +2324,8 @@ pub(crate) mod tests {
         assert_eq!(Tab::Docs.page_id(), "page-docs");
     }
 
-    /// M3 §2.7: a page with an unsaved draft (Configure's config, the Settings and Node
-    /// settings forms) stays mounted, so its draft survives a switch of tabs; every other page
+    /// M3 §2.7: a page with an unsaved draft (the node's Settings with its config draft, and
+    /// Zeal settings) stays mounted, so its draft survives a switch of tabs; every other page
     /// exists only while it is the one on screen.
     #[test]
     fn pages_with_drafts_stay_mounted_and_others_only_when_shown() {
@@ -2343,7 +2334,7 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|tab| tab.stays_mounted())
             .collect();
-        assert_eq!(kept, [Tab::Configure, Tab::NodeSettings, Tab::Settings]);
+        assert_eq!(kept, [Tab::NodeSettings, Tab::Settings]);
         for shown in every {
             for tab in every {
                 assert_eq!(
@@ -2357,7 +2348,7 @@ pub(crate) mod tests {
             !Tab::Grafana.mounted(Tab::Dashboard),
             "its frame goes with it"
         );
-        assert!(Tab::Configure.mounted(Tab::Logs), "its draft stays");
+        assert!(Tab::NodeSettings.mounted(Tab::Logs), "its draft stays");
     }
 
     #[test]
@@ -2366,8 +2357,9 @@ pub(crate) mod tests {
         assert_eq!(shortcut("1", "Digit1"), Some(Tab::Overview));
         assert_eq!(shortcut("2", "Digit2"), Some(Tab::Performance));
         assert_eq!(shortcut("3", "Digit3"), Some(Tab::Dashboard));
-        assert_eq!(shortcut("7", "Digit7"), Some(Tab::Docs));
-        assert_eq!(shortcut("8", "Digit8"), Some(Tab::NodeSettings));
+        assert_eq!(shortcut("6", "Digit6"), Some(Tab::Docs));
+        assert_eq!(shortcut("7", "Digit7"), Some(Tab::NodeSettings));
+        assert_eq!(shortcut("8", "Digit8"), None);
         // Layouts where Ctrl changes the key: the code still names the digit.
         assert_eq!(shortcut("&", "Digit1"), Some(Tab::Overview));
         assert_eq!(shortcut("0", "Digit0"), None);
@@ -2397,13 +2389,12 @@ pub(crate) mod tests {
                 Tab::Dashboard,
                 Tab::Peers,
                 Tab::Logs,
-                Tab::Configure,
                 Tab::NodeSettings
             ]
         );
-        assert_eq!(web("7"), None);
+        assert_eq!(web("6"), None);
         assert_eq!(
-            Tab::from_shortcut("7", "", 2, 2, Backend::Mock),
+            Tab::from_shortcut("6", "", 2, 2, Backend::Mock),
             Some(Tab::Docs)
         );
         assert_eq!(Tab::Grafana.or_home(2, 2, Backend::Web), Tab::Overview);
@@ -2528,6 +2519,7 @@ pub(crate) mod tests {
         let placeholder = NodeState::new_at(node_state::placeholder(), now);
         AppState {
             tab: RwSignal::new(Tab::Dashboard),
+            config_open: RwSignal::new(false),
             docs_section: RwSignal::new(DocsSection::Book),
             nodes: RwSignal::new(vec![placeholder]),
             nodes_loaded: RwSignal::new(false),
