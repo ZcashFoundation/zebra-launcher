@@ -32,9 +32,20 @@ custody are in [SECURITY.md](SECURITY.md).
    version/commit and Linux glibc checks and the `zebra-docs` resource build. It makes the
    bundles by `release.yml`'s path (compile, hand over, `cargo tauri bundle`, re-sign the
    updater artifacts with a stand-in key) and checks the `latest.json` built from them, so
-   its `latest-json` job must be green too. To run it now:
+   its `latest-json` job (the `latest.json` dry run) and its `headless` job (the
+   `zeal-headless` tarball packed by `scripts/pack-headless.sh` and installed with
+   `install-headless.sh`) must be green too. To run it now:
    `gh workflow run bundle.yml --ref main`.
-2. Open the release PR:
+2. Check the Beta and Nightly pins. A channel whose pin is not semver-newer than
+   `ZEBRAD_VERSION` is shipped but shown as unavailable, and `verify` only warns about it.
+   If `ZEBRAD_BETA_VERSION` or `ZEBRAD_NIGHTLY_VERSION` is stale, run
+   `scripts/bump-zebrad-beta.sh` or `scripts/bump-zebrad-nightly.sh` in a PR first
+   ([zebrad bump SLA](#zebrad-bump-sla)).
+3. Check the updater gate ([`UPDATER_ENABLED`](#the-updater-gate-updater_enabled)). While
+   `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is still the placeholder
+   `REPLACE_WITH_MINISIGN_PUBLIC_KEY`, set the repository variable `UPDATER_ENABLED` to
+   `false`, or the `verify` job fails.
+4. Open the release PR:
    - set `[workspace.package] version` in `Cargo.toml`, then run
      `cargo update --workspace` so `Cargo.lock` matches;
    - add a `CHANGELOG.md` section whose `## ` heading starts with the exact version,
@@ -43,7 +54,7 @@ custody are in [SECURITY.md](SECURITY.md).
      ([`changelog-section.sh`](../scripts/changelog-section.sh)); `## 0.2.0-rc.1` is a
      different version and never supplies the notes for `0.2.0`. Without a section the
      notes say so in one line and the run shows a warning.
-3. Merge the PR.
+5. Merge the PR.
 
 ## Release-day runbook
 
@@ -61,14 +72,19 @@ three-channel run.
    git push origin v0.2.0
    ```
 
-2. **Wait for the unprivileged jobs.** `verify`, `draft` (creates the draft release),
-   `sidecars`, `sidecars-beta`, `sidecars-nightly`, `build`, `headless` (the `zeal-headless`
-   tarballs for Linux x86_64 and aarch64, [HEADLESS.md](HEADLESS.md), after `build`, whose
-   x86_64 Linux leg gives it the UI for the website) and the offline
-   documentation job run without secrets. Each sidecar matrix must pass its version/commit checks on all
-   five targets, every Linux sidecar must pass the glibc check, and documentation
-   generation must finish for all three exact pinned commits. The docs job needs all three
-   sidecar jobs, so missing or mismatched channel binaries block the release.
+2. **Wait for the jobs before the approval.** `verify`, then `sidecars`, `sidecars-beta`
+   and `sidecars-nightly` (each with `id-token` and `attestations` write, for the sidecar
+   provenance), then the offline documentation job (`docs`), `build` and `headless` (the
+   `zeal-headless` tarballs for Linux x86_64 and aarch64, [HEADLESS.md](HEADLESS.md), after
+   `build`, whose x86_64 Linux leg gives it the UI for the website). None of them has a
+   secret; `docs`, `build` and `headless` have read-only contents and run the untrusted
+   dependency code. `draft` runs after `verify` and the three sidecar workflows, with
+   `contents: write`, and creates the draft release, or reuses the tag's draft and
+   refreshes its title, notes and prerelease flag on a rerun. Each sidecar matrix must pass
+   its version/commit checks on all five targets, every Linux sidecar must pass the glibc
+   check, and documentation generation must finish for all three exact pinned commits. The
+   docs job needs all three sidecar jobs, so missing or mismatched channel binaries block
+   the release.
 3. **Approve the `release` environment.** In the workflow run, use *Review deployments*,
    then select `release`. The approver must not be the person who pushed the tag;
    self-review is blocked. The five `bundle_sign` jobs then package, sign, notarize and
@@ -87,9 +103,12 @@ three-channel run.
    cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
      --certificate-identity "https://github.com/ZcashFoundation/zebra-launcher/.github/workflows/release.yml@refs/tags/$TAG" \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com
-   for f in zeal_* latest.json; do
+   # every asset SHA256SUMS lists (latest.json and the zeal-headless tarballs included),
+   # and SHA256SUMS itself
+   for f in $(sed 's/^[0-9a-f]\{64\} [ *]//' SHA256SUMS) SHA256SUMS; do
      gh attestation verify "$f" --repo ZcashFoundation/zebra-launcher \
-       --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml
+       --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml \
+       --source-ref "refs/tags/$TAG"
    done
    jq '{version, platforms: (.platforms | keys)}' latest.json   # five keys, this version
    ```
@@ -118,9 +137,16 @@ three-channel run.
    `curl -sL https://github.com/ZcashFoundation/zebra-launcher/releases/latest/download/latest.json | jq .version`.
 10. **Announce** the release in the usual Zcash Foundation channels, with the release
    link.
-11. **After the first green release candidate** on all five targets, delete the
-   [fallback section](#if-bundling-the-prebuilt-binaries-fails) and this step:
-   `cargo tauri bundle` consuming the `build` job's binaries is then verified.
+
+### Rerunning a release
+
+A failed job can be rerun from the workflow run (*Re-run failed jobs*) for 30 days: the
+`build-<target>`, `ui-dist`, `headless-<target>` and `zebra-docs` artifacts are kept that
+long (`retention-days: 30`), and the sidecar artifacts for the repository's default
+retention. `draft` reuses the tag's draft, and `manifest` skips its own earlier outputs.
+After 30 days a rerun cannot find those artifacts. `release.yml` runs only on a tag push,
+so a fresh run needs a fresh tag: delete the stale draft and cut the next rc (or patch
+version) through this runbook rather than moving a pushed tag.
 
 ### Smoke-test checklist
 
@@ -167,11 +193,15 @@ three-channel run.
 
 The repository variable `UPDATER_ENABLED` says whether releases ship the updater:
 
-- unset or anything but `false` (the default once the updater key exists): `bundle_sign` must produce
-  updater artifacts and `.sig` files, `manifest` must assemble a `latest.json` with all
-  five platform keys, and `scripts/check-versions.sh` (in the `verify` job) fails while
-  `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is still the placeholder
-  `REPLACE_WITH_MINISIGN_PUBLIC_KEY`.
+It accepts only three values; anything else fails the `verify` job.
+
+- unset (empty), the default once the updater key exists: follow
+  `bundle.createUpdaterArtifacts` in `tauri.conf.json`. When that is `true`, `bundle_sign`
+  must produce updater artifacts and `.sig` files, `manifest` must assemble a
+  `latest.json` with all five platform keys, and `scripts/check-versions.sh` (in the
+  `verify` job) fails while `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is
+  still the placeholder `REPLACE_WITH_MINISIGN_PUBLIC_KEY`.
+- `true`: the same, and `verify` also fails unless `bundle.createUpdaterArtifacts` is `true`.
 - `false`: only for releases cut before the updater key exists (a signing rehearsal). No
   `latest.json` is required and the placeholder key is accepted. Such a
   release cannot update itself; its users install the next one by hand.
@@ -271,46 +301,30 @@ at a local copy of `latest.json` served from a scratch directory (for example wi
 
 ## If bundling the prebuilt binaries fails
 
-`release.yml` compiles the app in the unprivileged `build` job and packages the compiled
-binaries with `cargo tauri bundle` in `bundle_sign`. `bundle.yml` runs the same path on
-all five targets every week, with a stand-in updater key, and smoke-tests the Linux
-x86_64 bundles it makes from the prebuilt binary, so a break shows up there first. The
-first release candidate still confirms it with the real platform signing (macOS
-notarization, the Windows signCommand), which `bundle.yml` cannot run. If
-`cargo tauri bundle` cannot consume the prebuilt binaries for some target, fall back to a
-single job that builds, bundles and signs. That gives up the unprivileged/privileged split
-for that run: dependency build scripts then execute in the job that holds the signing
-secrets, so keep it cache-free.
+`release.yml` compiles the app in the unprivileged `build` job (`cargo tauri build
+--no-bundle`) and packages the compiled binaries with `cargo tauri bundle` in
+`bundle_sign`. `bundle.yml` runs that same path every week on all five targets: it
+compiles, hands the binaries to a separate step, bundles them with a throwaway updater key,
+re-signs the updater artifacts with a stand-in key, runs `collect-bundles.sh
+--require-updater-sigs` and assembles `latest.json` from the result. It smoke-tests the
+Linux x86_64 bundles. So a break in the split shows up there, on `main`, before a tag.
 
-To switch:
+What `bundle.yml` cannot run is the real platform signing: macOS signing and
+notarization and the Windows signCommand need the `release` secrets. If a release fails
+only there:
 
-1. Delete the `build` job and make `bundle_sign` need `verify`, `draft`, all three
-   sidecar jobs (`sidecars`, `sidecars-beta` and `sidecars-nightly`) and the offline
-   documentation job. The fallback must not drop a channel or bypass the docs job's
-   all-sidecars prerequisite.
-2. In `bundle_sign`, delete the `build-<target>` download-artifact step and the "Place
-   the compiled app" step. Keep all three channel sidecar downloads, the `zebra-docs`
-   resource download and their `chmod +x`/placement steps, and drop `compile: "false"`
-   from `./.github/actions/setup-tauri`.
-3. In the three "Bundle and sign" steps, replace `cargo tauri bundle` with
-   `cargo tauri build`, keeping the same flags, env and throwaway key, for example:
+1. Read the failing `bundle_sign` step's log. A signing or notarization failure is almost
+   always a credential (an expired certificate, a revoked App Store Connect key, an Azure
+   role): fix it in the `release` environment and rerun the failed jobs
+   ([Rerunning a release](#rerunning-a-release)).
+2. If `cargo tauri bundle` itself fails on a target where `bundle.yml` is green, compare
+   the two jobs' inputs (the artifacts placed, the `--target`, the `--config` overrides);
+   the signing configuration is the only intended difference. Fix it in a PR, check it with
+   a `bundle.yml` run on the branch (`gh workflow run bundle.yml --ref <branch>`), and cut
+   the next rc.
 
-   ```yaml
-   - name: Bundle and sign (Linux)
-     if: runner.os == 'Linux'
-     run: |
-       set -euo pipefail
-       export TAURI_SIGNING_PRIVATE_KEY="${RUNNER_TEMP}/throwaway-updater.key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
-       cargo fetch --locked
-       cargo tauri build --target "${TARGET}" --ci
-   ```
-
-   Add `scripts/check-glibc.sh` after it on Linux. Keep "Sign the updater artifacts" as
-   the only step with the updater key. Never add `Swatinem/rust-cache` or
-   `actions/cache` to this job.
-
-Delete this section once a release candidate has gone green on all five targets (step 11
-of the [release-day runbook](#release-day-runbook)).
+Do not merge `build` into `bundle_sign` to work around a failure: dependency build scripts
+would then run in the job that holds the signing secrets.
 
 ## Bad-release runbook
 
@@ -433,3 +447,27 @@ channel matrices and documentation generation increase runner time and installer
 although the channel matrices run in parallel. Replace these figures with
 measurements from the first real three-channel runs; use a longer timeout for cold macOS
 or Windows Zebra builds.
+
+## Recommendations (need maintainer decisions)
+
+These would make releases more complete or easier to install, but each needs an owner, an
+account or a policy decision, so none is built yet:
+
+- **License.** Add a `LICENSE` file and name the copyright holder. Then ship `LICENSE`
+  and a third-party notice generated with `cargo-about` in every bundle and every
+  `zeal-headless` tarball.
+- **`CHANGELOG.md`.** The draft's notes come from it ([Before the tag](#before-the-tag));
+  until it exists every release shows the "no entry" warning.
+- **Code-signing identities.** An Apple Developer ID (signing and notarization) and a
+  Windows signing identity (Azure Artifact Signing) for the `release` environment
+  ([Secrets inventory](#secrets-inventory)).
+- **Package channels.** An apt repository, a Homebrew tap or a container image for
+  `zeal-headless`. Each needs hosting, a signing key and someone to keep it current.
+- **zeal-headless updates.** A self-update, or at least a notice in the logs and on the
+  website when a newer release exists; today an operator upgrades by hand with
+  `install-headless.sh` ([HEADLESS.md](HEADLESS.md)).
+- **Reproducible cargo builds.** Set `SOURCE_DATE_EPOCH` and `--remap-path-prefix` so
+  two builds of a tag give the same binaries, which anyone could then check against the
+  release.
+- **Beta and Nightly watch.** Extend [`zebrad-watch.yml`](../.github/workflows/zebrad-watch.yml)
+  to open bump PRs for Beta and Nightly too, so their pins do not fall behind Stable.

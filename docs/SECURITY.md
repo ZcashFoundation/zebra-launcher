@@ -341,13 +341,41 @@ TODO: link ADR 0008 and record the maintainers' sign-off.
 
 ## Verifying a download
 
-TODO: exact commands and identities, tested against a real release.
+Every release asset is listed in `SHA256SUMS`. `SHA256SUMS` is signed keylessly with cosign
+by `release.yml` running for the release's tag, and every asset and `SHA256SUMS` itself has
+a build provenance attestation from the same workflow run. These are the commands
+`release.yml` puts in each release's notes. Download the assets you want, `SHA256SUMS` and
+`SHA256SUMS.sigstore.json` into one folder, set `TAG` to the release's tag, then:
 
-- **Checksums:** compare with `SHA256SUMS` from the release.
-- **cosign:** `cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json
-  --certificate-identity <release workflow identity>
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com`.
-- **Attestation:** `gh attestation verify <file> --repo ZcashFoundation/zebra-launcher`.
+```sh
+TAG=v0.2.0
+# 1. SHA256SUMS was signed by this repository's release workflow for this tag.
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/ZcashFoundation/zebra-launcher/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+# 2. The downloaded files match it.
+sha256sum -c --ignore-missing SHA256SUMS
+# 3. Each file was built by that workflow from that tag.
+gh attestation verify zeal_0.2.0_x86_64.AppImage --repo ZcashFoundation/zebra-launcher \
+  --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
+```
+
+For the `zeal-headless` tarball the same three steps apply, with the tarball's name in step 3:
+
+```sh
+gh attestation verify zeal-headless-0.2.0-x86_64-unknown-linux-gnu.tar.gz \
+  --repo ZcashFoundation/zebra-launcher \
+  --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
+```
+
+`--signer-workflow` and `--source-ref` matter: `--repo` alone accepts an attestation made
+by any workflow of this repository on any branch, such as the sidecar attestations every
+weekly `bundle.yml` run makes.
+
+After installing:
+
 - **macOS:** `spctl -a -vv "/Applications/Zeal.app"` reports a notarized
   Developer ID.
 - **Windows:** `Get-AuthenticodeSignature <installer>` reports `Valid`.

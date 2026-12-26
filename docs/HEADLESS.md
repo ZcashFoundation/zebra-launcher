@@ -12,13 +12,24 @@ only says so and exits 2.
 
 Each release has `zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz` and
 `zeal-headless-<version>-aarch64-unknown-linux-gnu.tar.gz` (glibc 2.35 or newer), listed in its
-signed `SHA256SUMS` and with a build provenance attestation
-([RELEASING.md](RELEASING.md)). Each holds the binary, `zeal-headless.service`,
-`install-headless.sh` and `headless.example.toml` ([systemd](#systemd)), and this file.
+`SHA256SUMS`, which the release workflow signs with cosign (`SHA256SUMS.sigstore.json`), and with
+a build provenance attestation ([SECURITY.md](SECURITY.md#verifying-a-download)). Each holds the
+binary, `zeal-headless.service`, `install-headless.sh` and `headless.example.toml`
+([systemd](#systemd)), and this file.
+
+Download the tarball, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into one folder, then check the
+signature, the checksum and the provenance before unpacking:
 
 ```sh
+TAG=v<version>
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/ZcashFoundation/zebra-launcher/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --repo ZcashFoundation/zebra-launcher
+gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz \
+  --repo ZcashFoundation/zebra-launcher \
+  --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
 tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
 cd zeal-headless-<version>-x86_64-unknown-linux-gnu
 ```

@@ -280,7 +280,9 @@ jobs:
             echo "cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \\"
             echo "  --certificate-identity https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG} \\"
             echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
-            echo "gh attestation verify <file> --repo ${GITHUB_REPOSITORY}"
+            echo "gh attestation verify <file> --repo ${GITHUB_REPOSITORY} \\"
+            echo "  --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml \\"
+            echo "  --source-ref refs/tags/${TAG}"
             echo '```'
             echo
             echo "See [SECURITY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/SECURITY.md#verifying-a-download)."
