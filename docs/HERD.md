@@ -1280,7 +1280,7 @@ node that keeps everything.
 
 ### Setting up a recommended herd
 
-"Set up a herd…" sits in Settings → Nodes, in the tray menu and on the overview's one-line
+"Set up a herd…" sits in the tray menu and on the overview's one-line
 card. It never nags.
 
 ```text

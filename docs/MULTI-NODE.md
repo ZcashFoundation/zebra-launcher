@@ -595,5 +595,5 @@ A dialog in three steps, each validated as it is filled in:
 ### First run
 
 Unchanged for one Stable zebrad node: the steps end by creating `zebrad-mainnet` (or
-Testnet). The last step mentions that other nodes and channels can be added later from
-Settings → Nodes.
+Testnet). The last step mentions that other nodes and channels can be added later with the
+sidebar's Add node.

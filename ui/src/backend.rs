@@ -49,9 +49,10 @@ pub fn is_web() -> bool {
 }
 
 /// Whether this page may change things ([`writes`]), which never changes while it is up: a
-/// sign-out reloads it.
+/// sign-out reloads it. The browser mock plays a viewer with `?viewer`.
 pub fn can_write() -> bool {
-    writes(get(), web::is_admin())
+    let viewer = cfg!(target_arch = "wasm32") && is_mock() && crate::mock::plays_viewer();
+    writes(get(), web::is_admin()) && !viewer
 }
 
 /// Whether a page on `backend` may change things: anywhere but in a website session that is

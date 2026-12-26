@@ -1,14 +1,20 @@
-//! Zeal settings: the launcher's own settings form, diagnostics and About. Save reads the
-//! settings again and sends `set_settings` them with the fields the user changed since the form
-//! was filled, so it does not undo a change made elsewhere meanwhile (the Grafana tab's URL,
-//! another website tab). Each node's own fields are on its Settings tab.
+//! Zeal settings: the app-wide settings only (docs/WEB.md, README "Settings"). Each node's own
+//! fields are on its Settings tab, and the Grafana URL on the Grafana page.
+//!
+//! Two save models, one per kind of field. A switch or a choice (Zeal updates, the tray, the
+//! theme, network crawling, measuring block arrival) is stored as soon as it changes, with a
+//! short "Saved." beside it. The alerts, which are typed, are saved together from a sticky
+//! bar. Both read the stored settings again before they send them, so neither undoes a
+//! change made elsewhere meanwhile (the Grafana page's URL, another website tab).
+//!
+//! On the website the theme is this browser's own (`localStorage`, see [`crate::theme`]), so
+//! viewers choose it too; every other field reads as plain text for a viewer.
 
 use std::net::SocketAddr;
 
 use launcher_types::{
     Network, OpenTarget, PerfSettings, Phase, Settings, Theme,
     alerts::{AlertSettings, MAX_URL_LEN, WebhookFormat, is_webhook_url},
-    is_loopback_http_url,
     map::CrawlLayer,
     peers::{PEERS_EVERY, PeerSetKind, PeersQuery},
     status::Mode,
@@ -26,7 +32,8 @@ use crate::{
     },
     node_state::NodeState,
     pages::{dashboard::ask_while, peers::cost_line},
-    theme::theme_text,
+    theme::{self, theme_text},
+    update_text::update_mode_text,
 };
 
 /// The appearance radios, in order.
@@ -36,10 +43,17 @@ const THEMES: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
 /// (`launcher_core::http::DEFAULT_ADDR`).
 const STATUS_ADDR: &str = "127.0.0.1:9900";
 
-/// Form fields that are typed as text, with the status server's switch, validated on Save.
+/// Network crawling in one line; [`crawl_text`] has the rest, behind "Details".
+const CRAWL_HINT: &str = "Finds reachable nodes and who announces blocks first; about 15 MB a \
+                          day; peers can see your public IP.";
+
+/// Measuring block arrival in one line.
+const PERF_HINT: &str = "Compares when your nodes hear of each new block, while 2 synced nodes \
+                         share a network.";
+
+/// The alert fields that are typed as text, with the status server's switch, validated on Save.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextFields {
-    grafana_url: String,
     webhook_url: String,
     heartbeat_url: String,
     status_on: bool,
@@ -50,7 +64,6 @@ impl TextFields {
     fn from_stored(settings: &Settings) -> Self {
         let addr = settings.status_addr.as_ref().map(SocketAddr::to_string);
         Self {
-            grafana_url: settings.grafana_url.clone().unwrap_or_default(),
             webhook_url: settings.alerts.webhook_url.clone().unwrap_or_default(),
             heartbeat_url: settings.alerts.heartbeat_url.clone().unwrap_or_default(),
             status_on: addr.is_some(),
@@ -59,22 +72,26 @@ impl TextFields {
     }
 }
 
-/// `draft` with the launcher's text fields read into it, or the first one's error.
+/// `draft` with the alert text fields read into it, or the first one's error.
 fn edited(draft: &Settings, fields: &TextFields) -> Result<Settings, String> {
     let mut settings = draft.clone();
-    settings.grafana_url = parse_grafana_url(&fields.grafana_url)?;
     settings.alerts.webhook_url = parse_alert_url(&fields.webhook_url)?;
     settings.alerts.heartbeat_url = parse_alert_url(&fields.heartbeat_url)?;
     settings.status_addr = parse_status_addr(fields.status_on, &fields.status_addr)?;
     Ok(settings)
 }
 
-/// The UNREACHABLE box's text in `mode`, with that mode's default ([`AlertSettings::for_mode`]).
-fn unreachable_label(mode: Mode) -> &'static str {
+/// The part of the settings the Alerts form edits: what its bar compares.
+fn alert_part(settings: &Settings) -> (&AlertSettings, Option<SocketAddr>) {
+    (&settings.alerts, settings.status_addr)
+}
+
+/// The UNREACHABLE box's hint in `mode`, with that mode's default ([`AlertSettings::for_mode`]).
+fn unreachable_hint(mode: Mode) -> &'static str {
     if AlertSettings::for_mode(mode).unreachable {
-        "Send UNREACHABLE too: on by default on a server, which should take inbound peers"
+        "On by default on a server, which should take inbound peers."
     } else {
-        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+        "Off by default, as a computer behind NAT gets no inbound peers."
     }
 }
 
@@ -100,11 +117,11 @@ fn parse_status_addr(on: bool, input: &str) -> Result<Option<SocketAddr>, String
     on.then_some(addr).transpose()
 }
 
-/// What Save sends to `set_settings` when the form's launcher fields read `edited` and were
-/// filled from `base`: the settings stored now (`stored`) with the fields the user changed
-/// since the form was filled; nothing when that changes nothing. A change made elsewhere (the
-/// Grafana tab's "Use this", another window) does not refill the form over a pending edit, so
-/// a field the user did not touch may hold an older value, and sending it would undo that
+/// What Save sends to `set_settings` when the form's fields read `edited` and were filled from
+/// `base`: the settings stored now (`stored`) with the fields the user changed since the form
+/// was filled; nothing when that changes nothing. A change made elsewhere (the Grafana page's
+/// URL, a switch on this page, another window) does not refill the form over a pending edit,
+/// so a field the user did not touch may hold an older value, and sending it would undo that
 /// change.
 fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Option<Settings> {
     fn pick<T: Clone + PartialEq>(edited: &T, base: &T, stored: &T) -> T {
@@ -145,7 +162,7 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
         },
         status_addr: pick(status_addr, &base.status_addr, &stored.status_addr),
         crawl_network: pick(crawl_network, &base.crawl_network, &stored.crawl_network),
-        // The baseline is the Performance page's.
+        // The baseline is the Compare page's.
         perf: PerfSettings {
             enabled: pick(&perf.enabled, &base.perf.enabled, &stored.perf.enabled),
             ..stored.perf.clone()
@@ -155,11 +172,11 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
     (send != *stored).then_some(send)
 }
 
-/// Saves the form's launcher fields `edited`, filled from `base`, over the settings stored now,
-/// read again first (`get`), and returns them as stored (`set`'s answer). The copy the page
-/// holds is older: a website tab is not told of another tab's Save, a Performance baseline or a
-/// reload's headless.toml, and sending that copy's untouched fields would undo them, or be
-/// refused as headless.toml's keys. Without a `base`, `edited` is sent whole.
+/// Saves the form's fields `edited`, filled from `base`, over the settings stored now, read
+/// again first (`get`), and returns them as stored (`set`'s answer). The copy the page holds is
+/// older: a website tab is not told of another tab's Save, a Compare baseline or a reload's
+/// headless.toml, and sending that copy's untouched fields would undo them, or be refused as
+/// headless.toml's keys. Without a `base`, `edited` is sent whole.
 async fn save_settings<G, S>(
     base: Option<Settings>,
     edited: Settings,
@@ -180,34 +197,18 @@ where
     }
 }
 
-/// Checks the Grafana URL field. Empty means "no dashboard"; anything else must pass the rule
-/// the backend also enforces, [`is_loopback_http_url`], which mirrors the CSP's `frame-src`.
-fn parse_grafana_url(input: &str) -> Result<Option<String>, String> {
-    let url = input.trim();
-    if url.is_empty() {
-        Ok(None)
-    } else if is_loopback_http_url(url) {
-        Ok(Some(url.to_owned()))
-    } else {
-        Err(
-            "Grafana must run on this computer: use http://127.0.0.1 or http://localhost, \
-             with an optional port and path."
-                .into(),
-        )
-    }
-}
-
-/// True when the form differs from what is stored: a choice in `draft`, or a text field that
-/// reads differently. A text that does not parse differs whatever is stored, even where its
-/// parsed value would read as the stored one (a bad URL where none is stored): the user typed
-/// something the form will not save, so Revert is offered and a change made elsewhere does not
-/// refill the form over it.
+/// True when the Alerts form differs from what is stored: a choice in `draft`, or a text field
+/// that reads differently. Only the alert fields count: the switches above are stored as they
+/// change. A text that does not parse differs whatever is stored, even where its parsed value
+/// would read as the stored one (a bad URL where none is stored): the user typed something the
+/// form will not save, so Discard is offered and a change made elsewhere does not refill the
+/// form over it.
 fn draft_differs(stored: &Settings, draft: &Settings, fields: &TextFields) -> bool {
-    !edited(draft, fields).is_ok_and(|edited| edited == *stored)
+    !edited(draft, fields).is_ok_and(|edited| alert_part(&edited) == alert_part(stored))
 }
 
-/// The Network crawling setting's text (docs/MAP.md#network-crawling), for the networks it would
-/// crawl now of those the own nodes run on (`running`): Mainnet, once a node runs there.
+/// The Network crawling details (docs/MAP.md#network-crawling), for the networks it would crawl
+/// now of those the own nodes run on (`running`): Mainnet, once a node runs there.
 fn crawl_text(running: &[Network]) -> String {
     let on = match running.contains(&Network::Mainnet) {
         true => "On Mainnet",
@@ -226,116 +227,197 @@ fn crawl_text(running: &[Network]) -> String {
     )
 }
 
+/// "on" or "off", for a switch a website viewer reads as text.
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// Stores a switch or a choice as soon as it changes, over the settings read again first, and
+/// says "Saved." beside it. While one change is stored, the controls that share it wait.
+#[derive(Clone, Copy)]
+struct Applier {
+    state: AppState,
+    busy: RwSignal<bool>,
+    note: Transient<Result<String, String>>,
+}
+
+impl Applier {
+    fn new() -> Self {
+        Self {
+            state: AppState::get(),
+            busy: RwSignal::new(false),
+            note: Transient::new(),
+        }
+    }
+
+    fn apply(self, change: impl FnOnce(&mut Settings) + 'static) {
+        if self.busy.get_untracked() || !backend::can_write() {
+            return;
+        }
+        self.busy.set(true);
+        self.note.clear();
+        spawn_local(async move {
+            let saved = async {
+                let stored = api::get_settings().await?;
+                let mut next = stored.clone();
+                change(&mut next);
+                match next == stored {
+                    true => Ok(stored),
+                    false => api::set_settings(next).await,
+                }
+            };
+            match saved.await {
+                Ok(stored) => {
+                    self.state.settings.set(Some(stored));
+                    self.note.report(Ok("Saved.".to_owned()));
+                }
+                Err(error) => {
+                    // The control shows what is stored again.
+                    self.state.settings.update(|_| ());
+                    self.note.report(Err(format!("Could not save: {error}")));
+                }
+            }
+            _ = self.busy.try_set(false);
+        });
+    }
+
+    /// A check box stored as it changes, with a one-line `hint`; a viewer reads `label: on`.
+    fn check(
+        self,
+        label: &'static str,
+        hint: Option<&'static str>,
+        get: fn(&Settings) -> bool,
+        set: fn(&mut Settings, bool),
+    ) -> AnyView {
+        let settings = self.state.settings;
+        let value = move || settings.with(|s| s.as_ref().is_some_and(get));
+        if !backend::can_write() {
+            return view! { <p class="readonly">{move || format!("{label}: {}", on_off(value()))}</p> }
+                .into_any();
+        }
+        view! {
+            <label class="check">
+                <input
+                    type="checkbox"
+                    disabled=move || self.busy.get()
+                    prop:checked=value
+                    on:change=move |event| {
+                        let on = event_target_checked(&event);
+                        self.apply(move |s| set(s, on));
+                    }
+                />
+                {label}
+            </label>
+            {hint.map(|hint| view! { <p class="muted hint">{hint}</p> })}
+        }
+        .into_any()
+    }
+}
+
 #[component]
 pub fn SettingsPage() -> impl IntoView {
     let state = AppState::get();
-    let draft = RwSignal::new(None::<Settings>);
-    // The settings `draft` was filled from: Save sends only the launcher fields edited since.
-    let settings_base = RwSignal::new(None::<Settings>);
-    let fields = RwSignal::new(TextFields::default());
-    let busy = RwSignal::new(false);
-    let saving = move || busy.get();
-    // The outcome of Save, or why it is refused; the next edit clears it.
-    let outcome = Transient::<Result<String, String>>::new();
-    let reset = move || {
-        let loaded = state.settings.get_untracked();
-        fields.set(
-            loaded
-                .as_ref()
-                .map(TextFields::from_stored)
-                .unwrap_or_default(),
-        );
-        settings_base.set(loaded.clone());
-        draft.set(loaded);
-    };
-    // Fill the form when the settings arrive, and again when they change elsewhere (the
-    // first-run flow, another window) while the form is not edited.
-    Effect::new(move |previous: Option<Option<Settings>>| {
-        let loaded = state.settings.get();
-        let untouched = match &previous {
-            Some(Some(previous)) => draft.with_untracked(|draft| match draft {
-                Some(draft) => {
-                    !fields.with_untracked(|fields| draft_differs(previous, draft, fields))
-                }
-                None => true,
-            }),
-            _ => true,
-        };
-        if loaded.is_some() && untouched {
-            reset();
+    let web = backend::is_web();
+    view! {
+        <Show
+            when=move || state.settings.with(Option::is_some)
+            fallback=|| view! { <p class="muted">"Loading settings…"</p> }
+        >
+            <div class="settings">
+                {(!web).then(|| view! { <ZealUpdates /> })}
+                <General />
+                <NetworkData />
+                <Alerts />
+                <Help />
+            </div>
+        </Show>
+    }
+}
+
+/// The update mode, stored as it changes, and the updater's state in one line.
+#[component]
+fn ZealUpdates() -> impl IntoView {
+    let applier = Applier::new();
+    let settings = applier.state.settings;
+    if !backend::can_write() {
+        let mode = move || settings.with(|s| s.as_ref().map(|s| update_mode_text(s.update_mode).0));
+        return view! {
+            <fieldset>
+                <legend>"Zeal updates"</legend>
+                <p class="readonly">{move || format!("Updates: {}", mode().unwrap_or("…"))}</p>
+            </fieldset>
         }
-        loaded
-    });
+        .into_any();
+    }
+    view! {
+        <fieldset>
+            <legend>"Zeal updates"</legend>
+            <UpdateModeChoice
+                name="update-mode"
+                selected=Signal::derive(move || settings.with(|s| s.as_ref().map(|s| s.update_mode)))
+                on_select=Callback::new(move |mode| applier.apply(move |s| s.update_mode = mode))
+            />
+            <OutcomeNote outcome=applier.note.signal() block=true />
+            <UpdateStatus />
+        </fieldset>
+    }
+    .into_any()
+}
 
-    // The Appearance choice shows at once: the shell's theme effect reads the draft's theme
-    // while it differs from the stored one. Save stores it; Revert puts the draft back.
-    Effect::new(move |_| {
-        let chosen = draft.with(|d| d.as_ref().map(|d| d.theme));
-        let stored = state.settings.with(|s| s.as_ref().map(|s| s.theme));
-        state
-            .preview_theme
-            .set(chosen.filter(|chosen| Some(*chosen) != stored));
-    });
-
-    let grafana_error =
-        Memo::new(move |_| fields.with(|f| parse_grafana_url(&f.grafana_url).err()));
-    let refused = Memo::new(move |_| {
-        let refused = |draft: &Settings| fields.with(|f| edited(draft, f).is_err());
-        draft.with(|draft| draft.as_ref().is_some_and(refused))
-    });
-    // Save and Revert are offered while the form differs from what is stored.
-    let dirty = move || {
-        draft.with(|draft| {
-            let Some(draft) = draft else {
-                return false;
-            };
-            state.settings.with(|stored| match stored {
-                Some(stored) => fields.with(|fields| draft_differs(stored, draft, fields)),
-                None => true,
-            })
+/// The tray (desktop) and the theme. On the website the theme is this browser's.
+#[component]
+fn General() -> impl IntoView {
+    let applier = Applier::new();
+    let state = applier.state;
+    let web = backend::is_web();
+    let selected = Signal::derive(move || {
+        Some(match web {
+            true => state.browser_theme.get().unwrap_or_default(),
+            false => state
+                .settings
+                .with(|s| s.as_ref().map(|s| s.theme).unwrap_or_default()),
         })
-    };
-
-    let save = move |event: leptos::ev::SubmitEvent| {
-        event.prevent_default();
-        // Enter in a field submits the form, which a website viewer has no Save for.
-        if busy.get_untracked() || !backend::can_write() {
-            return;
+    });
+    let choose = Callback::new(move |chosen: Theme| match web {
+        true => {
+            theme::keep_in_browser(chosen);
+            state.browser_theme.set(Some(chosen));
+            applier.note.report(Ok("Saved in this browser.".to_owned()));
         }
-        let Some(draft) = draft.get_untracked() else {
-            return;
-        };
-        let Ok(settings) = fields.with_untracked(|f| edited(&draft, f)) else {
-            outcome.report(Err("Fix the highlighted fields first.".into()));
-            return;
-        };
-        let base = settings_base.get_untracked();
-        busy.set(true);
-        outcome.clear();
-        spawn_local(async move {
-            match save_settings(base, settings, api::get_settings, api::set_settings).await {
-                Ok(stored) => {
-                    state.settings.set(Some(stored));
-                    reset();
-                    outcome.report(Ok("Saved.".to_owned()));
-                }
-                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
-            }
-            busy.set(false);
-        });
-    };
+        false => applier.apply(move |s| s.theme = chosen),
+    });
+    view! {
+        <fieldset>
+            <legend>"General"</legend>
+            {(!web).then(|| applier.check(
+                "Keep running in the tray when the window is closed",
+                None,
+                |s| s.close_to_tray,
+                |s, on| s.close_to_tray = on,
+            ))}
+            <div class="theme-choice" role="radiogroup" aria-label="Theme">
+                <span class="theme-label">"Theme"</span>
+                <RadioChoice
+                    name="theme"
+                    options=THEMES
+                        .into_iter()
+                        .map(|theme| (theme, theme_text(theme), ""))
+                        .collect()
+                    selected
+                    on_select=choose
+                    value=Theme::as_str
+                />
+            </div>
+            <OutcomeNote outcome=applier.note.signal() block=true />
+        </fieldset>
+    }
+}
 
-    let update = move |change: fn(&mut Settings, bool), value: bool| {
-        draft.update(|draft| {
-            if let Some(draft) = draft {
-                change(draft, value);
-            }
-        });
-        outcome.clear();
-    };
-    let read = move |pick: fn(&Settings) -> bool| {
-        move || draft.with(|draft| draft.as_ref().is_some_and(pick))
-    };
+/// Network crawling and measuring block arrival, each stored as it changes.
+#[component]
+fn NetworkData() -> impl IntoView {
+    let applier = Applier::new();
+    let state = applier.state;
     let (nodes, settings) = (state.nodes, state.settings);
     let running = move || {
         let runs = |node: &&NodeState| node.status.with(|status| status.phase == Phase::Running);
@@ -361,10 +443,132 @@ pub fn SettingsPage() -> impl IntoView {
     };
     ask_while(cost_wanted, PEERS_EVERY, ask_cost, ask_cost);
     let cost = move || Some(cost_line(&crawl.get().filter(|_| crawling())?));
-    // The website never serves the alert URLs (docs/WEB.md): their fields give way to the
-    // first digits of the webhook's sha256, which the status document carries. It is read each
-    // time the page comes on screen, as a reload may change it; `None` until read.
+    view! {
+        <fieldset>
+            <legend>"Network data"</legend>
+            {applier.check(
+                "Network crawling",
+                Some(CRAWL_HINT),
+                |s| s.crawl_network,
+                |s, on| s.crawl_network = on,
+            )}
+            <details class="settings-details">
+                <summary>"Details"</summary>
+                <p class="muted">{move || crawl_text(&running())}</p>
+                <p class="muted">{cost}</p>
+            </details>
+            {applier.check(
+                "Measure block arrival",
+                Some(PERF_HINT),
+                |s| s.perf.enabled,
+                |s, on| s.perf.enabled = on,
+            )}
+            <OutcomeNote outcome=applier.note.signal() block=true />
+        </fieldset>
+    }
+}
+
+/// The alerts and the status server, typed and saved together from a sticky bar. A website
+/// viewer reads them as text.
+#[component]
+fn Alerts() -> impl IntoView {
+    let state = AppState::get();
     let web = backend::is_web();
+    let write = backend::can_write();
+    let draft = RwSignal::new(None::<Settings>);
+    // The settings `draft` was filled from: Save sends only the fields edited since.
+    let settings_base = RwSignal::new(None::<Settings>);
+    let fields = RwSignal::new(TextFields::default());
+    let busy = RwSignal::new(false);
+    // The outcome of Save, or why it is refused; the next edit clears it.
+    let outcome = Transient::<Result<String, String>>::new();
+    let reset = move || {
+        let loaded = state.settings.get_untracked();
+        fields.set(
+            loaded
+                .as_ref()
+                .map(TextFields::from_stored)
+                .unwrap_or_default(),
+        );
+        settings_base.set(loaded.clone());
+        draft.set(loaded);
+    };
+    // Fill the form when the settings arrive, and again when they change elsewhere (a switch
+    // above, another window) while the form is not edited.
+    Effect::new(move |previous: Option<Option<Settings>>| {
+        let loaded = state.settings.get();
+        let untouched = match &previous {
+            Some(Some(previous)) => draft.with_untracked(|draft| match draft {
+                Some(draft) => {
+                    !fields.with_untracked(|fields| draft_differs(previous, draft, fields))
+                }
+                None => true,
+            }),
+            _ => true,
+        };
+        if loaded.is_some() && untouched {
+            reset();
+        }
+        loaded
+    });
+    let refused = Memo::new(move |_| {
+        let refused = |draft: &Settings| fields.with(|f| edited(draft, f).is_err());
+        draft.with(|draft| draft.as_ref().is_some_and(refused))
+    });
+    // Save and Discard are offered while the form differs from what is stored.
+    let dirty = move || {
+        draft.with(|draft| {
+            let Some(draft) = draft else {
+                return false;
+            };
+            state.settings.with(|stored| match stored {
+                Some(stored) => fields.with(|fields| draft_differs(stored, draft, fields)),
+                None => true,
+            })
+        })
+    };
+    let save = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked() || !write {
+            return;
+        }
+        let Some(draft) = draft.get_untracked() else {
+            return;
+        };
+        let Ok(settings) = fields.with_untracked(|f| edited(&draft, f)) else {
+            outcome.report(Err("Fix the highlighted fields first.".into()));
+            return;
+        };
+        let base = settings_base.get_untracked();
+        busy.set(true);
+        outcome.clear();
+        spawn_local(async move {
+            match save_settings(base, settings, api::get_settings, api::set_settings).await {
+                Ok(stored) => {
+                    state.settings.set(Some(stored));
+                    reset();
+                    outcome.report(Ok("Saved.".to_owned()));
+                }
+                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
+            }
+            busy.set(false);
+        });
+    };
+    let update = move |change: fn(&mut Settings, bool), value: bool| {
+        draft.update(|draft| {
+            if let Some(draft) = draft {
+                change(draft, value);
+            }
+        });
+        outcome.clear();
+    };
+    let read = move |pick: fn(&Settings) -> bool| {
+        move || draft.with(|draft| draft.as_ref().is_some_and(pick))
+    };
+    // The website never serves the alert URLs (docs/WEB.md): the first digits of the webhook's
+    // sha256, which the status document carries, stand in. It is read each time the page comes
+    // on screen, as a reload may change it; `None` until read.
+    let shown = move || state.tab.get() == Tab::Settings && state.shown.get();
     let hook = RwSignal::new(None::<Option<String>>);
     Effect::new(move |_| {
         if web && shown() {
@@ -375,178 +579,117 @@ pub fn SettingsPage() -> impl IntoView {
         }
     });
     let hook_line = move || match hook.get() {
-        Some(Some(hash)) => format!("The server has a webhook URL; its sha256 begins {hash}."),
-        Some(None) => "The server has no webhook URL.".to_owned(),
-        None => "The alert URLs are kept on the server.".to_owned(),
+        Some(Some(hash)) => format!("Webhook: configured (its sha256 begins {hash})"),
+        Some(None) => "Webhook: none".to_owned(),
+        None => "Webhook: kept on the server".to_owned(),
     };
+    let mode = if web { Mode::Headless } else { Mode::Desktop };
+
+    if !write {
+        // A viewer: plain values, no controls.
+        let stored = move |read: fn(&Settings) -> String| {
+            move || {
+                state
+                    .settings
+                    .with(|s| s.as_ref().map(read).unwrap_or_default())
+            }
+        };
+        return view! {
+            <fieldset>
+                <legend>"Alerts"</legend>
+                {match web {
+                    true => view! { <p class="readonly">{hook_line}</p> }.into_any(),
+                    false => view! {
+                        <p class="readonly">
+                            {stored(|s| format!(
+                                "Webhook: {}",
+                                if s.alerts.webhook_url.is_some() { "configured" } else { "none" },
+                            ))}
+                        </p>
+                    }
+                    .into_any(),
+                }}
+                <p class="readonly">
+                    {stored(|s| format!(
+                        "Webhook format: {}",
+                        if s.alerts.webhook_format == WebhookFormat::Json { "JSON" } else { "text" },
+                    ))}
+                </p>
+                <p class="readonly">{stored(|s| format!("Daily digest: {}", on_off(s.alerts.digest)))}</p>
+                <p class="readonly">
+                    {stored(|s| format!("UNREACHABLE alerts: {}", on_off(s.alerts.unreachable)))}
+                </p>
+                <p class="readonly">
+                    {stored(|s| format!(
+                        "Status server: {}",
+                        s.status_addr.map_or_else(|| "off".to_owned(), |addr| addr.to_string()),
+                    ))}
+                </p>
+            </fieldset>
+        }
+        .into_any();
+    }
+
     view! {
-        <Show
-            when=move || draft.with(Option::is_some)
-            fallback=|| view! { <p class="muted">"Loading settings…"</p> }
-        >
-            <form class="settings" on:submit=save>
-
-                {(!web).then(|| view! {
-                    <fieldset>
-                        <legend>"Updates"</legend>
-                        <UpdateModeChoice
-                            name="update-mode"
-                            selected=Signal::derive(move || {
-                                draft.with(|d| d.as_ref().map(|d| d.update_mode))
-                            })
-                            on_select=Callback::new(move |mode| {
-                                draft.update(|d| {
-                                    if let Some(d) = d {
-                                        d.update_mode = mode;
-                                    }
-                                });
-                                outcome.clear();
-                            })
-                        />
-                        <UpdateStatus />
-                    </fieldset>
-                })}
-
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Behaviour"</legend>
-                    {(!web).then(|| view! {
-                        <label class="check">
-                            <input
-                                type="checkbox"
-                                prop:checked=read(|s| s.close_to_tray)
-                                on:change=move |event| {
-                                    update(|s, v| s.close_to_tray = v, event_target_checked(&event))
-                                }
-                            />
-                            "Keep running in the tray when the window is closed"
-                        </label>
-                    })}
-                    <label class="check">
-                        <input
-                            type="checkbox"
-                            prop:checked=read(|s| s.crawl_network)
-                            on:change=move |event| {
-                                update(|s, v| s.crawl_network = v, event_target_checked(&event))
-                            }
-                        />
-                        "Network crawling"
-                    </label>
-                    <p class="muted">{move || crawl_text(&running())}</p>
-                    <p class="muted">{cost}</p>
-                    <label class="check">
-                        <input
-                            type="checkbox"
-                            prop:checked=read(|s| s.perf.enabled)
-                            on:change=move |event| {
-                                update(|s, v| s.perf.enabled = v, event_target_checked(&event))
-                            }
-                        />
-                        "Measure block arrival while 2 synced nodes share a network"
-                    </label>
-                </fieldset>
-
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Appearance"</legend>
-                    <RadioChoice
-                        name="theme"
-                        options=THEMES
-                            .into_iter()
-                            .map(|theme| {
-                                let (label, explanation) = theme_text(theme);
-                                (theme, label, explanation)
-                            })
-                            .collect()
-                        selected=Signal::derive(move || draft.with(|d| d.as_ref().map(|d| d.theme)))
-                        on_select=Callback::new(move |theme| {
-                            draft.update(|d| {
-                                if let Some(d) = d {
-                                    d.theme = theme;
-                                }
-                            });
+        <form class="alerts-form" on:submit=save>
+            <fieldset disabled=move || busy.get()>
+                <legend>"Alerts"</legend>
+                {web.then(|| view! { <p class="readonly">{hook_line}</p> })}
+                {(!web).then(|| text_field(
+                    ["Webhook URL", "https://hooks.slack.com/services/…", "Alerts are POSTed here (docs/ALERTS.md)."],
+                    (fields, outcome),
+                    |f| &f.webhook_url,
+                    |f, url| f.webhook_url = url,
+                    |f| parse_alert_url(&f.webhook_url).err(),
+                ))}
+                <label class="check">
+                    <input type="checkbox" prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
+                        on:change=move |event| update(|s, json| s.alerts.webhook_format = if json { WebhookFormat::Json } else { WebhookFormat::Text }, event_target_checked(&event)) />
+                    "Send JSON instead of text (Slack, Google Chat)"
+                </label>
+                {(!web).then(|| text_field(
+                    ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
+                    (fields, outcome),
+                    |f| &f.heartbeat_url,
+                    |f, url| f.heartbeat_url = url,
+                    |f| parse_alert_url(&f.heartbeat_url).err(),
+                ))}
+                <label class="check">
+                    <input type="checkbox" prop:checked=read(|s| s.alerts.digest)
+                        on:change=move |event| update(|s, v| s.alerts.digest = v, event_target_checked(&event)) />
+                    "Send a daily digest of every node"
+                </label>
+                <label class="check">
+                    <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
+                        on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
+                    "Send UNREACHABLE too"
+                </label>
+                <p class="muted hint">{unreachable_hint(mode)}</p>
+                <label class="check">
+                    <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
+                        on:change=move |event| {
+                            fields.update(|f| f.status_on = event_target_checked(&event));
                             outcome.clear();
-                        })
-                        value=Theme::as_str
-                    />
-                </fieldset>
-
-
-                <Nodes />
-
-                {(!web).then(|| view! {
-                    <fieldset>
-                        <legend>"Metrics"</legend>
-                        <label class="field">
-                            <span>"Grafana dashboard URL"</span>
-                            <input
-                                type="url"
-                                placeholder="http://127.0.0.1:3000/d/zebra-overview"
-                                class:invalid=move || grafana_error.get().is_some()
-                                prop:value=move || fields.with(|f| f.grafana_url.clone())
-                                on:input=move |event| {
-                                    fields.update(|f| f.grafana_url = event_target_value(&event));
-                                    outcome.clear();
-                                }
-                            />
-                            <span class="muted">
-                                "Embedded in the Grafana tab. Only Grafana on this computer (http://127.0.0.1 or http://localhost, any port) can be embedded; leave empty and the tab explains how to set one up."
-                            </span>
-                            {move || grafana_error.get().map(|e| view! { <span class="error">{e}</span> })}
-                        </label>
-                    </fieldset>
-                })}
-
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Alerts"</legend>
-                    {web.then(|| view! { <p class="muted">{hook_line}</p> })}
-                    {(!web).then(|| text_field(
-                        ["Webhook URL", "https://hooks.slack.com/services/…", "Alerts are POSTed here (docs/ALERTS.md)."],
+                        } />
+                    "Serve the status document over HTTP"
+                </label>
+                <Show when=move || fields.with(|f| f.status_on)>
+                    {text_field(
+                        ["Status server address", STATUS_ADDR, "Read as Zeal starts. It has no authentication: keep it on 127.0.0.1."],
                         (fields, outcome),
-                        |f| &f.webhook_url,
-                        |f, url| f.webhook_url = url,
-                        |f| parse_alert_url(&f.webhook_url).err(),
-                    ))}
-                    <label class="check">
-                        <input type="checkbox" prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
-                            on:change=move |event| update(|s, json| s.alerts.webhook_format = if json { WebhookFormat::Json } else { WebhookFormat::Text }, event_target_checked(&event)) />
-                        "Send JSON ({\"zeal\",\"alert\"}) instead of text (Slack, Google Chat)"
-                    </label>
-                    {(!web).then(|| text_field(
-                        ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
-                        (fields, outcome),
-                        |f| &f.heartbeat_url,
-                        |f, url| f.heartbeat_url = url,
-                        |f| parse_alert_url(&f.heartbeat_url).err(),
-                    ))}
-                    <label class="check">
-                        <input type="checkbox" prop:checked=read(|s| s.alerts.digest)
-                            on:change=move |event| update(|s, v| s.alerts.digest = v, event_target_checked(&event)) />
-                        "Send a daily digest of every node"
-                    </label>
-                    <label class="check">
-                        <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
-                            on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
-                        {unreachable_label(if web { Mode::Headless } else { Mode::Desktop })}
-                    </label>
-                    <label class="check">
-                        <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
-                            on:change=move |event| {
-                                fields.update(|f| f.status_on = event_target_checked(&event));
-                                outcome.clear();
-                            } />
-                        "Serve the status document over HTTP"
-                    </label>
-                    <Show when=move || fields.with(|f| f.status_on)>
-                        {text_field(
-                            ["Status server address", STATUS_ADDR, "Read as Zeal starts. It has no authentication: keep it on 127.0.0.1."],
-                            (fields, outcome),
-                            |f| &f.status_addr,
-                            |f, addr| f.status_addr = addr,
-                            |f| parse_status_addr(true, &f.status_addr).err(),
-                        )}
-                    </Show>
-                </fieldset>
-
-                {backend::can_write().then(|| view! {
+                        |f| &f.status_addr,
+                        |f, addr| f.status_addr = addr,
+                        |f| parse_status_addr(true, &f.status_addr).err(),
+                    )}
+                </Show>
+            </fieldset>
+            // Sticky at the page's bottom while the form is on screen, as on a node's Settings.
+            <div class="cfg-footer">
+                <div class="cfg-bar">
+                    <div class="cfg-changes">
+                        <span>{move || if dirty() { "Unsaved alert changes" } else { "No changes" }}</span>
+                    </div>
+                    <OutcomeNote outcome=outcome.signal() />
                     <div class="buttons">
                         <button
                             type="button"
@@ -556,27 +699,21 @@ pub fn SettingsPage() -> impl IntoView {
                                 outcome.clear();
                             }
                         >
-                            "Revert"
+                            "Discard"
                         </button>
                         <button
                             type="submit"
                             class="primary"
-                            disabled=move || {
-                                busy.get() || !dirty() || refused.get()
-                            }
+                            disabled=move || busy.get() || !dirty() || refused.get()
                         >
-                            {move || if saving() { "Saving…" } else { "Save" }}
+                            {move || if busy.get() { "Saving…" } else { "Save" }}
                         </button>
-                        <OutcomeNote outcome=outcome.signal() />
                     </div>
-                })}
-            </form>
-            <section class="settings">
-                {(!web).then(|| view! { <Diagnostics /> })}
-                <About />
-            </section>
-        </Show>
+                </div>
+            </div>
+        </form>
     }
+    .into_any()
 }
 
 /// A text field of the form: `text` is its label, placeholder and hint; `get` and `set` reach
@@ -607,126 +744,14 @@ fn text_field(
     }
 }
 
-/// The nodes Zeal runs, with "Add a node…": with one node, the way to a second one, since the
-/// sidebar with its "Add node" appears only once there are two.
+/// Zeal's version and, on the desktop, "Copy diagnostics" for a bug report (shown on the page
+/// when the clipboard is denied) and the logs folder.
 #[component]
-fn Nodes() -> impl IntoView {
+fn Help() -> impl IntoView {
     let state = AppState::get();
-    let summary = move || {
-        let nodes = state.nodes.get();
-        match nodes.as_slice() {
-            [node] => node.info.with(|info| {
-                let other = match info.network {
-                    Network::Mainnet => Network::Testnet,
-                    Network::Testnet => Network::Mainnet,
-                };
-                format!(
-                    "Zeal runs one node, {}. Add another to run {other} next to {}; the window then lists them in a sidebar.",
-                    info.name, info.network
-                )
-            }),
-            nodes => {
-                let names: Vec<String> = nodes
-                    .iter()
-                    .map(|node| node.info.with(|info| info.name.clone()))
-                    .collect();
-                format!(
-                    "Zeal runs {} nodes: {}. Each node's settings are on its pages.",
-                    nodes.len(),
-                    names.join(", ")
-                )
-            }
-        }
-    };
-    view! {
-        <fieldset>
-            <legend>"Nodes"</legend>
-            <p class="muted">{summary}</p>
-            {backend::can_write().then(|| view! {
-                <div class="buttons">
-                    <button
-                        type="button"
-                        class="settings-add-node"
-                        disabled=move || !state.nodes_loaded.get() || state.add_refused().is_some()
-                        on:click=move |_| state.add_node.run(())
-                    >
-                        "Add a node…"
-                    </button>
-                    {move || state.add_refused().map(|why| view! { <span class="muted">{why}</span> })}
-                </div>
-            })}
-        </fieldset>
-    }
-}
-
-/// What is installed and where it keeps its files, read-only.
-#[component]
-fn About() -> impl IntoView {
-    let state = AppState::get();
-    let note = Transient::<Result<String, String>>::new();
-    let open = move |target: OpenTarget, what: &'static str| {
-        note.clear();
-        let node = state.node_untracked().id();
-        spawn_local(async move {
-            if let Err(failure) = api::open_path(target, Some(&node)).await {
-                note.report(Err(format!("Could not open {what}: {failure}")));
-            }
-        });
-    };
-    let launcher = move || {
-        state.update.with(|info| {
-            info.as_ref()
-                .map_or_else(|| "…".to_owned(), |info| info.current_version.clone())
-        })
-    };
-    let zebrad = move || {
-        state.node().stats.with(|stats| {
-            stats
-                .as_ref()
-                .map_or_else(|| "not running".to_owned(), |s| s.zebrad_version.clone())
-        })
-    };
-    let network = move || {
-        if state.nodes_loaded.get() {
-            state.node().info.with(|info| info.network.to_string())
-        } else {
-            "…".to_owned()
-        }
-    };
-    view! {
-        <fieldset class="about">
-            <legend>"About"</legend>
-            <Rows rows=vec![
-                ("Zeal", launcher.into_any()),
-                ("zebrad", zebrad.into_any()),
-                ("Network", network.into_any()),
-            ] />
-            {(!backend::is_web()).then(|| view! {
-                <div class="buttons">
-                    <button type="button" on:click=move |_| open(OpenTarget::LogDir, "the logs folder")>
-                        "Open logs folder"
-                    </button>
-                    <button type="button" on:click=move |_| open(OpenTarget::DataDir, "the data folder")>
-                        "Open data folder"
-                    </button>
-                    <button type="button" on:click=move |_| open(OpenTarget::ConfigDir, "the config folder")>
-                        "Open config folder"
-                    </button>
-                </div>
-            })}
-            <OutcomeNote outcome=note.signal() block=true />
-        </fieldset>
-    }
-}
-
-/// "Copy diagnostics": collects the text and copies it, or shows it when the clipboard is
-/// denied.
-#[component]
-fn Diagnostics() -> impl IntoView {
     let busy = RwSignal::new(false);
     let note = Transient::<Result<String, String>>::new();
     let fallback = RwSignal::new(None::<String>);
-
     let copy = move |_| {
         busy.set(true);
         note.clear();
@@ -749,23 +774,35 @@ fn Diagnostics() -> impl IntoView {
             busy.set(false);
         });
     };
-
+    let open_logs = move |_| {
+        note.clear();
+        spawn_local(async move {
+            if let Err(failure) = api::open_path(OpenTarget::LogDir, None).await {
+                note.report(Err(format!("Could not open the logs folder: {failure}")));
+            }
+        });
+    };
+    let version = move || {
+        state.update.with(|info| {
+            info.as_ref()
+                .map_or_else(|| "…".to_owned(), |info| info.current_version.clone())
+        })
+    };
     view! {
-        <fieldset>
-            <legend>"Diagnostics"</legend>
-            <p class="muted">
-                "Versions, the node status, the settings, zebrad.toml and the last lines of the logs, for a bug report. The RPC cookie is never included."
-            </p>
-            <div class="buttons">
-                <button type="button" disabled=move || busy.get() on:click=copy>
-                    "Copy diagnostics"
-                </button>
-                <OutcomeNote outcome=note.signal() />
-            </div>
-            {move || {
-                fallback
-                    .get()
-                    .map(|text| {
+        <fieldset class="about">
+            <legend>"Help"</legend>
+            <Rows rows=vec![("Zeal version", version.into_any())] />
+            {(!backend::is_web()).then(|| view! {
+                <p class="muted">{DIAGNOSTICS_HINT}</p>
+                <div class="buttons">
+                    <button type="button" disabled=move || busy.get() on:click=copy>
+                        "Copy diagnostics"
+                    </button>
+                    <button type="button" on:click=open_logs>"Open logs folder"</button>
+                    <OutcomeNote outcome=note.signal() />
+                </div>
+                {move || {
+                    fallback.get().map(|text| {
                         let lines = text.lines().count();
                         view! {
                             <details class="diagnostics" open>
@@ -774,20 +811,40 @@ fn Diagnostics() -> impl IntoView {
                             </details>
                         }
                     })
-            }}
+                }}
+            })}
         </fieldset>
     }
 }
+
+/// What "Copy diagnostics" collects, in one line. Every node kind has its own config file, so
+/// none is named.
+const DIAGNOSTICS_HINT: &str = "Versions, Zeal's settings and log, and each node's status, \
+                                config and last log lines, for a bug report. RPC cookies are \
+                                never included.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The website's box, ticked by headless' default, said "off by default", the desktop's.
+    /// The reason is a hint under the box, not part of its label.
     #[test]
-    fn the_unreachable_box_names_its_modes_default() {
-        assert!(unreachable_label(Mode::Desktop).contains("off by default"));
-        assert!(unreachable_label(Mode::Headless).contains("on by default"));
+    fn the_unreachable_hint_names_its_modes_default() {
+        assert!(unreachable_hint(Mode::Desktop).starts_with("Off by default"));
+        assert!(unreachable_hint(Mode::Headless).starts_with("On by default"));
+    }
+
+    /// Diagnostics cover every node kind, so the hint names no one kind's config file, and the
+    /// one-line hints stay one line.
+    #[test]
+    fn the_hints_are_short_and_name_no_one_node_kind() {
+        assert!(!DIAGNOSTICS_HINT.contains("zebrad"), "{DIAGNOSTICS_HINT}");
+        for hint in [CRAWL_HINT, PERF_HINT, DIAGNOSTICS_HINT] {
+            assert!(hint.len() < 160, "{hint}");
+            assert!(!hint.contains("  "), "{hint}");
+        }
+        assert_eq!((on_off(true), on_off(false)), ("on", "off"));
     }
 
     /// The setting's text names the networks crawled now, of those own nodes run on: Mainnet,
@@ -952,33 +1009,38 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_differs_by_a_choice_a_text_field_or_a_text_that_does_not_parse() {
+    fn a_draft_differs_by_an_alert_choice_a_text_field_or_a_text_that_does_not_parse() {
         let stored = Settings::default();
         let fields = TextFields::from_stored(&stored);
         let differs = |draft: &Settings, fields: &TextFields| draft_differs(&stored, draft, fields);
         assert!(!differs(&stored, &fields));
-        // A choice.
-        let draft = Settings {
+        // An alert choice.
+        let mut draft = stored.clone();
+        draft.alerts.digest = !stored.alerts.digest;
+        assert!(differs(&draft, &fields));
+        // A switch above the form is stored as it changes: it is not the form's change.
+        let tray = Settings {
             close_to_tray: !stored.close_to_tray,
+            crawl_network: !stored.crawl_network,
             ..stored.clone()
         };
-        assert!(differs(&draft, &fields));
+        assert!(!differs(&tray, &fields));
         // A text field is read as it would be saved: padding is not a change, a new URL is.
         let padded = TextFields {
-            grafana_url: "  ".into(),
+            webhook_url: "  ".into(),
             ..fields.clone()
         };
         assert!(!differs(&stored, &padded));
         let other_url = TextFields {
-            grafana_url: "http://127.0.0.1:3000".into(),
+            webhook_url: "https://hooks.example.com/x".into(),
             ..fields.clone()
         };
         assert!(differs(&stored, &other_url));
         // A text that does not parse differs whatever is stored, even where its parsed value
         // would read as the stored one: no URL is stored, and a bad URL is not "no URL".
-        assert_eq!(stored.grafana_url, None);
+        assert_eq!(stored.alerts.webhook_url, None);
         let bad_url = TextFields {
-            grafana_url: "http://example.com".into(),
+            webhook_url: "hooks.example.com".into(),
             ..fields
         };
         assert!(differs(&stored, &bad_url));
@@ -1029,28 +1091,5 @@ mod tests {
             ..fields
         };
         assert!(edited(&stored, &bad_addr).is_err());
-    }
-
-    #[test]
-    fn grafana_url_uses_the_shared_rule() {
-        assert_eq!(parse_grafana_url(""), Ok(None));
-        assert_eq!(parse_grafana_url("  "), Ok(None));
-        assert_eq!(
-            parse_grafana_url(" http://127.0.0.1:3000/d/zebra-overview "),
-            Ok(Some("http://127.0.0.1:3000/d/zebra-overview".into()))
-        );
-        assert_eq!(
-            parse_grafana_url("http://LOCALHOST:3000?orgId=1"),
-            Ok(Some("http://LOCALHOST:3000?orgId=1".into()))
-        );
-        for bad in [
-            "https://127.0.0.1:3000",
-            "http://[::1]:3000",
-            "http://grafana.example.com",
-            "http://example.com@127.0.0.1:3000",
-            "127.0.0.1:3000",
-        ] {
-            assert!(parse_grafana_url(bad).is_err(), "{bad} was accepted");
-        }
     }
 }

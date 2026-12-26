@@ -294,9 +294,10 @@ pub struct AppState {
     /// Whether the resolved appearance is dark (the setting, or the system preference when
     /// the setting follows it). Embedded pages pick their theme from it.
     pub resolved_dark: RwSignal<bool>,
-    /// The appearance chosen in the Settings form while it differs from the stored one, so the
-    /// choice shows at once; `None` otherwise. Set by the Settings page, read by `theme`.
-    pub preview_theme: RwSignal<Option<Theme>>,
+    /// On the website, this browser's theme (`localStorage`, [`theme::keep_in_browser`]), which
+    /// every session chooses for itself and which wins over the server's setting; `None` on
+    /// the desktop, where the stored setting is the theme. Set by `theme` and Zeal settings.
+    pub browser_theme: RwSignal<Option<Theme>>,
     /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
     /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
@@ -326,8 +327,6 @@ pub struct AppState {
     /// for the app, so every page agrees, and its previous value keeps the verdict on one of
     /// two nodes that use about as much memory.
     pub memory_carrier: Memo<Option<NodeId>>,
-    /// Opens the add-node dialog: the sidebar, the overview and Settings → Nodes.
-    pub add_node: Callback<()>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
     /// The columns the Overview's table shows, kept for the session.
@@ -1147,7 +1146,7 @@ pub fn App() -> impl IntoView {
     // A placeholder for the first node until the backend's list arrives: the pages render it
     // while connecting, and the list fills it in.
     let node = NodeState::new(node_state::placeholder());
-    // The add-node dialog, opened from the sidebar, the overview and Settings → Nodes. What had
+    // The add-node dialog, opened from the sidebar and the overview. What had
     // focus before it opened: the app turns inert under it, which takes focus away, so the
     // opener notes it first.
     let adding = RwSignal::new(false);
@@ -1185,7 +1184,7 @@ pub fn App() -> impl IntoView {
         network: RwSignal::new(Network::Mainnet),
         settings: RwSignal::new(None),
         resolved_dark: RwSignal::new(true),
-        preview_theme: RwSignal::new(None),
+        browser_theme: RwSignal::new(None),
         now: RwSignal::new(clock::now()),
         shown: RwSignal::new(!page_hidden()),
         woke_at: RwSignal::new(None),
@@ -1196,7 +1195,6 @@ pub fn App() -> impl IntoView {
         machine: RwSignal::new(None),
         machine_history: RwSignal::new(machine_history()),
         memory_carrier,
-        add_node: open_add,
         herds: RwSignal::new(Vec::new()),
         overview_group: RwSignal::new(Default::default()),
         shown_calls: Serial::new(),
@@ -2528,7 +2526,7 @@ pub(crate) mod tests {
             network: RwSignal::new(Network::Mainnet),
             settings: RwSignal::new(None),
             resolved_dark: RwSignal::new(true),
-            preview_theme: RwSignal::new(None),
+            browser_theme: RwSignal::new(None),
             now: RwSignal::new(now),
             shown: RwSignal::new(true),
             woke_at: RwSignal::new(None),
@@ -2539,7 +2537,6 @@ pub(crate) mod tests {
             machine: RwSignal::new(None),
             machine_history: RwSignal::new(MachineHistory::default()),
             memory_carrier: Memo::new(|_| None),
-            add_node: Callback::new(|()| {}),
             herds: RwSignal::new(Vec::new()),
             overview_group: RwSignal::new(Default::default()),
             shown_calls: Serial::new(),

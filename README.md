@@ -69,13 +69,15 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)). Its website serves this same
   interface to a browser signed in with a token: an admin has every control, a viewer reads
   ([WEB.md](docs/WEB.md)).
-- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, opt-in
+- **Zeal settings:** app-wide settings only; each node's are on its Settings tab and the
+  Grafana URL on the Grafana page. Zeal updates (off, notify, automatic) with the updater's
+  state in one line; the tray and the theme (on the website, each browser's own); opt-in
   Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
-  [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
-  with its free space, the alerts' webhook, heartbeat and digest and the status server,
-  measuring block arrival while two synced nodes share a network (on by default: about 60 tip
-  probes a minute and 2 calls per block to each measured node; [PERF.md](docs/PERF.md#cost)),
-  diagnostics for bug reports, and deleting the node data.
+  [MAP.md](docs/MAP.md#network-crawling)) and measuring block arrival while two synced nodes
+  share a network (on by default: about 60 tip probes a minute and 2 calls per block to each
+  measured node; [PERF.md](docs/PERF.md#cost)), each stored as it changes; the alerts'
+  webhook, heartbeat and digest and the status server, saved together; and Help: Copy
+  diagnostics for bug reports, Open logs folder and Zeal's version.
 
 ## Documentation
 

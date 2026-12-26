@@ -3,7 +3,7 @@
 //! modes (`UpdateModeChoice`), which the second phase moves onto it.
 //!
 //! To adopt it: `UpdateModeChoice` becomes `RadioChoice` over `[Off, Notify, Auto]` with
-//! `update_mode_text` as the rows; Settings passes `THEMES` with `theme_text` and
+//! `update_mode_text` as the rows; Zeal settings passes `THEMES` with `theme_text` and
 //! `value=theme_value` (`Theme::as_str` once launcher-types has it); the wizard passes the two
 //! networks with their hints and `Network::as_str`.
 

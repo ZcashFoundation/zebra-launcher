@@ -2,12 +2,12 @@
 //! sent once for a session cookie, and kept only in the field. It names no server: without a
 //! session the server tells nothing. The page reloads after sign-out, and after a sign-in
 //! unless the app under it carries on with the same session ([`web::resume`]), keeping any
-//! unsaved draft.
+//! unsaved draft. It wears this browser's theme, else the system's ([`theme::init_sign_in`]).
 
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsValue;
 
-use crate::{backend, web};
+use crate::{backend, theme, web};
 
 /// Whether the page may send a token: only in a secure context (https, or this computer through
 /// an SSH tunnel), so a token never crosses a network in clear.
@@ -30,6 +30,8 @@ fn signed_in(status: Option<u16>) -> Result<(), &'static str> {
 /// The sign-in page, over the app once its session ended, with `note` saying why it shows.
 #[component]
 pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
+    // Without a session there is no app under the page to set the theme.
+    theme::init_sign_in();
     let token = NodeRef::<leptos::html::Input>::new();
     token.on_load(|input| _ = input.focus());
     let error = RwSignal::new(note);

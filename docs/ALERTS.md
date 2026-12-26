@@ -260,11 +260,12 @@ automatic restarts since the digest before. The digest goes only to the webhook.
   starts with the kind and names the node. It asks for the document at once and every 30 s
   while it is on screen in a visible window, with the `get_status_doc {alerts}` command, which
   answers from the Alerts task's newest document and asks no node.
-- **Settings → Alerts.** The webhook URL and format, the heartbeat URL, the digest, whether
+- **Zeal settings → Alerts.** The webhook URL and format, the heartbeat URL, the digest, whether
   UNREACHABLE is sent (off on the desktop by default), and the status server, off by default,
   with its address (`127.0.0.1:9900` offered), read as Zeal starts. A URL that is not `http://`
   or `https://`, longer than 2 KiB or with whitespace, or an address that does not parse, is
-  marked and Save stays off; `set_settings` refuses the same URLs. The desktop's Settings shows
+  marked and Save stays off; `set_settings` refuses the same URLs. The fields are saved
+  together from the form's sticky bar. The desktop's Zeal settings shows
   the URLs; diagnostics carry only their hashes.
 - **Peers.** The Churn card's caption reads each node's `reachable` and `in` and its network's
   `unreachable` ([PEERS.md](PEERS.md#alerts)).

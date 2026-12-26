@@ -5,8 +5,11 @@ covers the listener, the files and their headers). A browser signs in with a tok
 session cookie. An admin session has every control the desktop has, but for what only works on
 the server's own screen: the Grafana and Docs pages, the folder buttons, diagnostics, the
 updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
-says "read-only" beside Sign out, shows its forms read-only, and has no control that changes
-anything ([Commands](#commands)). A server with no node, none yet or none left after a
+says "read-only" beside Sign out, shows its forms read-only (Zeal settings as plain values,
+such as "Network crawling: off" and "Webhook: configured"), and has no control that changes
+anything ([Commands](#commands)). The theme is each browser's own, kept in its local storage
+and following `prefers-color-scheme` until one is chosen: admins and viewers both choose it in
+Zeal settings, and the sign-in page wears it too. A server with no node, none yet or none left after a
 reload or a removal (an admin may remove the last node, which the desktop keeps), shows the
 overview, which says so, and no node page. The layout is the desktop's, one for any number of
 nodes: the sidebar and the node header ([MULTI-NODE.md](MULTI-NODE.md#layout)).
@@ -138,7 +141,7 @@ show until its first answer, and counts its 15 s from the show.
 They differ from the desktop's in a few ways:
 
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
-  whatever it is sent: they often hold a token. Settings shows the first digits of the
+  whatever it is sent: they often hold a token. Zeal settings shows the first digits of the
   webhook URL's sha256 in their place, or says the server has none, read again each time the
   page comes on screen.
 - `read_config` gives a viewer the file with the value of each credential key (Zakura's
@@ -188,9 +191,9 @@ shows as it shows any error; [HEADLESS.md](HEADLESS.md#the-file-and-launcherjson
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
 `0.0.0.0` or `[::]` (422): one of the two could not listen there.
 
-Settings' Save reads the settings again first and sends the fields changed on the page over
-them, so a Save from a tab opened earlier does not undo another admin's change or the reloaded
-file's keys.
+Zeal settings reads the settings again before each change it stores (a switch as it changes,
+the Alerts form on Save) and sends only that change over them, so a tab opened earlier does not
+undo another admin's change or the reloaded file's keys.
 
 ### What an admin token can do
 

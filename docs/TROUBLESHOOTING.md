@@ -231,7 +231,7 @@ The launcher shows a countdown, then a blocking card. A node more than 4 weeks b
 as one in its first sync, shows no countdown until it is within 4 weeks of the network: until
 then its own estimate of the network's height can be well off, by about 0.5 % of how far
 behind it is, which is days for a node in its first sync. Install the latest launcher
-release, or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
+release, or let the updater do it: with updates set to Notify or Auto (Zeal settings → Zeal updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
 has halted, installed after a 60 s countdown that **Cancel** stops. The halt card itself
@@ -297,7 +297,7 @@ Work down the list:
 2. Is the URL right? The hint under the toolbar names the URL the tab uses, and "Open in
    browser" shows whether that Grafana answers outside the launcher. The URL must start
    with `http://127.0.0.1:` or `http://localhost:`; the stack's port is 3000 unless you
-   moved it. Change it in Settings → Metrics.
+   moved it. Change it with the toolbar's "Change".
 3. Does Grafana allow framing?
 
    ```sh

@@ -402,7 +402,7 @@ chromium --headless=new --window-size=1280,900 --virtual-time-budget=5000 \
 The query flags in [ui/README.md](../ui/README.md#develop-in-a-browser-mock-mode) select
 the state to capture (`?firstrun`, `?stale`, `?eos=halt`, `?update=ready`, `?stalled`,
 `?crashloop`, ...). The mock's appearance follows the browser's `prefers-color-scheme`;
-choose Light or Dark in Settings first, or emulate the media feature through the DevTools
+choose Light or Dark in Zeal settings first, or emulate the media feature through the DevTools
 protocol, to capture a specific theme.
 
 ## Log fixtures

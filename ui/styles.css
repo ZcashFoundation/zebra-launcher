@@ -857,9 +857,43 @@ summary:focus-visible,
   flex-wrap: wrap;
 }
 
-/* The form's Revert / Save row, before the read-only sections. */
-form.settings > .buttons {
-  margin-bottom: 16px;
+/* Zeal settings: a check box's one-line hint sits under its label, in line with the label's
+   text rather than the box. */
+.settings .hint {
+  margin: -2px 0 6px 24px;
+  font-size: 13px;
+}
+
+/* A website viewer's plain value, where the others have a control. */
+.settings p.readonly {
+  margin: 0;
+}
+
+.settings .theme-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+  padding: 4px 0;
+}
+
+.settings-details {
+  margin: 0 0 6px 24px;
+}
+
+.settings-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* The Alerts form's save bar sticks to the page's bottom while the form is on screen. */
+.alerts-form {
+  margin-bottom: 12px;
+}
+
+.alerts-form > fieldset {
+  margin-bottom: 0;
 }
 
 /* A node's Settings tab: its fields, then its config file behind "Advanced", then Remove, with

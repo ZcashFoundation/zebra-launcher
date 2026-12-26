@@ -27,6 +27,34 @@ pub fn update_mode_text(mode: UpdateMode) -> (&'static str, &'static str) {
     }
 }
 
+/// The updater in one line, for Zeal settings: the version, "Updates off" in that mode, when a
+/// check last reached the update server, and what the updater does now unless it is idle:
+/// `Zeal 0.1.0 · Updates off · last checked: never`,
+/// `Zeal 0.1.0 · last checked: 2 h ago · Zeal 0.2.0 is available`.
+pub fn update_status_line(
+    version: &str,
+    mode: UpdateMode,
+    last_check: Option<SystemTime>,
+    state: &UpdateState,
+    now: SystemTime,
+) -> String {
+    let mut parts = vec![format!("Zeal {version}")];
+    if mode == UpdateMode::Off {
+        parts.push("Updates off".to_owned());
+    }
+    let checked = last_check.map_or_else(|| "never".to_owned(), |at| relative(at, now));
+    parts.push(format!("last checked: {checked}"));
+    match state {
+        UpdateState::Idle => {}
+        UpdateState::UpToDate { .. } => parts.push("up to date".to_owned()),
+        state => {
+            let text = update_state_text(state, now);
+            parts.push(text.strip_suffix('.').unwrap_or(&text).to_owned());
+        }
+    }
+    parts.join(" · ")
+}
+
 /// Download progress: `12.3 MB of 84.0 MB (14 %)`, or `12.3 MB` when the size is unknown.
 pub fn download_progress(downloaded: u64, total: Option<u64>) -> String {
     match total {
@@ -151,6 +179,36 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_status_line_is_one_line_with_the_state_only_when_it_says_something() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let line =
+            |mode, last, state: &UpdateState| update_status_line("0.1.0", mode, last, state, now);
+        assert_eq!(
+            line(UpdateMode::Off, None, &UpdateState::Idle),
+            "Zeal 0.1.0 · Updates off · last checked: never"
+        );
+        assert_eq!(
+            line(UpdateMode::Notify, None, &UpdateState::Idle),
+            "Zeal 0.1.0 · last checked: never"
+        );
+        let checked = now - Duration::from_secs(7_200);
+        let up_to_date = UpdateState::UpToDate {
+            checked_at: checked,
+        };
+        let text = line(UpdateMode::Notify, Some(checked), &up_to_date);
+        assert!(text.starts_with("Zeal 0.1.0 · last checked: "), "{text}");
+        assert!(text.ends_with(" · up to date"), "{text}");
+        let available = UpdateState::Available {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+        };
+        let text = line(UpdateMode::Notify, Some(checked), &available);
+        assert!(text.ends_with(" · Zeal 0.2.0 is available"), "{text}");
+        assert!(!text.contains('\n'));
+    }
 
     #[test]
     fn download_progress_text() {

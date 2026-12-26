@@ -585,8 +585,8 @@ is one stamped line followed by continuation lines, each behind the marker on di
 without timestamp, level or target in the stream, as zebrad's own multi-line messages are.
 
 The updater UI: a header banner while an update is available, downloading, ready, counting
-down (not dismissible) or installing (not dismissible), or failed; Settings → Updates with
-the mode, "Check now" (every mode, Off included), the stale-check warning and the
+down (not dismissible) or installing (not dismissible), or failed; Zeal settings → Zeal updates with
+the mode (stored as it changes), the updater's state in one line, "Check now" (every mode, Off included), the stale-check warning and the
 post-update recovery panel (open logs; reset `zebrad.toml` with `reset_config` while
 zebrad is stopped or failed, with the manual steps as a fallback while it runs, for the
 node that did not come back, `UpdateHealthFailure.node`, else the selected node; the

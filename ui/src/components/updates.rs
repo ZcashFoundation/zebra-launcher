@@ -21,7 +21,7 @@ use crate::{
     node_state::NodeState,
     update_text::{
         NOTES_EXCERPT_CHARS, download_progress, notes_excerpt, update_failure_title,
-        update_state_text,
+        update_state_text, update_status_line,
     },
 };
 
@@ -498,30 +498,17 @@ pub fn CheckForUpdate(
 pub fn UpdateStatus() -> impl IntoView {
     let state = AppState::get();
 
-    // Built with the updater info; the two times in it follow the clock on their own.
+    // One line, which follows the clock.
     let summary = move || {
-        with_info(state, |info| {
-            let Some(info) = info else {
-                return view! { <p class="muted">"Reading the updater state…"</p> }.into_any();
-            };
-            let last_check = info.last_successful_check;
-            let update_state = info.state.clone();
-            view! {
-                <p class="muted">
-                    {format!(
-                        "This is Zeal {}. Last successful check: ",
-                        info.current_version,
-                    )}
-                    {move || {
-                        last_check.map_or_else(|| "never".to_owned(), |at| relative(at, state.now.get()))
-                    }}
-                    "."
-                </p>
-                <p class="update-state">
-                    {move || update_state_text(&update_state, state.now.get())}
-                </p>
-            }
-            .into_any()
+        with_info(state, |info| match info {
+            None => "Reading the updater state…".to_owned(),
+            Some(info) => update_status_line(
+                &info.current_version,
+                info.mode,
+                info.last_successful_check,
+                &info.state,
+                state.now.get(),
+            ),
         })
     };
     let notes = move || {
@@ -537,14 +524,6 @@ pub fn UpdateStatus() -> impl IntoView {
         with_info(state, |info| {
             let info = info?;
             Some(view! {
-                {(info.mode == launcher_types::UpdateMode::Off)
-                    .then(|| {
-                        view! {
-                            <p class="muted">
-                                "Updates are off: the launcher only contacts the update server when you click Check now."
-                            </p>
-                        }
-                    })}
                 {(!info.can_install)
                     .then(|| {
                         view! {
@@ -568,7 +547,7 @@ pub fn UpdateStatus() -> impl IntoView {
 
     view! {
         <div class="update-status">
-            {summary}
+            <p class="update-state">{summary}</p>
             {notes}
             <div class="buttons">
                 <CheckForUpdate label="Check now" show_result=false />
