@@ -268,7 +268,15 @@ Three hazards to keep out of tests:
   `http::serve_connection` for the HTTP server), or a URL scheme the client refuses at once
   (`zeal-test://nowhere`) for a fetch that must fail.
 - A port bound and freed to get one nobody listens on: another test can bind it meanwhile.
-  Use `127.0.0.1:1`, which no test can bind without root.
+  Use `127.0.0.1:1`, which no test can bind without root. For ports a node or a server
+  will listen on, use `free_ports` from
+  [`crates/launcher-core/tests/support/ports.rs`](../crates/launcher-core/tests/support/ports.rs).
+  Each test binary reserves a block of ports below every system's ephemeral range and
+  hands out only those, and it probes each port as a node's P2P port is probed, on every
+  address (macOS refuses a bind of a loopback address another socket holds).
+  launcher-core's binaries get it through `support/helpers.rs`, and `zeal-headless`'s
+  `headless` tests include the same file with `#[path]`, so binaries of both crates that
+  run at once never hand out the same port.
 
 The `ui` crate's tests run natively, where there is no page: the backend is always the
 mock (`backend::get`), and anything that touches JavaScript panics, the mock's commands
