@@ -9,6 +9,10 @@
 # - bundle: `cargo tauri build` per target with all sidecars and docs, then on
 #   Linux a glibc floor check, and on Linux x86_64 an install smoke test of the
 #   .deb and the AppImage under Xvfb.
+# - headless: zeal-headless for Linux x86_64 with its UI, packed by
+#   scripts/pack-headless.sh as release.yml packs it, its unit checked by
+#   systemd-analyze, and installed with the tarball's install-headless.sh.
+#   Skipped for development builds, which change only zebrad.
 #
 # Nothing here is signed and no secrets are used: macOS bundles are ad-hoc
 # signed, updater artifacts are disabled, Windows binaries are unsigned. The
@@ -430,3 +434,98 @@ jobs:
       - name: "Smoke: run the AppImage"
         if: steps.smoke.outputs.run == 'true'
         run: scripts/smoke-linux.sh --appimage dist/zeal_*_x86_64.AppImage
+
+  # ---------------------------------------------------------------------------
+  # The zeal-headless tarball as release.yml builds and packs it, Linux x86_64
+  # only, then installed in the container as a user would (no systemd there:
+  # install-headless.sh skips systemctl and still runs `zeal-headless check`).
+  # Needs no sidecars. The UI comes from trunk here, as `cargo tauri build`
+  # builds it in release.yml's build job.
+  # ---------------------------------------------------------------------------
+  headless:
+    name: zeal-headless (x86_64-unknown-linux-gnu)
+    if: ${{ !inputs.zebrad_ref }}
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - name: Install git (Linux container)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Linux packages, rustup, the toolchain with wasm32, and trunk.
+      - uses: ./.github/actions/setup-tauri
+
+      # Unprivileged, unsigned job: a cache only speeds it up.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bundle-headless
+
+      - name: Build the UI
+        working-directory: ui
+        run: trunk build --release
+
+      - name: Compile zeal-headless
+        run: |
+          set -euo pipefail
+          ZEAL_WEB_DIST="${GITHUB_WORKSPACE}/ui/dist" \
+            cargo build --release --locked -p zeal-headless --target "${TARGET}"
+
+      - name: Check the glibc floor
+        run: scripts/check-glibc.sh --floor "${GLIBC_FLOOR}" "target/${TARGET}/release/zeal-headless"
+
+      - name: Pack the tarball
+        run: |
+          set -euo pipefail
+          scripts/pack-headless.sh --target "${TARGET}" --version "$(scripts/workspace-version.sh)" \
+            --binary "target/${TARGET}/release/zeal-headless" --out headless-dist
+
+      # From the unpacked tarball, as HEADLESS.md tells a user: install exits
+      # non-zero when `zeal-headless check` refuses the example config. Then the
+      # installed unit, with its binary in place, through systemd-analyze.
+      - name: "Smoke: install from the tarball"
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends systemd
+          work="${RUNNER_TEMP}/headless-smoke"
+          mkdir -p "${work}"
+          tar -C "${work}" -xzf headless-dist/zeal-headless-*.tar.gz
+          cd "${work}"/zeal-headless-*/
+          ./install-headless.sh install
+          test -f /etc/zeal/headless.toml || { echo "::error::no /etc/zeal/headless.toml"; exit 1; }
+          test "$(stat -c %a /etc/zeal/secrets.env)" = 600 \
+            || { echo "::error::/etc/zeal/secrets.env is not mode 600"; exit 1; }
+          getent passwd zeal
+          /usr/local/bin/zeal-headless --version
+          systemd-analyze verify /etc/systemd/system/zeal-headless.service
+          # Again: install keeps the config and passes; upgrade replaces the binary;
+          # uninstall --purge leaves only /var/lib/zeal.
+          ./install-headless.sh install
+          ./install-headless.sh upgrade
+          ./install-headless.sh uninstall --purge
+          for gone in /usr/local/bin/zeal-headless /etc/systemd/system/zeal-headless.service /etc/zeal; do
+            test ! -e "${gone}" || { echo "::error::uninstall --purge left ${gone}"; exit 1; }
+          done
+          ! getent passwd zeal || { echo "::error::uninstall --purge left the zeal user"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headless-x86_64-unknown-linux-gnu
+          path: headless-dist/zeal-headless-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3

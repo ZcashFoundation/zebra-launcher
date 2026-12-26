@@ -513,19 +513,13 @@ jobs:
       - name: Check the glibc floor
         run: scripts/check-glibc.sh --floor "${GLIBC_FLOOR}" "target/${TARGET}/release/zeal-headless"
 
+      # Reproducible (sorted, owners 0:0, mtimes at the tagged commit's time, fixed modes,
+      # gzip -n); refuses a binary that embedded no UI. bundle.yml packs and installs
+      # one every week with the same script.
       - name: Pack the tarball
         run: |
-          set -euo pipefail
-          dir="zeal-headless-${VERSION}-${TARGET}"
-          mkdir -p "${dir}"
-          cp "target/${TARGET}/release/zeal-headless" dist/zeal-headless.service dist/install-headless.sh \
-            dist/headless.example.toml docs/HEADLESS.md "${dir}/"
-          "${dir}/zeal-headless" --version
-          if ! "${dir}/zeal-headless" --version | grep -qE '^ui [0-9a-f]{16}$'; then
-            echo "::error::zeal-headless embedded no UI: its --version says placeholder"
-            exit 1
-          fi
-          tar -czf "${dir}.tar.gz" "${dir}"
+          scripts/pack-headless.sh --target "${TARGET}" --version "${VERSION}" \
+            --binary "target/${TARGET}/release/zeal-headless" --out .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
