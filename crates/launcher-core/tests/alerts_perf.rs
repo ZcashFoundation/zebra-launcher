@@ -225,7 +225,11 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
         let ready = |latest: &Arc<launcher_core::recorder::Latest>| {
             latest.get(a.as_str()).is_some_and(|recent| recent.now.rd)
         };
-        latest.wait_for(ready).await.expect("the Recorder runs").clone()
+        latest
+            .wait_for(ready)
+            .await
+            .expect("the Recorder runs")
+            .clone()
     })
     .await;
     let syncing = latest.get(d.as_str()).expect("the syncing node's rows");
