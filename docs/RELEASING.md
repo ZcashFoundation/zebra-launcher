@@ -48,8 +48,10 @@ custody are in [SECURITY.md](SECURITY.md).
 ## Release-day runbook
 
 Allow longer than the old single-sidecar release: three channel matrices and offline docs
-precede packaging. Warm caches and parallel channel jobs reduce wall time; cold macOS or
-Windows Zebra builds can dominate it. Record timings from the first three-channel run.
+precede packaging. The release restores no cache, so every source-built zebrad (macOS,
+Windows, nightly) is a cold build (30–60 minutes each, [SIDECARS.md](SIDECARS.md)); the channel jobs
+run in parallel, but those builds can dominate the wall time. Record timings from the first
+three-channel run.
 
 1. **Tag** the merged commit:
 
@@ -426,7 +428,8 @@ The minisign updater key is generated, escrowed and rotated as described in
 ## Cost and timing
 
 The old single-sidecar estimate was 120–180 runner minutes and 40–60 min wall clock with
-warm caches. Three channel matrices and documentation generation increase runner time and
-installer size, although the channel matrices run in parallel. Replace these figures with
+warm caches. The release now builds its sidecars without caches (`cache: false`), and three
+channel matrices and documentation generation increase runner time and installer size,
+although the channel matrices run in parallel. Replace these figures with
 measurements from the first real three-channel runs; use a longer timeout for cold macOS
 or Windows Zebra builds.

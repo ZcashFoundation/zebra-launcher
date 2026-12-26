@@ -29,6 +29,11 @@
 # The `targets` input (comma-separated triples, empty for all five) selects
 # targets in every mode through scripts/select-targets.sh.
 #
+# Source builds (macOS, Windows, nightly and development) restore and save a
+# Swatinem/rust-cache build cache unless the `cache` input is false.
+# release.yml passes false, so a released sidecar is compiled from scratch and
+# no cache written by an earlier run can change it.
+#
 # Callers must grant `contents: read`, `id-token: write` and
 # `attestations: write`. The `version` and `commit` outputs are the resolved,
 # validated zebrad version and Zebra commit for the selected channel; callers
@@ -65,6 +70,11 @@ on:
         required: false
         type: string
         default: ""
+      cache:
+        description: restore and save the Rust build cache of source builds (release.yml passes false, so released sidecars are compiled from scratch)
+        required: false
+        type: boolean
+        default: true
     outputs:
       channel:
         description: the zebrad channel the sidecars were built from
@@ -109,6 +119,11 @@ on:
         required: false
         type: string
         default: ""
+      cache:
+        description: restore and save the Rust build cache of source builds (release.yml passes false, so released sidecars are compiled from scratch)
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -394,7 +409,7 @@ jobs:
         run: rustup toolchain install --profile minimal --no-self-update
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: needs.version.outputs.source == 'true'
+        if: needs.version.outputs.source == 'true' && inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}
@@ -518,6 +533,7 @@ jobs:
           repo-token: ${{ github.token }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}
@@ -644,6 +660,7 @@ jobs:
           repo-token: ${{ github.token }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}

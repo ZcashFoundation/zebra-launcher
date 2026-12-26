@@ -23,8 +23,12 @@
 #   summary      smoke-test checklist from docs/RELEASING.md in the run summary
 #
 # Untrusted dependency code (build scripts, proc macros) runs only in `build`
-# and `headless`, which have no secrets and read-only contents. No job restores a cache: the
-# signed bundle is made from binaries compiled from scratch in this run.
+# and `headless`, which have no secrets and read-only contents. No job restores
+# a cache: the three sidecars calls pass `cache: false`, so the source-built
+# zebrad binaries (macOS, Windows, nightly) are compiled from scratch too, and
+# the signed bundle is made only from binaries compiled in this run. Those
+# sidecar jobs take longer than in the cached bundle.yml dry run: each is a
+# cold zebrad release build, which must fit the jobs' 90-minute timeouts.
 #
 # Downloads in bundle_sign. tauri-cli is sha256-pinned in
 # .github/tool-versions.env, but tauri-cli's bundler (tauri-bundler 2.10.4 for
@@ -306,6 +310,7 @@ jobs:
     uses: ./.github/workflows/zebrad-sidecars.yml
     with:
       channel: stable
+      cache: false
 
   sidecars-beta:
     name: Beta zebrad sidecars
@@ -317,6 +322,7 @@ jobs:
     uses: ./.github/workflows/zebrad-sidecars.yml
     with:
       channel: beta
+      cache: false
 
   sidecars-nightly:
     name: Nightly zebrad sidecars
@@ -328,6 +334,7 @@ jobs:
     uses: ./.github/workflows/zebrad-sidecars.yml
     with:
       channel: nightly
+      cache: false
 
   docs:
     name: Offline Zebra documentation
