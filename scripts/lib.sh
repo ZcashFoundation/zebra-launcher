@@ -2,8 +2,8 @@
 # Helpers shared by the sidecar and version scripts (fetch-zebrad-linux.sh,
 # build-zebrad.sh, dev-sidecar.sh, check-versions.sh, bump-zebrad.sh,
 # install-sidecars.sh) and by the `run:` steps of the workflows
-# (zebrad-sidecars.yml, zebrad-watch.yml, bundle.yml). Source it after defining `die MESSAGE...`, which
-# must print the message and exit non-zero.
+# (release.yml, zebrad-sidecars.yml, zebrad-watch.yml, bundle.yml). Source it after
+# defining `die MESSAGE...`, which must print the message and exit non-zero.
 #
 # The functions that print a value are meant for `x="$(fn ...)"` under
 # `set -e`: when they call die inside the command substitution, the assignment
