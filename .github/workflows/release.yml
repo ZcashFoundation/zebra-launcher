@@ -518,7 +518,8 @@ jobs:
           set -euo pipefail
           dir="zeal-headless-${VERSION}-${TARGET}"
           mkdir -p "${dir}"
-          cp "target/${TARGET}/release/zeal-headless" dist/zeal-headless.service docs/HEADLESS.md "${dir}/"
+          cp "target/${TARGET}/release/zeal-headless" dist/zeal-headless.service dist/install-headless.sh \
+            dist/headless.example.toml docs/HEADLESS.md "${dir}/"
           "${dir}/zeal-headless" --version
           if ! "${dir}/zeal-headless" --version | grep -qE '^ui [0-9a-f]{16}$'; then
             echo "::error::zeal-headless embedded no UI: its --version says placeholder"

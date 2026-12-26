@@ -106,6 +106,22 @@ offers to delete app data, which covers the default data dir. A data dir you cho
 yourself stays. The uninstaller's exact wording has not been checked on an installed
 bundle.
 
+## zeal-headless
+
+From the folder a release tarball unpacks to ([HEADLESS.md](HEADLESS.md#uninstall), which has
+the same steps by hand):
+
+```sh
+sudo ./install-headless.sh uninstall            # the service, its unit and override, the binary
+sudo ./install-headless.sh uninstall --purge    # also /etc/zeal (config, secrets.env) and the zeal user
+```
+
+Neither deletes the data folder, `/var/lib/zeal` under the unit (`data_dir` or
+`~/.local/share/zeal-headless` when run by hand): every node's chain data in `nodes/<id>`,
+hundreds of GB on Mainnet, the downloaded releases, the stored history, and `launcher.json`
+(with its `launcher.json.v<N>` copies), which holds the config's webhook URLs. Delete it by hand
+once the service is stopped: `sudo rm -r /var/lib/zeal`.
+
 ## Leftovers from development builds
 
 Development builds of Zeal had public services: a light client server behind a TLS front

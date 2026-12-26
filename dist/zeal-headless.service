@@ -1,9 +1,12 @@
-# zeal-headless under systemd (docs/HEADLESS.md, "systemd"). Install, from the folder the
-# release tarball unpacks to (zeal-headless-<version>-<target>):
-#   sudo install -m 755 zeal-headless /usr/local/bin/
-#   sudo install -m 644 zeal-headless.service /etc/systemd/system/
-#   sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
+# zeal-headless under systemd (docs/HEADLESS.md, "systemd"). From the folder the release
+# tarball unpacks to (zeal-headless-<version>-<target>), install-headless.sh adds the zeal user,
+# this unit, the binary, /etc/zeal/headless.toml (from headless.example.toml, only when missing)
+# and /etc/zeal/secrets.env (mode 600, only when missing), then checks the config:
+#   sudo ./install-headless.sh install
 #   sudo systemctl enable --now zeal-headless
+# Later: `sudo ./install-headless.sh upgrade` from a newer tarball, and
+# `sudo ./install-headless.sh uninstall [--purge]`, which never deletes /var/lib/zeal.
+# Local changes go in an override (`systemctl edit zeal-headless`), which an upgrade keeps.
 [Unit]
 Description=Zeal headless node monitor
 Documentation=https://github.com/ZcashFoundation/zebra-launcher/blob/main/docs/HEADLESS.md

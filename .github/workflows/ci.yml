@@ -182,7 +182,7 @@ jobs:
           echo "${bin}" >> "${GITHUB_PATH}"
           "${bin}/shellcheck" --version
           "${bin}/actionlint" -version
-      - run: shellcheck scripts/*.sh docs/observability/*.sh
+      - run: shellcheck scripts/*.sh dist/*.sh docs/observability/*.sh
       - run: actionlint
 
   # The contract tests against the real, pinned zebrad
