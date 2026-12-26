@@ -388,10 +388,10 @@ jobs:
           REQUIRE_ATTESTATION: "1"
         run: scripts/fetch-zebrad-linux.sh --version "${VERSION}" --commit "${COMMIT}" --target "${TARGET}" --out "${SIDECAR}"
 
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+      # protoc at the sha256-pinned release of .github/tool-versions.env.
+      - name: Install protoc (source build)
         if: needs.version.outputs.source == 'true'
-        with:
-          repo-token: ${{ github.token }}
+        run: scripts/install-protoc.sh
 
       # Fetched before rust-cache so the cache sees Zebra's Cargo.lock. A full
       # commit SHA makes build-zebrad.sh verify the checkout for both nightly
@@ -527,10 +527,10 @@ jobs:
         run: rustup toolchain install --profile minimal
 
       # Xcode's command line tools on the runner provide clang and libclang;
-      # cmake is preinstalled.
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          repo-token: ${{ github.token }}
+      # cmake is preinstalled. protoc is the sha256-pinned release of
+      # .github/tool-versions.env.
+      - name: Install protoc
+        run: scripts/install-protoc.sh
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache
@@ -655,9 +655,10 @@ jobs:
         working-directory: zebra-src
         run: rustup toolchain install --profile minimal
 
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          repo-token: ${{ github.token }}
+      # The sha256-pinned protoc of .github/tool-versions.env, through Git Bash.
+      - name: Install protoc
+        shell: bash
+        run: scripts/install-protoc.sh
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache

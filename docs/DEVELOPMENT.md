@@ -349,8 +349,8 @@ Use instead:
 
 Dependabot bumps the crates (the `tauri` and `wasm` groups in
 [`.github/dependabot.yml`](../.github/dependabot.yml)) but not the CLI tools CI downloads:
-tauri-cli, trunk, wasm-bindgen and wasm-opt (binaryen), and the linters shellcheck and
-actionlint, pinned with a sha256 per platform in
+tauri-cli, trunk, wasm-bindgen and wasm-opt (binaryen), the linters shellcheck and
+actionlint, and protoc for the zebrad source builds, pinned with a sha256 per platform in
 [`.github/tool-versions.env`](../.github/tool-versions.env). A Dependabot PR
 that moves the `wasm-bindgen` crate fails `scripts/check-versions.sh` until
 `WASM_BINDGEN_VERSION` follows it, and a `tauri` minor bump needs a matching tauri-cli.
@@ -362,7 +362,7 @@ scripts/refresh-tool-pins.sh wasm-bindgen 0.2.130          # dry run: prints the
 scripts/refresh-tool-pins.sh --write wasm-bindgen 0.2.130  # rewrites the version and hashes
 ```
 
-It takes `wasm-bindgen`, `binaryen`, `tauri-cli`, `trunk`, `shellcheck` or `actionlint`
+It takes `wasm-bindgen`, `binaryen`, `tauri-cli`, `trunk`, `shellcheck`, `actionlint` or `protoc`
 and a version, downloads the release asset for every platform the file already pins,
 hashes it, and, with `gh`
 installed, checks each hash against the `digest` GitHub reports for the asset; it writes

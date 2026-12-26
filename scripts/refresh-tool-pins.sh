@@ -23,16 +23,18 @@
 #   ShellCheck    koalaman/shellcheck, tag v<version>, shellcheck-v<version>.<os>.<arch>.tar.xz
 #   actionlint    rhysd/actionlint, tag v<version>,
 #                 actionlint_<version>_<os>_<amd64|arm64>.tar.gz
+#   protoc        protocolbuffers/protobuf, tag v<version>,
+#                 protoc-<version>-<linux-x86_64|linux-aarch_64|osx-x86_64|osx-aarch_64|win64>.zip
 # (ShellCheck is capitalised above because a comment that starts with the
 # word shellcheck is read as a directive.)
-# These are the URLs .github/actions/setup-tauri and the lint job of ci.yml
-# download; keep them in step.
+# These are the URLs .github/actions/setup-tauri, the lint job of ci.yml and
+# scripts/install-protoc.sh download; keep them in step.
 #
 # Exits 1 if a download fails or a hash differs from GitHub's digest.
 # Requires: bash, curl, sed, awk, sha256sum or shasum; gh for the digest check.
 #
 # Usage: scripts/refresh-tool-pins.sh [--root DIR] [--write] TOOL VERSION
-#   TOOL     wasm-bindgen, binaryen, tauri-cli, trunk, shellcheck or actionlint
+#   TOOL     wasm-bindgen, binaryen, tauri-cli, trunk, shellcheck, actionlint or protoc
 #   VERSION  the release version, as the *_VERSION line takes it
 #   --write  update .github/tool-versions.env (default: dry run)
 #   --root   the repository to change (default: this script's repository)
@@ -73,7 +75,8 @@ case "${tool}" in
     trunk) prefix=TRUNK; repo=trunk-rs/trunk; tag="v${version}" ;;
     shellcheck) prefix=SHELLCHECK; repo=koalaman/shellcheck; tag="v${version}" ;;
     actionlint) prefix=ACTIONLINT; repo=rhysd/actionlint; tag="v${version}" ;;
-    *) die "unknown tool '${tool}': use wasm-bindgen, binaryen, tauri-cli, trunk, shellcheck or actionlint" ;;
+    protoc) prefix=PROTOC; repo=protocolbuffers/protobuf; tag="v${version}" ;;
+    *) die "unknown tool '${tool}': use wasm-bindgen, binaryen, tauri-cli, trunk, shellcheck, actionlint or protoc" ;;
 esac
 
 # asset_name PLATFORM: the release asset for a platform as tool-versions.env
@@ -104,6 +107,17 @@ asset_name() {
                 x86_64-linux) printf 'actionlint_%s_linux_amd64.tar.gz\n' "${version}" ;;
                 aarch64-linux) printf 'actionlint_%s_linux_arm64.tar.gz\n' "${version}" ;;
                 *) die "no actionlint asset name for ${platform}" ;;
+            esac
+            ;;
+        # protoc's keys are <ARCH>_<OS> too; the release spells them its own way.
+        protoc)
+            case "${platform}" in
+                x86_64-linux) printf 'protoc-%s-linux-x86_64.zip\n' "${version}" ;;
+                aarch64-linux) printf 'protoc-%s-linux-aarch_64.zip\n' "${version}" ;;
+                x86_64-macos) printf 'protoc-%s-osx-x86_64.zip\n' "${version}" ;;
+                aarch64-macos) printf 'protoc-%s-osx-aarch_64.zip\n' "${version}" ;;
+                x86_64-windows) printf 'protoc-%s-win64.zip\n' "${version}" ;;
+                *) die "no protoc asset name for ${platform}" ;;
             esac
             ;;
     esac
