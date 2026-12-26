@@ -91,6 +91,7 @@ jobs:
       prerelease: ${{ steps.versions.outputs.prerelease }}
       require_updater: ${{ steps.updater.outputs.require_updater }}
       matrix: ${{ steps.targets.outputs.matrix }}
+      linux_matrix: ${{ steps.targets.outputs.linux_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,15 +124,43 @@ jobs:
           echo "Zeal ${version}, prerelease: ${prerelease}" >> "${GITHUB_STEP_SUMMARY}"
 
       # The five-target matrix, from .github/targets.json through the same
-      # script as bundle.yml (no `targets` input here: a release builds all).
+      # script as bundle.yml (no `targets` input here: a release builds all),
+      # and its Linux entries for the headless job.
       - id: targets
         name: Read the target matrix
         shell: bash
         run: |
           set -euo pipefail
           matrix="$(scripts/select-targets.sh)"
+          linux_matrix="$(scripts/select-targets.sh --family linux)"
           echo "${matrix}"
-          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+          echo "${linux_matrix}"
+          {
+            echo "matrix=${matrix}"
+            echo "linux_matrix=${linux_matrix}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # A beta or nightly pin that is not newer than stable is valid, but the
+      # app offers that channel as unavailable; its sidecars are still built
+      # and shipped (tauri-build needs every externalBin). The comparison is
+      # check-versions.sh's (semver_newer in scripts/lib.sh).
+      - name: Warn about unavailable zebrad channels
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=scripts/lib.sh
+          . scripts/lib.sh
+          stable="$(read_pin ZEBRAD_VERSION)"
+          for channel in BETA NIGHTLY; do
+            pin="$(read_pin "ZEBRAD_${channel}_VERSION")"
+            status=0
+            semver_newer "${pin}" "${stable}" || status=$?
+            case "${status}" in
+              0) ;;
+              1) echo "::warning::ZEBRAD_${channel}_VERSION ${pin} is not newer than ZEBRAD_VERSION ${stable}: the app shows this channel as unavailable, but its sidecars are still built and shipped" ;;
+              *) ;; # an invalid pin: "Check tool versions" fails on it
+            esac
+          done
 
       # The one place that decides whether this release must ship updater
       # artifacts (.sig files and latest.json): tauri.conf.json's
@@ -187,7 +216,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # draft: one draft release, created once, so parallel jobs cannot race to
-  # create duplicates. Re-runs reuse the existing draft.
+  # create duplicates. Re-runs reuse the draft and refresh its title and notes.
   # ---------------------------------------------------------------------------
   draft:
     name: Create the draft release
@@ -271,6 +300,7 @@ jobs:
               | jq -s --arg tag "${TAG}" '[.[][] | select(.tag_name == $tag)]'
           }
           found="$(find_release)"
+          created=false
           if [ "$(jq length <<< "${found}")" -eq 0 ]; then
             args=(--draft --verify-tag
               --title "Zeal ${VERSION} (zebrad ${ZEBRAD_VERSION})"
@@ -279,6 +309,7 @@ jobs:
               args+=(--prerelease)
             fi
             gh release create "${TAG}" "${args[@]}"
+            created=true
             found="$(find_release)"
           fi
           if [ "$(jq length <<< "${found}")" -ne 1 ]; then
@@ -288,6 +319,14 @@ jobs:
           if [ "$(jq -r '.[0].draft' <<< "${found}")" != true ]; then
             echo "::error::the release for ${TAG} is already published; refusing to modify it"
             exit 1
+          fi
+          # A rerun reuses the draft: refresh its title, notes and prerelease
+          # flag, which may have changed since it was created.
+          if [ "${created}" = false ]; then
+            gh release edit "${TAG}" \
+              --title "Zeal ${VERSION} (zebrad ${ZEBRAD_VERSION})" \
+              --notes-file "${RUNNER_TEMP}/notes.md" \
+              --prerelease="${PRERELEASE}"
           fi
           {
             echo "release_id=$(jq -r '.[0].id' <<< "${found}")"
@@ -449,7 +488,7 @@ jobs:
           name: build-${{ matrix.target }}
           path: staged/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
       # The UI once more, alone, for the headless job's website: built once, here.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -458,17 +497,19 @@ jobs:
           name: ui-dist
           path: staged/ui-dist/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # headless: UNPRIVILEGED compile of zeal-headless, Linux only. No secrets,
   # read-only token, no caches; `manifest` adds the tarballs to the draft.
   # It embeds the UI the build job's x86_64 Linux leg built (`ui-dist`), so
-  # it starts after the build matrix.
+  # it starts after the build matrix, even when a macOS or Windows leg failed
+  # (the ui-dist download fails if the x86_64 Linux leg did).
   # ---------------------------------------------------------------------------
   headless:
     name: zeal-headless (${{ matrix.target }})
     needs: [verify, build]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
     timeout-minutes: 60
@@ -476,12 +517,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+      matrix: ${{ fromJSON(needs.verify.outputs.linux_matrix) }}
     defaults:
       run:
         shell: bash
@@ -533,7 +569,7 @@ jobs:
           name: headless-${{ matrix.target }}
           path: zeal-headless-*.tar.gz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # bundle_sign: PRIVILEGED. Environment `release` (required reviewer, self-
