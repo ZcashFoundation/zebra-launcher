@@ -1,7 +1,7 @@
-//! The header row of a launcher that runs several nodes, in place of the tab bar: on a node's
-//! pages, the node (its status, name, kind, channel and network) and its tabs; on the overview
-//! and the Performance page, the page's name and the network; on the launcher's own pages, the
-//! page's name.
+//! The header row beside the sidebar, for any number of nodes: on a node's pages, the node (its
+//! status, name, kind, channel and network) and its tabs; on the overview and the Performance
+//! page, the page's name and the network; on the launcher's own pages, the page's name. The
+//! launcher's version and Sign out end it.
 
 use leptos::prelude::*;
 
@@ -9,10 +9,10 @@ use crate::{
     app::{AppState, Tab},
     backend,
     components::{
-        nav::{focus_tab, network_class, tab_for_key_in},
+        nav::{badge_class, focus_tab, is_mac, network_class, tab_for_key_in},
         zebrad_channel::ProgramChip,
     },
-    format::version_tag,
+    format::{shortcut_label, version_tag},
     node_summary::summarize,
     pages::sign_in::SignOut,
 };
@@ -42,6 +42,7 @@ fn bundled(node: &crate::node_state::NodeState) -> bool {
 pub fn HerdHeader() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
+    let mac = is_mac();
     // A node without a Docs tab shows its dashboard when picked from it.
     Effect::new(move |_| {
         let tabs = node_tabs(bundled(&state.node()));
@@ -107,10 +108,24 @@ pub fn HerdHeader() -> impl IntoView {
                                     aria-selected=move || selected().to_string()
                                     aria-controls=tab.page_id()
                                     tabindex=move || if selected() { "0" } else { "-1" }
+                                    title=tab.number().map(|number| shortcut_label(number, mac))
                                     on:click=move |_| state.tab.set(tab)
                                     on:keydown=keydown
                                 >
                                     {tab.label()}
+                                    {move || {
+                                        tab.badge(&state).map(|badge| {
+                                            view! {
+                                                <span
+                                                    class=badge_class(badge)
+                                                    role="img"
+                                                    aria-label=badge.label()
+                                                >
+                                                    {badge.text()}
+                                                </span>
+                                            }
+                                        })
+                                    }}
                                 </button>
                             }
                         })

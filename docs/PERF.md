@@ -309,7 +309,7 @@ Every answer also carries the summary, the headline, the tables and the latest b
 KB with 4 nodes, 20 KB with 8 (estimates).
 
 The desktop's page (`ui/src/pages/performance.rs`) is a sidebar entry under the Overview,
-offered with several nodes, outside the tab bar's eight, so Ctrl+1–8 keep their pages. It shows
+offered while the network shown has two nodes or more, at Ctrl+2. It shows
 the network the window shows, whose chip its header has, as the overview's, and the
 sidebar's network switch picks it. While it is on screen in a shown window it asks at once and every
 30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is

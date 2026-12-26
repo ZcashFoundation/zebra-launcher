@@ -1,7 +1,7 @@
-//! The sidebar of a launcher that runs several nodes (docs/MULTI-NODE.md): a Mainnet and a
-//! Testnet tab that scope the whole window to one network, the overview and the Performance
-//! page, that network's nodes with a status dot and one fact each, adding a node, and the pages
-//! that are not about one node. With a single node the shell keeps its tab bar instead.
+//! The sidebar, for any number of nodes (docs/MULTI-NODE.md): a tab for each network with
+//! nodes, which scopes the whole window to it, the overview and, with two nodes or more there,
+//! the Performance page, that network's nodes with a status dot and one fact each, adding a
+//! node, and the pages that are not about one node.
 
 use launcher_types::{Network, NodeInfo};
 use leptos::prelude::*;
@@ -10,7 +10,8 @@ use crate::{
     app::{AppState, Tab},
     backend,
     charts::widgets::focus_sibling,
-    components::zebrad_channel::{ProgramChip, program_tag},
+    components::{nav::badge_class, zebrad_channel::program_tag},
+    format::shortcut_label,
     herd_view,
     node_state::NodeState,
     node_summary::summarize,
@@ -19,8 +20,14 @@ use crate::{
 /// The networks in the order the sidebar lists them.
 const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 
+/// Whether the sidebar lists `network`'s tab: when it has nodes, or is the one shown (no node at
+/// all). A network without nodes is reached by adding one there.
+fn lists_network(count: usize, shown: bool) -> bool {
+    count > 0 || shown
+}
+
 /// The network `by` places from `network` in the sidebar's order, wrapping around: where the
-/// arrow keys move the network choice.
+/// arrow keys move the network choice, if that network's tab is listed ([`lists_network`]).
 fn step_network(network: Network, by: i32) -> Network {
     let len = NETWORKS.len() as i32;
     let index = NETWORKS
@@ -70,18 +77,33 @@ const SETTINGS_ICON: &str = "M8 5.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 1 1 0-5zM8 1.5v2
 #[component]
 pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
     let state = AppState::get();
-    let page_item = move |tab: Tab, label: &'static str, icon: &'static str| {
+    let mac = crate::components::nav::is_mac();
+    // The page's name, and its shortcut if it has one ([`Tab::number`]).
+    let tooltip = move |tab: Tab| match tab.number() {
+        Some(number) => format!("{} ({})", tab.label(), shortcut_label(number, mac)),
+        None => tab.label().to_owned(),
+    };
+    let page_item = move |tab: Tab, icon: &'static str| {
         view! {
             <button
                 type="button"
                 class="side-item side-page"
                 class:active=move || state.tab.get() == tab
                 aria-current=move || (state.tab.get() == tab).then_some("page")
-                title=label
+                title=tooltip(tab)
                 on:click=move |_| state.tab.set(tab)
             >
                 {page_icon(icon)}
-                <span class="side-label">{label}</span>
+                <span class="side-label">{tab.label()}</span>
+                {move || {
+                    tab.badge(&state).map(|badge| {
+                        view! {
+                            <span class=badge_class(badge) role="img" aria-label=badge.label()>
+                                {badge.text()}
+                            </span>
+                        }
+                    })
+                }}
             </button>
         }
     };
@@ -135,10 +157,17 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
             title
         };
         let glyph = move || herd_view::glyph(herd().as_ref());
+        let listed = move |network: Network| {
+            lists_network(
+                state.nodes_on(network).len(),
+                state.network.get() == network,
+            )
+        };
         view! {
             <button
                 type="button"
                 role="radio"
+                hidden=move || !listed(network)
                 class="net-tab"
                 class:net-tab-testnet=network == Network::Testnet
                 class:active=selected
@@ -154,8 +183,11 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                         _ => return,
                     };
                     event.prevent_default();
-                    state.network.set(step_network(network, by));
-                    focus_sibling(&event, by);
+                    let next = step_network(network, by);
+                    if next != network && listed(next) {
+                        state.network.set(next);
+                        focus_sibling(&event, by);
+                    }
                 }
             >
                 <span class="net-tab-name">{network.as_str()}</span>
@@ -186,16 +218,17 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 class="side-item side-page"
                 class:active=move || state.tab.get() == Tab::Overview
                 aria-current=move || (state.tab.get() == Tab::Overview).then_some("page")
-                title="Overview"
+                title=tooltip(Tab::Overview)
                 on:click=move |_| state.tab.set(Tab::Overview)
             >
                 {page_icon(OVERVIEW_ICON)}
                 <span class="side-label">"Overview"</span>
                 <span class="side-fact" title="Nodes running">{running}</span>
             </button>
+            // Two nodes or more on the network to compare ([`Tab::or_home`]).
             {move || {
-                let offered = Tab::Performance.offered(state.herd());
-                offered.then(|| page_item(Tab::Performance, "Performance", PERFORMANCE_ICON))
+                let compared = state.scoped_nodes().len() >= 2;
+                compared.then(|| page_item(Tab::Performance, PERFORMANCE_ICON))
             }}
             {list}
             {backend::can_write().then(|| view! {
@@ -211,9 +244,18 @@ pub fn Sidebar(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 </button>
             })}
             <div class="side-spacer"></div>
-            {Tab::Grafana.visible(backend::get()).then(|| page_item(Tab::Grafana, "Grafana", GRAFANA_ICON))}
-            {page_item(Tab::Settings, "Settings", SETTINGS_ICON)}
+            {Tab::Grafana.visible(backend::get()).then(|| page_item(Tab::Grafana, GRAFANA_ICON))}
+            {page_item(Tab::Settings, SETTINGS_ICON)}
         </nav>
+    }
+}
+
+/// What a node's problem badge counts: its warnings and errors since its Logs page was looked
+/// at ([`NodeState::unseen_problems`]).
+fn problems_title(count: u32) -> String {
+    match count {
+        1 => "1 warning or error since you looked at its logs".to_owned(),
+        count => format!("{count} warnings or errors since you looked at its logs"),
     }
 }
 
@@ -249,10 +291,8 @@ fn NodeItem(node: NodeState) -> impl IntoView {
         }
         // The warnings and errors since its Logs page was looked at
         // ([`NodeState::unseen_problems`]).
-        match unseen() {
-            0 => {}
-            1 => text.push_str(" · 1 warning or error since you looked"),
-            count => text.push_str(&format!(" · {count} warnings or errors since you looked")),
+        if unseen() > 0 {
+            text.push_str(&format!(" · {}", problems_title(unseen())));
         }
         text
     };
@@ -270,14 +310,7 @@ fn NodeItem(node: NodeState) -> impl IntoView {
                 class=move || format!("status-dot {}", summary.with(|s| s.tone.class()))
                 aria-hidden="true"
             ></span>
-            <span class="side-label">
-                <span class="side-node-name">{move || node.info.with(short_name)}</span>
-                {move || {
-                    node.info.with(|info| {
-                        view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
-                    })
-                }}
-            </span>
+            <span class="side-label">{move || node.info.with(short_name)}</span>
             <span class="side-fact">
                 {move || summary.with(|s| s.short.clone())}
             </span>
@@ -286,7 +319,11 @@ fn NodeItem(node: NodeState) -> impl IntoView {
                 (count > 0)
                     .then(|| {
                         view! {
-                            <span class="tab-badge tab-badge-count" aria-hidden="true">
+                            <span
+                                class="tab-badge tab-badge-count"
+                                title=problems_title(count)
+                                aria-hidden="true"
+                            >
                                 {count}
                             </span>
                         }
@@ -332,6 +369,30 @@ mod tests {
         // Past either end, the choice wraps.
         assert_eq!(step_network(Testnet, 1), Mainnet);
         assert_eq!(step_network(Mainnet, -1), Testnet);
+    }
+
+    /// Simplify review: a network without nodes had a tab of its own, which showed an empty
+    /// overview; a node is added there from Add node.
+    #[test]
+    fn only_a_network_with_nodes_or_the_one_shown_has_a_tab() {
+        assert!(lists_network(2, false));
+        assert!(
+            lists_network(0, true),
+            "a server with no node shows its empty overview"
+        );
+        assert!(!lists_network(0, false));
+    }
+
+    #[test]
+    fn the_problem_badge_says_what_it_counts() {
+        assert_eq!(
+            problems_title(1),
+            "1 warning or error since you looked at its logs"
+        );
+        assert_eq!(
+            problems_title(3),
+            "3 warnings or errors since you looked at its logs"
+        );
     }
 
     #[test]

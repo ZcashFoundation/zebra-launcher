@@ -1,6 +1,5 @@
-/* Several nodes (docs/MULTI-NODE.md): the sidebar that replaces the tab bar, the node
-   header, the overview and the add-node dialog. A single node shows none of it except the
-   Testnet band, which marks a lone Testnet node too. */
+/* The shell for any number of nodes (docs/MULTI-NODE.md): the sidebar, the node header, the
+   overview and the add-node dialog. */
 
 /* The sidebar: brand, the network choice, overview, that network's nodes, add, then the
    launcher's own pages. */
@@ -52,7 +51,7 @@
   color: var(--text);
 }
 
-/* The chosen network is underlined like the tab bar's active tab. Its label stays on the
+/* The chosen network is underlined like the node header's active tab. Its label stays on the
    sidebar's --panel, where --warn reaches 4.5:1 in both sets. */
 .net-tab.active {
   color: var(--text);
@@ -140,6 +139,21 @@
   font-size: 12px;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
+}
+
+/* A node's name comes first: its fact takes only the room the name leaves, and ellipsizes
+   before the name does. */
+.side-node .side-label {
+  flex: 0 1 auto;
+}
+
+.side-node .side-fact {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
 }
 
 .side-group {
@@ -260,8 +274,7 @@
   }
 }
 
-/* The node header: the node and its tabs, or the page's name. As tall as the tab bar it
-   replaces, with or without tabs. */
+/* The node header: the node and its tabs, or the page's name. As tall with or without tabs. */
 
 .herd-header {
   min-height: 44px;

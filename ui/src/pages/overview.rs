@@ -267,12 +267,6 @@ fn alert_rows(doc: &StatusDoc, network: Network) -> Vec<(String, String)> {
     doc.alerts.iter().rev().filter(about).map(row).collect()
 }
 
-/// The tab the alert list is on: the Overview, or the Dashboard when the shell has one node,
-/// and so no Overview.
-fn alerts_tab(herd: bool) -> Tab {
-    if herd { Tab::Overview } else { Tab::Dashboard }
-}
-
 /// The status document, asked for at once and every [`DOC_EVERY`] while `wanted`.
 fn status_doc(wanted: Memo<Option<()>>) -> RwSignal<Option<StatusDoc>> {
     let state = AppState::get();
@@ -296,15 +290,10 @@ fn status_doc(wanted: Memo<Option<()>>) -> RwSignal<Option<StatusDoc>> {
     doc
 }
 
-/// The newest alerts (docs/ALERTS.md) about the network shown, from `doc`, or from the status
-/// document it asks for itself while its tab ([`alerts_tab`]) is on screen.
+/// The newest alerts (docs/ALERTS.md) about the network shown, from the Overview's `doc`.
 #[component]
-pub(crate) fn AlertList(
-    #[prop(optional)] doc: Option<RwSignal<Option<StatusDoc>>>,
-) -> impl IntoView {
+fn AlertList(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
     let state = AppState::get();
-    let shown = move || state.tab.get() == alerts_tab(state.herd()) && state.shown.get();
-    let doc = doc.unwrap_or_else(|| status_doc(Memo::new(move |_| shown().then_some(()))));
     let rows = move || doc.with(|doc| Some(alert_rows(doc.as_ref()?, state.network.get())));
     let row = |(at, text)| view! { <li><span class="muted">{at}</span>" "{text}</li> };
     view! {
@@ -421,12 +410,6 @@ mod tests {
 
     use super::*;
 
-    /// A shell with one node has no Overview, so its alerts are on its Dashboard.
-    #[test]
-    fn the_alert_list_is_on_a_tab_the_shell_shows() {
-        assert_eq!(alerts_tab(false), Tab::Dashboard);
-        assert_eq!(alerts_tab(true), Tab::Overview);
-    }
     use crate::api::ApiError;
 
     /// A node named after its `id`, in `phase`.

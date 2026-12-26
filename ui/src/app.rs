@@ -1,4 +1,4 @@
-//! The app shell: shared state, backend subscriptions, the header or the sidebar, the pages
+//! The app shell: shared state, backend subscriptions, the sidebar and the header, the pages
 //! and the first-run wizard.
 
 use std::time::{Duration, SystemTime};
@@ -22,7 +22,6 @@ use crate::{
     components::{
         add_node::AddNode,
         herd_header::HerdHeader,
-        nav::Nav,
         sidebar::Sidebar,
         stale_banner::StaleBanner,
         status_strip::StatusStrip,
@@ -56,8 +55,9 @@ use crate::{
     web,
 };
 
-/// The pages: the eight of the tab bar, and the overview and the Performance page of a launcher
-/// that runs several nodes, which the sidebar and the node header show instead of the tab bar.
+/// The pages: the overview and the Performance page of the network shown, the selected node's
+/// pages under the node header, and Grafana and Settings at the foot of the sidebar
+/// (docs/MULTI-NODE.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
@@ -101,15 +101,17 @@ impl Badge {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    /// The pages with a keyboard shortcut, in the sidebar's order: Ctrl (or Cmd) plus 1 shows
+    /// the first ([`Tab::number`]). Grafana and Settings, at the sidebar's foot, have none.
+    pub const SHORTCUTS: [Tab; 8] = [
+        Tab::Overview,
+        Tab::Performance,
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
-        Tab::Grafana,
         Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
-        Tab::Settings,
     ];
 
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
@@ -127,28 +129,23 @@ impl Tab {
         Tab::NODE.contains(&self)
     }
 
-    /// Whether the shell offers the page: the overview and the Performance page compare a
-    /// network's nodes, so only a shell with several nodes (`herd`) has them.
-    pub fn offered(self, herd: bool) -> bool {
-        herd || !matches!(self, Tab::Overview | Tab::Performance)
-    }
-
     /// Whether `backend` has the page: the website has no Grafana, which only the server's own
     /// browser could embed, and no offline docs, which come with a bundled zebrad.
     pub fn visible(self, backend: Backend) -> bool {
         backend != Backend::Web || !matches!(self, Tab::Grafana | Tab::Docs)
     }
 
-    /// The page the shell shows for `self` with `nodes` nodes on `backend`: `self` if offered
-    /// ([`Tab::offered`]) and there ([`Tab::visible`]); else the node's Dashboard, or with no
-    /// node (a website whose server runs none) the overview, which says so.
-    pub fn or_home(self, nodes: usize, backend: Backend) -> Tab {
-        if nodes == 0 && (self.is_node_tab() || !self.visible(backend)) {
+    /// The page the shell shows for `self` with `nodes` nodes, `scoped` of them on the network
+    /// shown, on `backend`: `self` if `backend` has it ([`Tab::visible`]), unless it is a node
+    /// page and there is no node, or the Performance page and the network has fewer than two
+    /// nodes to compare. Else the overview, which says so when there is nothing to show.
+    pub fn or_home(self, nodes: usize, scoped: usize, backend: Backend) -> Tab {
+        let missing =
+            (self.is_node_tab() && nodes == 0) || (self == Tab::Performance && scoped < 2);
+        if missing || !self.visible(backend) {
             Tab::Overview
-        } else if self.offered(nodes != 1) && self.visible(backend) {
-            self
         } else {
-            Tab::Dashboard
+            self
         }
     }
 
@@ -167,9 +164,13 @@ impl Tab {
         }
     }
 
-    /// The tab's position, 1 to 8: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
-    pub fn number(self) -> usize {
-        Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
+    /// The tab's position among [`Tab::SHORTCUTS`], 1 to 8: its keyboard shortcut is Ctrl (or
+    /// Cmd) plus this digit. `None` for a page without one.
+    pub fn number(self) -> Option<usize> {
+        Tab::SHORTCUTS
+            .iter()
+            .position(|tab| *tab == self)
+            .map(|index| index + 1)
     }
 
     /// Whether the tab's page stays mounted while another page is on screen: the pages that
@@ -212,7 +213,7 @@ impl Tab {
         }
     }
 
-    /// The id of the tab's button in the tab bar; its page names it in `aria-labelledby`.
+    /// The id of the tab's button in the node header; its page names it in `aria-labelledby`.
     pub fn button_id(self) -> String {
         format!("tab-{}", self.slug())
     }
@@ -223,19 +224,26 @@ impl Tab {
     }
 
     /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `8`, or the
-    /// layout-independent `Digit1` to `Digit8`, unless a shell with `nodes` nodes on `backend`
-    /// shows another page for it ([`Tab::or_home`]). The caller checks the modifier.
-    pub fn from_shortcut(key: &str, code: &str, nodes: usize, backend: Backend) -> Option<Tab> {
+    /// layout-independent `Digit1` to `Digit8`, unless a shell with `nodes` nodes, `scoped` of
+    /// them on the network shown, on `backend` shows another page for it ([`Tab::or_home`]).
+    /// The caller checks the modifier.
+    pub fn from_shortcut(
+        key: &str,
+        code: &str,
+        nodes: usize,
+        scoped: usize,
+        backend: Backend,
+    ) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
         } else {
             code.strip_prefix("Digit")?
         };
         let number: usize = digit.parse().ok()?;
-        Tab::ALL
+        Tab::SHORTCUTS
             .get(number.checked_sub(1)?)
             .copied()
-            .filter(|tab| tab.or_home(nodes, backend) == *tab)
+            .filter(|tab| tab.or_home(nodes, scoped, backend) == *tab)
     }
 
     /// The mark on the tab, if anything there wants a look.
@@ -369,8 +377,8 @@ impl AppState {
         })
     }
 
-    /// Whether the backend runs several nodes, or none (on the website), tracked: the sidebar
-    /// then replaces the tab bar.
+    /// Whether the backend runs several nodes, or none (on the website), tracked: the shell
+    /// then stays on the network picked, and texts name the node they are about.
     pub fn herd(&self) -> bool {
         self.nodes.with(|nodes| nodes.len() != 1)
     }
@@ -579,7 +587,6 @@ impl AppState {
                 }
             }
         }
-        let several = next.len() > 1;
         let selected = self.selected.get_untracked();
         // The placeholder [`AppState::clear_nodes_at`] selected, which no list held.
         let unlisted = !current.contains(&selected);
@@ -592,13 +599,10 @@ impl AppState {
                 .collect();
             let index = pick_in_scope(None, &networks, self.network.get_untracked()).unwrap_or(0);
             self.selected.set(next[index]);
-            if several && self.tab.get_untracked().is_node_tab() {
+            // The node shown left: the overview, rather than another node's page.
+            if self.tab.get_untracked().is_node_tab() {
                 self.tab.set(Tab::Overview);
             }
-        }
-        // Several nodes open on the overview; one node opens on its dashboard, as before.
-        if first_load && several && self.tab.get_untracked() == Tab::Dashboard {
-            self.tab.set(Tab::Overview);
         }
         // A node that left the list goes with its state (seeds 27 and 31), last: the list, the
         // selection and the tab no longer name it, so the views that showed it run again before
@@ -1053,15 +1057,6 @@ impl LogStreams {
     }
 }
 
-/// The network the window shows: the chosen scope with several nodes, the node's own with one.
-fn shown_network(state: AppState, herd: bool) -> Network {
-    if herd {
-        state.network.get()
-    } else {
-        state.first_node().info.with(|info| info.network)
-    }
-}
-
 /// Feeds a node's state: its status and its other values ([`fetch_status`]; the listeners for
 /// the `status` events and the ticks are already in place) and the run events that a replaced
 /// config adds. Its log streams while its page is shown ([`LogStreams`]). Both under the node's
@@ -1178,7 +1173,8 @@ pub fn App() -> impl IntoView {
         memory_carrier(&memory, previous.and_then(Option::as_ref))
     });
     let state = AppState {
-        tab: RwSignal::new(Tab::Dashboard),
+        // Home: the overview, for any number of nodes.
+        tab: RwSignal::new(Tab::Overview),
         docs_section: RwSignal::new(DocsSection::Book),
         nodes,
         nodes_loaded: RwSignal::new(false),
@@ -1381,7 +1377,9 @@ pub fn App() -> impl IntoView {
             return;
         }
         let nodes = state.nodes.with_untracked(Vec::len);
-        if let Some(tab) = Tab::from_shortcut(&event.key(), &event.code(), nodes, backend::get()) {
+        let scoped = untrack(|| state.scoped_nodes().len());
+        let (key, code) = (event.key(), event.code());
+        if let Some(tab) = Tab::from_shortcut(&key, &code, nodes, scoped, backend::get()) {
             event.prevent_default();
             state.tab.set(tab);
         }
@@ -1429,12 +1427,12 @@ pub fn App() -> impl IntoView {
         }
         network
     });
-    // With one node left there is no overview, no Performance page and no node header: its
-    // pages are the tab bar's. The website has no Grafana or Docs page, and no node page while
-    // its server runs no node ([`Tab::or_home`]).
+    // The Performance page needs two nodes on the network shown. The website has no Grafana or
+    // Docs page, and no node page while its server runs no node ([`Tab::or_home`]).
     Effect::new(move |_| {
         let tab = state.tab.get();
-        let home = tab.or_home(state.nodes.with(Vec::len), backend::get());
+        let (nodes, scoped) = (state.nodes.with(Vec::len), state.scoped_nodes().len());
+        let home = tab.or_home(nodes, scoped, backend::get());
         if home != tab {
             state.tab.set(home);
         }
@@ -1457,7 +1455,7 @@ pub fn App() -> impl IntoView {
                 }
             }
             None => {
-                if state.tab.get_untracked().is_node_tab() && nodes.len() > 1 {
+                if state.tab.get_untracked().is_node_tab() && !nodes.is_empty() {
                     state.tab.set(Tab::Overview);
                 }
             }
@@ -1477,34 +1475,26 @@ pub fn App() -> impl IntoView {
 
     // Only the page on screen is mounted, and the pages with an unsaved draft
     // ([`Tab::stays_mounted`]), which are hidden instead so the draft survives a switch of
-    // tabs. Each page is the tab panel of its tab button in the header.
+    // tabs. A node's page is the tab panel of its tab in the node header; the others are named
+    // regions the sidebar opens.
     let mounted =
         move |tab: Tab| move || tab.visible(backend::get()) && tab.mounted(state.tab.get());
     let hidden = move |tab: Tab| move || state.tab.get() != tab;
     // While the first-run wizard is open, the app behind it takes no input.
     let first_run_open = RwSignal::new(false);
-    // Several nodes: a sidebar of nodes replaces the tab bar (docs/MULTI-NODE.md).
-    let herd = Memo::new(move |_| state.herd());
-    // The launcher's own pages are tab panels of the tab bar; with several nodes the sidebar
-    // opens them instead, so they are named regions without a tab.
-    let panel_role = move || if herd.get() { "region" } else { "tabpanel" };
-    let labelled_by = move |tab: Tab| move || (!herd.get()).then(|| tab.button_id());
-    let labelled = move |tab: Tab| move || herd.get().then(|| tab.label());
-
     view! {
         <style>{crate::CHANNELS_CSS}</style>
         <style>{crate::DOCS_CSS}</style>
         <div
             class="app"
-            class:app-herd=herd
-            class:scope-testnet=move || shown_network(state, herd.get()) == Network::Testnet
+            class:scope-testnet=move || state.network.get() == Network::Testnet
             inert=move || first_run_open.get() || adding.get()
         >
-            {move || herd.get().then(|| view! { <Sidebar on_add=open_add /> })}
+            <Sidebar on_add=open_add />
             <div class="app-body">
             <header class="app-header">
-                {move || if herd.get() { view! { <HerdHeader /> }.into_any() } else { view! { <Nav /> }.into_any() }}
-                <Show when=move || !herd.get() || state.tab.get().is_node_tab()>
+                <HerdHeader />
+                <Show when=move || state.tab.get().is_node_tab()>
                     <StatusStrip />
                 </Show>
                 <StaleBanner />
@@ -1599,10 +1589,9 @@ pub fn App() -> impl IntoView {
                 <Show when=mounted(Tab::Grafana)>
                     <section
                         class="page page-grafana"
-                        role=panel_role
+                        role="region"
                         id=Tab::Grafana.page_id()
-                        aria-labelledby=labelled_by(Tab::Grafana)
-                        aria-label=labelled(Tab::Grafana)
+                        aria-label=Tab::Grafana.label()
                         hidden=hidden(Tab::Grafana)
                     >
                         <Grafana />
@@ -1644,10 +1633,9 @@ pub fn App() -> impl IntoView {
                 <Show when=mounted(Tab::Settings)>
                     <section
                         class="page"
-                        role=panel_role
+                        role="region"
                         id=Tab::Settings.page_id()
-                        aria-labelledby=labelled_by(Tab::Settings)
-                        aria-label=labelled(Tab::Settings)
+                        aria-label=Tab::Settings.label()
                         hidden=hidden(Tab::Settings)
                     >
                         <SettingsPage />
@@ -1988,7 +1976,7 @@ pub(crate) mod tests {
 
     /// A reloaded page may find the backend still streaming a node's log to the page before
     /// it, whose channel the backend cannot tell is gone, while the first page shows no node's
-    /// log (several nodes open on the Overview): its first target makes a call even when it is
+    /// log (the window opens on the Overview): its first target makes a call even when it is
     /// none, and only the first.
     #[test]
     fn the_first_target_ends_an_earlier_pages_stream_even_when_it_is_none() {
@@ -2290,30 +2278,48 @@ pub(crate) mod tests {
         });
     }
 
-    /// Peers comes after Dashboard (M4.5), so the tabs after it moved one number on.
+    /// Simplify: the shortcuts follow the sidebar, the overview and the Performance page and
+    /// then the node's tabs; Grafana and Settings, at the sidebar's foot, have none.
     #[test]
-    fn tabs_are_numbered_in_order() {
-        let numbers: Vec<(Tab, usize)> = Tab::ALL.map(|tab| (tab, tab.number())).to_vec();
+    fn tabs_are_numbered_in_the_sidebars_order() {
+        let numbers: Vec<(Tab, Option<usize>)> =
+            Tab::SHORTCUTS.map(|tab| (tab, tab.number())).to_vec();
         assert_eq!(
             numbers,
             [
-                (Tab::Dashboard, 1),
-                (Tab::Peers, 2),
-                (Tab::Logs, 3),
-                (Tab::Grafana, 4),
-                (Tab::Configure, 5),
-                (Tab::Docs, 6),
-                (Tab::NodeSettings, 7),
-                (Tab::Settings, 8)
+                (Tab::Overview, Some(1)),
+                (Tab::Performance, Some(2)),
+                (Tab::Dashboard, Some(3)),
+                (Tab::Peers, Some(4)),
+                (Tab::Logs, Some(5)),
+                (Tab::Configure, Some(6)),
+                (Tab::Docs, Some(7)),
+                (Tab::NodeSettings, Some(8)),
             ]
         );
+        assert_eq!(Tab::Grafana.number(), None);
+        assert_eq!(Tab::Settings.number(), None);
         assert!(Tab::Peers.is_node_tab(), "it compares the selected node");
         assert_eq!(Tab::Peers.label(), "Peers");
     }
 
+    /// Every page.
+    const EVERY: [Tab; 10] = [
+        Tab::Overview,
+        Tab::Performance,
+        Tab::Dashboard,
+        Tab::Peers,
+        Tab::Logs,
+        Tab::Grafana,
+        Tab::Configure,
+        Tab::Docs,
+        Tab::NodeSettings,
+        Tab::Settings,
+    ];
+
     #[test]
     fn ids_link_each_tab_to_its_page() {
-        for tab in Tab::ALL {
+        for tab in EVERY {
             assert_eq!(
                 tab.slug(),
                 tab.label().to_ascii_lowercase().replace(' ', "-")
@@ -2332,18 +2338,7 @@ pub(crate) mod tests {
     /// exists only while it is the one on screen.
     #[test]
     fn pages_with_drafts_stay_mounted_and_others_only_when_shown() {
-        let every = [
-            Tab::Overview,
-            Tab::Performance,
-            Tab::Dashboard,
-            Tab::Peers,
-            Tab::Logs,
-            Tab::Grafana,
-            Tab::Configure,
-            Tab::Docs,
-            Tab::NodeSettings,
-            Tab::Settings,
-        ];
+        let every = EVERY;
         let kept: Vec<Tab> = every
             .into_iter()
             .filter(|tab| tab.stays_mounted())
@@ -2367,106 +2362,96 @@ pub(crate) mod tests {
 
     #[test]
     fn shortcuts_map_digits_to_tabs() {
-        let shortcut = |key, code| Tab::from_shortcut(key, code, 1, Backend::Tauri);
-        assert_eq!(shortcut("1", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(shortcut("2", "Digit2"), Some(Tab::Peers));
-        assert_eq!(shortcut("4", "Digit4"), Some(Tab::Grafana));
-        assert_eq!(shortcut("6", "Digit6"), Some(Tab::Docs));
-        assert_eq!(shortcut("7", "Digit7"), Some(Tab::NodeSettings));
-        assert_eq!(shortcut("8", "Digit8"), Some(Tab::Settings));
+        let shortcut = |key, code| Tab::from_shortcut(key, code, 2, 2, Backend::Tauri);
+        assert_eq!(shortcut("1", "Digit1"), Some(Tab::Overview));
+        assert_eq!(shortcut("2", "Digit2"), Some(Tab::Performance));
+        assert_eq!(shortcut("3", "Digit3"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("7", "Digit7"), Some(Tab::Docs));
+        assert_eq!(shortcut("8", "Digit8"), Some(Tab::NodeSettings));
         // Layouts where Ctrl changes the key: the code still names the digit.
-        assert_eq!(shortcut("&", "Digit1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("&", "Digit1"), Some(Tab::Overview));
         assert_eq!(shortcut("0", "Digit0"), None);
         assert_eq!(shortcut("9", "Digit9"), None);
         assert_eq!(shortcut("a", "KeyA"), None);
         assert_eq!(shortcut("Enter", "Enter"), None);
-        assert_eq!(shortcut("1", "Numpad1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("1", "Numpad1"), Some(Tab::Overview));
     }
 
-    /// M8: the website has no Grafana or Docs page, so their tabs and shortcuts are gone there,
-    /// and the other tabs keep their numbers.
+    /// M8: the website has no Grafana or Docs page, so their items and shortcuts are gone there,
+    /// and the other pages keep their numbers.
     #[test]
     fn the_website_has_no_grafana_or_docs() {
-        for tab in Tab::ALL {
+        for tab in EVERY {
             assert!(tab.visible(Backend::Tauri), "{tab:?}");
             assert!(tab.visible(Backend::Mock), "{tab:?}");
             let web = !matches!(tab, Tab::Grafana | Tab::Docs);
             assert_eq!(tab.visible(Backend::Web), web, "{tab:?}");
         }
-        let web = |key: &str| Tab::from_shortcut(key, "", 1, Backend::Web);
+        let web = |key: &str| Tab::from_shortcut(key, "", 2, 2, Backend::Web);
         let shown: Vec<_> = (1..=8).filter_map(|n: u8| web(&n.to_string())).collect();
         assert_eq!(
             shown,
             [
+                Tab::Overview,
+                Tab::Performance,
                 Tab::Dashboard,
                 Tab::Peers,
                 Tab::Logs,
                 Tab::Configure,
-                Tab::NodeSettings,
-                Tab::Settings
+                Tab::NodeSettings
             ]
         );
-        assert_eq!(web("4"), None);
-        assert_eq!(web("6"), None);
-        assert_eq!(web("5"), Some(Tab::Configure));
+        assert_eq!(web("7"), None);
         assert_eq!(
-            Tab::from_shortcut("4", "", 1, Backend::Mock),
-            Some(Tab::Grafana)
+            Tab::from_shortcut("7", "", 2, 2, Backend::Mock),
+            Some(Tab::Docs)
         );
+        assert_eq!(Tab::Grafana.or_home(2, 2, Backend::Web), Tab::Overview);
     }
 
     /// Review of M8 S10: a website whose server ran no node still opened a node's pages on
-    /// Ctrl+1, 2, 3, 5 or 7, for the placeholder or a node a SIGHUP removed. With no node, a
-    /// node page gives way to the overview and its shortcut changes nothing.
+    /// their shortcuts, for the placeholder or a node a SIGHUP removed. With no node, a node
+    /// page gives way to the overview and its shortcut changes nothing.
     #[test]
     fn with_no_node_the_website_shows_no_node_page() {
-        for tab in Tab::NODE.into_iter().chain([Tab::Grafana]) {
-            assert_eq!(tab.or_home(0, Backend::Web), Tab::Overview, "{tab:?}");
+        for tab in Tab::NODE
+            .into_iter()
+            .chain([Tab::Grafana, Tab::Performance])
+        {
+            assert_eq!(tab.or_home(0, 0, Backend::Web), Tab::Overview, "{tab:?}");
         }
-        for tab in [Tab::Overview, Tab::Performance, Tab::Settings] {
-            assert_eq!(tab.or_home(0, Backend::Web), tab, "{tab:?}");
+        for tab in [Tab::Overview, Tab::Settings] {
+            assert_eq!(tab.or_home(0, 0, Backend::Web), tab, "{tab:?}");
         }
         let shown: Vec<_> = (1..=8)
-            .filter_map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 0, Backend::Web))
+            .filter_map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 0, 0, Backend::Web))
             .collect();
-        assert_eq!(shown, [Tab::Settings]);
-        // Otherwise as before: one node has no overview, and every node page is offered.
-        assert_eq!(Tab::Overview.or_home(1, Backend::Web), Tab::Dashboard);
-        assert_eq!(Tab::Docs.or_home(2, Backend::Web), Tab::Dashboard);
-        for tab in Tab::ALL {
-            assert_eq!(tab.or_home(1, Backend::Tauri), tab, "{tab:?}");
-            assert_eq!(tab.or_home(3, Backend::Tauri), tab, "{tab:?}");
-        }
+        assert_eq!(shown, [Tab::Overview]);
     }
 
-    /// M6: the Performance page sits under the overview in the sidebar, outside the tab bar's
-    /// eight, so Ctrl+1–8 keep their pages; like the overview, only a shell with several nodes
-    /// offers it.
+    /// Simplify: one shell for any number of nodes. One node has the overview too, and every
+    /// page but the Performance page, which needs two nodes on the network shown to compare.
     #[test]
-    fn the_performance_page_needs_several_nodes_and_moves_no_shortcut() {
-        let digits = (1..=8)
-            .map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 2, Backend::Tauri))
-            .collect::<Vec<_>>();
-        assert_eq!(digits, Tab::ALL.map(Some));
+    fn one_node_has_every_page_but_the_performance_page() {
+        for tab in EVERY {
+            let one = if tab == Tab::Performance {
+                Tab::Overview
+            } else {
+                tab
+            };
+            assert_eq!(tab.or_home(1, 1, Backend::Tauri), one, "{tab:?}");
+            assert_eq!(tab.or_home(3, 2, Backend::Tauri), tab, "{tab:?}");
+        }
+        // Two nodes, one on each network: nothing to compare on either.
         assert_eq!(
-            Tab::ALL,
-            [
-                Tab::Dashboard,
-                Tab::Peers,
-                Tab::Logs,
-                Tab::Grafana,
-                Tab::Configure,
-                Tab::Docs,
-                Tab::NodeSettings,
-                Tab::Settings
-            ]
+            Tab::Performance.or_home(2, 1, Backend::Tauri),
+            Tab::Overview
         );
-        for tab in Tab::ALL {
-            assert!(tab.offered(false) && tab.offered(true), "{tab:?}");
-        }
-        for tab in [Tab::Overview, Tab::Performance] {
-            assert!(!tab.offered(false) && tab.offered(true), "{tab:?}");
-        }
+        assert_eq!(
+            Tab::from_shortcut("2", "", 1, 1, Backend::Tauri),
+            None,
+            "the Performance page's shortcut changes nothing"
+        );
         assert_eq!(Tab::Performance.page_id(), "page-performance");
     }
 

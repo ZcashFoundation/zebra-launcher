@@ -410,10 +410,10 @@ shown, and the backend's warning and error counts badge it meanwhile.
 
 ### Principles
 
-- **One node looks like today.** With a single node there is no overview to get through:
-  the window opens on that node's dashboard. The way to add another is one click away, not
-  in the way: an "Add a node…" button in a Nodes section of Settings, and the same item in
-  the tray menu, open the add-node dialog; once a second node exists the sidebar takes over.
+- **One layout for any number of nodes.** One node, three or none, the window has the same
+  sidebar and node header, so adding a second node moves nothing on screen. It opens on the
+  overview; with one node that is a short summary, and the node's pages are one click away.
+  Add node in the sidebar, and the same item in the tray menu, open the add-node dialog.
 - **Every node is recognisable at a glance.** A node keeps a colour and a kind badge
   everywhere it appears: overview, sidebar, tray, log lines in a combined view.
 - **Problems are explained before they happen.** Port, folder and disk conflicts show in
@@ -421,7 +421,7 @@ shown, and the backend's warning and error counts badge it meanwhile.
 
 ### Layout
 
-A sidebar replaces the top tab bar once there is more than one node:
+A sidebar beside the page, for any number of nodes:
 
 ```text
 +------------------------+------------------------------------------------------------+
@@ -430,6 +430,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
 |  Overview          2/3 | |                                                        | |
+|  Performance           | |                                                        | |
 |  * Zebra          94 % | |                                                        | |
 |  * Zakura         97 % | |                                                        | |
 |  o Zebra 2     stopped | |                                                        | |
@@ -443,30 +444,37 @@ A sidebar replaces the top tab bar once there is more than one node:
 +------------------------+------------------------------------------------------------+
 ```
 
-- Mainnet and Testnet tabs at the top of the sidebar, each with its node count, scope the
-  whole window to one network: the sidebar, the overview, the node pages, and later the
-  herd's health. Testnet is marked everywhere in the warning
+- A tab for each network with nodes at the top of the sidebar, with its node count, scopes
+  the whole window to one network: the sidebar, the overview, the node pages, and the herd's
+  health. A network without nodes has no tab (none at all shows the network shown, whose
+  overview says so); Add node offers it. Testnet is marked everywhere in the warning
   tone (a band over the page, the tab, the network chips), so Testnet coins are never
-  mistaken for real ones; a single Testnet node, which keeps the tab bar, gets the band too.
+  mistaken for real ones.
   The window shows the backend node's network and moves with it when that changes; the
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
-- The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
+- Under the overview, the Performance page compares the network's nodes, so the sidebar
+  offers it only while the network has two or more.
+- The sidebar lists the network's nodes with a status dot, the name and one fact (sync percentage,
   "at tip", "stopped", "downloading" while a start downloads its release, or "no answer"
   once a running node's RPC has been quiet for
-  30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
-  of dots.
+  30 s, a problem after 5 min, like the dashboard's verdict). The fact gives way first: a
+  long name is cut only once the fact is gone. A badge counts the node's warnings and errors
+  since its Logs page was looked at. Under 900 px the sidebar folds to a rail of dots.
 - A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
   settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
   network. The status strip becomes the page header, and prerelease version, short commit,
   date and warning stay visible with the node's identity.
-- Grafana and Settings stay global.
+- Grafana and Settings stay global, at the foot of the sidebar.
+- Ctrl (Cmd on macOS) and a digit follow the sidebar's order: 1 the overview, 2 the
+  Performance page, 3 to 8 the node's tabs (Dashboard, Peers, Logs, Configure, Docs, Node
+  settings). Grafana and Settings have no digit.
 - The pages' breakpoints follow the page's width, not the window's (CSS container queries
   on the page area), so the sidebar narrows them as it narrows the page: a window of
   1,400 px has a page 1,184 px wide, and the dashboard lays out two cards across, not
-  three. With one node the page is as wide as the window, so nothing changes there. Every
+  three. Every
   webview Zeal supports has container queries (WebKitGTK 2.38, Safari 16, WebView2); an
   older one would ignore them and keep each page's base layout, which still works.
 

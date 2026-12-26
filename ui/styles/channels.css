@@ -94,23 +94,6 @@
   color: var(--warn);
 }
 
-.side-node .side-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.side-node-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.side-node .channel-chip {
-  padding: 0 5px;
-  font-size: 10px;
-}
 
 .review-channel {
   display: flex;
