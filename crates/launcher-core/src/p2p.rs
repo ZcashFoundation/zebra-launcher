@@ -57,6 +57,10 @@ pub struct P2pCounters {
     pub dials: AtomicU64,
     pub open: AtomicU64,
     pub asked: AtomicU64,
+    /// The connection ends and the block announcements the crawl has taken in: a test waits on
+    /// them before it moves the crawl's clock, so the crawl times each at the clock it means.
+    pub ended: AtomicU64,
+    pub announced: AtomicU64,
     /// The UTC day of the daily budget and the bytes in and out at its start
     /// ([`Crawl::budget_day`]). Only the one crawl thread running writes them.
     budget_day: AtomicU64,
@@ -317,6 +321,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
             Some((id, hash, at)) = events.recv() => {
                 let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 crawl.announced(id, hash, clock()[0].saturating_sub(ago));
+                io.counters.announced.fetch_add(1, Relaxed);
             }
             Some(found) = seeds.recv() => {
                 let ([now, wall], found) = (clock(), found.into_iter());
@@ -349,6 +354,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                     Some(Dial::Listen { id, .. }) => crawl.closed(id, lasted(end), now),
                     None => {}
                 }
+                io.counters.ended.fetch_add(1, Relaxed);
             }
             _ = tick.tick() => {
                 let [now, wall] = clock();

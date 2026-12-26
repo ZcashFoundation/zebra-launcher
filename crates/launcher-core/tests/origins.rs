@@ -2,8 +2,8 @@
 //! (`support/p2p.rs`) announce three blocks to the crawler's listener; the crawler's sightings
 //! go to Origins, which asks a synced Running fake-zebrad's `getblock <hash> 2` for each (a benign
 //! coinbase, a hostile one, and an answer over 1 MiB) and keeps each block with its place, tag
-//! and template mark. A fourth hash, which the node does not have, is asked again 20 s after its
-//! "not found", then skipped. The answer, serialized, holds no IP literal, and turning crawling
+//! and template mark. A fourth hash, which the node does not have, is asked again after its
+//! "not found" (20 s in the app, [`RETRY`] here), then skipped. The answer, serialized, holds no IP literal, and turning crawling
 //! off drops it.
 
 #![cfg(target_os = "linux")]
@@ -28,7 +28,7 @@ use launcher_core::nodes::{NodeLayout, NodeSpec};
 use launcher_core::origins::{self, OriginsHandle};
 use launcher_core::p2p::conn::{LIMITS, Limits};
 use launcher_core::p2p::crawl::BUILT;
-use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pInputs};
+use launcher_core::p2p::{self, OwnNet, P2pConfig, P2pCounters, P2pInputs};
 use launcher_core::paths::Paths;
 use launcher_core::registry::{self, RegistryConfig};
 use launcher_core::settings::SettingsStore;
@@ -41,6 +41,17 @@ use tokio::time::{sleep, timeout};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
+}
+
+/// How long Origins waits to ask a block again after an RPC error: 20 s in the app, shortened.
+const RETRY: Duration = Duration::from_secs(2);
+/// The time between two nodes' announcements of a block: B's lead is at least this.
+const SPACING: Duration = Duration::from_millis(50);
+
+/// The least lead [`SPACING`] gives: each sighting's time is whole ms, read from two whole ms
+/// clocks, so each may be 1 ms off.
+fn least_lead() -> u32 {
+    u32::try_from(SPACING.as_millis()).expect("a short spacing") - 2
 }
 
 /// 127.`x`.0.1:`port`.
@@ -187,11 +198,12 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     let (crawling, on) = watch::channel(true);
     let (_own, own) = watch::channel(Arc::new(own));
     let (_geo, geo) = watch::channel(table());
+    let counters = Arc::new(P2pCounters::default());
     let inputs = P2pInputs {
         on: on.clone(),
         own,
         geo,
-        counters: Arc::default(),
+        counters: Arc::clone(&counters),
         restarts: Arc::default(),
     };
     let ahead = Arc::new(AtomicU64::new(0));
@@ -209,12 +221,19 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
         ..P2pConfig::default()
     };
     let crawler = p2p::spawn(inputs, config);
-    let origins = origins::spawn(&registry, on, crawler.heard);
+    let origins = origins::spawn_retrying_after(&registry, on, crawler.heard, RETRY);
 
-    // Each seed's probe gets in while the sample is short, and stays open as a listener connection.
+    // Each seed's probe gets in while the sample is short, and stays open as a listener
+    // connection. Once the view counts both in the sample, the crawl has kept them, and an
+    // announcement reaches it.
     let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
+    let sampled = || {
+        (**crawler.view.borrow())
+            .as_ref()
+            .is_some_and(|layer| layer.sample[0] == 2)
+    };
     let wait = async {
-        while !listening() {
+        while !(listening() && sampled()) {
             ahead.fetch_add(10_000, Relaxed);
             sleep(ms(100)).await;
         }
@@ -222,19 +241,30 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     timeout(LIMIT, wait)
         .await
         .expect("the probes to A and B kept as listener connections");
-    sleep(ms(200)).await;
 
-    // A, a Zakura, announces each block first, and B 300 ms later; 0xc0 is no block's.
+    // A, a Zakura, announces each block first, and B `SPACING` later; 0xc0 is no block's.
+    // Each announcement is taken in before the next is sent and before the crawl's clock moves,
+    // so A's comes first and B's within the 10 s each sighting settles after.
     let mut firsts: Vec<u8> = chain::BLOCKS.iter().map(|(first, _)| *first).collect();
     firsts.push(0xc0);
     let announced = Instant::now();
+    let mut taken = 0;
     for blocks in [&firsts[..2], &firsts[2..]] {
         let entries: Vec<_> = blocks.iter().map(|first| (2, hash(*first))).collect();
         let inv = fake::msg("inv", &fake::inventory(&entries));
-        a.announce.send_replace(inv.clone());
-        sleep(ms(300)).await;
-        b.announce.send_replace(inv);
-        sleep(ms(300)).await;
+        for node in [&a, &b] {
+            node.announce.send_replace(inv.clone());
+            taken += u64::try_from(entries.len()).expect("a few entries");
+            let all = async {
+                while counters.announced.load(Relaxed) < taken {
+                    sleep(ms(20)).await;
+                }
+            };
+            timeout(LIMIT, all)
+                .await
+                .expect("the crawl takes in the announcement");
+            sleep(SPACING).await;
+        }
     }
     let got = settled(&origins, &ahead, |now| now.blocks.len() == 3).await;
     assert_eq!((got.skipped, got.stale, got.first_by), (0, 0, [0, 3, 0, 0]));
@@ -259,19 +289,19 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
             (Some(place()), 2, 2)
         );
         let lead = origin.lead_ms.expect("B announced it too");
-        assert!((250..2_000).contains(&lead), "{lead} ms");
+        assert!(lead >= least_lead(), "{lead} ms");
     }
 
-    // The unknown hash: asked, asked again 20 s after its -5, then skipped, with no third call.
+    // The unknown hash: asked, asked again RETRY after its -5, then skipped, with no third call.
     let skipped = async {
         while origins.view.borrow().origins(Network::Mainnet, 0).skipped == 0 {
             sleep(ms(200)).await;
         }
     };
-    timeout(Duration::from_secs(40), skipped)
+    timeout(LIMIT, skipped)
         .await
         .expect("the unknown hash is skipped");
-    assert!(announced.elapsed() >= Duration::from_secs(20), "after 20 s");
+    assert!(announced.elapsed() >= RETRY, "after {RETRY:?}");
     let now = origins.view.borrow().origins(Network::Mainnet, 0);
     assert_eq!((now.blocks.len(), now.skipped, now.stale), (3, 1, 0));
     assert_eq!(

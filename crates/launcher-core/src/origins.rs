@@ -146,18 +146,31 @@ pub fn spawn(
     on: watch::Receiver<bool>,
     heard: mpsc::Receiver<Heard>,
 ) -> OriginsHandle {
+    spawn_retrying_after(registry, on, heard, RETRY)
+}
+
+/// [`spawn`], asking a block again `retry` after an RPC error rather than 20 s: a test
+/// shortens the wait.
+#[doc(hidden)]
+pub fn spawn_retrying_after(
+    registry: &RegistryHandle,
+    on: watch::Receiver<bool>,
+    heard: mpsc::Receiver<Heard>,
+    retry: Duration,
+) -> OriginsHandle {
     let (out, view) = watch::channel(Arc::default());
-    tokio::spawn(run(members_of(registry), (on, heard), out));
+    tokio::spawn(run(members_of(registry), (on, heard), out, retry));
     OriginsHandle { view }
 }
 
-/// Asks for one block at a time while crawling is on, again 20 s after an RPC error, until
+/// Asks for one block at a time while crawling is on, again `retry` after an RPC error, until
 /// nobody reads the view. Each change of the setting, off or off and on again however quickly
 /// (each a new crawl), drops the blocks, the counts and the retries due.
 async fn run(
     members: watch::Receiver<Vec<MemberInput>>,
     (mut on, mut heard): (watch::Receiver<bool>, mpsc::Receiver<Heard>),
     out: watch::Sender<Arc<OriginsView>>,
+    retry: Duration,
 ) {
     let (mut view, start, mut retries) = (OriginsView::default(), Instant::now(), JoinSet::new());
     loop {
@@ -183,7 +196,7 @@ async fn run(
             let answer = panics::catch_future(client.get_block(sighting.hash), true).await;
             if let Some(sighting) = view.read(sighting, answer, retried, unix()) {
                 retries.spawn(async move {
-                    tokio::time::sleep(RETRY).await;
+                    tokio::time::sleep(retry).await;
                     sighting
                 });
             }

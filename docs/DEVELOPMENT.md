@@ -253,7 +253,14 @@ cargo nextest run -p launcher-core --test alerts <name>
 - a `ci` profile: it runs every test after a failure, and writes
   `target/nextest/ci/junit.xml`, which CI uploads.
 
-Two hazards to keep out of tests:
+Three hazards to keep out of tests:
+
+- A sleep before an assertion, or before a test moves a clock. Wait on what the actor
+  publishes instead: a status, a history line, a view or a counter. To check that a jump
+  of the supervisor's clock changed nothing, make one round trip to its actor first
+  (`due_timers_handled` in `tests/supervisor.rs`). Before moving the crawl's clock
+  (`ahead`), wait until the crawl has taken in the connection's end or the announcement
+  (`P2pCounters::ended` and `announced`).
 
 - A paused clock (`start_paused = true`) over a real socket. The clock jumps to the next
   timer whenever the runtime waits, so a socket's bytes still in flight can arrive after a
