@@ -270,6 +270,24 @@ Three hazards to keep out of tests:
 - A port bound and freed to get one nobody listens on: another test can bind it meanwhile.
   Use `127.0.0.1:1`, which no test can bind without root.
 
+The `ui` crate's tests run natively, where there is no page: the backend is always the
+mock (`backend::get`), and anything that touches JavaScript panics, the mock's commands
+included (their payloads take a `serde_wasm_bindgen` round trip), as do `clock::now`,
+`clock::sleep` and Leptos's `set_timeout`. So:
+
+- A function with a website-only branch takes the branch as an argument, and its caller
+  passes `backend::is_web()` (`app::reuse_plan`), so a test can take both branches.
+- A function that needs the clock or the backend takes them as arguments (`now`, a
+  `fetch` closure), as `AppState::apply_nodes_at` does.
+- Effects run on `app::tests::test_tasks` and `run_tasks`, an executor each test thread
+  keeps for itself; dispose of an `Owner` (or a `NodeState`) between runs to check what
+  outlives it.
+
+An `on:` handler's body inside a component is out of reach of these tests: the component
+needs a page to build. Read what an `async` handler needs from a node's state before its
+first await, as the Settings and Node settings handlers do: a poll can dispose of the
+node's state meanwhile, and reading it then aborts the UI.
+
 A local run without the WebKitGTK packages excludes the `zeal` crate
 (`--exclude zeal`, above), so the app crate's tests then run only in CI.
 

@@ -555,7 +555,7 @@ impl AppState {
         let first_load = !self.nodes_loaded.get_untracked();
         let current_ids: Vec<NodeId> = current.iter().map(NodeState::id).collect();
         let ids: Vec<NodeId> = list.iter().map(|info| info.id.clone()).collect();
-        let plan = reuse_plan(&current_ids, &ids, first_load);
+        let plan = reuse_plan(&current_ids, &ids, first_load, backend::is_web());
         let mut next: Vec<NodeState> = Vec::with_capacity(list.len());
         let mut kept = vec![false; current.len()];
         for (info, reuse) in list.into_iter().zip(plan) {
@@ -701,15 +701,21 @@ fn apply_node_ticks(loaded: bool, nodes: &[NodeState], ticks: Vec<NodeTick>) {
 /// state it keeps: the one with its id, or, for a node whose id the first run changed (not on the
 /// website, whose poll may bring a removal and an addition), the one in its place whose id left
 /// the list (on the first list, the placeholder in the first place). `None`: a fresh state.
-pub fn reuse_plan(current: &[NodeId], new: &[NodeId], first_load: bool) -> Vec<Option<usize>> {
+/// `web`: the page is the website's ([`backend::is_web`]), passed in so a native test can take
+/// the website's branch.
+pub fn reuse_plan(
+    current: &[NodeId],
+    new: &[NodeId],
+    first_load: bool,
+    web: bool,
+) -> Vec<Option<usize>> {
     let mut used = vec![false; current.len()];
     new.iter()
         .enumerate()
         .map(|(index, id)| {
             let by_id = current.iter().position(|known| known == id);
             let by_place = (index < current.len()
-                && ((first_load && index == 0)
-                    || (!backend::is_web() && !new.contains(&current[index]))))
+                && ((first_load && index == 0) || (!web && !new.contains(&current[index]))))
             .then_some(index);
             let pick = by_id.or(by_place).filter(|&pick| !used[pick]);
             if let Some(pick) = pick {
@@ -2108,6 +2114,7 @@ pub(crate) mod tests {
             reuse_plan(
                 &[main.clone(), test.clone()],
                 &[test.clone(), main.clone()],
+                false,
                 false
             ),
             [Some(1), Some(0)]
@@ -2118,6 +2125,7 @@ pub(crate) mod tests {
             reuse_plan(
                 &[main.clone(), test.clone()],
                 &[test.clone(), other.clone()],
+                false,
                 false
             ),
             [Some(1), None]
@@ -2126,6 +2134,7 @@ pub(crate) mod tests {
             reuse_plan(
                 &[main.clone(), test.clone()],
                 &[other.clone(), main.clone()],
+                false,
                 false
             ),
             [None, Some(0)]
@@ -2135,6 +2144,7 @@ pub(crate) mod tests {
             reuse_plan(
                 std::slice::from_ref(&main),
                 std::slice::from_ref(&test),
+                false,
                 false
             ),
             [Some(0)]
@@ -2144,7 +2154,8 @@ pub(crate) mod tests {
             reuse_plan(
                 std::slice::from_ref(&main),
                 &[test.clone(), other.clone()],
-                true
+                true,
+                false
             ),
             [Some(0), None]
         );
@@ -2152,9 +2163,60 @@ pub(crate) mod tests {
             reuse_plan(
                 std::slice::from_ref(&main),
                 std::slice::from_ref(&main),
+                true,
+                false
+            ),
+            [Some(0)]
+        );
+        // On the website a 5 s poll may bring a removal and an addition at once: the new node
+        // gets a fresh state, not the gone one's log, insights and histories.
+        assert_eq!(
+            reuse_plan(
+                std::slice::from_ref(&main),
+                std::slice::from_ref(&test),
+                false,
+                true
+            ),
+            [None]
+        );
+        assert_eq!(
+            reuse_plan(
+                &[main.clone(), test.clone()],
+                &[main.clone(), other.clone()],
+                false,
+                true
+            ),
+            [Some(0), None]
+        );
+        // The desktop's first run renames in place, so there the same poll keeps the state.
+        assert_eq!(
+            reuse_plan(
+                &[main.clone(), test.clone()],
+                &[main.clone(), other.clone()],
+                false,
+                false
+            ),
+            [Some(0), Some(1)]
+        );
+        // The website's first list still fills the placeholder, and its nodes keep their
+        // states by id.
+        assert_eq!(
+            reuse_plan(
+                std::slice::from_ref(&main),
+                std::slice::from_ref(&test),
+                true,
                 true
             ),
             [Some(0)]
+        );
+        assert_eq!(
+            reuse_plan(
+                &[main.clone(), test.clone()],
+                &[test.clone(), main.clone()],
+                false,
+                true
+            ),
+            [Some(1), Some(0)]
         );
     }
 
