@@ -75,6 +75,23 @@ jobs:
           name: junit-linux
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+
+  # The UI as it ships, beside lint-test rather than after its tests: nothing in lint-test
+  # reads ui/dist. No Linux packages: neither the wasm UI nor zeal-headless builds against
+  # WebKitGTK.
+  ui-wasm:
+    name: UI (wasm, trunk, zeal-headless embed)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          # The toolchain and the wasm32 target come from rust-toolchain.toml.
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # Only main saves, as in lint-test.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The UI as it ships: compiled for wasm32 (rust-toolchain.toml installs the
       # target), then built by trunk with the pinned wasm-bindgen and wasm-opt.
       # setup-tauri without its bundler half: no tauri-cli, no second toolchain.

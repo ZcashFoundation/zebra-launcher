@@ -210,6 +210,19 @@ Windows and macOS CI run clippy and tests too, so `cfg(windows)` and
 `cfg(target_os = "macos")` code is checked; when you change it, run
 `scripts/check-windows.sh` or clippy for that target, or rely on CI.
 
+CI splits these checks into jobs that run in parallel:
+
+| Job | Runs |
+|---|---|
+| `lint-test` | version pins, fmt, the HTML-from-strings check, clippy, the Linux tests (nextest) and doctests |
+| `ui-wasm` | clippy for wasm32, `trunk build --release`, the wasm budget, and a `zeal-headless` build that embeds `ui/dist` |
+| `test-os` | clippy and the tests on macOS and Windows |
+| `real-zebrad` | the contract tests against the pinned zebrad, when they apply |
+| `deny`, `lint-scripts` | `cargo deny`, shellcheck and actionlint |
+
+No job reads another's output: `ui-wasm` builds its own `ui/dist`, and nothing in
+`lint-test` needs it, so the UI build no longer waits for the Linux tests.
+
 Two CI settings keep its builds smaller than local ones:
 
 - CI builds with `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. Panics and backtraces

@@ -27,7 +27,7 @@
 #
 # With `bundler: "false"` only the pins and the frontend tools are installed:
 # for a job on a plain runner that already has the toolchain and only needs
-# `trunk build` (the lint job of ci.yml).
+# `trunk build` (the ui-wasm job of ci.yml).
 name: Set up the Tauri toolchain
 description: Tool pins from .github/tool-versions.env, Linux packages, Rust toolchain, tauri-cli and (to compile) trunk, wasm-bindgen and wasm-opt.
 
