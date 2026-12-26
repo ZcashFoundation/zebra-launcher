@@ -21,6 +21,9 @@
 #      .github/tool-versions.env, equals the `wasm-bindgen` crate in Cargo.lock
 #      (read by scripts/cargo-lock-version.sh): trunk runs the CLI only at
 #      exactly that version. Skipped if nothing pins it.
+#   8. src-tauri/tauri.conf.json's .deb depends on `libc6 (>= GLIBC_FLOOR)`,
+#      with GLIBC_FLOOR from .github/tool-versions.env, so apt refuses the
+#      .deb where the app cannot run.
 #
 # Runs every check and reports each one, then exits 1 if any failed.
 # Requires: bash, grep, sed.
@@ -201,6 +204,16 @@ else
     else
         fail ".github/tool-versions.env:${wb_pin_line%%:*} wasm-bindgen CLI ${wb_pin} is not the wasm-bindgen crate's ${wb_lock} (Cargo.lock); trunk needs them equal"
     fi
+fi
+
+# 8. the .deb's libc6 dependency vs. the glibc floor
+floor="$(sed -n 's/^GLIBC_FLOOR=//p' "${root}/.github/tool-versions.env" 2>/dev/null | tr -d '\r')"
+if [ -z "${floor}" ]; then
+    fail ".github/tool-versions.env does not set GLIBC_FLOOR"
+elif grep -qF "\"libc6 (>= ${floor})\"" "${root}/${conf}" 2>/dev/null; then
+    ok "${conf} makes the .deb depend on libc6 (>= ${floor}), the glibc floor"
+else
+    fail "${conf} bundle.linux.deb.depends must list \"libc6 (>= ${floor})\" (GLIBC_FLOOR in .github/tool-versions.env)"
 fi
 
 if [ "${failures}" -gt 0 ]; then

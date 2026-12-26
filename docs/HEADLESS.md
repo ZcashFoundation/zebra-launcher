@@ -12,13 +12,24 @@ only says so and exits 2.
 
 Each release has `zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz` and
 `zeal-headless-<version>-aarch64-unknown-linux-gnu.tar.gz` (glibc 2.35 or newer), listed in its
-signed `SHA256SUMS` and with a build provenance attestation
-([RELEASING.md](RELEASING.md)). Each holds the binary, `zeal-headless.service` and this
-file.
+`SHA256SUMS`, which the release workflow signs with cosign (`SHA256SUMS.sigstore.json`), and with
+a build provenance attestation ([SECURITY.md](SECURITY.md#verifying-a-download)). Each holds the
+binary, `zeal-headless.service`, `install-headless.sh` and `headless.example.toml`
+([systemd](#systemd)), and this file.
+
+Download the tarball, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into one folder, then check the
+signature, the checksum and the provenance before unpacking:
 
 ```sh
+TAG=v<version>
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/ZcashFoundation/zebra-launcher/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz --repo ZcashFoundation/zebra-launcher
+gh attestation verify zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz \
+  --repo ZcashFoundation/zebra-launcher \
+  --signer-workflow ZcashFoundation/zebra-launcher/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
 tar -xzf zeal-headless-<version>-x86_64-unknown-linux-gnu.tar.gz
 cd zeal-headless-<version>-x86_64-unknown-linux-gnu
 ```
@@ -311,18 +322,86 @@ off or following another kind or network, is the website's to remove
 
 [`dist/zeal-headless.service`](../dist/zeal-headless.service) runs it as the user `zeal`, with its
 data folder in `/var/lib/zeal` (`StateDirectory`, mode 0700, as `launcher.json` holds the file's
-webhook URLs) and the URLs in `/etc/zeal/secrets.env`. From the unpacked folder:
+webhook URLs) and the URLs in `/etc/zeal/secrets.env`.
+[`dist/install-headless.sh`](../dist/install-headless.sh) installs, upgrades and uninstalls it.
+Run it as root from the unpacked folder. `--dry-run` prints each command instead of running it,
+and `--root DIR` puts every path under `DIR`, for a test. Where systemd is not running, in a
+container say, it skips `systemctl` and says so.
+
+### Install
 
 ```sh
-sudo install -m 755 zeal-headless /usr/local/bin/
-sudo install -m 644 zeal-headless.service /etc/systemd/system/
-sudo useradd --system --no-create-home --home-dir /var/lib/zeal zeal
-sudo install -d -m 755 /etc/zeal
-sudo install -m 644 headless.toml /etc/zeal/
-printf 'ZEAL_WEBHOOK_URL=https://hooks.example.com/...\n' | sudo install -m 600 /dev/stdin /etc/zeal/secrets.env
-sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal zeal-headless check --config /etc/zeal/headless.toml
+sudo ./install-headless.sh install
 sudo systemctl enable --now zeal-headless
 ```
+
+`install` can be run again. It adds the `zeal` user if it is missing, installs the binary and
+the unit, and copies `headless.example.toml` to `/etc/zeal/headless.toml` and an empty
+`/etc/zeal/secrets.env` (mode 600) only when those files are missing: it never overwrites them.
+Then it checks the config as the service would. The example runs no node: add one (or follow
+mode) and an `admin_token` ([Config](#config)), and put the URLs in `secrets.env`, before or
+after the start (`systemctl reload zeal-headless` applies them). By hand, the same steps are:
+
+```sh
+sudo useradd --system --user-group --shell /usr/sbin/nologin --home-dir /var/lib/zeal --no-create-home zeal
+sudo install -m 755 zeal-headless /usr/local/bin/
+sudo install -m 644 zeal-headless.service /etc/systemd/system/
+sudo install -d -m 755 /etc/zeal
+sudo install -m 644 headless.example.toml /etc/zeal/headless.toml
+printf 'ZEAL_WEBHOOK_URL=https://hooks.example.com/...\n' | sudo install -m 600 /dev/stdin /etc/zeal/secrets.env
+sudo systemctl daemon-reload
+sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal /usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml
+sudo systemctl enable --now zeal-headless
+```
+
+The full path to `check` keeps it from depending on sudo's `secure_path`.
+
+### Upgrade
+
+From the newer release's unpacked folder:
+
+```sh
+sudo ./install-headless.sh upgrade
+```
+
+It replaces the binary and the unit, checks the config, then restarts the service if it runs.
+A restart of Zeal restarts every node it runs, as they are its children. The config,
+`secrets.env` and an override (`systemctl edit zeal-headless`) stay. A Zeal that moves
+`launcher.json` to a newer schema first keeps the old file as `/var/lib/zeal/launcher.json.v<N>`,
+`N` its schema version: to go back, stop the service, put that copy back as `launcher.json`, and
+upgrade from the older release's folder. By hand:
+
+```sh
+sudo install -m 755 zeal-headless /usr/local/bin/      # not cp: a running binary refuses writes
+sudo install -m 644 zeal-headless.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal /usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml
+sudo systemctl try-restart zeal-headless
+```
+
+### Uninstall
+
+```sh
+sudo ./install-headless.sh uninstall            # keeps /etc/zeal and the zeal user
+sudo ./install-headless.sh uninstall --purge    # removes them too
+```
+
+It stops and disables the service and removes the unit, its override folder and the binary.
+It never deletes `/var/lib/zeal`: it holds every node's chain data, hundreds of GB on Mainnet,
+and `launcher.json`, which holds the config's webhook URLs. Delete it by hand once you no longer
+want them ([UNINSTALL.md](UNINSTALL.md#zeal-headless)). By hand:
+
+```sh
+sudo systemctl disable --now zeal-headless
+sudo rm -f /etc/systemd/system/zeal-headless.service
+sudo rm -rf /etc/systemd/system/zeal-headless.service.d
+sudo systemctl daemon-reload
+sudo rm -f /usr/local/bin/zeal-headless
+sudo rm -r /etc/zeal && sudo userdel zeal      # --purge
+sudo rm -r /var/lib/zeal                       # the chain data: only if you mean it
+```
+
+### The unit
 
 - **Notify.** `Type=notify`: `READY=1` once the nodes were started, `WATCHDOG=1` at each tick
   of the alerts (every 10 s) against `WatchdogSec=180`, and `STOPPING=1` when the stop begins,
@@ -341,4 +420,6 @@ sudo systemctl enable --now zeal-headless
   `check` again and raise it in an override (`systemctl edit zeal-headless`).
 - **Restarts.** `Restart=on-failure`, except after exit 2 and 3, which a restart cannot mend.
   Each restart of Zeal restarts its nodes, which are its children.
-- `ProtectHome` is not set, as a picked binary often lives under `/home`.
+- `ProtectHome` is not set, so that a node program picked by path (`program = { file = ... }`)
+  may live under `/home` when its folders let `zeal` read it. Most homes are mode 0750 or 0700,
+  which `zeal` cannot enter anyway: put such a binary in `/opt` instead.

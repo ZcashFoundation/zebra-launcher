@@ -13,7 +13,7 @@
 #     `winget install LLVM.LLVM`. GitHub's windows-2025 runner ships it in
 #     C:\Program Files\LLVM; LIBCLANG_PATH is pointed there when unset.
 #   - protoc on PATH: `choco install protoc` or
-#     `winget install protobuf`, or arduino/setup-protoc in CI.
+#     `winget install protobuf`, or scripts/install-protoc.sh in CI.
 #   - rustup and git. The toolchain named in Zebra's rust-toolchain.toml is
 #     installed on demand.
 #   - PowerShell 7 (pwsh). Windows PowerShell 5.1 turns a native command's

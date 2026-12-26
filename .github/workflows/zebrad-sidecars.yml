@@ -29,6 +29,11 @@
 # The `targets` input (comma-separated triples, empty for all five) selects
 # targets in every mode through scripts/select-targets.sh.
 #
+# Source builds (macOS, Windows, nightly and development) restore and save a
+# Swatinem/rust-cache build cache unless the `cache` input is false.
+# release.yml passes false, so a released sidecar is compiled from scratch and
+# no cache written by an earlier run can change it.
+#
 # Callers must grant `contents: read`, `id-token: write` and
 # `attestations: write`. The `version` and `commit` outputs are the resolved,
 # validated zebrad version and Zebra commit for the selected channel; callers
@@ -65,6 +70,11 @@ on:
         required: false
         type: string
         default: ""
+      cache:
+        description: restore and save the Rust build cache of source builds (release.yml passes false, so released sidecars are compiled from scratch)
+        required: false
+        type: boolean
+        default: true
     outputs:
       channel:
         description: the zebrad channel the sidecars were built from
@@ -109,6 +119,11 @@ on:
         required: false
         type: string
         default: ""
+      cache:
+        description: restore and save the Rust build cache of source builds (release.yml passes false, so released sidecars are compiled from scratch)
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -373,10 +388,10 @@ jobs:
           REQUIRE_ATTESTATION: "1"
         run: scripts/fetch-zebrad-linux.sh --version "${VERSION}" --commit "${COMMIT}" --target "${TARGET}" --out "${SIDECAR}"
 
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+      # protoc at the sha256-pinned release of .github/tool-versions.env.
+      - name: Install protoc (source build)
         if: needs.version.outputs.source == 'true'
-        with:
-          repo-token: ${{ github.token }}
+        run: scripts/install-protoc.sh
 
       # Fetched before rust-cache so the cache sees Zebra's Cargo.lock. A full
       # commit SHA makes build-zebrad.sh verify the checkout for both nightly
@@ -394,7 +409,7 @@ jobs:
         run: rustup toolchain install --profile minimal --no-self-update
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: needs.version.outputs.source == 'true'
+        if: needs.version.outputs.source == 'true' && inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}
@@ -512,12 +527,13 @@ jobs:
         run: rustup toolchain install --profile minimal
 
       # Xcode's command line tools on the runner provide clang and libclang;
-      # cmake is preinstalled.
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          repo-token: ${{ github.token }}
+      # cmake is preinstalled. protoc is the sha256-pinned release of
+      # .github/tool-versions.env.
+      - name: Install protoc
+        run: scripts/install-protoc.sh
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}
@@ -639,11 +655,13 @@ jobs:
         working-directory: zebra-src
         run: rustup toolchain install --profile minimal
 
-      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
-        with:
-          repo-token: ${{ github.token }}
+      # The sha256-pinned protoc of .github/tool-versions.env, through Git Bash.
+      - name: Install protoc
+        shell: bash
+        run: scripts/install-protoc.sh
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.cache
         with:
           workspaces: zebra-src -> target
           key: zebrad-${{ inputs.channel }}-${{ needs.version.outputs.zebrad_commit || needs.version.outputs.commit }}-${{ matrix.target }}

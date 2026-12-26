@@ -1,0 +1,56 @@
+# zeal-headless config (docs/HEADLESS.md, "Config"). install-headless.sh installs this file as
+# /etc/zeal/headless.toml when that file is missing, and never overwrites it.
+#
+# As shipped it runs no node: uncomment a [[node]] below, or turn on follow mode, then
+#   sudo -u zeal env STATE_DIRECTORY=/var/lib/zeal /usr/local/bin/zeal-headless check --config /etc/zeal/headless.toml
+#   sudo systemctl reload zeal-headless
+#
+# A key this file does not know is an error, so a typo exits 2 instead of being ignored.
+
+# data_dir = "/var/lib/zeal"         # default: $STATE_DIRECTORY (the unit's /var/lib/zeal),
+#                                    # else $XDG_DATA_HOME/zeal-headless
+# name = "bench-1"                   # default: the hostname; starts each webhook text
+status_addr = "127.0.0.1:9900"       # "" serves nothing
+revive = true                        # default true
+
+[alerts]
+webhook_url = ""                     # better: ZEAL_WEBHOOK_URL in /etc/zeal/secrets.env
+webhook_format = "text"              # "text" or "json"
+heartbeat_url = ""                   # better: ZEAL_HEARTBEAT_URL in /etc/zeal/secrets.env
+digest = true
+unreachable = true
+
+[releases]
+keep = 2                             # newest stable releases offered per kind, 1 to 10
+follow = []                          # ["zebrad", "zakura"] runs them as nodes (Follow mode)
+follow_network = "mainnet"
+follow_prune = true                  # Zakura only
+follow_min_free_gb = { zebrad = 350, zakura = 40 }
+
+[perf]
+enabled = true                       # default true
+# baseline = { mainnet = "zebrad-v8-0-0" }   # default: each network's first zebrad node with figures
+
+[map]
+crawl = false                        # Network crawling: every reachable Zcash node sees this IP
+geoip = false                        # true downloads DB-IP's GeoIP table when it is missing and
+                                     # each month: 84.5 MB a month, about 1 GB a year
+
+[web]
+listen = "127.0.0.1:9901"            # the website; "" turns it off
+admin_token = ""                     # "sha256:<64 hex>", from `zeal-headless token admin`
+viewer_token = ""                    # optional read-only token, from `zeal-headless token viewer`
+
+# [[node]]
+# id = "zebrad-v8-0-0"
+# kind = "zebrad"                    # "zebrad" or "zakura"
+# program = { release = "v8.0.0" }   # or { file = "/opt/zebrad-main/zebrad" }
+# network = "mainnet"                # "mainnet" or "testnet"
+# # ports = { p2p = 28233, rpc = 28232, metrics = 19999, health = 18080 }   # each optional
+
+# [[node]]
+# id = "zakura-v1-9-1"
+# kind = "zakura"
+# program = { release = "v1.9.1" }
+# network = "mainnet"
+# prune = true                       # Zakura only

@@ -54,6 +54,10 @@ while [ $# -gt 0 ]; do
         --deb)
             cmd=(/usr/bin/zeal-app)
             check_sidecars /usr/bin
+            # tauri.conf.json's libc6 dependency, so apt refuses the .deb below the glibc floor.
+            floor="$(sed -n 's/^GLIBC_FLOOR=//p' "${script_dir}/../.github/tool-versions.env" | tr -d '\r')"
+            dpkg-query -W -f='${Depends}\n' zeal-app | grep -qF "libc6 (>= ${floor})" \
+                || die "the .deb does not depend on libc6 (>= ${floor}), the glibc floor"
             docs_index="$(dpkg -L zeal-app | grep -E '/zebra-docs/stable/book/index\.html$' | head -n 1 || true)"
             [ -n "${docs_index}" ] || die "the .deb did not install the offline documentation"
             check_docs "${docs_index%/stable/book/index.html}"
