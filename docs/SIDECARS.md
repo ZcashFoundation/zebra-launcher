@@ -189,14 +189,6 @@ gh workflow run bundle.yml -f zebrad_ref=main -f targets=x86_64-pc-windows-msvc 
   [`.github/targets.json`](../.github/targets.json). Leave it empty for all
   five. Without `zebrad_ref`, it narrows a regular run in the same way.
 
-`gh workflow run` only finds workflows that exist on the repository's default
-branch. Until `bundle.yml` is on `main`, the `rebuild` branch carries
-[`dev-windows.yml`](../.github/workflows/dev-windows.yml), which calls
-`bundle.yml` with `zebrad_ref=main` and `targets=x86_64-pc-windows-msvc`
-whenever a line is appended to `.github/dev-build-request` and pushed to
-`rebuild`. Delete both files in the pull request that puts `bundle.yml` on
-`main`.
-
 The first job resolves `zebrad_ref` to one commit, so every target builds the
 same code even if the branch moves during the run. Every selected target then
 builds zebrad from source at that commit, Linux included, with

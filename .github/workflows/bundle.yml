@@ -21,25 +21,10 @@
 # Only custom stable is exempt from the glibc floor, and Linux smoke tests run
 # only if it runs in the ubuntu:22.04 container. Such builds are never released.
 # See docs/SIDECARS.md, "Development builds from a Zebra git ref".
-#
-# Callers of workflow_call must grant contents: read, actions: read (same-run
-# sidecar and docs artifacts), id-token: write and attestations: write.
 name: Bundle
 
 on:
   workflow_dispatch:
-    inputs:
-      zebrad_ref:
-        description: DEVELOPMENT BUILD, never released. Zebra branch, tag or full commit SHA for the stable sidecar (empty uses ZEBRAD_VERSION; beta and nightly stay pinned)
-        required: false
-        type: string
-        default: ""
-      targets:
-        description: comma-separated target triples from .github/targets.json (empty builds all five)
-        required: false
-        type: string
-        default: ""
-  workflow_call:
     inputs:
       zebrad_ref:
         description: DEVELOPMENT BUILD, never released. Zebra branch, tag or full commit SHA for the stable sidecar (empty uses ZEBRAD_VERSION; beta and nightly stay pinned)
@@ -60,7 +45,6 @@ on:
 permissions: {}
 
 concurrency:
-  # A literal prefix: under workflow_call, github.workflow is the caller's name.
   # A development build gets its own group per ref and target selection, so it
   # neither cancels nor is cancelled by the regular run on the same branch.
   group: bundle-${{ github.ref }}${{ inputs.zebrad_ref && format('-dev-{0}-{1}', inputs.zebrad_ref, inputs.targets) || '' }}
