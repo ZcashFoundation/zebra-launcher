@@ -1199,6 +1199,145 @@ mod tests {
         );
     }
 
+    /// Makes `link` a junction to the folder `target`, as `mklink /J` does: on
+    /// Windows a junction needs no administrator, unlike a symbolic link, and
+    /// std counts it as a link (`FileType::is_symlink`).
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("cmd runs on every Windows");
+        assert!(
+            output.status.success(),
+            "mklink /J {} {}: {}{}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The Windows twin of `delete_removes_a_state_link_with_what_it_leads_to`.
+    #[cfg(windows)]
+    #[test]
+    fn delete_removes_a_junctioned_state_with_what_it_leads_to() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        let chain = root.join("chains").join("testnet");
+        write_file(&chain.join("v27").join("testnet").join("a.sst"), 1);
+        let state = root.join("state");
+        junction(&state, &chain);
+        assert!(
+            fs::symlink_metadata(&state)
+                .expect("the junction")
+                .file_type()
+                .is_symlink(),
+            "a junction is handled as a link"
+        );
+
+        delete_node_data(&state, &[root.as_path()]).expect("delete");
+        assert!(!chain.exists(), "the chain is freed");
+        assert_eq!(
+            fs::symlink_metadata(&state).map_err(|err| err.kind()).err(),
+            Some(io::ErrorKind::NotFound),
+            "no junction to nothing is left"
+        );
+        assert!(!root.join(TRASH_DIR_NAME).exists());
+        fs::create_dir_all(state.join("v27").join("testnet"))
+            .expect("zebrad makes its state again");
+    }
+
+    /// A junction out of the allowed roots, and one into a forbidden root
+    /// inside them, are refused, and what they lead to stays.
+    #[cfg(windows)]
+    #[test]
+    fn delete_refuses_a_junction_out_of_the_roots_or_into_a_forbidden_one() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        fs::create_dir_all(&root).expect("mkdir");
+        let state = root.join("state");
+        let keeps = |file: &Path| {
+            assert!(file.exists(), "{} must stay", file.display());
+            assert!(
+                fs::symlink_metadata(&state)
+                    .expect("the junction stays")
+                    .file_type()
+                    .is_symlink()
+            );
+        };
+
+        let elsewhere = dir.path().join("elsewhere").join("state");
+        write_file(&elsewhere.join("a"), 1);
+        junction(&state, &elsewhere);
+        let err = delete_node_data(&state, &[root.as_path()]).expect_err("outside the roots");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        keeps(&elsewhere.join("a"));
+        remove_link(&state).expect("the junction goes");
+
+        let zeal = root.join("zeal");
+        write_file(&zeal.join("deleting.json"), 1);
+        junction(&state, &zeal);
+        let forbidden: [&Path; 3] = [&zeal, &root.join("programs"), &root.join("nodes")];
+        let err = delete_node_data_excluding(&state, &[root.as_path()], &forbidden, &[])
+            .expect_err("Zeal's own folder");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("lies inside"), "{err}");
+        keeps(&zeal.join("deleting.json"));
+        remove_link(&state).expect("the junction goes");
+    }
+
+    /// `canonicalize` gives `\\?\` paths on Windows. A root or a state given in
+    /// that form compares the same as the plain one: a junction out of the root
+    /// stays refused (also into a folder whose name starts with the root's),
+    /// and one inside it is still deleted.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_does_not_escape_the_roots_check() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        fs::create_dir_all(&root).expect("mkdir");
+        let verbatim_root = root.canonicalize().expect("canonical root");
+        assert!(
+            verbatim_root
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with(r"\\?\"),
+            "{}",
+            verbatim_root.display()
+        );
+        let state = root.join("state");
+        let verbatim_state = verbatim_root.join("state");
+
+        // `data2` starts with `data` as a string, but not as a path.
+        for outside in [
+            dir.path().join("elsewhere").join("state"),
+            dir.path().join("data2").join("state"),
+        ] {
+            write_file(&outside.join("a"), 1);
+            junction(&state, &outside);
+            for (state, root) in [
+                (&state, verbatim_root.as_path()),
+                (&verbatim_state, root.as_path()),
+                (&verbatim_state, verbatim_root.as_path()),
+            ] {
+                let err = delete_node_data(state, &[root]).expect_err("outside the roots");
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+                assert!(outside.join("a").exists(), "{}", outside.display());
+            }
+            remove_link(&state).expect("the junction goes");
+        }
+
+        let chain = root.join("chains").join("mainnet");
+        write_file(&chain.join("a.sst"), 1);
+        junction(&state, &chain);
+        delete_node_data(&verbatim_state, &[verbatim_root.as_path()]).expect("inside the root");
+        assert!(!chain.exists(), "the chain is freed");
+        assert!(fs::symlink_metadata(&state).is_err(), "and the junction");
+    }
+
     /// The variable that makes this test binary the child that mounts and
     /// deletes, in a user and mount namespace of its own.
     #[cfg(target_os = "linux")]

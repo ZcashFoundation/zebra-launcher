@@ -4424,3 +4424,68 @@ async fn delete_data_refuses_a_state_link_into_another_nodes_state() {
     }
     within(fx.registry.shutdown()).await;
 }
+
+/// The first node's data folder is the launcher's own, so a `state` link into Zeal's
+/// folders there (its own files, the verified releases, a folder under `nodes` that no
+/// node in the list owns) resolves inside the node's allowed root: only the forbidden
+/// roots refuse it, and what the link leads to stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_data_refuses_a_first_node_state_link_into_zeals_own_folders() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    assert_eq!(
+        first.paths.data_dir(),
+        fx.paths.data_dir(),
+        "the launcher layout"
+    );
+    let zeal = fx.paths.data_dir().join("zeal");
+    let program = fx.paths.programs_dir().join("zebrad").join("v9.9.9");
+    let stray = fx.paths.nodes_dir().join("left-behind");
+    let targets = [
+        (
+            zeal.clone(),
+            vec![fx.paths.deleting_file(), fx.paths.alerts_file()],
+        ),
+        (program.clone(), vec![program.join("zebrad")]),
+        (stray.clone(), vec![stray.join("zebrad.toml")]),
+    ];
+    for (target, files) in &targets {
+        fs::create_dir_all(target).expect("target");
+        for file in files {
+            fs::write(file, "keep").expect("a file in the target");
+        }
+    }
+
+    let state = first.state_dir();
+    for (target, files) in &targets {
+        match fs::symlink_metadata(&state) {
+            Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(&state),
+            Ok(_) => fs::remove_dir_all(&state),
+            Err(_) => Ok(()),
+        }
+        .expect("clear the state");
+        std::os::unix::fs::symlink(target, &state).expect("symlink state");
+
+        let err = within(fx.registry.delete_data(&first.id))
+            .await
+            .expect_err("a link into Zeal's folders is refused");
+        assert!(
+            matches!(&err, NodeError::Failed(why) if why.contains("lies inside")),
+            "{}: unexpected error: {err}",
+            target.display()
+        );
+        for file in files {
+            assert!(file.exists(), "{} must survive", file.display());
+        }
+        assert!(
+            fs::symlink_metadata(&state)
+                .expect("the link stays")
+                .file_type()
+                .is_symlink(),
+            "a refused deletion leaves the link in place"
+        );
+    }
+    fs::remove_file(&state).expect("clean symlink");
+    within(fx.registry.shutdown()).await;
+}
