@@ -289,7 +289,11 @@ first await, as the Settings and Node settings handlers do: a poll can dispose o
 node's state meanwhile, and reading it then aborts the UI.
 
 A local run without the WebKitGTK packages excludes the `zeal` crate
-(`--exclude zeal`, above), so the app crate's tests then run only in CI.
+(`--exclude zeal`, above), so the app crate's tests then run only in CI. So
+decisions the app makes live in `launcher-core` when they can, as plain functions its
+Tauri handlers only carry out: how the event loop's exit requests and end, and closing
+the window, map to actions is in `launcher_core::exit` (`on_exit_request`,
+`after_shutdown`, `close_hides`), and its tests run in the local gate.
 
 ### The wasm budget
 
