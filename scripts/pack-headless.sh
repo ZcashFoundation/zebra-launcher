@@ -62,7 +62,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-    SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+    # The release and bundle jobs run this as root in an ubuntu:22.04 container, on a
+    # checkout the runner's user owns: git there refuses the repository as of dubious
+    # ownership (CVE-2022-24765) unless it is marked safe. Mark only this repository,
+    # for this one command.
+    SOURCE_DATE_EPOCH="$(git -c safe.directory="${repo_root}" log -1 --format=%ct)"
 fi
 [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]] || {
     echo "pack-headless: SOURCE_DATE_EPOCH is not a number: ${SOURCE_DATE_EPOCH}" >&2
