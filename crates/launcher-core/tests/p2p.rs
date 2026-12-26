@@ -487,6 +487,10 @@ mod crawler {
         u32::try_from(SPACING.as_millis()).expect("a short spacing") - 2
     }
 
+    /// The lead every check stays under: a sighting settles 10 s after its first announcement, and
+    /// B's counts only within that. A lead in the wrong unit or from the wrong clock lands past it.
+    const MOST_LEAD: u32 = 10_000;
+
     /// 127.`x`.0.1:`port`.
     fn at(x: u8, port: u16) -> SocketAddr {
         ([127, x, 0, 1], port).into()
@@ -757,7 +761,7 @@ mod crawler {
         assert_eq!(heard.implementation, 1, "A, a Zakura, announced it first");
         assert_eq!((heard.heard, heard.sampled), (2, 2));
         let lead = heard.lead_ms.expect("B announced it too");
-        assert!(lead >= least_lead(), "{lead} ms");
+        assert!((least_lead()..MOST_LEAD).contains(&lead), "{lead} ms");
         crawler.off().await;
     }
 

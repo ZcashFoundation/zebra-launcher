@@ -54,6 +54,10 @@ fn least_lead() -> u32 {
     u32::try_from(SPACING.as_millis()).expect("a short spacing") - 2
 }
 
+/// The lead every check stays under: a sighting settles 10 s after its first announcement, and
+/// B's counts only within that. A lead in the wrong unit or from the wrong clock lands past it.
+const MOST_LEAD: u32 = 10_000;
+
 /// 127.`x`.0.1:`port`.
 fn at(x: u8, port: u16) -> SocketAddr {
     ([127, x, 0, 1], port).into()
@@ -289,7 +293,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
             (Some(place()), 2, 2)
         );
         let lead = origin.lead_ms.expect("B announced it too");
-        assert!(lead >= least_lead(), "{lead} ms");
+        assert!((least_lead()..MOST_LEAD).contains(&lead), "{lead} ms");
     }
 
     // The unknown hash: asked, asked again RETRY after its -5, then skipped, with no third call.
