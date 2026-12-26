@@ -191,7 +191,7 @@ impl Chain {
     }
 
     /// The extra delay of the block at `height`, in ms below `jitter_ms`.
-    fn jitter(&self, height: u64) -> f64 {
+    pub fn jitter(&self, height: u64) -> f64 {
         let mut mixed =
             (height ^ self.fork_seed.rotate_left(32)).wrapping_add(0x9E37_79B9_7F4A_7C15);
         mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
