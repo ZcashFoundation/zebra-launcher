@@ -22,7 +22,7 @@ use ratatui::{
 use serde_json::json;
 
 use super::{
-    keys::{Effect, Mode, State, on_key, settle},
+    keys::{Action, Effect, Mode, READ_ONLY, State, on_key, settle},
     source::{Ask, LOG_LINES, Logs, Remote, Snapshot, cookie_of},
     status_addr, token_of, url_of, view,
 };
@@ -176,15 +176,15 @@ fn key(code: KeyCode) -> KeyEvent {
 #[test]
 fn keys() {
     let ids: Vec<_> = ["a", "b", "c"]
-        .map(|id| NodeId::new(id).expect("an id"))
+        .map(|id| (NodeId::new(id).expect("an id"), "running"))
         .into();
     let networks = [Network::Mainnet, Network::Testnet];
     let mut state = State::default();
-    let press = |state: &mut State, code| on_key(state, key(code), &ids, &networks);
+    let press = |state: &mut State, code| on_key(state, key(code), &ids, &networks, None);
     assert_eq!(press(&mut state, KeyCode::Char('q')), Some(Effect::Quit));
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(
-        on_key(&mut state, ctrl_c, &ids, &networks),
+        on_key(&mut state, ctrl_c, &ids, &networks, None),
         Some(Effect::Quit)
     );
     assert_eq!(press(&mut state, KeyCode::Up), None);
@@ -211,7 +211,7 @@ fn n_shows_the_next_network() {
     let doc = snap(MAINNET);
     let mut state = State::default();
     let networks = super::keys::networks(doc.doc.as_deref());
-    on_key(&mut state, key(KeyCode::Char('n')), &[], &networks);
+    on_key(&mut state, key(KeyCode::Char('n')), &[], &networks, None);
     let lines = lines(&screen(&doc, &state, true, (80, 24)));
     assert!(lines[0].contains("Testnet · 1 stopped"), "{}", lines[0]);
     assert!(find(&lines, "> Zebra").contains("stopped"));
@@ -376,9 +376,9 @@ fn the_detail_shows_the_newest_log_lines_that_fit() {
 
 #[test]
 fn enter_opens_the_detail_and_esc_closes_it() {
-    let ids = [id("a"), id("b")];
+    let ids = [(id("a"), "running"), (id("b"), "running")];
     let mut state = State::default();
-    let press = |state: &mut State, code| on_key(state, key(code), &ids, &[]);
+    let press = |state: &mut State, code| on_key(state, key(code), &ids, &[], None);
     press(&mut state, KeyCode::Down);
     assert_eq!(
         press(&mut state, KeyCode::Enter),
@@ -399,7 +399,7 @@ fn enter_opens_the_detail_and_esc_closes_it() {
     state.mode = Mode::Detail(id("b"));
     assert_eq!(press(&mut state, KeyCode::Char('q')), Some(Effect::Quit));
     assert_eq!(
-        on_key(&mut State::default(), key(KeyCode::Enter), &[], &[]),
+        on_key(&mut State::default(), key(KeyCode::Enter), &[], &[], None),
         None,
         "no row, no detail"
     );
@@ -607,4 +607,119 @@ async fn the_client_signs_in_with_either_token_and_runs_commands() {
     assert_eq!(wrong.sign_in().await, Err("the token was refused".into()));
     let err = format!("{wrong:?}");
     assert!(!err.contains("zeal_a_"), "the token is never shown: {err}");
+}
+
+#[test]
+fn only_an_admin_starts_or_stops_a_node() {
+    let ids = [
+        (id("up"), "running"),
+        (id("down"), "stopped"),
+        (id("broken"), "failed:port_in_use"),
+        (id("waiting"), "backoff"),
+        (id("going"), "stopping"),
+    ];
+    let press = |state: &mut State, code, role| on_key(state, key(code), &ids, &[], role);
+    for role in [None, Some(Role::Viewer)] {
+        let mut state = State::default();
+        assert_eq!(press(&mut state, KeyCode::Char('x'), role), None);
+        assert_eq!(
+            (state.mode, state.note.as_deref()),
+            (Mode::Table, Some(READ_ONLY))
+        );
+    }
+    let admin = Some(Role::Admin);
+    // The node's state picks what it can take.
+    let cases = [
+        (0, 's', Err("already running")),
+        (0, 'x', Ok(Action::Stop)),
+        (0, 'R', Ok(Action::Restart)),
+        (1, 's', Ok(Action::Start)),
+        (1, 'x', Err("already stopped")),
+        (1, 'R', Err("only a running node restarts; it is stopped")),
+        (2, 's', Ok(Action::Start)),
+        (2, 'x', Err("already stopped")),
+        (3, 'x', Ok(Action::Stop)),
+        (3, 's', Err("already running")),
+        (4, 's', Err("it is stopping")),
+        (4, 'R', Err("it is stopping")),
+    ];
+    for (at, code, want) in cases {
+        let mut state = State {
+            selected: at,
+            ..State::default()
+        };
+        assert_eq!(press(&mut state, KeyCode::Char(code), admin), None);
+        match want {
+            Ok(action) => {
+                let back = Box::new(Mode::Table);
+                assert_eq!(state.mode, Mode::Confirm(action, ids[at].0.clone(), back));
+            }
+            Err(why) => assert_eq!(state.note.as_deref(), Some(why), "{at} {code}"),
+        }
+    }
+    // y runs it and goes back; any other key cancels.
+    let mut state = State {
+        mode: Mode::Detail(id("down")),
+        ..State::default()
+    };
+    press(&mut state, KeyCode::Char('s'), admin);
+    let asked = press(&mut state, KeyCode::Char('y'), admin);
+    assert_eq!(
+        asked,
+        Some(Effect::Ask(Ask::Act(Action::Start, id("down"))))
+    );
+    assert_eq!(state.mode, Mode::Detail(id("down")));
+    press(&mut state, KeyCode::Char('s'), admin);
+    assert_eq!(press(&mut state, KeyCode::Char('n'), admin), None);
+    assert_eq!(state.mode, Mode::Detail(id("down")));
+    assert_eq!(state.note.as_deref(), Some("cancelled"));
+    press(&mut state, KeyCode::Char('r'), admin);
+    assert_eq!(state.note, None, "a note lasts until the next key");
+    assert_eq!(Action::Restart.command(), "restart_node");
+}
+
+#[test]
+fn the_question_replaces_the_footer() {
+    let mut snap = snap(TWO_NODES);
+    snap.role = Some(Role::Admin);
+    let admin = lines(&screen(&snap, &State::default(), true, (80, 24)));
+    assert!(
+        admin[23].starts_with(
+            "q quit · ↑/↓ select · n network · r refresh · s start · x stop · R restart"
+        ),
+        "{}",
+        admin[23]
+    );
+    let state = State {
+        mode: Mode::Confirm(Action::Stop, id("zebrad-testnet"), Box::new(Mode::Table)),
+        ..State::default()
+    };
+    let lines = lines(&screen(&snap, &state, true, (80, 24)));
+    assert_eq!(
+        lines[23].trim_end(),
+        "Stop Zebra · Testnet? y to confirm, any other key cancels"
+    );
+    find(&lines, "> Zebra ·");
+    snap.said = Some(("stop_node zebrad-testnet: done".into(), Instant::now()));
+    let said = self::lines(&screen(&snap, &State::default(), true, (80, 24)));
+    assert_eq!(said[23].trim_end(), "stop_node zebrad-testnet: done");
+    snap.said = Some(("old".into(), Instant::now() - Duration::from_secs(11)));
+    let gone = self::lines(&screen(&snap, &State::default(), true, (80, 24)));
+    assert!(gone[23].starts_with("q quit"), "{}", gone[23]);
+}
+
+#[tokio::test]
+async fn an_admin_stops_a_node_and_a_viewer_is_refused() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let addr = serve_tokens(&admin, &viewer);
+    let base = url_of(&format!("http://{addr}")).expect("a loopback URL");
+    let mut remote = Remote::new(base.clone(), admin).expect("a client");
+    let said: String =
+        (remote.invoke("stop_node", json!({"node": "fake-0"})).await).expect("an admin stops it");
+    assert_eq!(said, "StopNode");
+    let mut remote = Remote::new(base, viewer).expect("a client");
+    let said = remote
+        .invoke::<String>("stop_node", json!({"node": "fake-0"}))
+        .await;
+    assert_eq!(said, Err("refused for this session's role".into()));
 }

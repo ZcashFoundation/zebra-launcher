@@ -305,9 +305,11 @@ fn run(
         let shown = doc.and_then(|doc| Some((doc, keys::shown(&state, doc)?)));
         let ids: Vec<_> = shown.map_or_else(Vec::new, |(doc, network)| {
             let nodes = doc.nodes.iter().filter(|node| node.network == network);
-            nodes.map(|node| node.id.clone()).collect()
+            nodes
+                .map(|node| (node.id.clone(), node.state.as_str()))
+                .collect()
         });
-        match keys::on_key(&mut state, key, &ids, &networks) {
+        match keys::on_key(&mut state, key, &ids, &networks, snap.role) {
             Some(Effect::Quit) => break,
             // The fetcher ends only after the loop, which drops its sender.
             Some(Effect::Ask(ask)) => {

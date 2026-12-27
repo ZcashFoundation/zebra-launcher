@@ -32,6 +32,8 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
+use super::keys::Action;
+
 /// How often the document is fetched. The status server answers from bytes it already holds,
 /// so a fetch every 2 s costs Zeal less than a website tab, which asks for more every second.
 /// A remote Zeal gets at most about 1 request a second: the document, the open detail's new log
@@ -48,6 +50,9 @@ pub const INFOS_EVERY: Duration = Duration::from_secs(30);
 pub const LOCAL: &str = "local";
 /// The most log lines kept for the open detail.
 pub const LOG_LINES: usize = 200;
+/// The longest an action may take: a Stop waits for the node's grace, a Start may download its
+/// program. As docs/WEB.md's proxy example.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(75 * 60);
 
 /// Where to read from.
 #[derive(Debug)]
@@ -74,6 +79,7 @@ impl Source {
 
 /// A Zeal's website at `base`, signed in with a token that stays in this struct: no error, URL
 /// or log line holds it.
+#[derive(Clone)]
 pub struct Remote {
     client: Client,
     base: Url,
@@ -82,6 +88,8 @@ pub struct Remote {
     token: String,
     /// The session's `name=value`.
     cookie: Option<String>,
+    /// The longest a request may take: [`TIMEOUT`], or [`ACTION_TIMEOUT`] for an action's.
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for Remote {
@@ -100,6 +108,7 @@ impl Remote {
             base,
             token,
             cookie: None,
+            timeout: TIMEOUT,
         })
     }
 
@@ -127,6 +136,7 @@ impl Remote {
     /// `POST path` from this site's page, as JSON.
     async fn post(&self, path: &str, body: &Value) -> Result<Response, String> {
         let request = (self.client.post(self.at(path)?))
+            .timeout(self.timeout)
             .header(header::ORIGIN, &self.origin)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string());
@@ -179,7 +189,12 @@ impl Remote {
             answer = self.post(&path, &args).await?;
         }
         let status = answer.status();
-        if !matches!(status, StatusCode::OK | StatusCode::UNPROCESSABLE_ENTITY) {
+        let said = [
+            StatusCode::OK,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::FORBIDDEN,
+        ];
+        if !said.contains(&status) {
             return Err(match status {
                 StatusCode::SERVICE_UNAVAILABLE => "Zeal is busy".into(),
                 status => format!("the website answered {status} to {cmd}"),
@@ -189,7 +204,7 @@ impl Remote {
         if status == StatusCode::OK {
             return serde_json::from_slice(&body).map_err(|err| format!("{cmd}'s answer: {err}"));
         }
-        // An error is a JSON string, or failing that its text.
+        // An error is a JSON string, or failing that its text, as a 403's.
         let said = serde_json::from_slice::<String>(&body);
         Err(said.unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned()))
     }
@@ -247,6 +262,8 @@ pub enum Ask {
     Refresh,
     /// The node whose detail is open, whose recent log lines the source fetches if it can.
     Focus(Option<NodeId>),
+    /// Runs the action on the node, through a remote admin session; the local source has none.
+    Act(Action, NodeId),
 }
 
 /// What the screen shows: the newest document, kept when a later fetch fails.
@@ -265,6 +282,8 @@ pub struct Snapshot {
     pub error: Option<String>,
     /// When the document was fetched.
     pub got_at: Option<std::time::Instant>,
+    /// How the last action ended, and when.
+    pub said: Option<(String, std::time::Instant)>,
 }
 
 /// Starts the fetcher on its own thread, and a task that sets `quit` on SIGINT, SIGTERM or
@@ -350,9 +369,18 @@ async fn run(
     infos_every.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last: Option<Instant> = None;
     let mut logs = Logs::default();
+    // One action at a time runs in its own task, so the document keeps coming during a long Stop.
+    let (done_tx, mut done) = mpsc::unbounded_channel::<String>();
+    let mut acting = false;
     loop {
         tokio::select! {
             _ = every.tick() => {}
+            Some(said) = done.recv() => {
+                acting = false;
+                let said = Some((said, std::time::Instant::now()));
+                tx.send_modify(|snap| snap.said = said);
+                every.reset();
+            }
             _ = infos_every.tick() => {
                 let infos = match &mut source {
                     Source::Local { data: Some(data), .. } => {
@@ -378,6 +406,29 @@ async fn run(
                 }
                 Some(Ask::Refresh) if last.is_some_and(|at| at.elapsed() < REFRESH_GAP) => continue,
                 Some(Ask::Refresh) => every.reset(),
+                Some(Ask::Act(action, node)) => {
+                    let Source::Remote(remote) = &source else {
+                        continue;
+                    };
+                    if acting {
+                        let said = ("an action is still running".into(), std::time::Instant::now());
+                        tx.send_modify(|snap| snap.said = Some(said));
+                        continue;
+                    }
+                    acting = true;
+                    let mut remote = Remote { timeout: ACTION_TIMEOUT, ..(**remote).clone() };
+                    let done_tx = done_tx.clone();
+                    tokio::spawn(async move {
+                        let cmd = action.command();
+                        let args = json!({ "node": node });
+                        let said = match remote.invoke::<Value>(cmd, args).await {
+                            Ok(_) => format!("{cmd} {node}: done"),
+                            Err(err) => format!("{cmd} {node}: {err}"),
+                        };
+                        let _ = done_tx.send(said);
+                    });
+                    continue;
+                }
             },
         }
         last = Some(Instant::now());

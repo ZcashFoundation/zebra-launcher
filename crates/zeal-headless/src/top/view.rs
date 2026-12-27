@@ -13,6 +13,7 @@ use launcher_types::{
     herd::HerdState,
     status::{NodeStatus, StatusDoc},
     thousands,
+    web::Role,
 };
 use ratatui::{
     Frame,
@@ -30,6 +31,8 @@ use super::{
 
 /// The age past which the header says the document is old.
 const STALE: Duration = Duration::from_secs(15);
+/// How long the footer shows how the last action ended.
+const SAID: Duration = Duration::from_secs(10);
 /// The problems strip's most rows.
 const PROBLEM_ROWS: usize = 2;
 /// The Now table's columns, which fit 80 columns with the spaces between them.
@@ -80,7 +83,7 @@ pub fn render(
     colors: bool,
     footer: bool,
 ) {
-    if let Mode::Detail(id) = &state.mode
+    if let Mode::Detail(id) = state.mode.under()
         && let Some(doc) = &snap.doc
         && let Some(node) = doc.nodes.iter().find(|node| &node.id == id)
     {
@@ -97,7 +100,7 @@ pub fn render(
         let logs = snap.logs.as_ref().filter(|(of, _)| of == id);
         let logs = logs.map(|(_, lines)| lines.as_slice());
         detail(body, buf, node, info, logs, snap.label == LOCAL);
-        Line::from("Esc back · q quit · r refresh · read-only").render(keys, buf);
+        Line::from(footer_line(snap, state, true)).render(keys, buf);
         return;
     }
     let paint = |color: Color| {
@@ -154,7 +157,7 @@ pub fn render(
     if let Some(doc) = &snap.doc {
         Line::from(zeal_line(doc)).render(zeal, buf);
     }
-    Line::from(footer_line()).render(keys, buf);
+    Line::from(footer_line(snap, state, false)).render(keys, buf);
 }
 
 /// A node's detail in `area`: what it is, its state, sync, peers, ports and folder, then as
@@ -501,7 +504,35 @@ fn zeal_line(doc: &StatusDoc) -> String {
     format!("Zeal: {cpu} · {rss} · writes {}", per_sec(zeal.written_bps))
 }
 
-/// The keys.
-fn footer_line() -> &'static str {
-    "q quit · ↑/↓ select · n network · r refresh · read-only"
+/// The footer: the question, else what the last key did not do, else how the last action ended
+/// for [`SAID`], else the keys, with `s`, `x` and `R` only for an admin.
+pub fn footer_line(snap: &Snapshot, state: &State, detail: bool) -> String {
+    if let Mode::Confirm(action, id, _) = &state.mode {
+        let doc = snap.doc.as_deref();
+        let node = doc.and_then(|doc| doc.nodes.iter().find(|node| &node.id == id));
+        let name = node.map_or_else(|| id.to_string(), |node| clean(&node.name));
+        return format!(
+            "{} {name}? y to confirm, any other key cancels",
+            action.verb()
+        );
+    }
+    if let Some(note) = &state.note {
+        return clean(note);
+    }
+    if let Some((said, at)) = &snap.said
+        && at.elapsed() < SAID
+    {
+        return clean(said);
+    }
+    let keys = if detail {
+        "Esc back · q quit · r refresh"
+    } else {
+        "q quit · ↑/↓ select · n network · r refresh"
+    };
+    let acts = if snap.role == Some(Role::Admin) {
+        "s start · x stop · R restart"
+    } else {
+        "read-only"
+    };
+    format!("{keys} · {acts}")
 }
