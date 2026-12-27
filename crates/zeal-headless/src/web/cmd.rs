@@ -752,7 +752,9 @@ mod tests {
         all.zeal
             .reconcile(&mut current, &mut Vec::new())
             .expect("it fits");
-        let changes: [(fn(&FileOwns) -> bool, fn(&mut Settings)); 4] = [
+        // A flag, and the change to the setting it covers.
+        type Change = (fn(&FileOwns) -> bool, fn(&mut Settings));
+        let changes: [Change; 4] = [
             (|o| o.status_addr, |s| s.status_addr = None),
             (|o| o.alerts, |s| s.alerts.digest = !s.alerts.digest),
             (|o| o.perf, |s| s.perf.enabled = !s.perf.enabled),
