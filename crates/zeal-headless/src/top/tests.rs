@@ -22,7 +22,7 @@ use ratatui::{
 use serde_json::json;
 
 use super::{
-    keys::{Action, Effect, Mode, READ_ONLY, State, on_key, settle},
+    keys::{Action, Effect, Mode, READ_ONLY, State, VIEWER, on_key, settle},
     source::{Ask, LOG_LINES, Logs, Remote, Snapshot, cookie_of},
     status_addr, token_of, url_of, view,
 };
@@ -619,12 +619,12 @@ fn only_an_admin_starts_or_stops_a_node() {
         (id("going"), "stopping"),
     ];
     let press = |state: &mut State, code, role| on_key(state, key(code), &ids, &[], role);
-    for role in [None, Some(Role::Viewer)] {
+    for (role, note) in [(None, READ_ONLY), (Some(Role::Viewer), VIEWER)] {
         let mut state = State::default();
         assert_eq!(press(&mut state, KeyCode::Char('x'), role), None);
         assert_eq!(
             (state.mode, state.note.as_deref()),
-            (Mode::Table, Some(READ_ONLY))
+            (Mode::Table, Some(note))
         );
     }
     let admin = Some(Role::Admin);

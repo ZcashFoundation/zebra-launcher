@@ -6,8 +6,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{source::Ask, view::clean};
 
-/// What `top` says to a viewer, or to the local source, on `s`, `x` or `R`.
+/// What `top` says to the local source on `s`, `x` or `R`.
 pub const READ_ONLY: &str = "read-only: connect with --url and an admin token to start or stop";
+/// What `top` says to a viewer, already over `--url`, on `s`, `x` or `R`.
+pub const VIEWER: &str = "read-only: a viewer token cannot start or stop nodes";
 
 /// What the screen shows and where its selection is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,8 +200,13 @@ pub fn on_key(
 /// Asks whether to run `action` on the detail's node or the selected one, when the session is an
 /// admin's and the node's state allows it; else says why not.
 fn ask(state: &mut State, action: Action, nodes: &[(NodeId, &str)], role: Option<Role>) {
-    if role != Some(Role::Admin) {
-        state.note = Some(READ_ONLY.into());
+    let refused = match role {
+        Some(Role::Admin) => None,
+        Some(Role::Viewer) => Some(VIEWER),
+        None => Some(READ_ONLY),
+    };
+    if let Some(note) = refused {
+        state.note = Some(note.into());
         return;
     }
     let node = match &state.mode {
