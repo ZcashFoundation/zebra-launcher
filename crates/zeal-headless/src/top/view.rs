@@ -1,0 +1,374 @@
+//! `top`'s screen, drawn from a [`Snapshot`] and the [`State`] alone, so the tests render it
+//! on ratatui's `TestBackend`. Every text a node, an alert or the system wrote goes through
+//! [`clean`]. Without colours the selection still reads: reversed, and marked `>`.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use launcher_types::{
+    Network, NodeId,
+    alerts::{about, kind_label, open, rest},
+    at_tip_behind,
+    format::{NowFigures, cores, cores_number, mem_bytes, per_sec},
+    herd::HerdState,
+    status::{NodeStatus, StatusDoc},
+    thousands,
+};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Paragraph, Row, Table, Widget},
+};
+
+use super::{
+    keys::{State, shown},
+    source::Snapshot,
+};
+
+/// The age past which the header says the document is old.
+const STALE: Duration = Duration::from_secs(15);
+/// The problems strip's most rows.
+const PROBLEM_ROWS: usize = 2;
+/// The Now table's columns, which fit 80 columns with the spaces between them.
+const HEADERS: [&str; 8] = [
+    "Node", "Sync", "Peers", "CPU", "Memory", "Chain", "Disk I/O", "Network",
+];
+const WIDTHS: [Constraint; 8] = [
+    Constraint::Min(10),
+    Constraint::Length(14),
+    Constraint::Length(5),
+    Constraint::Length(5),
+    Constraint::Length(9),
+    Constraint::Length(10),
+    Constraint::Length(10),
+    Constraint::Length(10),
+];
+
+/// `text` with every control character as `?`, so a name or an alert cannot move the cursor or
+/// send the terminal an escape sequence.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Draws the whole screen.
+pub fn draw(frame: &mut Frame, snap: &Snapshot, state: &State, colors: bool) {
+    let area = frame.area();
+    render(area, frame.buffer_mut(), snap, state, colors, true);
+}
+
+/// The rows `render` needs at `width` without the footer: `--once`'s height.
+pub fn height(snap: &Snapshot, state: &State, width: u16) -> u16 {
+    let (lines, rows) = (
+        problem_lines(snap, state, width).len(),
+        rows(snap, state).len(),
+    );
+    // The header, the strip, a blank line, the table's header and rows, and Zeal's line.
+    u16::try_from(lines + rows + 4).unwrap_or(u16::MAX)
+}
+
+/// Renders the screen into `buf`, with the keys' line at the bottom when `footer`.
+pub fn render(
+    area: Rect,
+    buf: &mut Buffer,
+    snap: &Snapshot,
+    state: &State,
+    colors: bool,
+    footer: bool,
+) {
+    let paint = |color: Color| {
+        if colors {
+            Style::new().fg(color)
+        } else {
+            Style::new()
+        }
+    };
+    let problems = problem_lines(snap, state, area.width);
+    let rows = rows(snap, state);
+    let rows_height = u16::try_from(rows.len() + 1).unwrap_or(u16::MAX);
+    let [head, strip, _, table, zeal, _, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(u16::try_from(problems.len()).unwrap_or(u16::MAX)),
+        Constraint::Length(1),
+        Constraint::Length(rows_height),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(u16::from(footer)),
+    ])
+    .areas(area);
+    Line::from(header_line(snap, state, area.width))
+        .style(Style::new().add_modifier(Modifier::BOLD))
+        .render(head, buf);
+    let calm = snap.doc.is_some() && problems == ["No problems"];
+    let strip_style = paint(if calm { Color::Green } else { Color::Yellow });
+    Paragraph::new(problems.into_iter().map(Line::from).collect::<Vec<_>>())
+        .style(strip_style)
+        .render(strip, buf);
+    let count = rows.len();
+    let rows = rows.into_iter().enumerate().map(|(at, (cells, failed))| {
+        let total = at + 1 == count;
+        let cells = cells.into_iter().enumerate().map(|(column, text)| {
+            let line = Line::from(text);
+            match column {
+                0 | 1 => line,
+                _ => line.alignment(Alignment::Right),
+            }
+        });
+        let style = match (at == state.selected && !total, failed, total) {
+            (true, ..) => Style::new().add_modifier(Modifier::REVERSED),
+            (_, _, true) => Style::new().add_modifier(Modifier::BOLD),
+            (_, true, _) => paint(Color::Red),
+            _ => Style::new(),
+        };
+        Row::new(cells).style(style)
+    });
+    let header = Row::new(HEADERS).style(Style::new().add_modifier(Modifier::BOLD));
+    Table::new(rows, WIDTHS)
+        .header(header)
+        .column_spacing(1)
+        .render(table, buf);
+    if let Some(doc) = &snap.doc {
+        Line::from(zeal_line(doc)).render(zeal, buf);
+    }
+    Line::from(footer_line()).render(keys, buf);
+}
+
+/// "name · local · Testnet · 1 running · 1 failed · agree on 3,160,000 · updated 2 s ago",
+/// without Zeal's name when that is wider than `width`.
+pub fn header_line(snap: &Snapshot, state: &State, width: u16) -> String {
+    let Some(doc) = &snap.doc else {
+        return format!("Zeal · {} · waiting for the status document", snap.label);
+    };
+    let mut parts = vec![clean(&doc.zeal.name), snap.label.clone()];
+    if let Some(network) = shown(state, doc) {
+        parts.push(network.to_string());
+        let states = doc.nodes.iter().filter(|node| node.network == network);
+        let states: Vec<_> = states.map(|node| node.state.as_str()).collect();
+        parts.extend(count_line(&states));
+        let net = doc.networks.iter().find(|net| net.network == network);
+        parts.extend(net.and_then(|net| herd_words(net.herd, net.top.as_ref())));
+    }
+    let age = snap.got_at.map(|at| at.elapsed());
+    parts.push(match age {
+        Some(age) if age >= STALE => format!("no answer since {}", clock(age)),
+        Some(age) => format!("updated {} s ago", age.as_secs()),
+        None => "not updated".into(),
+    });
+    let line = parts.join(" · ");
+    if line.chars().count() > usize::from(width) {
+        parts[1..].join(" · ")
+    } else {
+        line
+    }
+}
+
+/// "2 running · 1 restarting · 1 failed · 1 stopped" from the nodes' states, each count only
+/// when there are some: running counts the ones starting, stopped the ones stopping.
+fn count_line(states: &[&str]) -> Option<String> {
+    let count = |of: fn(&str) -> bool| states.iter().filter(|state| of(state)).count();
+    let counts = [
+        (count(|s| matches!(s, "starting" | "running")), "running"),
+        (count(|s| s == "backoff"), "restarting"),
+        (count(|s| s.starts_with("failed")), "failed"),
+        (count(|s| matches!(s, "stopped" | "stopping")), "stopped"),
+    ];
+    let parts: Vec<_> = (counts.into_iter().filter(|(n, _)| *n > 0))
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The herd in a few words: "agree on 3,160,000" while the nodes agree; nothing without a herd
+/// or while it checks.
+fn herd_words(herd: HerdState, top: Option<&launcher_types::herd::BlockRef>) -> Option<String> {
+    Some(match (herd, top) {
+        (HerdState::Off | HerdState::Checking, _) => return None,
+        (HerdState::Agreed, Some(top)) => format!("agree on {}", thousands(top.height)),
+        (HerdState::Agreed, None) => "the nodes agree".into(),
+        (HerdState::Single, _) => "one node checks the chain".into(),
+        (HerdState::Degraded, _) => "not every node agrees".into(),
+        (HerdState::Split, _) => "the nodes disagree".into(),
+        (HerdState::Stalled, _) => "no new block".into(),
+    })
+}
+
+/// The wall clock `age` ago, as HH:MM:SS in UTC.
+fn clock(age: Duration) -> String {
+    let at = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// What is wrong with `node`, cause first; `None` while it is healthy.
+pub fn verdict(node: &NodeStatus) -> Option<String> {
+    let state = node.state.as_str();
+    Some(if state.starts_with("failed") {
+        clean(state)
+    } else if state == "backoff" {
+        "restarting".into()
+    } else if node.rpc_error.is_some() {
+        "RPC not answering".into()
+    } else if state == "running" && node.peers == Some(0) {
+        "no peers".into()
+    } else if node.stalled {
+        "stalled".into()
+    } else {
+        return None;
+    })
+}
+
+/// The problems of `network`: each node's verdict, the herd's, then the alerts still open.
+pub fn problems(doc: &StatusDoc, network: Network) -> Vec<String> {
+    let nodes = doc.nodes.iter().filter(|node| node.network == network);
+    let verdicts = nodes.filter_map(|node| Some((node, verdict(node)?)));
+    let mut out: Vec<_> = verdicts
+        .map(|(node, verdict)| format!("{}: {verdict}", clean(&node.name)))
+        .collect();
+    if let Some(net) = doc.networks.iter().find(|net| net.network == network) {
+        if net.herd == HerdState::Split || !net.splits.is_empty() {
+            out.push(format!("{network}: chain split"));
+        }
+        if net.chain_stalled {
+            out.push(format!("{network}: chain stalled"));
+        }
+        if net.herd == HerdState::Degraded {
+            out.push(format!("{network}: degraded, not every node agrees"));
+        }
+    }
+    let name = |id: &NodeId| match doc.nodes.iter().find(|node| &node.id == id) {
+        Some(node) => clean(&node.name),
+        None => id.to_string(),
+    };
+    for alert in open(&about(&doc.alerts, network)) {
+        let label = kind_label(alert.kind).to_uppercase();
+        let node = alert.node.as_ref().map(|id| format!(" {}", name(id)));
+        out.push(format!(
+            "{label}{}: {}",
+            node.unwrap_or_default(),
+            clean(rest(&alert))
+        ));
+    }
+    out
+}
+
+/// The problems strip's lines at `width`: the fetch's error and the state's message first,
+/// then [`problems`], packed side by side, at most [`PROBLEM_ROWS`], the last ending "+N more"
+/// when some do not fit.
+fn problem_lines(snap: &Snapshot, state: &State, width: u16) -> Vec<String> {
+    let mut all: Vec<String> = snap.error.iter().map(|err| clean(err)).collect();
+    all.extend(state.message.clone());
+    if let Some(doc) = &snap.doc
+        && let Some(network) = shown(state, doc)
+    {
+        all.extend(problems(doc, network));
+    }
+    if all.is_empty() {
+        return vec!["No problems".into()];
+    }
+    let width = usize::from(width);
+    let mut lines: Vec<String> = Vec::new();
+    for (at, item) in all.iter().enumerate() {
+        let more = format!(" · +{} more", all.len() - at);
+        let full = lines.len() == PROBLEM_ROWS;
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 3 + item.chars().count() <= width => {
+                line.push_str(" · ");
+                line.push_str(item);
+            }
+            Some(line) if full => {
+                let keep = width.saturating_sub(more.chars().count());
+                if line.chars().count() > keep {
+                    *line = line.chars().take(keep).collect();
+                }
+                line.push_str(&more);
+                break;
+            }
+            _ => lines.push(item.clone()),
+        }
+    }
+    lines
+}
+
+/// The node is running, so its figures are now.
+fn live(node: &NodeStatus) -> bool {
+    matches!(node.state.as_str(), "running" | "starting" | "stopping")
+}
+
+/// The Sync column: "3,160,000 tip" at the tip, "2,950,000 94%" on the way, else its state.
+fn sync(node: &NodeStatus) -> String {
+    let word = || match node.state.split(':').next().unwrap_or_default() {
+        "backoff" => "restarting".into(),
+        word => clean(word),
+    };
+    match (live(node), node.height, node.behind) {
+        (true, Some(height), Some(behind)) if at_tip_behind(height, behind) => {
+            format!("{} tip", thousands(height))
+        }
+        (true, Some(height), Some(behind)) => {
+            let pct = u128::from(height) * 100 / (u128::from(height) + u128::from(behind));
+            format!("{} {pct}%", thousands(height))
+        }
+        (true, Some(height), None) => thousands(height),
+        _ => word(),
+    }
+}
+
+/// The table's rows for the shown network, each with whether it failed, then the Total row:
+/// its nodes and Zeal.
+pub fn rows(snap: &Snapshot, state: &State) -> Vec<([String; 8], bool)> {
+    let Some(doc) = &snap.doc else {
+        return Vec::new();
+    };
+    let Some(network) = shown(state, doc) else {
+        return Vec::new();
+    };
+    let mut figures = vec![NowFigures::zeal(&doc.zeal)];
+    let nodes = doc.nodes.iter().filter(|node| node.network == network);
+    let mut rows: Vec<_> = (nodes.enumerate())
+        .map(|(at, node)| {
+            let now = NowFigures::of(Some(node), live(node));
+            figures.push(now);
+            let marker = if at == state.selected { "> " } else { "  " };
+            let name = format!("{marker}{}", clean(&node.name));
+            let peers = node.peers.map_or_else(|| "—".into(), |p| p.to_string());
+            (
+                cells(name, sync(node), peers, now),
+                node.state.starts_with("failed"),
+            )
+        })
+        .collect();
+    let total = NowFigures::total(figures);
+    rows.push((
+        cells("  Total".into(), String::new(), String::new(), total),
+        false,
+    ));
+    rows
+}
+
+/// A row's cells, with CPU as a bare number of cores.
+fn cells(name: String, sync: String, peers: String, now: NowFigures) -> [String; 8] {
+    let [_, memory, chain, disk, net] = now.cells();
+    let cpu = now.cpu.map_or_else(|| "—".into(), cores_number);
+    [name, sync, peers, cpu, memory, chain, disk, net]
+}
+
+/// "Zeal: 0.05 cores · 61 MiB · writes 2.1 kB/s".
+fn zeal_line(doc: &StatusDoc) -> String {
+    let zeal = &doc.zeal;
+    let cpu = zeal.cpu_cores.map_or_else(|| "—".into(), cores);
+    let rss = zeal.rss.map_or_else(|| "—".into(), mem_bytes);
+    format!("Zeal: {cpu} · {rss} · writes {}", per_sec(zeal.written_bps))
+}
+
+/// The keys.
+fn footer_line() -> &'static str {
+    "q quit · ↑/↓ select · n network · r refresh · read-only"
+}

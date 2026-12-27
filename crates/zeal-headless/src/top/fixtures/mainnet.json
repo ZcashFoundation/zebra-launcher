@@ -1,0 +1,172 @@
+{
+  "zeal": {
+    "version": "0.9.0",
+    "mode": "headless",
+    "name": "zeal-example",
+    "started_at": 1767000000,
+    "cpu_cores": 0.05,
+    "rss": 64000000,
+    "written_bps": 2100,
+    "requests_per_min": 40,
+    "webhook": null,
+    "p2p": null
+  },
+  "updated_at": 1767003600,
+  "volumes": [],
+  "networks": [
+    {
+      "network": "mainnet",
+      "top": {
+        "height": 2950000,
+        "hash": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "herd": "off",
+      "chain_stalled": false,
+      "splits": [],
+      "unreachable": false,
+      "perf": null
+    },
+    {
+      "network": "testnet",
+      "top": {
+        "height": 3160000,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "herd": "off",
+      "chain_stalled": false,
+      "splits": [],
+      "unreachable": false,
+      "perf": null
+    }
+  ],
+  "nodes": [
+    {
+      "id": "zebrad-mainnet",
+      "name": "Zebra · Mainnet",
+      "kind": "zebrad",
+      "program": {
+        "from": "release",
+        "tag": "v7.3.0",
+        "verified": "sigstore",
+        "commit": null,
+        "sha256": null
+      },
+      "version": "7.3.0",
+      "network": "mainnet",
+      "state": "running",
+      "pruned": false,
+      "restarts": 0,
+      "uptime_secs": 7200,
+      "height": 2950000,
+      "headers": 2950000,
+      "behind": 188000,
+      "peers": 12,
+      "ready": true,
+      "rpc_error": null,
+      "stalled": false,
+      "logs": {
+        "warn": 0,
+        "error": 0
+      },
+      "now": {
+        "cpu_cores": 3.5,
+        "rss": 6442450944,
+        "read_bps": 50000000,
+        "write_bps": 40000000,
+        "net_in_bps": 20000000,
+        "net_out_bps": 100000,
+        "blocks_per_min": 1.0,
+        "fds": 200,
+        "fd_limit": 1024
+      },
+      "lifetime": null,
+      "data_bytes": 200000000000,
+      "sync": null,
+      "efficiency": null,
+      "eos": null,
+      "zeal_requests_per_min": null,
+      "peer_set": null,
+      "book": null,
+      "day": null
+    },
+    {
+      "id": "zebrad-v7",
+      "name": "Zebra 7 · Mainnet",
+      "kind": "zebrad",
+      "program": {
+        "from": "release",
+        "tag": "v7.3.0",
+        "verified": "sigstore",
+        "commit": null,
+        "sha256": null
+      },
+      "version": "7.3.0",
+      "network": "mainnet",
+      "state": "backoff",
+      "pruned": false,
+      "restarts": 2,
+      "uptime_secs": null,
+      "height": null,
+      "headers": null,
+      "behind": null,
+      "peers": null,
+      "ready": null,
+      "rpc_error": null,
+      "stalled": false,
+      "logs": {
+        "warn": 0,
+        "error": 0
+      },
+      "now": null,
+      "lifetime": null,
+      "data_bytes": 150000000000,
+      "sync": null,
+      "efficiency": null,
+      "eos": null,
+      "zeal_requests_per_min": null,
+      "peer_set": null,
+      "book": null,
+      "day": null
+    },
+    {
+      "id": "zebrad-testnet",
+      "name": "Zebra · Testnet",
+      "kind": "zebrad",
+      "program": {
+        "from": "release",
+        "tag": "v7.3.0",
+        "verified": "sigstore",
+        "commit": null,
+        "sha256": null
+      },
+      "version": "7.3.0",
+      "network": "testnet",
+      "state": "stopped",
+      "pruned": false,
+      "restarts": 0,
+      "uptime_secs": null,
+      "height": null,
+      "headers": null,
+      "behind": null,
+      "peers": null,
+      "ready": null,
+      "rpc_error": null,
+      "stalled": false,
+      "logs": {
+        "warn": 0,
+        "error": 0
+      },
+      "now": null,
+      "lifetime": null,
+      "data_bytes": 25000000000,
+      "sync": null,
+      "efficiency": null,
+      "eos": null,
+      "zeal_requests_per_min": null,
+      "peer_set": null,
+      "book": null,
+      "day": null
+    }
+  ],
+  "alerts": []
+}

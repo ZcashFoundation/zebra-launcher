@@ -1,0 +1,145 @@
+{
+  "zeal": {
+    "version": "0.9.0",
+    "mode": "headless",
+    "name": "zeal-example",
+    "started_at": 1767000000,
+    "cpu_cores": 0.05,
+    "rss": 64000000,
+    "written_bps": 2100,
+    "requests_per_min": 40,
+    "webhook": null,
+    "p2p": null
+  },
+  "updated_at": 1767003600,
+  "volumes": [
+    {
+      "mount": "/",
+      "free": 400000000000,
+      "total": 1000000000000
+    }
+  ],
+  "networks": [
+    {
+      "network": "testnet",
+      "top": {
+        "height": 3160000,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "herd": "agreed",
+      "chain_stalled": false,
+      "splits": [],
+      "unreachable": false,
+      "perf": null
+    }
+  ],
+  "nodes": [
+    {
+      "id": "zebrad-testnet",
+      "name": "Zebra · Testnet",
+      "kind": "zebrad",
+      "program": {
+        "from": "release",
+        "tag": "v7.3.0",
+        "verified": "sigstore",
+        "commit": null,
+        "sha256": null
+      },
+      "version": "7.3.0",
+      "network": "testnet",
+      "state": "running",
+      "pruned": false,
+      "restarts": 0,
+      "uptime_secs": 3600,
+      "height": 3160000,
+      "headers": 3160000,
+      "behind": 0,
+      "peers": 8,
+      "ready": true,
+      "rpc_error": null,
+      "stalled": false,
+      "logs": {
+        "warn": 0,
+        "error": 0
+      },
+      "now": {
+        "cpu_cores": 1.25,
+        "rss": 1073741824,
+        "read_bps": 1000,
+        "write_bps": 2000,
+        "net_in_bps": 3000,
+        "net_out_bps": 1000,
+        "blocks_per_min": 1.0,
+        "fds": 200,
+        "fd_limit": 1024
+      },
+      "lifetime": null,
+      "data_bytes": 25000000000,
+      "sync": null,
+      "efficiency": null,
+      "eos": null,
+      "zeal_requests_per_min": null,
+      "peer_set": null,
+      "book": null,
+      "day": null
+    },
+    {
+      "id": "zakura-testnet",
+      "name": "Zakura · Testnet",
+      "kind": "zakura",
+      "program": {
+        "from": "release",
+        "tag": "v7.3.0",
+        "verified": "minisign",
+        "commit": null,
+        "sha256": null
+      },
+      "version": "7.3.0",
+      "network": "testnet",
+      "state": "failed:port_in_use",
+      "pruned": true,
+      "restarts": 3,
+      "uptime_secs": null,
+      "height": null,
+      "headers": null,
+      "behind": null,
+      "peers": null,
+      "ready": null,
+      "rpc_error": null,
+      "stalled": true,
+      "logs": {
+        "warn": 0,
+        "error": 0
+      },
+      "now": null,
+      "lifetime": null,
+      "data_bytes": 4000000000,
+      "sync": null,
+      "efficiency": null,
+      "eos": null,
+      "zeal_requests_per_min": null,
+      "peer_set": null,
+      "book": null,
+      "day": null
+    }
+  ],
+  "alerts": [
+    {
+      "at": 1767000100,
+      "kind": "disk_low",
+      "text": "DISK LOW /: 40.0 GB free of 1,000.0 GB, zebrad-testnet"
+    },
+    {
+      "at": 1767000200,
+      "kind": "disk_ok",
+      "text": "DISK OK /: 400.0 GB free of 1,000.0 GB"
+    },
+    {
+      "at": 1767000300,
+      "kind": "stalled",
+      "network": "testnet",
+      "node": "zakura-testnet",
+      "text": "STALLED zakura-testnet: failed at 3,100,000 after 3 restarts"
+    }
+  ]
+}

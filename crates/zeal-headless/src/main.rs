@@ -8,6 +8,8 @@ mod reconcile;
 #[cfg(target_os = "linux")]
 mod sd_notify;
 #[cfg(target_os = "linux")]
+mod top;
+#[cfg(target_os = "linux")]
 mod web;
 
 use std::process::ExitCode;
@@ -27,6 +29,7 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "check" => ("check", rest),
         Some((first, rest)) if first == "notify-test" => ("notify-test", rest),
         Some((first, [])) if first == "--version" => ("--version", &[][..]),
+        Some((first, rest)) if first == "top" => return ExitCode::from(top::main(rest)),
         Some((first, [role])) if first == "token" && (role == "admin" || role == "viewer") => {
             return ExitCode::from(headless::token(role == "admin"));
         }
@@ -38,7 +41,8 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: zeal-headless [run] [--config PATH] | check [--config PATH] | \
-                 notify-test [--config PATH] | token admin|viewer | --version"
+                 notify-test [--config PATH] | token admin|viewer | {} | --version",
+                top::USAGE
             );
             return ExitCode::from(headless::INVALID);
         }
@@ -132,7 +136,7 @@ mod headless {
     }
 
     /// Zeal's directories in the data folder: `launcher.json` and `zeal.lock` go straight in it.
-    fn paths(data: &Path) -> Paths {
+    pub(crate) fn paths(data: &Path) -> Paths {
         Paths::new(data, data, data.join("logs"))
     }
 
