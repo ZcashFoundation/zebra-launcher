@@ -4,7 +4,6 @@
 //! with Zeal's ([`table`]); one chart shows them over time ([`overlay`]). The sidebar opens it,
 //! and the window opens on it.
 
-mod common;
 mod overlay;
 mod problems;
 mod table;
@@ -24,9 +23,6 @@ use crate::{
     pages::dashboard::ask_while,
 };
 use launcher_types::thousands;
-
-pub use common::CommonRange;
-pub use table::{Group, NodeTable};
 
 /// How often the Overview, or the Performance page, asks for the status document while shown.
 const DOC_EVERY: Duration = Duration::from_secs(30);

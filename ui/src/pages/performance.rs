@@ -6,6 +6,8 @@
 //! are in [`blocks`].
 
 mod blocks;
+mod common;
+mod efficiency;
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -28,6 +30,8 @@ use crate::{
     pages::{dashboard::ask_while, overview},
 };
 use launcher_types::thousands;
+
+pub use efficiency::Group;
 
 /// How often the page asks for the network's page while it is shown.
 const ASK_EVERY: Duration = Duration::from_secs(30);
@@ -590,8 +594,8 @@ pub fn Performance() -> impl IntoView {
                 {move || page.read(state.network.get(), |view| blocks::tables(state, view))}
             </div>
             <div class="overview-tables">
-                <overview::NodeTable doc />
-                <overview::CommonRange />
+                <efficiency::NodeTable doc />
+                <common::CommonRange />
             </div>
             <section class="card" aria-labelledby="perf-method">
                 <h3 id="perf-method">"Method"</h3>

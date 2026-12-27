@@ -330,7 +330,7 @@ pub struct AppState {
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
     /// The columns the Overview's table shows, kept for the session.
-    pub overview_group: RwSignal<crate::pages::overview::Group>,
+    pub overview_group: RwSignal<crate::pages::performance::Group>,
     /// The `set_ui_visible` calls ([`AppState::send_shown`]).
     shown_calls: Serial,
 }

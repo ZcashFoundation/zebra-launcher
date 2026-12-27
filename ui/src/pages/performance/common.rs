@@ -8,11 +8,11 @@ use launcher_types::{
 };
 use leptos::{prelude::*, task::spawn_local};
 
+use super::{Rows, node_name, node_table};
 use crate::{
     api,
     app::AppState,
     format::{bytes, cores_number, rough_duration},
-    pages::performance::{Rows, node_name, node_table},
 };
 use launcher_types::thousands;
 
