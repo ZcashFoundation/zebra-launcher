@@ -1394,28 +1394,29 @@ and a new run carries it on, so a run that ended since the look keeps its proble
 even when its last counts never arrived (ticks coalesce, and none go out while the window is
 hidden); counts that went back, from a new supervisor, are all unseen.
 
-**Run events.** This run lists the newest events of the current run, newest first, from two
-sources (`Insights::events`, `ui/src/insights/events.rs`). The log gives the run's
-milestones (those within 2 s of each other on one row), the first appearance of each ERROR
-and stderr problem, one line per earlier run, and the launcher's own notes since the
-previous run stopped: `launcher_event` reads the supervisor's `zebrad started (pid N)`,
-`stop requested`, `zebrad exited (...)`, `restarting zebrad in` and `not restarting zebrad`
-lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
-a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
+**Run events.** This run lists the newest events of the current run, newest first
+(`Insights::events`, `ui/src/insights/events.rs`). Each happening has one source, so nothing
+is merged or deduplicated. The log gives the run's milestones (those within 2 s of each other
+on one row), the first appearance of each ERROR and stderr problem, one line per earlier run,
+and the supervisor's events since the previous run stopped. Those are typed: each note the
+supervisor writes about a step of a run carries a `SupervisorEvent` in `LogLine::event`
+(`Started`, `NotStarted`, `StopRequested`, `KilledAfterGrace`, `KillFailed`, `Exited`,
+`Restarting`, `NotRestarting`, `RestartCancelled`, `StaleTerminated`), next to the message,
+which is for people and which the UI never parses; `supervisor_event` turns one into a row,
+and an `Exited` event also gives an earlier run its line. The field is absent from every
+other line and from a backend that predates it, which then shows no such rows. The texts
+about a node's runs (its verdict, its exit, its
 timeline, its run's header) are written for zebrad and name a Zakura node's program and file
 through `format::named`, with the node's `kind`. So do these Dashboard texts: the Details' hard-stop row and
 the chain rows' empty state, and This run's empty state; on the Logs page the log list's
 empty state; and the verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The
 Details' version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
 `named` must not touch) name the program with `kind.program()`.
-The session gives what the UI observed itself, recorded with
-`Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
-zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration
-changes (`config_outcome_event`, `config_replaced_event`). `merge_events` puts both in one
-list: a session event that repeats a logged one of the same kind within `DEDUPE_WINDOW`
-(120 s; problems must also match in text) is dropped, except for exits and restarts, where
-the session's copy carries the backend's exit time and crash count and the log's copy goes
-instead.
+The session gives only what the log does not tell, recorded with
+`Insights::record_session_event`: a stale zebrad found (`status_events`), the updater's steps
+(`update_events`) and the configuration changes (`config_outcome_event`,
+`config_replaced_event`). Events of one instant keep the order in which `Insights::events`
+lists their sources, which is the order they happen in a run.
 
 **Mock states.** Outside Tauri (`trunk serve`), `ui/src/mock.rs` stands in for the backend
 and the page URL's query picks the state it starts in; the table at the top of that file

@@ -368,6 +368,7 @@ mod tests {
             target: level.map(|_| "zebrad::commands::start".into()),
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 

@@ -16,8 +16,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{LogLevel, LogLine, LogStream, canonical_target};
+use launcher_types::{LogLevel, LogLine, LogStream, NodeKind, SupervisorEvent, canonical_target};
 
+use crate::format::named;
+
+use events::RunExit;
 use fields::{
     epoch_minute, field, height_of, message_text, minute_start, parse_timestamp, pattern_of,
     percent_of, u64_of,
@@ -41,10 +44,10 @@ const UNKNOWN_KEPT: usize = 32;
 /// How many characters [`pick_filter`] returns at most.
 const FILTER_CHARS: usize = 60;
 
-/// How many of the launcher's own notes, as events, are kept.
+/// How many of the supervisor's events are kept.
 const LAUNCHER_EVENTS_KEPT: usize = 40;
 
-/// How many status transitions the UI observed are kept.
+/// How many session events (status, updater and configuration changes) are kept.
 const SESSION_EVENTS_KEPT: usize = 40;
 
 /// A launcher start note this far from a run's first line belongs to that run, and so does the
@@ -85,11 +88,12 @@ pub struct Insights {
     /// How many runs began since the stream began, the ones no longer kept included: what
     /// counts the restarts and numbers the earlier runs.
     runs_started: usize,
-    /// The launcher's own notes as timeline rows, oldest first, at most
-    /// [`LAUNCHER_EVENTS_KEPT`].
-    launcher_events: VecDeque<RunEvent>,
-    /// Status transitions the UI observed ([`Insights::record_session_event`]), oldest first,
-    /// at most [`SESSION_EVENTS_KEPT`].
+    /// The supervisor's typed events from its notes ([`LogLine::event`]) and when they
+    /// happened, oldest first, at most [`LAUNCHER_EVENTS_KEPT`].
+    launcher_events: VecDeque<(SystemTime, SupervisorEvent)>,
+    /// What the log does not tell ([`Insights::record_session_event`]): a stale zebrad found,
+    /// the updater's steps and configuration changes. Oldest first, at most
+    /// [`SESSION_EVENTS_KEPT`].
     session_events: VecDeque<RunEvent>,
     /// The percentage of the current run's first progress line.
     first_progress_percent: Option<f64>,
@@ -374,7 +378,10 @@ pub struct Run {
     pub network: Option<String>,
     /// In the order reached; each milestone at most once.
     pub milestones: Vec<(Milestone, SystemTime)>,
+    /// The signal zebrad said it received (`SIGTERM`), from its own shutdown line.
     pub shutdown_reason: Option<String>,
+    /// How the run ended, from the supervisor's exit event.
+    pub exit: Option<RunExit>,
     pub stopped_at: Option<SystemTime>,
 }
 
@@ -392,6 +399,7 @@ impl Run {
                 Vec::new()
             },
             shutdown_reason: None,
+            exit: None,
             stopped_at: None,
         }
     }
@@ -584,27 +592,36 @@ impl Insights {
             .last()
             .is_none_or(|newest| newest.has_first_line() || at >= newest.started_at);
         if line.stream == LogStream::Launcher {
-            // The launcher's own note that zebrad is gone, however it went: of the newest run,
-            // or of the one that started last by then.
-            let index = if current {
-                self.runs.len().checked_sub(1)
-            } else {
-                self.runs
-                    .partition_point(|run| run.started_at <= at)
-                    .checked_sub(1)
+            let Some(event) = &line.event else {
+                return;
             };
-            if events::parse_exit_note(message).is_some()
-                && let Some(run) = index.map(|index| &mut self.runs[index])
+            // The supervisor's event that zebrad is gone, however it went: of the newest run,
+            // or of the one that started last by then.
+            if let &SupervisorEvent::Exited {
+                code,
+                class,
+                requested,
+            } = event
             {
-                run.stopped_at.get_or_insert(at);
-                run.shutdown_reason
-                    .get_or_insert_with(|| message.to_owned());
-            }
-            if let Some(event) = events::launcher_event(message, at) {
-                self.launcher_events.push_back(event);
-                while self.launcher_events.len() > LAUNCHER_EVENTS_KEPT {
-                    self.launcher_events.pop_front();
+                let index = if current {
+                    self.runs.len().checked_sub(1)
+                } else {
+                    self.runs
+                        .partition_point(|run| run.started_at <= at)
+                        .checked_sub(1)
+                };
+                if let Some(run) = index.map(|index| &mut self.runs[index]) {
+                    run.stopped_at.get_or_insert(at);
+                    run.exit.get_or_insert(RunExit {
+                        code,
+                        class,
+                        requested,
+                    });
                 }
+            }
+            self.launcher_events.push_back((at, event.clone()));
+            while self.launcher_events.len() > LAUNCHER_EVENTS_KEPT {
+                self.launcher_events.pop_front();
             }
             return;
         }
@@ -792,11 +809,10 @@ impl Insights {
     /// The launcher's start note is stamped when zebrad was spawned, a moment before zebrad's
     /// first line; the run begins at that line, at `at`, so the note moves to it.
     fn move_start_note(&mut self, at: SystemTime) {
-        if let Some(note) = self.launcher_events.back_mut()
-            && note.kind == EventKind::Started
-            && note.at < at
+        if let Some((note_at, SupervisorEvent::Started { .. })) = self.launcher_events.back_mut()
+            && *note_at < at
         {
-            note.at = at;
+            *note_at = at;
         }
     }
 
@@ -899,8 +915,8 @@ impl Insights {
         self.runs.last()
     }
 
-    /// Keeps a status transition the UI observed ([`events::status_events`] and the like), so
-    /// [`Insights::events`] can merge it with what the log says.
+    /// Keeps an event the log does not tell ([`events::status_events`], the updater's and the
+    /// configuration's), for [`Insights::events`].
     pub fn record_session_event(&mut self, event: RunEvent) {
         self.session_events.push_back(event);
         while self.session_events.len() > SESSION_EVENTS_KEPT {
@@ -908,12 +924,13 @@ impl Insights {
         }
     }
 
-    /// The "This run" timeline: the newest `limit` events, newest first. The current run's
-    /// milestones (those within 2 s of each other on one row), the launcher's own notes since
-    /// the previous run stopped, the first appearance of each ERROR and stderr problem of the
-    /// run, the status transitions the UI observed, and one line per earlier run. A session
-    /// event that repeats a logged one is shown once ([`events::merge_events`]).
-    pub fn events(&self, limit: usize) -> Vec<RunEvent> {
+    /// The "This run" timeline of a `kind` node: the newest `limit` events, newest first. One
+    /// line per earlier run, the supervisor's events since the previous run stopped, the
+    /// current run's milestones (those within 2 s of each other on one row), the first
+    /// appearance of each ERROR and stderr problem of the run, and the session's events. Each
+    /// happening has one source, so nothing is merged; events that share an instant keep the
+    /// order in which they are listed here, which is the order they happen in a run.
+    pub fn events(&self, limit: usize, kind: NodeKind) -> Vec<RunEvent> {
         let mut log = Vec::new();
         let current = self.runs.last();
         // Events before the previous run stopped belong to that run's one line; a run's own
@@ -932,9 +949,6 @@ impl Insights {
                 && !(event.kind == EventKind::Exited
                     && run_start.is_some_and(|start| event.at < start))
         };
-        if let Some(run) = current {
-            log.extend(events::collapse_milestones(self.milestone_events(run)));
-        }
         // The runs no longer kept still count: the oldest kept may be run 4.
         let first_number = self
             .runs_started
@@ -945,10 +959,24 @@ impl Insights {
             log.push(events::earlier_run_event(
                 first_number.saturating_add(index),
                 run.shutdown_reason.as_deref(),
+                run.exit,
                 run.stopped_at.unwrap_or(next.started_at),
             ));
         }
-        log.extend(self.launcher_events.iter().filter(|e| keeps(e)).cloned());
+        log.extend(
+            (self.launcher_events.iter())
+                .map(|(at, event)| {
+                    let mut event = events::supervisor_event(event, *at);
+                    event.text = named(&event.text, kind);
+                    event
+                })
+                .filter(keeps),
+        );
+        if let Some(run) = current {
+            log.extend(events::collapse_milestones(
+                self.milestone_events(run, kind),
+            ));
+        }
         log.extend(
             self.problems
                 .iter()
@@ -956,34 +984,35 @@ impl Insights {
                 .filter(|problem| run_start.is_none_or(|start| problem.run_first >= start))
                 .map(events::problem_event),
         );
-        let session: Vec<RunEvent> = self
-            .session_events
-            .iter()
-            .filter(|e| keeps(e))
-            .cloned()
-            .collect();
-        events::merge_events(log, &session, limit)
+        log.extend(self.session_events.iter().filter(|e| keeps(e)).cloned());
+        // Newest first: a stable sort keeps the order above for events of one instant, which
+        // the reverse turns newest first too.
+        log.sort_by_key(|event| event.at);
+        log.reverse();
+        log.truncate(limit);
+        log
     }
 
-    /// The current run's startup steps as rows, oldest first. The launcher's start note stands
-    /// for the run's first line; without one (a log without launcher notes) the first line
-    /// itself does. `Starting zebrad` is the launcher's cue, not a step the reader needs.
-    fn milestone_events(&self, run: &Run) -> Vec<RunEvent> {
-        let started_note = self.launcher_events.iter().any(|event| {
-            event.kind == EventKind::Started
-                && event.at
+    /// The current run's startup steps as rows of a `kind` node, oldest first. The launcher's
+    /// start event stands for the run's first line; without one (a log without launcher
+    /// notes) the first line itself does. `Starting zebrad` is the launcher's cue, not a step
+    /// the reader needs.
+    fn milestone_events(&self, run: &Run, kind: NodeKind) -> Vec<RunEvent> {
+        let started_note = self.launcher_events.iter().any(|(at, event)| {
+            matches!(event, SupervisorEvent::Started { .. })
+                && *at
                     >= run
                         .started_at
                         .checked_sub(START_NOTE_SLACK)
                         .unwrap_or(run.started_at)
-                && event.at <= run.started_at + START_NOTE_SLACK
+                && *at <= run.started_at + START_NOTE_SLACK
         });
         run.milestones
             .iter()
             .filter_map(|&(milestone, at)| {
                 let (kind, text) = match milestone {
                     Milestone::Tracing if started_note => return None,
-                    Milestone::Tracing => (EventKind::Started, "zebrad started".to_owned()),
+                    Milestone::Tracing => (EventKind::Started, named("zebrad started", kind)),
                     Milestone::Started => return None,
                     Milestone::StateOpened => {
                         (EventKind::Milestone, "State database opened".to_owned())
@@ -1058,6 +1087,8 @@ pub fn order_problems(problems: &mut [Problem]) {
 
 #[cfg(test)]
 mod tests {
+    use launcher_types::ExitClass;
+
     use super::*;
 
     const T0: &str = "2026-10-23T18:35:01.937583Z";
@@ -1080,6 +1111,7 @@ mod tests {
             target: Some(target.into()),
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 
@@ -1093,6 +1125,7 @@ mod tests {
             target: None,
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 
@@ -1119,6 +1152,36 @@ mod tests {
 
     fn launcher(seq: u64, message: &str) -> LogLine {
         launcher_at(seq, T0, message)
+    }
+
+    /// A supervisor note that carries its typed event.
+    fn event_note(seq: u64, timestamp: &str, message: &str, event: SupervisorEvent) -> LogLine {
+        LogLine {
+            event: Some(event),
+            ..launcher_at(seq, timestamp, message)
+        }
+    }
+
+    fn started_note(seq: u64, timestamp: &str, pid: u32) -> LogLine {
+        event_note(
+            seq,
+            timestamp,
+            &format!("zebrad started (pid {pid})"),
+            SupervisorEvent::Started { pid },
+        )
+    }
+
+    fn exit_note(seq: u64, timestamp: &str, code: i32, class: ExitClass) -> LogLine {
+        event_note(
+            seq,
+            timestamp,
+            &format!("zebrad exited (exit code {code}, {class:?})"),
+            SupervisorEvent::Exited {
+                code: Some(code),
+                class,
+                requested: false,
+            },
+        )
     }
 
     fn progress(seq: u64, timestamp: &str, height: u64) -> LogLine {
@@ -1460,6 +1523,7 @@ mod tests {
                 target: None,
                 message: format!("line {seq}"),
                 dropped: None,
+                event: None,
             })
             .collect();
         insights.ingest(&lines, SystemTime::UNIX_EPOCH);
@@ -1841,7 +1905,12 @@ mod tests {
         let zakura =
             |seq, stamp, target, message| stamped(seq, stamp, LogLevel::Info, target, message);
         let lines = [
-            launcher_at(0, "2026-10-23T18:35:00Z", "zakurad started (pid 7)"),
+            event_note(
+                0,
+                "2026-10-23T18:35:00Z",
+                "zakurad started (pid 7)",
+                SupervisorEvent::Started { pid: 7 },
+            ),
             zakura(
                 1,
                 "2026-10-23T18:35:01Z",
@@ -1866,10 +1935,15 @@ mod tests {
                 "zakurad::commands::start",
                 "stopping zakurad",
             ),
-            launcher_at(
+            event_note(
                 5,
                 "2026-10-23T18:40:02Z",
                 "zakurad exited (exit code 0, Clean, stop requested)",
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    class: ExitClass::Clean,
+                    requested: true,
+                },
             ),
         ];
         insights.ingest(&lines, at(T0));
@@ -1885,14 +1959,15 @@ mod tests {
             ]
         );
         assert_eq!(run.stopped_at, Some(at("2026-10-23T18:40:00Z")));
-        let events: Vec<_> = (insights.launcher_events.iter())
-            .map(|e| e.text.as_str())
+        let events: Vec<_> = (insights.events(10, NodeKind::Zakura).into_iter())
+            .filter(|e| matches!(e.kind, EventKind::Started | EventKind::Exited))
+            .map(|e| e.text)
             .collect();
         assert_eq!(
             events,
             [
-                "zakurad started (pid 7)",
-                "zakurad exited: clean exit (code 0)"
+                "zakurad exited: clean exit (code 0)",
+                "zakurad started (pid 7)"
             ]
         );
     }
@@ -1992,10 +2067,11 @@ mod tests {
             "zebrad::commands::start",
             "stopping zebrad",
         ));
-        lines.push(launcher_at(
+        lines.push(exit_note(
             n + 3,
             "2026-10-23T18:40:03Z",
-            "zebrad exited with code 0",
+            0,
+            ExitClass::Clean,
         ));
         lines.extend(startup(n + 4, "2026-10-23T18:41:00Z"));
         let m = n + 4 + startup(0, "2026-10-23T18:41:00Z").len() as u64;
@@ -2006,10 +2082,11 @@ mod tests {
             "zebrad::signal",
             "received SIGINT, starting shutdown",
         ));
-        lines.push(launcher_at(
+        lines.push(exit_note(
             m + 1,
             "2026-10-23T18:41:32Z",
-            "zebrad exited with code 1",
+            1,
+            ExitClass::Crash,
         ));
         insights.ingest(&lines, at("2026-10-23T18:42:00Z"));
 
@@ -2047,7 +2124,7 @@ mod tests {
         // earlier, and the earlier runs kept are runs 4 to 7.
         assert_eq!(insights.runs_started.saturating_sub(1), 7);
         let earlier: Vec<String> = insights
-            .events(50)
+            .events(50, NodeKind::Zebrad)
             .into_iter()
             .filter(|event| event.kind == EventKind::EarlierRun)
             .map(|event| event.text)
@@ -2063,7 +2140,7 @@ mod tests {
         let mut insights = Insights::default();
         insights.ingest(
             &[
-                launcher_at(0, "2026-10-23T18:36:00Z", "zebrad exited with code 101"),
+                exit_note(0, "2026-10-23T18:36:00Z", 101, ExitClass::Crash),
                 stderr(1, "zebrad fatal error: boom"),
             ],
             at(T0),
@@ -2168,11 +2245,7 @@ mod tests {
     /// The real stream of a run's start: the launcher's note, stamped when zebrad was spawned,
     /// then zebrad's startup lines from `stamp` on.
     fn full_run(first_seq: u64, note_stamp: &str, stamp: &str) -> Vec<LogLine> {
-        let mut lines = vec![launcher_at(
-            first_seq,
-            note_stamp,
-            "zebrad started (pid 4242)",
-        )];
+        let mut lines = vec![started_note(first_seq, note_stamp, 4242)];
         lines.extend(startup(first_seq + 1, stamp));
         lines
     }
@@ -2206,7 +2279,7 @@ mod tests {
         ));
         insights.ingest(&lines, at("2026-10-23T18:38:00Z"));
 
-        let events = insights.events(20);
+        let events = insights.events(20, NodeKind::Zebrad);
         let rows: Vec<(EventKind, &str)> =
             events.iter().map(|e| (e.kind, e.text.as_str())).collect();
         assert_eq!(
@@ -2233,24 +2306,24 @@ mod tests {
         assert_eq!(events[0].tone, Tone::Critical);
         // The WARN problem is on the Recent problems card, not the timeline.
         assert!(events.iter().all(|e| !e.text.starts_with("WARN")));
-        assert_eq!(insights.events(2).len(), 2);
+        assert_eq!(insights.events(2, NodeKind::Zebrad).len(), 2);
         assert_eq!(
-            insights.events(2)[0].text,
+            insights.events(2, NodeKind::Zebrad)[0].text,
             "ERROR: block download failed ×2"
         );
-        assert!(insights.events(0).is_empty());
+        assert!(insights.events(0, NodeKind::Zebrad).is_empty());
     }
 
     #[test]
     fn events_without_a_start_note_use_the_first_line() {
         let mut insights = Insights::default();
         insights.ingest(&startup(0, "2026-10-23T18:35:01Z"), at(T0));
-        let events = insights.events(10);
+        let events = insights.events(10, NodeKind::Zebrad);
         let started = events.last().unwrap();
         assert_eq!(started.kind, EventKind::Started);
         assert_eq!(started.text, "zebrad started");
         assert_eq!(started.at, at("2026-10-23T18:35:01Z"));
-        assert_eq!(Insights::default().events(10), Vec::new());
+        assert_eq!(Insights::default().events(10, NodeKind::Zebrad), Vec::new());
     }
 
     #[test]
@@ -2270,15 +2343,20 @@ mod tests {
             "thread 'main' panicked at zebrad/src/x.rs:1:1:",
         ));
         lines.push(stderr(n + 2, "boom"));
-        lines.push(launcher_at(
+        lines.push(exit_note(
             n + 3,
             "2026-10-23T18:40:01Z",
-            "zebrad exited (exit code 101, Crash)",
+            101,
+            ExitClass::Crash,
         ));
-        lines.push(launcher_at(
+        lines.push(event_note(
             n + 4,
             "2026-10-23T18:40:01Z",
             "restarting zebrad in 5s",
+            SupervisorEvent::Restarting {
+                delay_ms: 5000,
+                crashes: 1,
+            },
         ));
         lines.extend(full_run(
             n + 5,
@@ -2287,7 +2365,7 @@ mod tests {
         ));
         insights.ingest(&lines, at("2026-10-23T18:41:00Z"));
 
-        let events = insights.events(20);
+        let events = insights.events(20, NodeKind::Zebrad);
         let rows: Vec<(EventKind, &str)> =
             events.iter().map(|e| (e.kind, e.text.as_str())).collect();
         assert_eq!(
@@ -2299,7 +2377,7 @@ mod tests {
                 ),
                 (EventKind::Started, "zebrad started (pid 4242)"),
                 // The launcher's decision between the runs stays; the exit note is the run's line.
-                (EventKind::Restarting, "Restarting in 5 s"),
+                (EventKind::Restarting, "Restarting in 5 s (crash 1)"),
                 (EventKind::EarlierRun, "Run 1 ended: crash (code 101)"),
             ]
         );
@@ -2316,9 +2394,14 @@ mod tests {
         assert_eq!(events[3].tone, Tone::Critical);
         // The first run's stderr problem is not this run's.
         assert!(events.iter().all(|e| e.kind != EventKind::Problem));
+        assert_eq!(insights.runs[0].shutdown_reason, None);
         assert_eq!(
-            insights.runs[0].shutdown_reason.as_deref(),
-            Some("zebrad exited (exit code 101, Crash)")
+            insights.runs[0].exit,
+            Some(RunExit {
+                code: Some(101),
+                class: ExitClass::Crash,
+                requested: false,
+            })
         );
     }
 
@@ -2337,10 +2420,11 @@ mod tests {
         let mut lines = full_run(0, "2026-10-23T18:35:00Z", "2026-10-23T18:35:01Z");
         let n = lines.len() as u64;
         lines.push(failed(n, "2026-10-23T18:37:00Z", "abc"));
-        lines.push(launcher_at(
+        lines.push(exit_note(
             n + 1,
             "2026-10-23T18:40:01Z",
-            "zebrad exited (exit code 101, Crash)",
+            101,
+            ExitClass::Crash,
         ));
         lines.extend(full_run(
             n + 2,
@@ -2360,7 +2444,7 @@ mod tests {
         assert_eq!(problems[0].run_first, at("2026-10-23T18:45:00Z"));
         // This run's timeline shows the recurrence at this run's time, counted in this run:
         // once, so no ×N.
-        let events = insights.events(20);
+        let events = insights.events(20, NodeKind::Zebrad);
         let problem_rows: Vec<&RunEvent> = events
             .iter()
             .filter(|e| e.kind == EventKind::Problem)
@@ -2371,40 +2455,33 @@ mod tests {
     }
 
     #[test]
-    fn session_events_merge_with_the_log() {
+    fn session_events_join_the_log() {
         let mut insights = Insights::default();
         insights.ingest(
             &full_run(0, "2026-10-23T18:35:00Z", "2026-10-23T18:35:01Z"),
             at(T0),
         );
-        // The UI saw the same start two seconds later, and a stop the log has not caught up with.
-        insights.record_session_event(RunEvent {
-            at: at("2026-10-23T18:35:03Z"),
-            kind: EventKind::Started,
-            text: "zebrad started (pid 4242)".into(),
-            tone: Tone::Neutral,
-        });
+        // What the log does not tell: a configuration change, and a stale zebrad at the
+        // instant of the start, listed after the run's own events of that instant.
         insights.record_session_event(RunEvent {
             at: at("2026-10-23T18:45:00Z"),
-            kind: EventKind::StopRequested,
-            text: "Stop requested (graceful)".into(),
+            kind: EventKind::ConfigApplied,
+            text: "Configuration applied".into(),
             tone: Tone::Neutral,
         });
-        let events = insights.events(10);
-        assert_eq!(events[0].text, "Stop requested (graceful)");
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == EventKind::Started)
-                .count(),
-            1,
-            "{events:#?}"
-        );
-        assert_eq!(
-            events.last().unwrap().at,
-            at("2026-10-23T18:35:01Z"),
-            "the log's time"
-        );
+        insights.record_session_event(RunEvent {
+            at: at("2026-10-23T18:35:01Z"),
+            kind: EventKind::Problem,
+            text: "An earlier zebrad is still running (pid 9)".into(),
+            tone: Tone::Warning,
+        });
+        let events = insights.events(10, NodeKind::Zebrad);
+        let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert_eq!(texts[0], "Configuration applied");
+        assert_eq!(texts[1], "An earlier zebrad is still running (pid 9)");
+        assert!(texts[2].starts_with("Metrics opened"), "{texts:?}");
+        assert_eq!(texts[3], "zebrad started (pid 4242)");
         // Session events older than the run's start are not this run's.
         insights.record_session_event(RunEvent {
             at: at("2026-10-23T18:00:00Z"),
@@ -2414,7 +2491,7 @@ mod tests {
         });
         assert!(
             insights
-                .events(10)
+                .events(10, NodeKind::Zebrad)
                 .iter()
                 .all(|e| e.kind != EventKind::Update)
         );
@@ -2428,7 +2505,7 @@ mod tests {
                 tone: Tone::Neutral,
             });
         }
-        let events = fresh.events(100);
+        let events = fresh.events(100, NodeKind::Zebrad);
         assert_eq!(events.len(), SESSION_EVENTS_KEPT, "bounded");
         assert_eq!(events[0].text, format!("event {}", SESSION_EVENTS_KEPT + 4));
     }

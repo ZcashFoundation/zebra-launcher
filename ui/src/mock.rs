@@ -82,7 +82,8 @@ use launcher_types::{
     ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, LogCounts, LogLevel, LogLine,
     LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice, NodeDetails, NodeId,
     NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem, RpcProblemKind, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+    StaleProcessInfo, Status, StopHow, SupervisorEvent, UpdateHealthFailure, UpdateInfo,
+    UpdateMode, UpdateState,
     history::{CompareReply, NodeRange},
     metrics::METRICS_INTERVAL,
 };
@@ -593,7 +594,7 @@ impl Mock {
         target: Option<&str>,
         message: String,
     ) {
-        self.push_line_at(stream, level, target, message, clock::now());
+        self.push_line_at(stream, level, target, message, clock::now(), None);
     }
 
     /// [`Mock::push_line`], stamped `at` rather than now.
@@ -604,6 +605,7 @@ impl Mock {
         target: Option<&str>,
         message: String,
         at: SystemTime,
+        event: Option<SupervisorEvent>,
     ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let line = LogLine {
@@ -615,6 +617,7 @@ impl Mock {
             target: target.map(Into::into),
             message,
             dropped: None,
+            event,
         };
         self.count_line(&line);
         self.log.push(line);
@@ -629,19 +632,20 @@ impl Mock {
     }
 
     /// Adds a launcher note to the log stream, as the supervisor's `note` does: stamped now,
-    /// at INFO, from the supervisor's target.
-    fn note(&self, text: impl Into<String>) {
-        self.note_at(clock::now(), text);
+    /// at INFO, from the supervisor's target, with the typed `event` it tells of.
+    fn note(&self, text: impl Into<String>, event: SupervisorEvent) {
+        self.note_at(clock::now(), text, event);
     }
 
     /// [`Mock::note`], stamped `at`.
-    fn note_at(&self, at: SystemTime, text: impl Into<String>) {
+    fn note_at(&self, at: SystemTime, text: impl Into<String>, event: SupervisorEvent) {
         self.push_line_at(
             LogStream::Launcher,
             Some(LogLevel::Info),
             Some("launcher_core::supervisor"),
             text.into(),
             at,
+            Some(event),
         );
     }
 
@@ -676,15 +680,31 @@ impl Mock {
         });
         self.log_counts
             .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
-        self.note_at(started_at, format!("zebrad started (pid {pid})"));
+        self.note_at(
+            started_at,
+            format!("zebrad started (pid {pid})"),
+            SupervisorEvent::Started { pid },
+        );
         // The run's own lines start after the note, from the startup sequence.
         self.run_first_seq
             .store(self.next_seq.load(Ordering::Relaxed), Ordering::Relaxed);
         if self.flags.eos == EosFlag::Halt {
             // zebrad 7.0.0 refuses to run past its end of support and exits with code 1.
             self.after(Duration::from_millis(1500), |mock| {
-                mock.note("zebrad exited (exit code 1, EosHalt)");
-                mock.note("not restarting zebrad (EosHalt)");
+                mock.note(
+                    "zebrad exited (exit code 1, EosHalt)",
+                    SupervisorEvent::Exited {
+                        code: Some(1),
+                        class: ExitClass::EosHalt,
+                        requested: false,
+                    },
+                );
+                mock.note(
+                    "not restarting zebrad (EosHalt)",
+                    SupervisorEvent::NotRestarting {
+                        class: ExitClass::EosHalt,
+                    },
+                );
                 mock.status.update(|status| {
                     status.phase = Phase::Failed {
                         class: ExitClass::EosHalt,
@@ -761,12 +781,24 @@ impl Mock {
             return;
         }
         self.status.update(|status| status.phase = Phase::Stopping);
-        self.note("stop requested (SIGTERM)");
+        self.note(
+            "stop requested (SIGTERM)",
+            SupervisorEvent::StopRequested {
+                how: StopHow::Graceful,
+            },
+        );
         self.after(Duration::from_millis(1500), move |mock| {
             mock.stdout("zebrad::signal", "received SIGTERM, starting shutdown");
             mock.stdout("zebrad::components::tokio", "shutting down Zebra");
             mock.stdout("zebrad::commands::start", "stopping zebrad");
-            mock.note("zebrad exited (exit code 0, Clean, stop requested)");
+            mock.note(
+                "zebrad exited (exit code 0, Clean, stop requested)",
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    class: ExitClass::Clean,
+                    requested: true,
+                },
+            );
             mock.status.update(|status| {
                 status.phase = Phase::Stopped;
                 status.pid = None;
@@ -800,13 +832,33 @@ impl Mock {
         let killed =
             self.flags.low_memory.is_some_and(LowMemory::kills) && self.flags.os != OsFlag::Windows;
         if killed {
-            self.note("zebrad exited (no exit code, Crash)");
+            self.note(
+                "zebrad exited (no exit code, Crash)",
+                SupervisorEvent::Exited {
+                    code: None,
+                    class: ExitClass::Crash,
+                    requested: false,
+                },
+            );
         } else {
             self.push_line(LogStream::Stderr, None, None, PANIC_LINE.to_owned());
             self.push_line(LogStream::Stderr, None, None, PANIC_DETAIL.to_owned());
-            self.note("zebrad exited (exit code 101, Crash)");
+            self.note(
+                "zebrad exited (exit code 101, Crash)",
+                SupervisorEvent::Exited {
+                    code: Some(101),
+                    class: ExitClass::Crash,
+                    requested: false,
+                },
+            );
         }
-        self.note(format!("restarting zebrad in {delay:?}"));
+        self.note(
+            format!("restarting zebrad in {delay:?}"),
+            SupervisorEvent::Restarting {
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                crashes,
+            },
+        );
         self.status.update(|status| {
             status.phase = Phase::Backoff {
                 until: clock::now() + delay,
@@ -999,6 +1051,7 @@ impl Mock {
             target: target.map(Into::into),
             message,
             dropped: None,
+            event: None,
         }
     }
 }

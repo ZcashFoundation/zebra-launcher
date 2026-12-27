@@ -250,7 +250,7 @@ pub fn RecentProblems(
 }
 
 /// The dashboard's This run card: the run's head and the newest events of the session, each
-/// with its clock time and age, problem rows with their icon. `events` is merged and ordered
+/// with its clock time and age, problem rows with their icon. `events` is built and ordered
 /// by the caller (newest first).
 #[component]
 pub fn ThisRun(#[prop(into)] events: Signal<Vec<RunEvent>>) -> impl IntoView {

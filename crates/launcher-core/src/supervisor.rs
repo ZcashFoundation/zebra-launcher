@@ -37,7 +37,9 @@
 //! in 4s`) and whatever callers add with [`SupervisorHandle::note`], which
 //! never waits, so a `tracing` layer can forward the launcher's log events
 //! into the same ring. Every such line has the launcher's timestamp in
-//! zebrad's format, a level and a target.
+//! zebrad's format, a level and a target. A note about a step of a run also
+//! carries that step as a typed [`launcher_types::SupervisorEvent`]
+//! (`LogLine::event`), which readers use instead of the message.
 
 use std::{
     io,

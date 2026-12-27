@@ -35,6 +35,7 @@ pub fn parse_line(seq: u64, stream: LogStream, raw: &str) -> LogLine {
         target: None,
         message: raw.to_string(),
         dropped: None,
+        event: None,
     };
 
     let Some((timestamp, rest)) = raw.split_once(' ') else {
@@ -61,6 +62,7 @@ pub fn parse_line(seq: u64, stream: LogStream, raw: &str) -> LogLine {
         target,
         message: message.to_string(),
         dropped: None,
+        event: None,
     }
 }
 

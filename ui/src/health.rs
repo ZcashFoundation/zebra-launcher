@@ -1459,7 +1459,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
 
-    let events = input.insights.events(SUMMARY_EVENTS);
+    let events = input.insights.events(SUMMARY_EVENTS, input.status.kind);
     if !events.is_empty() {
         lines.push("This run:".to_owned());
         for event in &events {
@@ -1637,6 +1637,7 @@ mod tests {
             target: Some(target.into()),
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 

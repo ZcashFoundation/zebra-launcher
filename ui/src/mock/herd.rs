@@ -28,7 +28,8 @@ use std::{
 use launcher_types::{
     ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogCounts,
     LogLevel, LogLine, LogStream, MetricsSnapshot, Network, NodeId, NodeInfo, NodeKind, NodePort,
-    NodeProgram, NodeResources, NodeStats, Phase, PortRole, Status, peers::PeerGauges,
+    NodeProgram, NodeResources, NodeStats, Phase, PortRole, Status, StopHow, SupervisorEvent,
+    peers::PeerGauges,
 };
 use leptos::prelude::*;
 
@@ -444,11 +445,12 @@ impl HerdNode {
             target: Some(target(self.kind()).into()),
             message: message.to_owned(),
             dropped: None,
+            event: None,
         };
         self.push(line);
     }
 
-    fn note(&self, message: &str) {
+    fn note(&self, message: &str, event: SupervisorEvent) {
         let line = LogLine {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
             stream: LogStream::Launcher,
@@ -458,6 +460,7 @@ impl HerdNode {
             target: Some("launcher_core::supervisor".into()),
             message: message.to_owned(),
             dropped: None,
+            event: Some(event),
         };
         self.push(line);
     }
@@ -493,7 +496,10 @@ impl HerdNode {
         });
         self.log_counts
             .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
-        self.note(&format!("{} started (pid {pid})", self.kind().program()));
+        self.note(
+            &format!("{} started (pid {pid})", self.kind().program()),
+            SupervisorEvent::Started { pid },
+        );
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {
             self.status.update(|status| status.phase = Phase::Running);
@@ -514,7 +520,12 @@ impl HerdNode {
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.status.update(|status| status.phase = Phase::Stopping);
-        self.note("stop requested");
+        self.note(
+            "stop requested (SIGTERM)",
+            SupervisorEvent::StopRequested {
+                how: StopHow::Graceful,
+            },
+        );
         super::sleep(1200).await;
         if self.generation.load(Ordering::Relaxed) == generation {
             self.status.update(|status| {
@@ -535,10 +546,17 @@ impl HerdNode {
             });
             self.stats.set(None);
             nodes::queue(&self.id(), |tick| tick.metrics = Some(None));
-            self.note(&format!(
-                "{} exited (exit code 0, Clean, stop requested)",
-                self.kind().program()
-            ));
+            self.note(
+                &format!(
+                    "{} exited (exit code 0, Clean, stop requested)",
+                    self.kind().program()
+                ),
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    class: ExitClass::Clean,
+                    requested: true,
+                },
+            );
         }
     }
 }

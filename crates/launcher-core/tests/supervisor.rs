@@ -29,6 +29,7 @@ use launcher_core::{
 };
 use launcher_types::{
     ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole, Status,
+    SupervisorEvent,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
@@ -183,6 +184,32 @@ async fn starts_streams_logs_and_stops_cleanly() {
         history
             .iter()
             .any(|l| l.stream == LogStream::Launcher && l.message.contains("zebrad exited"))
+    );
+    // The notes carry their typed events, in the order they happened: the UI's timeline
+    // reads these, not the words.
+    let events: Vec<&SupervisorEvent> = history.iter().filter_map(|l| l.event.as_ref()).collect();
+    assert!(
+        matches!(events.first(), Some(SupervisorEvent::Started { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.get(1), Some(SupervisorEvent::StopRequested { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&&SupervisorEvent::Exited {
+            code: exit.code,
+            class: ExitClass::Clean,
+            requested: true,
+        }),
+        "{events:?}"
+    );
+    // Only the supervisor's notes carry one.
+    assert!(
+        history
+            .iter()
+            .all(|l| l.event.is_none() || l.stream == LogStream::Launcher)
     );
 
     within(handle.shutdown()).await.expect("shutdown");

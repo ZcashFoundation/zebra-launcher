@@ -490,6 +490,7 @@ mod tests {
             target: None,
             message: "m".into(),
             dropped: None,
+            event: None,
         };
         let mut logs = LogBuffer::default();
         logs.merge(vec![line(0), LogLine::gap_marker(3, 3), line(4)]);
@@ -525,6 +526,7 @@ mod tests {
                 ),
                 message: "m".into(),
                 dropped: None,
+                event: None,
             })
             .collect();
         batch.push(LogLine {
@@ -536,6 +538,7 @@ mod tests {
             target: None,
             message: "thread 'main' panicked".into(),
             dropped: None,
+            event: None,
         });
         let mut logs = LogBuffer::default();
         logs.merge(batch);

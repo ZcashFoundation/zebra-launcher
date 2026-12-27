@@ -185,6 +185,58 @@ pub struct LogLine {
     /// the receiver fell behind on. Absent from the wire for every other line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<u64>,
+    /// Set on a supervisor note that tells of a step of the node's runs, so a reader such as
+    /// the UI's timeline learns what happened without parsing the message, which is for people.
+    /// Absent from the wire for every other line, and from a backend that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<SupervisorEvent>,
+}
+
+/// A step of a node's runs that the supervisor took or saw, carried on its note
+/// ([`LogLine::event`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SupervisorEvent {
+    /// The node's program was spawned as process `pid`.
+    Started { pid: u32 },
+    /// A start was refused before the spawn: a port in use, a program that would not start.
+    NotStarted { class: ExitClass, detail: String },
+    /// The launcher asked the node to stop.
+    StopRequested { how: StopHow },
+    /// The node did not stop within its stop grace of `grace_ms` and was killed.
+    KilledAfterGrace { grace_ms: u64 },
+    /// The node did not stop within its stop grace and could not be killed.
+    KillFailed { error: String },
+    /// The node's program exited.
+    Exited {
+        /// Its exit code; `None` when a signal ended it.
+        code: Option<i32>,
+        class: ExitClass,
+        /// A stop was requested before it exited.
+        requested: bool,
+    },
+    /// A restart is due in `delay_ms`, after `crashes` crashes in the current window.
+    Restarting { delay_ms: u64, crashes: u32 },
+    /// The supervisor gave up: the node is not restarted.
+    NotRestarting { class: ExitClass },
+    /// A stop cancelled a scheduled restart.
+    RestartCancelled,
+    /// A program an earlier run left behind, process `pid`, was terminated for this start.
+    StaleTerminated { pid: u32 },
+}
+
+/// How a stop was asked for ([`SupervisorEvent::StopRequested`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopHow {
+    /// A graceful stop: `SIGTERM`, which the node handles by shutting down.
+    Graceful,
+    /// A hard stop: the platform cannot ask this node to stop gracefully, so it was terminated.
+    Terminated,
+    /// The node could not be asked to stop and was killed.
+    Killed,
+    /// The node had already exited; the stop only keeps it from being restarted.
+    AfterExit,
 }
 
 impl LogLine {
@@ -206,6 +258,7 @@ impl LogLine {
             target: None,
             message: format!("{dropped} lines dropped"),
             dropped: Some(dropped),
+            event: None,
         }
     }
 
@@ -1653,6 +1706,46 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_events_ride_on_their_note() {
+        let note = LogLine {
+            message: "zebrad exited (exit code 101, Crash)".into(),
+            dropped: None,
+            event: Some(SupervisorEvent::Exited {
+                code: Some(101),
+                class: ExitClass::Crash,
+                requested: false,
+            }),
+            ..LogLine::gap_marker(3, 9)
+        };
+        let json = serde_json::to_value(&note).unwrap();
+        assert_eq!(json["event"]["type"], "exited");
+        assert_eq!(json["event"]["class"], "crash");
+        let round_trip: LogLine = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, note);
+
+        // Every other line leaves it off, and a line without it has no event.
+        let plain = LogLine {
+            event: None,
+            ..note
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("event").is_none(), "{json}");
+        let old: LogLine = serde_json::from_str(
+            r#"{"seq":1,"stream":"launcher","timestamp":null,"level":null,"spans":null,"target":null,"message":"zebrad started (pid 7)"}"#,
+        )
+        .expect("old payload");
+        assert_eq!(old.event, None);
+
+        let stop = SupervisorEvent::StopRequested {
+            how: StopHow::Graceful,
+        };
+        assert_eq!(
+            serde_json::to_value(&stop).unwrap(),
+            serde_json::json!({"type": "stop_requested", "how": "graceful"})
+        );
+    }
+
+    #[test]
     fn a_line_counts_by_its_level_and_by_its_stream() {
         let line = |stream, level| LogLine {
             seq: 0,
@@ -1663,6 +1756,7 @@ mod tests {
             target: None,
             message: "x".into(),
             dropped: None,
+            event: None,
         };
         let mut counts = LogCounts::new(3);
         assert!(counts.count(&line(LogStream::Stdout, Some(LogLevel::Warn))));

@@ -280,8 +280,8 @@ impl NodeState {
             .update(|replaced| *replaced = replaced.wrapping_add(1));
     }
 
-    /// Keeps an event the UI observed, for the dashboard's timeline ([`Insights::events`]
-    /// merges it with what the log says).
+    /// Keeps an event the UI observed that the log does not tell, for the dashboard's timeline
+    /// ([`Insights::events`] lists it with the log's).
     pub fn record_event(&self, event: RunEvent) {
         self.insights
             .update(|insights| insights.record_session_event(event));
@@ -842,6 +842,7 @@ mod tests {
             target: Some("zebrad::components::sync".into()),
             message: format!("line {seq}"),
             dropped: None,
+            event: None,
         }
     }
 

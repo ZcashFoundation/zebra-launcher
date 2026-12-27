@@ -26,6 +26,7 @@ mod tests {
             network: Some("Mainnet".into()),
             milestones: Vec::new(),
             shutdown_reason: Some("SIGTERM".into()),
+            exit: None,
             stopped_at: Some(UNIX_EPOCH + Duration::from_secs(60)),
         };
         assert_eq!(run_head(&run), "zebrad 7.0.0 on Mainnet");

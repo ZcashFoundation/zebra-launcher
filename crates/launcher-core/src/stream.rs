@@ -160,6 +160,7 @@ mod tests {
             target: None,
             message: format!("line {seq}"),
             dropped: None,
+            event: None,
         })
     }
 

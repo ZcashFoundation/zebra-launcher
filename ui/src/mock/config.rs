@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, ExitClass, ExitInfo, Network,
-    NodeInfo, Phase, PortRole,
+    NodeInfo, Phase, PortRole, SupervisorEvent,
 };
 use leptos::prelude::*;
 
@@ -126,7 +126,13 @@ pub async fn apply_config(text: String, token: String) -> Result<ApplyOutcome, A
     sleep(2000).await;
     if port_taken {
         let detail = "the RPC port 127.0.0.1:8232 is already in use by another program";
-        mock.note(format!("not starting zebrad: {detail}"));
+        mock.note(
+            format!("not starting zebrad: {detail}"),
+            SupervisorEvent::NotStarted {
+                class: ExitClass::PortInUse,
+                detail: detail.to_owned(),
+            },
+        );
         mock.status.update(|status| {
             status.phase = Phase::Failed {
                 class: ExitClass::PortInUse,

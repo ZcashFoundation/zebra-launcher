@@ -2612,6 +2612,7 @@ pub(crate) mod tests {
                     target: None,
                     message: "a warning".into(),
                     dropped: None,
+                    event: None,
                 }],
                 at(3),
             );

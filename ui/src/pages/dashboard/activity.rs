@@ -19,12 +19,12 @@ pub const EVENTS_SHOWN: usize = 8;
 #[component]
 pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
     let state = dash.state;
-    // The log's events and the session's, merged by `Insights::events`.
+    // The supervisor's typed events, the run's milestones and problems, and the session's.
     let events = Signal::derive(move || {
-        state
-            .node()
-            .insights
-            .with(|insights| insights.events(EVENTS_SHOWN))
+        let node = state.node();
+        let kind = node.info.with(|info| info.kind);
+        node.insights
+            .with(|insights| insights.events(EVENTS_SHOWN, kind))
     });
     let problems = Memo::new(move |_| {
         state
