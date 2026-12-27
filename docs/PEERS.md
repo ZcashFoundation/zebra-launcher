@@ -52,8 +52,8 @@ entries" or that no peer came or went only when every column was recorded.
 `getpeerinfo` once a minute (`PEERS_EVERY`), whether the Peers tab is shown or not, each node at
 its own second of the minute. With it the budget is ≤17 requests a minute while a node syncs and
 ≤12 once synced, for every node, the one on screen included
-([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's peer table reads
-PeerWatch's latest list, so its ping and last-seen values can be a minute old. Makeup's gauges
+([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's Peers chart splits its
+count by direction from PeerWatch's latest list, which can be a minute old. Makeup's gauges
 come with the metrics page Zeal reads every 30 s, at no extra request.
 
 From one list to the next PeerWatch counts the peers that joined and left, inbound and outbound

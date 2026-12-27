@@ -125,17 +125,6 @@ pub fn controls(status: &Status) -> Controls {
     }
 }
 
-/// A fraction as a percentage with two decimals, such as `94.53 %`: the verification progress
-/// in the status strip and the sync stage card. The hero's figure is [`crate::charts::percent_1`].
-pub fn percent(fraction: f64) -> String {
-    let fraction = if fraction.is_finite() {
-        fraction.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    format!("{:.2} %", fraction * 100.0)
-}
-
 /// A rough human duration: `45 s`, `12 min`, `5 h`, `41 days`.
 pub fn rough_duration(duration: Duration) -> String {
     let secs = duration.as_secs();
@@ -401,8 +390,7 @@ fn tz_offset_min_at(time: SystemTime) -> i32 {
     }
 }
 
-/// [`datetime_short`] in the user's zone: `23 Oct, 21:13`. Beside [`crate::clock::local_string`]
-/// (`10/23/2026, 9:13:58 PM`) for the dashboard's shorter texts.
+/// [`datetime_short`] in the user's zone: `23 Oct, 21:13`, for the dashboard's short texts.
 pub fn local_datetime_short(time: SystemTime) -> String {
     datetime_short(time, tz_offset_min_at(time))
 }
@@ -567,11 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers() {
-        assert_eq!(percent(0.94531), "94.53 %");
-        assert_eq!(percent(1.2), "100.00 %");
-        assert_eq!(percent(f64::NAN), "0.00 %");
-    }
+    fn numbers() {}
 
     #[test]
     fn durations() {

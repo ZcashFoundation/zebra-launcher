@@ -30,7 +30,7 @@ use crate::{
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
     pages::dashboard::tiles::rate_text,
-    stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
+    stats_history::{HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 use launcher_types::thousands;
 
@@ -466,18 +466,10 @@ impl<'a> Facts<'a> {
             .filter(|at| self.this_run(*at))
     }
 
-    /// Since when `field` has not changed in this run, as far as the samples show: its last
-    /// change, or else the run's oldest sample (a lower bound).
-    fn unchanged_since(&self, field: Field) -> Option<SystemTime> {
-        let changed = match field {
-            Field::Height => self.last_block_at(),
-            field => self
-                .input
-                .history
-                .last_change_at(field)
-                .filter(|at| self.this_run(*at)),
-        };
-        changed.or_else(|| {
+    /// Since when the height has not changed in this run, as far as the samples show: its last
+    /// rise, or else the run's oldest sample (a lower bound).
+    fn height_unchanged_since(&self) -> Option<SystemTime> {
+        self.last_block_at().or_else(|| {
             self.input
                 .history
                 .oldest_from(self.started_at())
@@ -488,9 +480,7 @@ impl<'a> Facts<'a> {
     /// How long no new block has arrived: from the samples, or longer when zebrad's own
     /// progress line, newer than the last rise we saw, says so; from the last wake at most.
     fn quiet_for(&self) -> Option<Duration> {
-        let own = self
-            .unchanged_since(Field::Height)
-            .map(|since| self.ago(since));
+        let own = self.height_unchanged_since().map(|since| self.ago(since));
         let rise = self.last_block_at();
         let zebrad = self
             .sync_snapshot()

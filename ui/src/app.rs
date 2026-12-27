@@ -315,9 +315,9 @@ pub struct AppState {
     /// An `update_health_failed` event. The same failure is usually in
     /// `update.health_failure` too; see [`AppState::health_failure`].
     pub update_health: RwSignal<Option<UpdateHealthFailure>>,
-    /// A text filter another page asks the Logs page to apply (a problem picked on the
-    /// dashboard). The Logs page takes it and clears it.
-    pub log_filter_request: RwSignal<Option<String>>,
+    /// What another page asks the Logs page to show ([`crate::log_view::LogRequest`]). The
+    /// Logs page takes it and clears it.
+    pub log_request: RwSignal<Option<crate::log_view::LogRequest>>,
     /// The computer's CPU and memory, read every 5 s; `None` until the first reading, and on
     /// platforms the backend cannot read.
     pub machine: RwSignal<Option<MachineResources>>,
@@ -1191,7 +1191,7 @@ pub fn App() -> impl IntoView {
         backend_error: RwSignal::new(None),
         update: RwSignal::new(None),
         update_health: RwSignal::new(None),
-        log_filter_request: RwSignal::new(None),
+        log_request: RwSignal::new(None),
         machine: RwSignal::new(None),
         machine_history: RwSignal::new(machine_history()),
         memory_carrier,
@@ -2533,7 +2533,7 @@ pub(crate) mod tests {
             backend_error: RwSignal::new(None),
             update: RwSignal::new(None),
             update_health: RwSignal::new(None),
-            log_filter_request: RwSignal::new(None),
+            log_request: RwSignal::new(None),
             machine: RwSignal::new(None),
             machine_history: RwSignal::new(MachineHistory::default()),
             memory_carrier: Memo::new(|_| None),

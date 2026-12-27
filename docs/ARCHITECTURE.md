@@ -1042,7 +1042,7 @@ addresses and agents are never logged: errors are logged by kind, and the actor 
 call run under `panics::catch_expected`, so the panic hook logs no message of theirs.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
-`launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
+`launcher_types::metrics`), publishing
 `watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
 (`launcher_types::metrics`), the ones the UI reads, and their samples as exported
 (`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores), except
@@ -1143,9 +1143,9 @@ Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hou
 most 60 columns, for the `get_peer_history` command. So do comparisons over the block range a
 list of nodes all synced (`RecorderHandle::compare` sends `RecMsg::Compare`), for the
 `compare_nodes` command. `Zeal::recorder` keeps its
-handle. The Dashboard's charts and sparklines read it (below).
+handle. The Dashboard's charts read it (below).
 
-**Dashboard.** The Dashboard's charts and sparklines draw the stored history.
+**Dashboard.** The Dashboard's charts draw the stored history.
 `ui/src/series.rs` keeps what `get_series` gave for the shown node and the computer: CPU,
 memory, read and write rates, height, blocks behind and peers (the count; the directions
 come only from the peer lists). The page asks for them at once and every 30 s while it is
@@ -1159,9 +1159,7 @@ none. A node or range
 picked, or the page shown again, while an ask is out is asked for as soon as that ask
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
-all of the stored history. The Height and Peers tiles' deltas come from it over every
-range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
-of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). A
+all of the stored history. A
 node's heights are only those of its network since it last changed, as the backend serves
 them (docs/RESOURCES.md, "Chart series"). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
@@ -1190,11 +1188,8 @@ rates of CPU and disk I/O, each process's rates and the last run's summary. No r
 over more than 15 s of a run without samples, such as a hidden page's.
 `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
 CPU busy over a span and the episodes of the disk and memory verdicts, which it carries past
-the samples it lets go. The tiles read them over the range the user picks up to 4 h (the
-Mempool sparkline and the Mempool and Disk deltas over All too). A figure from them whose
-samples start after the range does, as in the hours after Zeal or the page starts, says
-since when (`Range::since`: more than a minute late), not `in the last 4 h`; the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
-so they do not move with the range control.
+the samples it lets go. The sync line's rate and ETA use a fixed 15 min window
+(`HERO_RATE_WINDOW`), so they do not move with the range control.
 The four histories keep their samples in the order of their dates, which their windows
 search by, and a sample dated before the newest one kept means the wall clock stepped back
 (an NTP step, a dual-boot computer whose clock keeps local time). Every sample kept was then
@@ -1259,27 +1254,23 @@ the run's events, with absolute local times) from the same input, so it cannot d
 the page.
 
 **Dashboard page.** `ui/src/pages/dashboard.rs` holds the signals the cards share, the
-chart data and the page order; the cards are in `ui/src/pages/dashboard/`. `status_card.rs`
-shows the verdict with its actions and the Copy summary button beside the sync hero
-(figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
-metrics and the log). A node runs for days, so the times that are often from an earlier day
-(full validation since, here, in the Chain card and in This run; the mempool's start in This
+chart data and the page order; the cards are in `ui/src/pages/dashboard/`. The page gives
+each figure one home: the status strip above every node tab has the state, height, peers,
+version and the Start, Stop and Restart buttons; the Dashboard has the rest. `status_card.rs`
+shows the verdict with its actions and the Copy summary button, one figures line (sync while
+behind the tip, peers and uptime while running, the chain's size; `facts_line`), and the
+sync progress: a meter hidden at the tip, and the line with the rate, ETA and last block, then
+the checkpoint or full-validation line from the metrics and the log. A node runs for days, so the times that are often from an earlier day
+(full validation since, here, in the Details and in This run; the mempool's start in This
 run; the process table's Started) give their day once it is over: `14:02` on the day itself,
-`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its freshness sentence and the
-six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
-from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
-minute from the heights; `count_change`), the statistics history, the metrics and the free space on
-the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
-warning tone while the verdict's peer or disk rules hold. Before a node's first answer of the
-session, the Disk tile's detail and the Peers card's caption wait for zebrad's metrics or RPC
-only while it starts, runs or waits to restart (`Phase::is_active`); a stopping, stopped or
-failed node's say its phase, as the sync hero does (`charts::idle_note`). The page itself
-mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
+`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its
+freshness sentence, and `rate_text`, the blocks-per-minute figure the sync line and the
+verdict share. The page itself mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
 crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
 tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table
 adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere: lists come
-only while the page is shown) and the peer set's ready and unready counts from the metrics. A
-chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
+only while the page is shown) and the peer set's ready and unready counts from the metrics. Until both have two points, one
+compact line (`CompactEmpty`) holds their place. A chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. The x axis has at most four times on a clean step, from 15 s up to
 52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
@@ -1290,9 +1281,9 @@ are numbers (`ChartData.xs`), Unix seconds or, by its `XKind`, block heights: a 
 has whole heights on its axis, at most four on a 1, 2 or 5 step, or five where four would leave
 one and no scale (`charts::height_ticks`), and writes every height with thousands separators
 (`3,651,200`). `resources.rs` is
-the Resources card under the charts (see
+the Resources card, directly under the status card and the range row (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
-over the last minute and sparklines and three charts of the stored history on the range
+over the last minute and three charts of the stored history on the range
 control (CPU and memory beside the computer's, and disk I/O read and written), the table of
 the node's processes in tree order,
 and a line about the computer's CPUs (busy over the last minute), memory and swap (commit on
@@ -1300,11 +1291,10 @@ Windows, memory pressure on macOS). It stays
 hidden until the node's first sample, a stopped node shows its last run instead of live
 values, and a running node whose sampling stopped after a reader panic says it is not measured until
 the next run; only its Memory tile takes a tone, the warning while the verdict's memory rule
-holds. `activity.rs` is the activity row: Recent problems and This run (views from
-`ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of
-connected peers and the handshake and obsolete-peer counters from the metrics. The table and
-the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
-page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
+holds. `activity.rs` is This run (the view is in `ui/src/components/log_insights.rs`) and one
+line that counts the log's problems, "3 problems · see Logs", which opens the Logs page with
+Problems only (`LogRequest::ProblemsOnly`). The Peers chart's table splits the count by
+direction from `NodeState.peers`, the node's newest peer list: the page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
 once and every 60 s (`PEERS_INTERVAL`) while it is
 the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
 `window_shown`) and the node
@@ -1314,13 +1304,12 @@ time it was asked for. A list that lands once the node no longer runs is
 dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
 first failure of each node's streak shows in the error banner. The node keeps where its asks
 stand (`NodeState.peer_ask`), not the page, so a visit while its ask is out sends no second
-one and a streak's banner shows once, however often the page is left. The caption says the P2P port is not
-reachable only at the tip and when the lists of the run cover the last 15 minutes without
-an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
-statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
-card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
+one and a streak's banner shows once, however often the page is left. `details.rs` holds
+the Details disclosure, closed at first: the node's rows and the chain's, with Copy on the
+best block, from the status, the statistics, the details, the settings, the metrics and the
+log facts. A stopped node's chain rows keep their last details, muted: the node keeps them (`NodeState.last_details`), so they
 outlive the page, which is mounted only while it is shown. Delete node data forgets them,
-with the statistics and metrics histories whose newest values the hero and tiles show
+with the statistics and metrics histories whose newest values the status card shows
 (`NodeState::forget_chain`), and starts the page's series over (above), so the page shows no
 figure of the deleted chain, whether it is on screen when the deletion ends or shown after.
 Every other slot renders in every state: loading, running, stopped and refetching replace values in place.
@@ -1388,9 +1377,11 @@ spawn the status shows (`Status.started_at`) starts a run, its facts afresh, eve
 first lines never came (`Insights::run_spawned`); zebrad's first line of a run, when it
 comes, belongs to the run the status started for it, and while that line has not come,
 the lines from before the run's spawn, which a replay brings, tell nothing of it (an earlier
-run's start line among them counts as an earlier run). The Logs page shows these cards in a
-collapsible analysis panel, with the stage card and the activity chart; the dashboard
-shows the recent problems and This run; picking a problem filters the Logs page to it. The
+run's start line among them counts as an earlier run). The Logs page shows the recent
+problems and the lines per minute in its analysis panel, closed until it is opened and
+remembered per browser (`localStorage`), whose button counts the problems ("Analysis · 3
+problems"); picking a problem filters the list to it. The dashboard shows This run and the
+count of problems, which opens the Logs page with Problems only. The
 list's lines show their time in the browser's zone, as these cards do (`log_view::log_time`);
 the hover title keeps the line's UTC timestamp. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
@@ -1412,12 +1403,10 @@ previous run stopped: `launcher_event` reads the supervisor's `zebrad started (p
 lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
 a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
 timeline, its run's header) are written for zebrad and name a Zakura node's program and file
-through `format::named`, with the node's `kind`. So do these Dashboard texts: the Node card's
-hard-stop row, the Chain card's empty state, the Peers caption, the Disk tile's detail, the
-Blocks behind subtitle, This run's empty state and the Grafana line; and on the Logs page the
-Sync stage card, the startup timeline's empty state and the log list's empty state; and the
-verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The Node
-card's version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
+through `format::named`, with the node's `kind`. So do these Dashboard texts: the Details' hard-stop row and
+the chain rows' empty state, and This run's empty state; on the Logs page the log list's
+empty state; and the verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The
+Details' version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
 `named` must not touch) name the program with `kind.program()`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale

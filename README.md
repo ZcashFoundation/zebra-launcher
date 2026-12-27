@@ -38,12 +38,13 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   with its own data folder, ports, configuration and logs; an overview of each network's
   nodes with their recent alerts, and a dialog that adds a node with ports no other node uses
   ([MULTI-NODE.md](docs/MULTI-NODE.md), [ALERTS.md](docs/ALERTS.md)).
-- **Dashboard:** a health verdict with the actions that fix it, sync progress with the
-  block rate and the time left to the tip, stat tiles, charts of blocks behind the tip,
-  peers and the node's CPU, memory and disk I/O from the history Zeal keeps on disk, over
-  the last 15 minutes, hour or 4 hours or all of it (the peers by direction in the table
-  while the dashboard was shown), recent problems and this run's events read from zebrad's
-  and the launcher's log, the connected peers, and the node and chain details.
+- **Dashboard:** a health verdict with the actions that fix it, the node's sync, peers,
+  uptime and chain size in one line, sync progress with the block rate and the time left to
+  the tip, the node's CPU, memory, disk I/O and processes, charts of those and of blocks
+  behind the tip and peers from the history Zeal keeps on disk, over the last 15 minutes,
+  hour or 4 hours or all of it (the peers by direction in the table while the dashboard was
+  shown), this run's events, a count of the log's problems that opens them on the Logs page,
+  and the node and chain details behind a disclosure.
 - **Peers:** the peers of a network's Running nodes, up to eight, side by side: their
   connected peers or, from a zebrad with `getnodeaddresses`, their address books by state,
   how much the nodes' sets overlap, the history of each book and of its peers joining
@@ -56,8 +57,8 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   blocks all of them synced, and how soon each synced node sees a new block and how fast it
   answers `getblock`, against a baseline you pick ([PERF.md](docs/PERF.md)).
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
-  and an analysis panel (sync stage, deduplicated warnings and errors, lines per
-  minute, the startup timeline of the current run).
+  and an analysis panel, closed until you open it (deduplicated warnings and errors, each a
+  filter for the list, and lines per minute).
 - **Grafana:** your own Grafana embedded, with a picker for the 14 Zebra dashboards the
   repository ships, a time range and a refresh interval ([GRAFANA.md](docs/GRAFANA.md)).
 - **Node settings:** every field of a node on its Settings tab; under Advanced, zebrad's settings as a form beside the live `zebrad.toml`, with an

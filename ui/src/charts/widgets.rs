@@ -1,12 +1,9 @@
-//! Dashboard widgets: the range control, stat tiles with sparklines and the sync meter.
+//! Dashboard widgets: the range control, stat tiles, the compact empty state and the sync meter.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::{
-    charts::{Range, spark_paths},
-    components::icons::warning_icon,
-};
+use crate::{charts::Range, components::icons::warning_icon};
 
 /// A segmented control for the dashboard's time range: a radio group, operable with the arrow
 /// keys.
@@ -90,7 +87,7 @@ pub enum Tone {
     Warning,
 }
 
-/// A KPI tile: label, value, an optional line under it and an optional sparkline.
+/// A KPI tile: label, value and an optional line under it.
 #[component]
 pub fn StatTile(
     label: &'static str,
@@ -99,7 +96,6 @@ pub fn StatTile(
     #[prop(into, optional)]
     full_value: Option<Signal<String>>,
     #[prop(into, optional)] detail: Option<Signal<String>>,
-    #[prop(into, optional)] spark: Option<Signal<Vec<f64>>>,
     #[prop(into, optional)] tone: Option<Signal<Tone>>,
 ) -> impl IntoView {
     let tone = move || tone.map_or(Tone::Normal, |tone| tone.get());
@@ -116,29 +112,7 @@ pub fn StatTile(
                 <span>{move || value.get()}</span>
             </span>
             {detail.map(|detail| view! { <span class="tile-detail">{move || detail.get()}</span> })}
-            {spark.map(|spark| view! { <Sparkline values=spark /> })}
         </div>
-    }
-}
-
-/// A 120 by 32 sparkline: the line in the muted series colour, its last segment and end dot
-/// in the first series colour. Empty with fewer than two values.
-#[component]
-pub fn Sparkline(values: Signal<Vec<f64>>) -> impl IntoView {
-    view! {
-        <svg class="chart-spark" viewBox="0 0 120 32" aria-hidden="true">
-            {move || {
-                values
-                    .with(|values| spark_paths(values))
-                    .map(|(line, last, (x, y))| {
-                        view! {
-                            <path class="chart-spark-line" d=line />
-                            <path class="chart-spark-end" d=last />
-                            <circle class="chart-spark-dot" cx=format!("{x:.1}") cy=format!("{y:.1}") r="2.5" />
-                        }
-                    })
-            }}
-        </svg>
     }
 }
 

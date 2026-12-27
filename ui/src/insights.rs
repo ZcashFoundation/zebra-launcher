@@ -32,9 +32,6 @@ pub const ACTIVITY_MINUTES: usize = 60;
 /// How many distinct problem patterns are kept.
 const PROBLEMS_KEPT: usize = 50;
 
-/// How many `(time, height)` points from progress lines are kept for the rate.
-const PROGRESS_POINTS_KEPT: usize = 240;
-
 /// How many runs are kept.
 const RUNS_KEPT: usize = 5;
 
@@ -81,11 +78,8 @@ pub struct Insights {
     left_out_after: Option<Option<SystemTime>>,
     problems: Vec<Problem>,
     sync: Option<SyncSnapshot>,
-    /// `(time, height)` from progress lines, oldest first.
-    progress_points: VecDeque<(SystemTime, u64)>,
     checkpoints: Checkpoints,
     peers: Peers,
-    mempool: Mempool,
     /// Oldest first, at most [`RUNS_KEPT`].
     runs: Vec<Run>,
     /// How many runs began since the stream began, the ones no longer kept included: what
@@ -306,15 +300,6 @@ impl SyncStage {
             SyncStage::Stalled => "Sync stalled",
         }
     }
-
-    pub fn stage_tone(self) -> Tone {
-        match self {
-            SyncStage::AtTip => Tone::Good,
-            SyncStage::Syncing | SyncStage::NearTip | SyncStage::WaitingForGenesis => Tone::Neutral,
-            SyncStage::Slow => Tone::Warning,
-            SyncStage::Stalled | SyncStage::GenesisStalled => Tone::Critical,
-        }
-    }
 }
 
 /// The latest progress line, parsed.
@@ -347,14 +332,6 @@ pub struct Peers {
     pub failed_connections: u32,
     pub stalled_dropped: u32,
     pub no_ready_peers_events: u32,
-}
-
-/// Mempool facts from the current run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mempool {
-    pub active_since: Option<SystemTime>,
-    pub tip_height: Option<u64>,
-    pub resets: u32,
 }
 
 /// A startup step, in the order zebrad usually reaches them.
@@ -707,14 +684,7 @@ impl Insights {
         }
         if target == "zebrad::components::mempool" {
             if message.starts_with("activating mempool") {
-                self.mempool.active_since.get_or_insert(at);
-                self.mempool.tip_height = field(message, "tip_height").and_then(height_of);
                 self.reach(Milestone::MempoolActive, at);
-            } else if message.starts_with("resetting mempool") {
-                self.mempool.resets = self.mempool.resets.saturating_add(1);
-                if let Some(height) = field(message, "tip_height").and_then(height_of) {
-                    self.mempool.tip_height = Some(height);
-                }
             }
             return;
         }
@@ -844,8 +814,6 @@ impl Insights {
         // The facts below describe the current run.
         self.checkpoints = Checkpoints::default();
         self.peers = Peers::default();
-        self.mempool = Mempool::default();
-        self.progress_points.clear();
         self.first_progress_percent = None;
     }
 
@@ -870,12 +838,6 @@ impl Insights {
             since_last_block: field(message, "time_since_last_state_block").map(str::to_owned),
             at,
         });
-        if let Some(height) = height {
-            self.progress_points.push_back((at, height));
-            while self.progress_points.len() > PROGRESS_POINTS_KEPT {
-                self.progress_points.pop_front();
-            }
-        }
         self.reach(Milestone::FirstProgress, at);
     }
 
@@ -914,25 +876,14 @@ impl Insights {
         problems
     }
 
+    /// How many distinct problems the log has shown: the patterns [`Insights::problems`] keeps.
+    pub fn problem_count(&self) -> usize {
+        self.problems.len()
+    }
+
     /// The latest progress line, if any arrived.
     pub fn sync(&self) -> Option<&SyncSnapshot> {
         self.sync.as_ref()
-    }
-
-    /// Blocks per minute between the last two progress heights with distinct timestamps.
-    pub fn sync_rate_from_logs(&self) -> Option<f64> {
-        let (last_at, last_height) = *self.progress_points.back()?;
-        let (earlier_at, earlier_height) = *self
-            .progress_points
-            .iter()
-            .rev()
-            .find(|(at, _)| *at != last_at)?;
-        let elapsed = last_at.duration_since(earlier_at).ok()?;
-        if last_height < earlier_height {
-            return None;
-        }
-        let minutes = elapsed.as_secs_f64() / 60.0;
-        (minutes > 0.0).then(|| (last_height - earlier_height) as f64 / minutes)
     }
 
     pub fn checkpoints(&self) -> Checkpoints {
@@ -943,19 +894,9 @@ impl Insights {
         self.peers
     }
 
-    pub fn mempool(&self) -> Mempool {
-        self.mempool
-    }
-
     /// The most recent run.
     pub fn current_run(&self) -> Option<&Run> {
         self.runs.last()
-    }
-
-    /// How many runs the log holds before the current one, the ones no longer kept included:
-    /// the restarts of the session.
-    pub fn earlier_runs(&self) -> usize {
-        self.runs_started.saturating_sub(1)
     }
 
     /// Keeps a status transition the UI observed ([`events::status_events`] and the like), so
@@ -1113,18 +1054,6 @@ pub fn order_problems(problems: &mut [Problem]) {
             Reverse((problem.last, problem.last_seq)),
         )
     });
-}
-
-/// `+0.08 s`, `+1.2 s`, `+45 s`, `+3 min`: a step's time since the run started.
-pub fn elapsed_text(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs_f64();
-    if secs < 1.0 {
-        format!("+{secs:.2} s")
-    } else if secs < 10.0 {
-        format!("+{secs:.1} s")
-    } else {
-        format!("+{}", crate::format::rough_duration(elapsed))
-    }
 }
 
 #[cfg(test)]
@@ -1456,7 +1385,7 @@ mod tests {
         ));
         insights.ingest(&lines, at("2026-10-23T18:36:01Z"));
         assert_eq!(
-            insights.earlier_runs(),
+            insights.runs_started.saturating_sub(1),
             0,
             "the status's spawn is the log's run"
         );
@@ -1466,7 +1395,7 @@ mod tests {
         // Not streamed: two restarts, which only the status shows.
         insights.run_spawned(at("2026-10-23T19:00:00Z"));
         insights.run_spawned(at("2026-10-23T19:10:00Z"));
-        assert_eq!(insights.earlier_runs(), 2);
+        assert_eq!(insights.runs_started.saturating_sub(1), 2);
         assert_eq!(insights.checkpoints().final_reached, None, "run 3's own");
         assert_eq!(insights.current_run().unwrap().version, None);
 
@@ -1485,14 +1414,18 @@ mod tests {
             &startup(5_001, "2026-10-23T19:10:00.400Z"),
             at("2026-10-23T19:12:00Z"),
         );
-        assert_eq!(insights.earlier_runs(), 2, "no run counted twice");
+        assert_eq!(
+            insights.runs_started.saturating_sub(1),
+            2,
+            "no run counted twice"
+        );
         let run = insights.current_run().unwrap();
         assert_eq!(run.started_at, at("2026-10-23T19:10:00.400Z"));
         assert!(run.version.is_some());
 
         // A status that came late, of a spawn before the newest run, starts none.
         insights.run_spawned(at("2026-10-23T19:00:00Z"));
-        assert_eq!(insights.earlier_runs(), 2);
+        assert_eq!(insights.runs_started.saturating_sub(1), 2);
     }
 
     /// A UI opened while a node runs gets its status first, then a replay that may hold the
@@ -1506,7 +1439,7 @@ mod tests {
         let next = lines.len() as u64;
         lines.extend(startup(next, "2026-10-23T19:10:00.300Z"));
         insights.ingest(&lines, at("2026-10-23T19:12:00Z"));
-        assert_eq!(insights.earlier_runs(), 1);
+        assert_eq!(insights.runs_started.saturating_sub(1), 1);
         assert_eq!(
             insights.current_run().unwrap().started_at,
             at("2026-10-23T19:10:00.300Z")
@@ -1813,40 +1746,33 @@ mod tests {
             (
                 "estimated progress to chain tip sync_percent=12.345% current_height=Height(1234567) network_upgrade=Nu6 remaining_sync_blocks=2000000 time_since_last_state_block=5s",
                 SyncStage::Syncing,
-                Tone::Neutral,
             ),
             (
                 "close to finishing initial sync, confirming using syncer and gossiped blocks sync_percent=99.9% current_height=Height(2)",
                 SyncStage::NearTip,
-                Tone::Neutral,
             ),
             (
                 "finished initial sync to chain tip, using gossiped blocks sync_percent=100.000% current_height=Height(3)",
                 SyncStage::AtTip,
-                Tone::Good,
             ),
             (
                 "initial sync is very slow, or estimated tip is wrong. Hint: check your network connection sync_percent=50% current_height=Height(4)",
                 SyncStage::Slow,
-                Tone::Warning,
             ),
             (
                 "initial sync is waiting to download the genesis block sync_percent=0.000% current_height=None",
                 SyncStage::WaitingForGenesis,
-                Tone::Neutral,
             ),
             (
                 "chain updates have stalled, state height has not increased for 7 minutes. Hint: check your network connection, and your computer clock and time zone sync_percent=12.345% current_height=Height(1234567) network_upgrade=Nu6 time_since_last_state_block=7m 2s target_block_spacing=75s max_block_spacing=None is_syncer_stopped=false",
                 SyncStage::Stalled,
-                Tone::Critical,
             ),
             (
                 "initial sync can't download and verify the genesis block. Hint: check your network connection, and your computer clock and time zone sync_percent=0.000 % current_height=None",
                 SyncStage::GenesisStalled,
-                Tone::Critical,
             ),
         ];
-        for (seq, (message, stage, tone)) in cases.into_iter().enumerate() {
+        for (seq, (message, stage)) in cases.into_iter().enumerate() {
             let mut insights = Insights::default();
             insights.ingest(
                 &[line(seq as u64, LogLevel::Info, PROGRESS_TARGET, message)],
@@ -1854,7 +1780,6 @@ mod tests {
             );
             let sync = insights.sync().unwrap_or_else(|| panic!("{message}"));
             assert_eq!(sync.stage, stage, "{message}");
-            assert_eq!(stage.stage_tone(), tone);
             assert!(!stage.stage_text().is_empty());
             assert_eq!(sync.at, at(T0));
         }
@@ -1906,35 +1831,6 @@ mod tests {
             at(T0),
         );
         assert_eq!(insights.sync().unwrap().stage, SyncStage::GenesisStalled);
-    }
-
-    #[test]
-    fn sync_rate_from_two_progress_heights() {
-        let mut insights = Insights::default();
-        assert_eq!(insights.sync_rate_from_logs(), None);
-        insights.ingest(&[progress(0, "2026-10-23T18:35:00Z", 1_000_000)], at(T0));
-        assert_eq!(insights.sync_rate_from_logs(), None, "one point");
-        // The same timestamp twice is not a rate.
-        insights.ingest(&[progress(1, "2026-10-23T18:35:00Z", 1_000_100)], at(T0));
-        assert_eq!(insights.sync_rate_from_logs(), None);
-        insights.ingest(&[progress(2, "2026-10-23T18:37:00Z", 1_000_900)], at(T0));
-        assert_eq!(insights.sync_rate_from_logs(), Some(400.0));
-        // A height going backwards (restart with another state) gives no rate.
-        insights.ingest(&[progress(3, "2026-10-23T18:38:00Z", 5)], at(T0));
-        assert_eq!(insights.sync_rate_from_logs(), None);
-        // The point list is bounded.
-        for i in 0..300u64 {
-            insights.ingest(
-                &[progress(
-                    10 + i,
-                    &format!("2026-10-24T{:02}:{:02}:00Z", i / 60, i % 60),
-                    2_000_000 + i,
-                )],
-                at(T0),
-            );
-        }
-        assert_eq!(insights.progress_points.len(), PROGRESS_POINTS_KEPT);
-        assert_eq!(insights.sync_rate_from_logs(), Some(1.0));
     }
 
     /// M4 review: a Zakura run never reached StateOpened or Started, nor ended at its own stop
@@ -2065,11 +1961,6 @@ mod tests {
             checkpoints.final_reached,
             Some(at("2026-10-23T18:35:01.000Z"))
         );
-
-        let mempool = insights.mempool();
-        assert_eq!(mempool.active_since, Some(at("2026-10-23T18:35:01.000Z")));
-        assert_eq!(mempool.tip_height, Some(2_950_001));
-        assert_eq!(mempool.resets, 1);
     }
 
     #[test]
@@ -2154,7 +2045,7 @@ mod tests {
         );
         // The counts and the numbers still cover every run: eight runs, seven of them
         // earlier, and the earlier runs kept are runs 4 to 7.
-        assert_eq!(insights.earlier_runs(), 7);
+        assert_eq!(insights.runs_started.saturating_sub(1), 7);
         let earlier: Vec<String> = insights
             .events(50)
             .into_iter()
@@ -2540,13 +2431,5 @@ mod tests {
         let events = fresh.events(100);
         assert_eq!(events.len(), SESSION_EVENTS_KEPT, "bounded");
         assert_eq!(events[0].text, format!("event {}", SESSION_EVENTS_KEPT + 4));
-    }
-
-    #[test]
-    fn text_helpers() {
-        assert_eq!(elapsed_text(Duration::from_millis(80)), "+0.08 s");
-        assert_eq!(elapsed_text(Duration::from_millis(1_234)), "+1.2 s");
-        assert_eq!(elapsed_text(Duration::from_secs(45)), "+45 s");
-        assert_eq!(elapsed_text(Duration::from_secs(190)), "+3 min");
     }
 }

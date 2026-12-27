@@ -1,7 +1,8 @@
-//! The details cards (specification 3.11 Node and 3.12 Chain): label and value rows, each
-//! absent when its source is absent, never an em dash. A stopped node keeps its phase, last
-//! exit, restarts and last known version; the chain card keeps the last values, muted. The
-//! sentences are pure functions, tested natively.
+//! The Details disclosure, closed until it is opened: the node's rows and the chain's
+//! (specification 3.11 and 3.12), label and value, each absent when its source is absent,
+//! never an em dash. A stopped node keeps its phase, last exit, restarts and last known
+//! version; the chain's rows keep the last values, muted. The sentences are pure functions,
+//! tested natively.
 
 use std::time::{Duration, SystemTime};
 
@@ -255,7 +256,7 @@ fn note_for<T>(held: Option<(NodeId, T)>, node: &NodeId) -> Option<T> {
     held.and_then(|(about, note)| (about == *node).then_some(note))
 }
 
-/// The Node and Chain cards.
+/// The Details disclosure: the node's rows beside the chain's.
 #[component]
 pub(super) fn Details(dash: Dash) -> impl IntoView {
     let state = dash.state;
@@ -499,31 +500,31 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
     };
 
     view! {
-        <div class="cards dash-details">
-            <div class="card dash-node">
-                <h3>"Node"</h3>
-                {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
+        <details class="card dash-details">
+            <summary>"Details"</summary>
+            <div class="dash-details-body">
+                <div class="dash-node">
+                    <h4>"Node"</h4>
+                    {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
+                </div>
+                <div class="dash-chain" class:dash-stopped=move || !dash.running()>
+                    <h4>"Chain"</h4>
+                    <Show
+                        when=move || chain.with(|rows| !rows.is_empty())
+                        fallback=move || view! {
+                            <p class="muted">
+                                {move || {
+                                    let kind = state.node().status.with(|status| status.kind);
+                                    named("No data from zebrad's RPC yet.", kind)
+                                }}
+                            </p>
+                        }
+                    >
+                        {chain_view}
+                    </Show>
+                </div>
             </div>
-            <div
-                class="card dash-chain"
-                class:dash-stopped=move || !dash.running()
-            >
-                <h3>"Chain"</h3>
-                <Show
-                    when=move || chain.with(|rows| !rows.is_empty())
-                    fallback=move || view! {
-                        <p class="muted">
-                            {move || {
-                                let kind = state.node().status.with(|status| status.kind);
-                                named("No data from zebrad's RPC yet.", kind)
-                            }}
-                        </p>
-                    }
-                >
-                    {chain_view}
-                </Show>
-            </div>
-        </div>
+        </details>
     }
 }
 

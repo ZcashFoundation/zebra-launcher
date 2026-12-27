@@ -2,7 +2,7 @@
 //!
 //! This file holds the pure geometry and formatting helpers, unit-tested natively. The Leptos
 //! views live in [`line_chart`] (the chart cards) and [`widgets`] (range control, stat tiles,
-//! sparklines, the sync meter). [`activity`] holds the stacked column chart, `ColumnChart`,
+//! the sync meter). [`activity`] holds the stacked column chart, `ColumnChart`,
 //! its geometry beside its view; the log's lines per minute use it from
 //! `components/log_insights.rs`.
 
@@ -39,17 +39,8 @@ pub const PAD_T: f64 = 14.0;
 /// The x-axis band.
 pub const PAD_B: f64 = 30.0;
 
-/// The sparkline's surface: `0 0 120 32`.
-pub const SPARK_W: f64 = 120.0;
-pub const SPARK_H: f64 = 32.0;
-
-/// At most this many sparkline points and table rows.
+/// At most this many table rows.
 pub const MAX_POINTS: usize = 60;
-
-/// How long after a range's start its first value may come and still stand for the whole
-/// range ([`Range::since`]): a few of the steps between the values, which are 10 s for the
-/// statistics and the stored rows, 30 s for the metrics.
-pub const LATE_START: Duration = Duration::from_secs(60);
 
 /// The time range the dashboard's rates, tiles and charts cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,25 +86,6 @@ impl Range {
             (Range::Hour1, None) => "in the last hour".to_owned(),
             (Range::Hour4, None) => "in the last 4 h".to_owned(),
             (Range::All, None) => "in the stored history".to_owned(),
-        }
-    }
-
-    /// The start a figure over the range names ([`Range::phrase`]'s `first`) when its first
-    /// value was taken at `first` and the range reaches back from `end`: over All always, and
-    /// over a shorter range when the value came more than [`LATE_START`] after the range's
-    /// start, as the page's own samples do for the hours after Zeal or the page starts. A
-    /// figure over minutes then does not read as the whole range's.
-    pub fn since(self, first: Option<SystemTime>, end: SystemTime) -> Option<SystemTime> {
-        let first = first?;
-        match self.span() {
-            None => Some(first),
-            Some(span) => {
-                let start = end.checked_sub(span)?;
-                first
-                    .duration_since(start)
-                    .is_ok_and(|late| late > LATE_START)
-                    .then_some(first)
-            }
         }
     }
 
@@ -492,14 +464,6 @@ pub fn downsample_indices(len: usize, max_rows: usize) -> Vec<usize> {
     }
 }
 
-/// At most `max_rows` of the items, picked evenly, first and last included.
-pub fn downsample<T: Copy>(items: &[T], max_rows: usize) -> Vec<T> {
-    downsample_indices(items.len(), max_rows)
-        .into_iter()
-        .map(|index| items[index])
-        .collect()
-}
-
 fn epoch_secs(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
@@ -663,16 +627,6 @@ pub fn uptime_text(uptime: Duration) -> String {
     }
 }
 
-/// A delta with its sign and thousands separators: `+1,240`, `-3`, `0`.
-pub fn signed(delta: i64) -> String {
-    let magnitude = thousands(delta.unsigned_abs());
-    match delta {
-        0 => magnitude,
-        d if d > 0 => format!("+{magnitude}"),
-        _ => format!("-{magnitude}"),
-    }
-}
-
 /// A transfer rate in decimal units with one decimal: `1.2 MB/s`, `512 bytes/s`. A negative
 /// or non-finite rate reads as nothing moving.
 pub fn byte_rate(bytes_per_sec: f64) -> String {
@@ -682,16 +636,6 @@ pub fn byte_rate(bytes_per_sec: f64) -> String {
         0
     };
     format!("{}/s", bytes(rounded))
-}
-
-/// A size delta with its sign: `+1.1 GB`, `-3.0 MB`, `0 bytes`.
-pub fn signed_bytes(delta: i64) -> String {
-    let magnitude = bytes(delta.unsigned_abs());
-    match delta {
-        0 => magnitude,
-        d if d > 0 => format!("+{magnitude}"),
-        _ => format!("-{magnitude}"),
-    }
 }
 
 /// The sync hero's figure: a progress fraction with one decimal, rounded down so `99.99 %`
@@ -716,18 +660,6 @@ pub fn phase_note(phase: &Phase) -> Option<&'static str> {
         Phase::Stopped => Some("zebrad is stopped"),
         Phase::Backoff { .. } => Some("zebrad is restarting"),
         Phase::Failed { .. } => Some("zebrad failed"),
-    }
-}
-
-/// The note of a phase after which zebrad answers only once the user starts it: stopping,
-/// stopped or failed (not [`Phase::is_active`]). A card with no data yet says it, not that it
-/// waits for an answer that will not come; `None` while zebrad starts, runs or waits to
-/// restart.
-pub fn idle_note(phase: &Phase) -> Option<&'static str> {
-    if phase.is_active() {
-        None
-    } else {
-        phase_note(phase)
     }
 }
 
@@ -803,36 +735,6 @@ pub fn sync_summary(
         at_tip: sample.at_tip(),
         waiting: false,
     }
-}
-
-/// The paths of a sparkline over `values`: the whole line, its last segment, and the end point.
-/// `None` with fewer than two values.
-pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
-    if values.len() < 2 {
-        return None;
-    }
-    const PAD: f64 = 3.0;
-    let (lo, hi) = values
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-            (lo.min(*v), hi.max(*v))
-        });
-    if !lo.is_finite() || !hi.is_finite() {
-        return None;
-    }
-    let x = scale((0.0, (values.len() - 1) as f64), (PAD, SPARK_W - PAD));
-    let y = scale((lo, hi), (SPARK_H - PAD, PAD));
-    let points: Vec<(f64, f64)> = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (x.apply(i as f64), y.apply(*v)))
-        .collect();
-    let last = points[points.len() - 1];
-    Some((
-        line_path(&points),
-        line_path(&points[points.len() - 2..]),
-        last,
-    ))
 }
 
 /// One line of a chart.
@@ -1263,30 +1165,6 @@ mod tests {
         );
     }
 
-    /// M3 review: the tiles' figures from the page's own samples, which start when the page
-    /// does, read "in the last 4 h" for the 4 h after each start of Zeal, while they spanned a
-    /// few minutes. A figure over a range whose values start late names when they start.
-    #[test]
-    fn a_figure_whose_values_start_after_its_range_says_since_when() {
-        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
-        let end = at(100_000);
-        // Values from the range's start, or a step or two after it: the whole range.
-        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_400)), end), None);
-        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_370)), end), None);
-        // Values from 5 minutes ago: since then.
-        assert_eq!(
-            Range::Hour4.since(Some(at(100_000 - 300)), end),
-            Some(at(100_000 - 300))
-        );
-        assert_eq!(
-            Range::Min15.since(Some(at(100_000 - 300)), end),
-            Some(at(100_000 - 300))
-        );
-        // All always names its start; nothing has none.
-        assert_eq!(Range::All.since(Some(at(5)), end), Some(at(5)));
-        assert_eq!(Range::Hour1.since(None, end), None);
-    }
-
     #[test]
     fn compact_numbers() {
         assert_eq!(compact(0), "0");
@@ -1399,8 +1277,6 @@ mod tests {
         assert_eq!(picked.len(), MAX_POINTS);
         assert_eq!((picked[0], picked[MAX_POINTS - 1]), (0, 2879));
         assert!(picked.windows(2).all(|w| w[0] < w[1]));
-        let values: Vec<u64> = (0..100).collect();
-        assert_eq!(downsample(&values, 5), vec![0, 24, 49, 74, 99]);
     }
 
     #[test]
@@ -1458,17 +1334,11 @@ mod tests {
             uptime_text(Duration::from_secs(2 * 86_400 + 4 * 3600)),
             "2 d 4 h"
         );
-        assert_eq!(signed(1240), "+1,240");
-        assert_eq!(signed(-3), "-3");
-        assert_eq!(signed(0), "0");
         assert_eq!(byte_rate(1_234_567.8), "1.2 MB/s");
         assert_eq!(byte_rate(512.0), "512 bytes/s");
         assert_eq!(byte_rate(0.0), "0 bytes/s");
         assert_eq!(byte_rate(-5.0), "0 bytes/s");
         assert_eq!(byte_rate(f64::NAN), "0 bytes/s");
-        assert_eq!(signed_bytes(1_100_000_000), "+1.1 GB");
-        assert_eq!(signed_bytes(-3_000_000), "-3.0 MB");
-        assert_eq!(signed_bytes(0), "0 bytes");
         assert_eq!(percent_1(0.946), "94.6 %");
         assert_eq!(percent_1(0.99995), "99.9 %");
         assert_eq!(percent_1(0.0), "0.0 %");
@@ -1545,32 +1415,6 @@ mod tests {
 
         assert_eq!(phase_note(&Phase::Running), None);
         assert_eq!(phase_note(&Phase::Stopped), Some("zebrad is stopped"));
-        // No answer comes until the user starts zebrad; a start or restart brings one.
-        assert_eq!(idle_note(&Phase::Stopped), Some("zebrad is stopped"));
-        assert_eq!(idle_note(&Phase::Stopping), Some("zebrad is stopping"));
-        let failed = Phase::Failed {
-            class: launcher_types::ExitClass::PortInUse,
-        };
-        assert_eq!(idle_note(&failed), Some("zebrad failed"));
-        assert_eq!(idle_note(&Phase::Starting), None);
-        assert_eq!(idle_note(&Phase::Running), None);
-        let backoff = Phase::Backoff {
-            until: std::time::UNIX_EPOCH,
-            crashes: 1,
-        };
-        assert_eq!(idle_note(&backoff), None);
-    }
-
-    #[test]
-    fn sparkline_paths() {
-        assert_eq!(spark_paths(&[1.0]), None);
-        let (line, last, end) = spark_paths(&[1.0, 3.0, 2.0]).unwrap();
-        assert_eq!(line, "M3.0,29.0 L60.0,3.0 L117.0,16.0");
-        assert_eq!(last, "M60.0,3.0 L117.0,16.0");
-        assert_eq!(end, (117.0, 16.0));
-        // A flat line sits in the middle.
-        let (line, _, _) = spark_paths(&[5.0, 5.0]).unwrap();
-        assert_eq!(line, "M3.0,16.0 L117.0,16.0");
     }
 
     #[test]

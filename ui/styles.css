@@ -496,26 +496,8 @@ summary:focus-visible,
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 16px;
-  padding: 8px 20px 11px;
+  padding: 8px 20px;
   background: var(--panel);
-}
-
-.sync-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: var(--series-track);
-}
-
-.sync-bar-fill {
-  height: 100%;
-  background: var(--series-1);
-}
-
-.sync-bar-fill.synced {
-  background: var(--ok);
 }
 
 .phase {

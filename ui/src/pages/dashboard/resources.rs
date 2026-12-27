@@ -1,6 +1,6 @@
 //! The Resources card (docs/RESOURCES.md): what the node's process tree uses, from the samples
 //! the backend takes every 5 s from the spawn to the end of the run. Four tiles (CPU, Memory,
-//! Disk or I/O, Processes) with one-minute rates, sparklines and three charts of the stored
+//! Disk or I/O, Processes) with one-minute rates, three charts of the stored
 //! history over the dashboard's range ([`crate::series`]), the table of the tree's processes,
 //! and a line about the computer. The card stays hidden until
 //! the node's first sample; a stopped node shows its last run, never live-looking numbers, and
@@ -18,7 +18,7 @@ use crate::{
         ChartData, Range, Unit, byte_rate,
         line_chart::LineChart,
         uptime_text,
-        widgets::{StatTile, Tone},
+        widgets::{CompactEmpty, StatTile, Tone},
     },
     format::{bytes, cores, cores_number, local_when_short, mem_bytes, mem_of, share},
     insights::SyncStage,
@@ -337,14 +337,6 @@ pub fn resource_chart_empty_text(
     }
 }
 
-/// The subtitle of the Disk (or I/O) chart.
-pub fn io_chart_subtitle(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Linux | Platform::Macos => "Read and written per second, at the storage layer",
-        Platform::Windows => "Read and written per second: files, network and devices",
-    }
-}
-
 /// One row of the process table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessRow {
@@ -458,21 +450,6 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
             Tone::Muted
         }
     });
-    // From the stored history: each value its own interval's. Nothing to plot while the OS
-    // does not report what it plots: a flat line would read as zero.
-    let spark = move |kind: SeriesKind, reads: fn(&NodeResources) -> bool| {
-        let values = series::memo(dash.series, dash.range, move |series, range| {
-            series.spark(kind, range)
-        });
-        Signal::derive(move || {
-            if latest.with(|sample| sample.as_ref().is_some_and(|sample| !reads(sample))) {
-                Vec::new()
-            } else {
-                values.get()
-            }
-        })
-    };
-
     // CPU: cores over the last minute, and the run's average once the sync is done.
     let cpu_rate = Memo::new(move |_| {
         let now = state.now.get();
@@ -539,8 +516,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
         })
     });
 
-    // Disk or I/O: the read and write rates over the last minute and the run's totals. The
-    // sparkline plots the write rate, the larger of the two while zebrad syncs.
+    // Disk or I/O: the read and write rates over the last minute and the run's totals.
     let io_rates = Memo::new(move |_| {
         let now = state.now.get();
         history().with(|history| history.io_rates(RATE_WINDOW, now))
@@ -612,6 +588,13 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
         })
     };
 
+    // Until a chart has two points, one compact line holds the three charts' place.
+    let charts_empty = Memo::new(move |_| {
+        [cpu_chart, memory_chart, io_chart]
+            .iter()
+            .all(|chart| chart.with(|data| data.xs.len() < 2))
+    });
+
     view! {
         <Show when=shown>
             {move || {
@@ -663,21 +646,18 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                                 label="CPU"
                                 value=cpu_value
                                 detail=cpu_detail
-                                spark=spark(SeriesKind::CpuCores, |sample| sample.cpu_cores.is_some())
                                 tone=cpu_tone
                             />
                             <StatTile
                                 label="Memory"
                                 value=memory_value
                                 detail=memory_detail
-                                spark=spark(SeriesKind::Memory, |_| true)
                                 tone=memory_tone
                             />
                             <StatTile
                                 label=platform.io_label()
                                 value=io_value
                                 detail=io_detail
-                                spark=spark(SeriesKind::WriteRate, |sample| sample.written_bytes.is_some())
                                 tone=tone
                             />
                             <StatTile
@@ -687,10 +667,21 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                                 tone=tone
                             />
                         </div>
+                        <Show
+                            when=move || !charts_empty.get()
+                            fallback=move || {
+                                let text = chart_empty(ChartKind::Memory, memory_chart);
+                                view! {
+                                    <CompactEmpty text=Signal::derive(move || {
+                                        format!("CPU, memory and disk charts · {}", text.get())
+                                    }) />
+                                }
+                            }
+                        >
                         <div class="dash-resources-charts">
                             <LineChart
                                 title="CPU"
-                                subtitle="Cores busy: this node's processes and the whole computer"
+                                subtitle="cores, every 10 s"
                                 data=cpu_chart
                                 empty=chart_empty(ChartKind::Cpu, cpu_chart)
                                 unit=Unit::Cores
@@ -700,7 +691,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                             />
                             <LineChart
                                 title="Memory"
-                                subtitle="This node's processes, and what is in use on the computer"
+                                subtitle="bytes, every 10 s"
                                 data=memory_chart
                                 empty=chart_empty(ChartKind::Memory, memory_chart)
                                 unit=Unit::Memory
@@ -710,13 +701,14 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                             />
                             <LineChart
                                 title=platform.io_label()
-                                subtitle=io_chart_subtitle(platform)
+                                subtitle="bytes per second, every 10 s"
                                 data=io_chart
                                 empty=chart_empty(ChartKind::Io, io_chart)
                                 unit=Unit::BytesPerSec
                                 from_zero=true
                             />
                         </div>
+                        </Show>
                         <Show
                             when=move || live.get()
                             fallback=move || {
@@ -1184,10 +1176,6 @@ mod tests {
         assert_eq!(
             text(ChartKind::Io, &windows, &empty),
             "The system does not report I/O"
-        );
-        assert_eq!(
-            io_chart_subtitle(Platform::Windows),
-            "Read and written per second: files, network and devices"
         );
         // No CPU and no computer line: nothing will come.
         assert_eq!(text(ChartKind::Cpu, &sample, &empty), "CPU not available");

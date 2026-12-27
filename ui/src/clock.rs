@@ -48,17 +48,6 @@ pub fn iso(time: SystemTime) -> String {
         .into()
 }
 
-/// `time` in the user's locale, such as `23/10/2026, 18:35:01`.
-pub fn local_string(time: SystemTime) -> String {
-    let millis = time
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as f64)
-        .unwrap_or(0.0);
-    js_sys::Date::new(&JsValue::from_f64(millis))
-        .to_locale_string("default", &JsValue::UNDEFINED)
-        .into()
-}
-
 /// Waits for `millis` milliseconds.
 pub async fn sleep(millis: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {

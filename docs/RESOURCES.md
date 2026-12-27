@@ -73,7 +73,7 @@ Non-goals:
   [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
   programs".
 - **A history of each sample in the UI.** The card's tiles and process table read the
-  samples the UI keeps in its memory (4 h); its charts and sparklines read the
+  samples the UI keeps in its memory (4 h); its charts read the
   [history on disk](#history-on-disk) through `get_series`, one row every 10 s, so they
   reach across launcher restarts but not below 10 s.
 
@@ -161,7 +161,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
-| Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`; for a Zakura node its `zakura_state_rocksdb_total_disk_size_bytes` plus `zakura_state_static_files_total_disk_size_bytes`, the static files that hold its finalized transactions from 1.9.1. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty, and so does a state folder that cannot be read (no permission, a network mount that dropped); a missing one is 0. |
+| Linux, macOS, Windows | The status card's chain size: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`; for a Zakura node its `zakura_state_rocksdb_total_disk_size_bytes` plus `zakura_state_static_files_total_disk_size_bytes`, the static files that hold its finalized transactions from 1.9.1. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty, and so does a state folder that cannot be read (no permission, a network mount that dropped); a missing one is 0. |
 | Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own thread; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
 | Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
@@ -743,7 +743,7 @@ minutes of a start), `getinfo`, `getmempoolinfo` and `/ready` once a minute and 
 support hourly, the metrics poller reads `/metrics` every 30 s, and PeerWatch asks
 `getpeerinfo` once a minute ([PEERS.md](PEERS.md)): 12 a minute. The budget is ≤17 a minute
 while a node syncs and ≤12 once it is synced, for every node, whether it is shown or not:
-`get_node_peers`, the Dashboard's peer table, answers from PeerWatch's latest list and makes
+`get_node_peers`, which the Dashboard's Peers chart splits by direction, answers from PeerWatch's latest list and makes
 no node request, and the Dashboard asks for it once a minute (every 15 s before PeerWatch).
 On top of that, only while a book view shows one, on the desktop or on the website, PeerWatch
 asks each node with `getnodeaddresses` at most once per 5 minutes (up to 0.2 a minute, and
@@ -1060,8 +1060,8 @@ messages, drops what comes past that (`recorder::offer`) rather than growing.
   `since` is `None`, so the chart replaces its points instead of waiting, empty, until the
   clock passes it again. A node's height, blocks behind and the by-height kinds read only
   its rows taken since its network last changed (`node.json`'s `network`): Mainnet's and
-  Testnet's heights in one line would give the Height tile and Blocks per minute a change
-  of minus the old chain's height. A `since` from before that change gets the whole span in
+  Testnet's heights in one line would give the Blocks behind chart a change of minus the
+  old chain's height. A `since` from before that change gets the whole span in
   the same way, so a chart that drew the old chain's points replaces them. A span reads the rows counting back from the newest, through the
   rows not written yet and then each file from its end, until the first row taken before
   its start: rows before that one are older, or from before a backward step of the clock,
@@ -1213,12 +1213,12 @@ and the history are in `launcher-core`'s `resources` module.
 
 - **Smoothed values.** Tiles and tables show rates over the last minute, the average
   Resource Monitor uses. Charts plot the stored history's points in the range: a row every
-  10 s up to 6 h, one every 10 minutes for All, at most 720 an answer; the sparklines and
-  the charts' Table view thin to `charts::MAX_POINTS` (60).
+  10 s up to 6 h, one every 10 minutes for All, at most 720 an answer; the charts' Table
+  view thins to `charts::MAX_POINTS` (60).
 - **Stable order.** The process table is in tree order (the root, then children by start
   time) and is never re-sorted by load.
-- **Tones.** Only the Memory tile and the existing Disk tile take a tone, and only from the
-  verdict's rules (see [Health](#health)). CPU, I/O and process figures never warn.
+- **Tones.** Only the Memory tile takes a tone, and only from the verdict's rules (see
+  [Health](#health)); the disk rules show in the verdict. CPU, I/O and process figures never warn.
 - **Labels.** The card's subtitle says once what each OS measures, instead of a note on
   every number.
 - **No fake zeros.** The card stays hidden until a node has its first sample. A stopped
@@ -1266,7 +1266,7 @@ keeps working while a node's RPC is silent.
   - "Resident memory (RSS) · disk bytes at the storage layer";
   - "Memory as Activity Monitor shows it";
   - "Working set · I/O counts files, network and devices".
-- **Tiles** (`StatTile` with a `Sparkline`):
+- **Tiles** (`StatTile`, without a sparkline: the charts under them draw the same history):
 
   | Tile | Value | Detail |
   | --- | --- | --- |
@@ -1311,9 +1311,9 @@ keeps working while a node's RPC is silent.
 - **Footer.** The machine summary for a single node, as in the sketch. On Windows it adds
   "committed 14.1 of 24 GiB"; on macOS "memory pressure normal".
 - **Elsewhere on the dashboard.**
-  - The existing Disk tile (`tiles.rs`) adds "· 212.4 GB free" to its detail, and takes
-    its tone from `DISK_RULES`.
-  - The node card's "State memory" row adds "(of 6.1 GiB in use)". This is the cross-check
+  - The status card's figures line shows the chain's size; the free space is in the
+    Resources card's computer line and in the verdict when it runs low.
+  - The Details' "State memory" row adds "(of 6.1 GiB in use)". This is the cross-check
     that zebrad's own figure is a lower bound.
 - **Text helpers.** `cpu_detail`, `memory_detail`, `io_value` and `last_run_text` are pure
   and tested natively.
@@ -1570,9 +1570,8 @@ gains their rows.
   sync on an 8 GB machine, and 1.3 GB after a restart.
 - **Other kinds.** Rule 21 skips other kinds and networks until their adapters carry an
   expected size.
-- **Tile tones.** `DISK_RULES = [19, 21]` sets the existing Disk tile's tone, and
-  `MEMORY_RULES = [20]` the Memory tile's. Both sit beside `PEER_RULES` (`tiles.rs`), so
-  tiles and verdict cannot disagree.
+- **Tile tone.** `MEMORY_RULES = [20]` (`tiles.rs`) sets the Memory tile's tone, so the
+  tile and the verdict cannot disagree.
 
 ### Exit context, without new exit classes
 
@@ -1739,7 +1738,7 @@ config sets no `block_notify_command`), and its descriptor count is above zero.
   - the Restart offer and the exit sentences.
 - **Overview and text:**
   - `other_programs` clamping;
-  - the tile tone sets;
+  - the tile tone set;
   - the `summary_text` lines;
   - the card's text helpers.
 - **Mock:**

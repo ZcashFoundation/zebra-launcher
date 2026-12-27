@@ -1,7 +1,7 @@
 # Grafana
 
-The launcher's status strip (phase, height, sync %, peers, mempool, versions, EOS
-countdown) comes from zebrad's RPC and works without Grafana. Grafana is optional: if
+The launcher's status strip (state, height, peers, version) and Dashboard come from zebrad's
+RPC and work without Grafana. Grafana is optional: if
 you run it, the launcher's Grafana tab embeds Zebra's dashboards in an iframe, with a
 dashboard picker, a time range and a refresh interval (see [The Grafana tab](#the-grafana-tab)).
 
