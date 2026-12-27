@@ -16,7 +16,7 @@ describes the code.
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Overview, Performance, Dashboard, Peers, Logs, Docs,           commands,     |
+|   |   Overview, Compare, Dashboard, Peers, Logs, Docs,               commands,     |
 |   |   node Settings, Grafana, Zeal settings                      tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
