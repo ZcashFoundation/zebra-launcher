@@ -436,12 +436,12 @@ pub fn FirstRun(open: RwSignal<bool>, on_add: Callback<AddPreset>) -> impl IntoV
         spawn_local(async move {
             // With Zakura alone, Zebra must not start at the next launch if the add-node
             // dialog is cancelled or Zeal closes before Zakura is added.
-            if !wizard.pick.get_untracked().runs_zebra() {
-                if let Err(failure) = keep_zebra_stopped(state).await {
-                    busy.set(false);
-                    error.set(Some(failure));
-                    return;
-                }
+            if !wizard.pick.get_untracked().runs_zebra()
+                && let Err(failure) = keep_zebra_stopped(state).await
+            {
+                busy.set(false);
+                error.set(Some(failure));
+                return;
             }
             match api::complete_first_run().await {
                 Ok(()) => {
