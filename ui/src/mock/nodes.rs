@@ -11,7 +11,7 @@
 //! the ring.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     rc::Rc,
     sync::atomic::Ordering,
@@ -34,7 +34,7 @@ use launcher_types::{
 };
 use leptos::prelude::*;
 
-use super::{DEFAULT_DATA_DIR, herd, mock, resources, resources::OsFlag, sleep};
+use super::{DEFAULT_DATA_DIR, herd, mock, resources, resources::OsFlag, sleep, status::Live};
 use crate::{clock, components::zebrad_channel::channel_available, format};
 
 type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
@@ -104,6 +104,25 @@ thread_local! {
     /// Bumped by every `subscribe_logs` and `unsubscribe_logs`: as the backend's registry, the
     /// window streams one node's log, and a subscription stops once it is not the newest.
     static LOG_SUBSCRIPTION: Cell<u64> = const { Cell::new(0) };
+    /// `?declared`: the nodes the page started with, which headless.toml names.
+    static DECLARED: OnceCell<Vec<NodeId>> = const { OnceCell::new() };
+}
+
+/// The nodes `?declared` makes headless.toml's: those the page started with.
+pub(super) fn declared() -> Vec<NodeId> {
+    DECLARED.with(|declared| {
+        let ids = || list().into_iter().map(|info| info.id).collect();
+        declared.get_or_init(ids).clone()
+    })
+}
+
+/// Refuses a change to `node` as the website's server refuses one to a node headless.toml
+/// names, under `?declared`.
+fn refuse_declared(node: &NodeId) -> Result<(), String> {
+    match mock().flags.declared && declared().contains(node) {
+        true => Err("declared in headless.toml: edit the file and reload".into()),
+        false => Ok(()),
+    }
 }
 
 fn main_removed() -> bool {
@@ -366,10 +385,29 @@ pub async fn get_node_peers(node: &NodeId) -> Result<Option<Vec<PeerInfo>>, Stri
         .ok_or_else(|| not_found(node))
 }
 
-/// The status document `get_status_doc` gives: [`status_doc`] of every node now.
+/// The status document `get_status_doc` gives: [`status_doc_with`] of every node now, with the
+/// figures each node's Dashboard shows.
 pub async fn get_status_doc(alerts: bool) -> StatusDoc {
     sleep(50).await;
-    let mut doc = status_doc(&list(), clock::now());
+    let mock = mock();
+    let live: Vec<(NodeId, Live)> = snapshot()
+        .into_iter()
+        .map(|(info, status, stats)| {
+            let sample =
+                herd::resources(&info.id).unwrap_or_else(|| mock.resources.get_untracked());
+            let mut live = Live::of(&status, sample.as_ref(), stats.as_ref());
+            if is_main(&info.id) {
+                live.data_bytes = Some(mock.state_bytes.load(Ordering::Relaxed));
+            }
+            (info.id, live)
+        })
+        .collect();
+    let of = |node: &NodeStatus| {
+        live.iter()
+            .find(|(id, _)| *id == node.id)
+            .map_or_else(Live::default, |(_, live)| live.clone())
+    };
+    let mut doc = status_doc_with(&list(), clock::now(), &of);
     if !alerts {
         doc.alerts.clear();
     }
@@ -381,7 +419,20 @@ pub async fn get_status_doc(alerts: bool) -> StatusDoc {
 /// peers and the main zebrad has had none in 6 h (a sibling may hold the slots), and no Testnet
 /// node has had one, so Testnet is UNREACHABLE; any other node is not known yet. The alerts are
 /// a STALLED and RECOVERED of the first node, and the UNREACHABLE of each node it holds for.
+/// Every node runs at the tip with its kind's typical figures ([`Live::typical`]): for the
+/// native tests, which have no mock running.
+#[cfg(test)]
 pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
+    status_doc_with(nodes, now, &|node| Live::typical(node.kind, node.network))
+}
+
+/// The status document of `nodes` at `now`, as `status_doc` describes it, with each node's phase
+/// and figures now from `live` of it.
+fn status_doc_with(
+    nodes: &[NodeInfo],
+    now: SystemTime,
+    live: &dyn Fn(&NodeStatus) -> Live,
+) -> StatusDoc {
     let now = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -499,7 +550,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
         nodes: nodes.iter().map(node).collect(),
         alerts,
     };
-    super::status::fill(&mut doc);
+    super::status::fill(&mut doc, live);
     doc
 }
 
@@ -633,6 +684,7 @@ pub async fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
 }
 
 pub async fn choose_data_dir(node: &NodeId, path: String) -> Result<NodeDataDirChoice, String> {
+    refuse_declared(node)?;
     if is_main(node) {
         let choice = super::choose_data_dir(path).await?;
         emit_nodes();
@@ -998,6 +1050,16 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
         .cloned()
         .ok_or_else(|| not_found(node))?;
     let others: Vec<NodeInfo> = nodes.into_iter().filter(|info| &info.id != node).collect();
+    if update
+        .program
+        .as_ref()
+        .is_some_and(|p| *p != current.program)
+        || update.ports.as_ref().is_some_and(|p| *p != current.ports)
+        || update.network.is_some_and(|n| n != current.network)
+        || update.autostart.is_some_and(|on| !on && current.autostart)
+    {
+        refuse_declared(node)?;
+    }
     let mut next = current.clone();
     if let Some(name) = &update.name {
         next.name = check_name(name, &others)?;
@@ -1056,6 +1118,7 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
 
 pub async fn remove_node(node: &NodeId, delete_data: bool) -> Result<u64, String> {
     sleep(300).await;
+    refuse_declared(node)?;
     if let [only] = list().as_slice() {
         return Err(format!(
             "Zeal needs a node: add another before removing {}",
@@ -1096,7 +1159,7 @@ async fn remove_main(delete_data: bool) -> Result<u64, String> {
     let mock = mock();
     if let Some(stale) = mock.status.with_untracked(|status| status.stale.clone()) {
         return Err(format!(
-            "a zebrad from an earlier launcher run is still running (pid {}): stop it, or start \
+            "a zebrad from an earlier Zeal run is still running (pid {}): stop it, or start \
              the node and let Zeal stop it, then remove the node",
             stale.pid
         ));

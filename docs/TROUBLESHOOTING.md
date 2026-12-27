@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with **Settings → Copy diagnostics**: it copies the launcher and bundled zebrad
+Start with **Zeal settings → Help → Copy diagnostics**: it copies the launcher and bundled zebrad
 versions, the OS, the settings, the last 200 lines of the launcher log and, for every node,
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
 zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
@@ -33,7 +33,7 @@ If the library is missing, the launcher logs that it could not create the tray i
 and closing the window quits (stopping every node) instead of hiding it. If the library is
 present but the desktop does not show the icon, closing the window hides it while zebrad
 keeps running: start the launcher again to bring the window back, or turn off
-**Settings → Close to tray**.
+**Zeal settings → General → Keep running in the tray when the window is closed**.
 
 Without a session D-Bus (WSL without systemd, a session started without `dbus`), closing
 the window quits too, and the launcher log says so: a second launch cannot reach the
@@ -55,11 +55,11 @@ not moved, so delete it afterwards if you no longer need it (see
 Before it starts zebrad, the launcher checks the node's ports; zebrad also stops with
 "already in use" when another program holds one of them. Either way the launcher shows
 the node as failed ("a port zebrad needs is already in use", with the port in the log)
-and does not retry. Free the port, or give the node another one in **Node settings →
-Ports**, which refuses a port another node or program holds, then press Start. Configure
-shows the ports read-only: the launcher manages the RPC, metrics and health addresses and
-keeps the P2P port it gave the node (Configure changes only its address). If the port
-was found taken when a save in Configure restarted zebrad, that edit was not saved: free
+and does not retry. Free the port, or give the node another one in the node's **Settings →
+Ports**, which refuses a port another node or program holds, then press Start. The config
+editor (Settings → Advanced) shows the ports read-only: the launcher manages the RPC, metrics
+and health addresses and keeps the P2P port it gave the node (the editor changes only its
+address). If the port was found taken when a config save restarted zebrad, that edit was not saved: free
 the port, save it again, then press Start (see
 [Config change rolled back](#config-change-rolled-back)).
 
@@ -73,7 +73,7 @@ the port, save it again, then press Start (see
 These are a single node's ports. A node added later gets ports no other node has, moved
 up by 10,000 from the defaults and kept off the other network's defaults (28233 and 28232
 for a second Mainnet node, 19999 for a second node's metrics, 28080 for its health port),
-shown in its Node settings.
+shown in its Settings tab.
 
 The usual cause is a second zebrad, for example one started from a terminal. Find it with
 `lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows). The
@@ -84,7 +84,7 @@ proxies and containers, and 18080 is Monero's P2P port.
 
 A node is Starting from the moment the launcher starts zebrad until zebrad's RPC answers on
 the node's RPC port; then it is Running. No log line decides it, so a
-`[tracing] filter = "warn"` set in Configure does not keep a node Starting. A start waits
+`[tracing] filter = "warn"` set in the config editor does not keep a node Starting. A start waits
 at most 30 s for the RPC: then the start returns with the node still Starting, so the node
 can be removed (a start under way refuses that). Stop works meanwhile, and ends the start
 without an error. For those first 30 s the launcher shows no RPC problem while
@@ -105,16 +105,16 @@ retry. Close the other zebrad.
 
 If it is the launcher's own zebrad from an earlier run (the launcher crashed or was
 killed), the launcher finds it through its pid file at the next start and shows a banner
-instead of starting a second one: "A zebrad from an earlier launcher run is still running
-(pid …), so the launcher cannot start its own." (a zakurad, for a Zakura node). Its **Stop
+instead of starting a second one: "A zebrad from an earlier Zeal run is still running
+(pid …), so Zeal cannot start its own." (a zakurad, for a Zakura node). Its **Stop
 it and start** button terminates that zebrad and starts a fresh one; or wait for it to exit
 by itself, or end it yourself: the banner goes away within a second of it exiting.
 Until then the node reads "An earlier zebrad is still running" on its overview card and
 "blocked" in the sidebar, with a red status dot there and in its header, and the tray
 counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
-again once the node is stopped, so the removal never leaves it running unseen. Settings →
-Delete node data is refused too, even before a start has met it: that zebrad has the chain
+again once the node is stopped, so the removal never leaves it running unseen. The node's Settings →
+Delete chain data is refused too, even before a start has met it: that zebrad has the chain
 open, so deleting it would free none of its space. Both refusals name its program
 (zakurad for a Zakura node) and pid.
 
@@ -129,12 +129,12 @@ cannot write, a full or failing disk, or a broken database. Zeal does not retry.
 no other zakurad runs on the node's data folder (one Zeal started earlier shows the banner
 above), that you can write to the folder the line names, and that the disk has room. If all
 three hold, the database may be broken: remove the node with "Delete its chain state" in
-Node settings and add it again.
+the node's Settings → Remove and add it again.
 
 ## Channel or database version is incompatible
 
 A newer Zebra can upgrade a node's database, after which an older one cannot
-reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
+reopen it. The node's Settings can switch its Stable, Beta or Nightly channel, and
 warns about this. At the current pins Beta and Nightly are older than Stable,
 so neither is offered: Stable 8.0.0 moves a node's database from `state/v29` to
 `state/v30`, which they do not read. A node already on either keeps running it
@@ -231,7 +231,7 @@ The launcher shows a countdown, then a blocking card. A node more than 4 weeks b
 as one in its first sync, shows no countdown until it is within 4 weeks of the network: until
 then its own estimate of the network's height can be well off, by about 0.5 % of how far
 behind it is, which is days for a node in its first sync. Install the latest launcher
-release, or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
+release, or let the updater do it: with updates set to Notify or Auto (Zeal settings → Zeal updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
 has halted, installed after a 60 s countdown that **Cancel** stops. The halt card itself
@@ -248,14 +248,15 @@ error. Fix the key named in the error (or pick a free port) and save again.
 
 If the restart after a save is refused before zebrad runs (a port in use, a zebrad from an
 earlier launcher run, a program that cannot be started), the launcher puts the previous
-file back and leaves zebrad stopped; Configure says so and keeps your edit as an unsaved
+file back and leaves zebrad stopped; the save bar says so and keeps your edit as an unsaved
 draft. Free the port or end the old zebrad, save again (with zebrad stopped, the save only
 writes the file), then press Start. Pressing Start first runs zebrad with the old file.
 
 If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
 exits; if Zeal was killed or the computer shut down then, the next launch restores it.
 Either way the edit is kept as `zebrad.toml.abandoned` next to the node's `zebrad.toml`,
-whose path the Configure page shows; copy what you need from it into Configure.
+whose path the node's Settings → Advanced shows, with an "Open folder" button on the desktop;
+copy what you need from it there.
 
 ## Peers: "no getnodeaddresses"
 
@@ -297,7 +298,7 @@ Work down the list:
 2. Is the URL right? The hint under the toolbar names the URL the tab uses, and "Open in
    browser" shows whether that Grafana answers outside the launcher. The URL must start
    with `http://127.0.0.1:` or `http://localhost:`; the stack's port is 3000 unless you
-   moved it. Change it in Settings → Metrics.
+   moved it. Change it with the toolbar's "Change".
 3. Does Grafana allow framing?
 
    ```sh

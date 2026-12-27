@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use launcher_types::history::{MACHINE, SeriesKind, SeriesReply, Span};
 use leptos::prelude::*;
 
-use crate::charts::{ChartData, MAX_POINTS, Range, Series, XKind, downsample};
+use crate::charts::{ChartData, Range, Series, XKind};
 
 /// How often the Dashboard asks for its series again while it is on screen.
 pub const SERIES_INTERVAL: Duration = Duration::from_secs(30);
@@ -63,36 +63,6 @@ pub struct Line {
     pub of: Of,
     pub label: &'static str,
     pub class: &'static str,
-}
-
-/// How a value changed over a range: from its oldest drawn point to its newest.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Change {
-    /// When the oldest point was taken, in Unix seconds.
-    pub from: f64,
-    /// When the newest point was taken, in Unix seconds.
-    pub to: f64,
-    /// The newest value less the oldest.
-    pub by: f64,
-}
-
-impl Change {
-    /// [`Change::from`] as a time.
-    pub fn since(&self) -> SystemTime {
-        time_of(self.from).unwrap_or(UNIX_EPOCH)
-    }
-
-    /// [`Change::to`] as a time: where the range it was taken over ends.
-    pub fn until(&self) -> SystemTime {
-        time_of(self.to).unwrap_or(UNIX_EPOCH)
-    }
-
-    /// [`Change::by`] as a whole count, for a count's delta.
-    pub fn count(&self) -> i64 {
-        // Heights and peer counts are whole numbers below 2^32, exact in an f64; `as` saturates
-        // whatever else comes.
-        self.by.round() as i64
-    }
 }
 
 /// `secs` since the Unix epoch as a time; `None` when it is not one (negative or not finite).
@@ -386,32 +356,6 @@ impl DashSeries {
             series,
         }
     }
-
-    /// A sparkline of the node's series of `kind` over `range`: its drawn values, at most
-    /// [`MAX_POINTS`]. A sparkline draws no gap, and a rate after a gap is never counted over
-    /// it, so each value is its own interval's.
-    pub fn spark(&self, kind: SeriesKind, range: Range) -> Vec<f64> {
-        let values: Vec<f64> = self
-            .window(kind, &self.node, range)
-            .iter()
-            .filter_map(|(_, y)| *y)
-            .collect();
-        downsample(&values, MAX_POINTS)
-    }
-
-    /// How the node's value of `kind` changed over `range`; `None` with fewer than two drawn
-    /// points.
-    pub fn change(&self, kind: SeriesKind, range: Range) -> Option<Change> {
-        let window = self.window(kind, &self.node, range);
-        let mut drawn = window.iter().filter_map(|&(x, y)| Some((x, y?)));
-        let (from, first) = drawn.next()?;
-        let (to, last) = drawn.next_back()?;
-        Some(Change {
-            from,
-            to,
-            by: last - first,
-        })
-    }
 }
 
 /// The value of a line through `points` (oldest first) at `x`: its point's there, else where
@@ -542,7 +486,7 @@ mod tests {
     use launcher_types::history::{Row, Series as Line_, series_from_rows};
 
     use super::*;
-    use crate::{charts::node_class, format::datetime_short, pages::dashboard::tiles::delta_text};
+    use crate::{charts::node_class, format::datetime_short};
 
     // The tests' times and counts are far below 2^53, so each `as f64` here is exact.
 
@@ -716,27 +660,33 @@ mod tests {
         assert_eq!(all.xs[0], (T0 + 1_190) as f64);
     }
 
-    /// Bugs-deferred row 14: the CPU and Written sparklines of a run older than the history
-    /// started with the run's lifetime average.
+    /// Bugs-deferred row 14: the CPU and Written lines of a run older than the history started
+    /// with the run's lifetime average.
     #[test]
-    fn a_long_runs_sparklines_start_at_the_interval_rate() {
+    fn a_long_runs_lines_start_at_the_interval_rate() {
         let rows = long_run();
         for range in Range::ALL {
             let series = fetched(&rows, span_of(range));
-            let cpu = series.spark(SeriesKind::CpuCores, range);
+            let drawn = |kind| -> Vec<f64> {
+                series
+                    .window(kind, series.node(), range)
+                    .iter()
+                    .filter_map(|(_, y)| *y)
+                    .collect()
+            };
+            let cpu = drawn(SeriesKind::CpuCores);
             assert!(cpu.len() >= 2, "{range:?}");
             assert!(
                 cpu.iter().all(|cores| (cores - 2.0).abs() < 1e-9),
                 "{range:?}: {cpu:?}"
             );
-            let written = series.spark(SeriesKind::WriteRate, range);
+            let written = drawn(SeriesKind::WriteRate);
             assert!(
                 written.iter().all(|rate| (rate - 1_000_000.0).abs() < 1e-3),
                 "{range:?}: {written:?}"
             );
-            let memory = series.spark(SeriesKind::Memory, range);
+            let memory = drawn(SeriesKind::Memory);
             assert!(memory.iter().all(|bytes| *bytes == f64::from(1u32 << 30)));
-            assert!(memory.len() <= MAX_POINTS && cpu.len() <= MAX_POINTS);
         }
     }
 
@@ -748,22 +698,19 @@ mod tests {
             .map(|i| row(T0 + 10 * i, 0.0, 0, 2_000_000 + u32::try_from(i).unwrap()))
             .collect();
         let series = fetched(&rows, Span::All);
-        let change = series.change(SeriesKind::Height, Range::All).unwrap();
-        assert!(change.from <= (T0 + 600) as f64, "{change:?}");
-        assert_eq!(change.to, (T0 + 3 * 86_400) as f64);
-        assert!(change.count() > 25_000, "three days of blocks: {change:?}");
-        let words = Range::All.phrase(Some(&datetime_short(change.since(), 0)));
-        let text = delta_text(Some(change.count()), &words);
-        assert!(
-            text.starts_with('+') && text.ends_with(" since 9 Dec, 12:09"),
-            "{text}"
-        );
         let chart = series.chart(
             Range::All,
             &[Line {
                 kind: SeriesKind::Height,
                 ..CPU[0]
             }],
+        );
+        assert!(chart.xs[0] <= (T0 + 600) as f64, "{:?}", chart.xs[0]);
+        assert_eq!(chart.xs.last().copied(), Some((T0 + 3 * 86_400) as f64));
+        let since = time_of(chart.xs[0]).unwrap();
+        assert_eq!(
+            Range::All.phrase(Some(&datetime_short(since, 0))),
+            "since 9 Dec, 12:09"
         );
         let span = chart.xs.last().unwrap() - chart.xs[0];
         assert!(span > 70.0 * 3_600.0, "{span:?}");
@@ -995,26 +942,6 @@ mod tests {
         assert!(value_at(&points, 15.0).is_nan());
         assert!(value_at(&points, -1.0).is_nan());
         assert!(value_at(&points, 21.0).is_nan());
-    }
-
-    #[test]
-    fn a_change_is_from_the_oldest_drawn_point_to_the_newest() {
-        let mut rows = long_run();
-        rows.truncate(100);
-        rows[0].up = false;
-        let series = fetched(&rows, Span::H1);
-        let change = series.change(SeriesKind::Height, Range::Hour1).unwrap();
-        assert_eq!(
-            change.from,
-            (T0 + 10) as f64,
-            "the stopped row has no height"
-        );
-        assert_eq!(change.count(), 98);
-        assert_eq!(change.since(), UNIX_EPOCH + Duration::from_secs(T0 + 10));
-        assert_eq!(
-            DashSeries::new(NODE, Span::H1).change(SeriesKind::Height, Range::Hour1),
-            None
-        );
     }
 
     /// 9 lines of different heights and history lengths, as a network's nodes and Zeal give

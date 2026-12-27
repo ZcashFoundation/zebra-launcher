@@ -1,5 +1,5 @@
-//! Cards that show what the log stream says: sync stage, recent problems, activity, the
-//! startup timeline and the dashboard's This run list. Backed by [`crate::insights::Insights`].
+//! Cards that show what the log stream says: the Logs page's recent problems and lines per
+//! minute, and the dashboard's This run list. Backed by [`crate::insights::Insights`].
 //!
 //! The chart geometry ([`crate::charts::activity`], whose tests cover [`log_columns`] too)
 //! and the sentences ([`crate::insights::text`] and the helpers here) are pure functions,
@@ -15,20 +15,13 @@ use crate::{
         activity::{ColumnChart, Columns, Layer},
         hhmm, hhmmss, tz_offset_min_at,
     },
-    components::{
-        icons::{check_icon, clock_icon, cross_icon, warning_icon},
-        rows::{Rows, text_rows},
-    },
-    format::{local_when_short, named, percent, relative},
+    components::icons::{check_icon, cross_icon, warning_icon},
+    format::{named, relative},
     insights::{
-        MinuteBucket, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
-        order_problems, pick_filter,
-        text::{
-            checkpoints_line, earlier_runs_line, mempool_line, peers_line, run_head, shutdown_line,
-        },
+        MinuteBucket, Problem, ProblemLevel, RunEvent, Tone, order_problems, pick_filter,
+        text::run_head,
     },
 };
-use launcher_types::thousands;
 
 /// `time` as `HH:MM` in the browser's zone at that instant, as the line charts label theirs.
 pub(crate) fn local_hhmm(time: SystemTime) -> String {
@@ -67,6 +60,16 @@ pub fn problem_counts_text(warn: u32, error: u32) -> Option<String> {
     (!parts.is_empty()).then(|| format!("last hour: {}", parts.join(", ")))
 }
 
+/// How many problems the log has shown: `3 problems`, or `None` while it has none. The
+/// Dashboard's problems line and the Logs page's Analysis button say it.
+pub fn problems_text(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 problem".to_owned()),
+        n => Some(format!("{n} problems")),
+    }
+}
+
 /// The class of a This run row: problem rows carry their tone's colour on the icon.
 pub fn event_class(tone: Tone) -> &'static str {
     match tone {
@@ -83,25 +86,6 @@ fn event_icon(tone: Tone) -> Option<AnyView> {
         Tone::Warning => Some(warning_icon().into_any()),
         Tone::Critical => Some(cross_icon().into_any()),
         Tone::Good | Tone::Neutral => None,
-    }
-}
-
-fn tone_class(tone: Tone) -> &'static str {
-    match tone {
-        Tone::Good => "insight-stage insight-tone-good",
-        Tone::Neutral => "insight-stage insight-tone-neutral",
-        Tone::Warning => "insight-stage insight-tone-warning",
-        Tone::Critical => "insight-stage insight-tone-critical",
-    }
-}
-
-/// The icon that goes with a tone, so the state never rests on colour alone.
-fn tone_icon(tone: Tone) -> AnyView {
-    match tone {
-        Tone::Good => check_icon().into_any(),
-        Tone::Neutral => clock_icon().into_any(),
-        Tone::Warning => warning_icon().into_any(),
-        Tone::Critical => cross_icon().into_any(),
     }
 }
 
@@ -154,77 +138,6 @@ pub fn LogActivityChart() -> impl IntoView {
     }
 }
 
-/// Where the initial sync is, from zebrad's progress log.
-#[component]
-pub fn SyncStageCard() -> impl IntoView {
-    let state = AppState::get();
-    let kind = move || state.node().info.with(|info| info.kind);
-    let sync = Memo::new(move |_| {
-        state
-            .node()
-            .insights
-            .with(|insights| insights.sync().cloned())
-    });
-    let rate = Memo::new(move |_| {
-        state
-            .node()
-            .insights
-            .with(|insights| insights.sync_rate_from_logs())
-    });
-
-    let body = move |snapshot: SyncSnapshot| {
-        let stage = snapshot.stage;
-        let tone = stage.stage_tone();
-        let mut rows: Vec<(&'static str, String)> = Vec::new();
-        if let Some(upgrade) = &snapshot.network_upgrade {
-            rows.push(("Network upgrade", upgrade.clone()));
-        }
-        if let Some(height) = snapshot.height {
-            rows.push(("Height", thousands(height)));
-        }
-        if let Some(remaining) = snapshot.remaining {
-            rows.push(("Remaining blocks", thousands(remaining)));
-        }
-        if let Some(progress) = snapshot.percent {
-            rows.push(("Progress", percent(progress / 100.0)));
-        }
-        if let Some(since) = &snapshot.since_last_block {
-            rows.push(("Last block", format!("{since} ago")));
-        }
-        if let Some(rate) = rate.get() {
-            rows.push(("Blocks per minute", format!("{rate:.0} (from logs)")));
-        }
-        let at = snapshot.at;
-        view! {
-            <div class=tone_class(tone)>
-                {tone_icon(tone)}
-                <strong>{stage.stage_text()}</strong>
-            </div>
-            <Rows rows=text_rows(rows) class="insight-rows" />
-            <p class="muted insight-foot">
-                {named("From zebrad's progress log, updated every minute · last ", kind())}
-                {move || relative(at, state.now.get())}
-            </p>
-        }
-    };
-
-    view! {
-        <div class="card insight-card insight-sync">
-            <h3>"Sync stage"</h3>
-            <Show
-                when=move || sync.with(Option::is_some)
-                fallback=move || view! {
-                    <p class="muted insight-empty">
-                        {move || named("No progress report yet. zebrad logs its first one within a minute of starting.", kind())}
-                    </p>
-                }
-            >
-                {move || sync.get().map(body)}
-            </Show>
-        </div>
-    }
-}
-
 /// The distinct warnings, errors and stderr lines, newest first (errors ahead of warnings
 /// within a minute), with the hour's counts in the head and both the clock time and the age on
 /// each row. Clicking one calls `on_pick` with a text filter for the Logs page; `on_show_all`,
@@ -233,7 +146,6 @@ pub fn SyncStageCard() -> impl IntoView {
 pub fn RecentProblems(
     #[prop(default = 8)] limit: usize,
     on_pick: Callback<String>,
-    #[prop(optional)] on_show_all: Option<Callback<()>>,
 ) -> impl IntoView {
     let state = AppState::get();
     let problems = Memo::new(move |_| {
@@ -333,25 +245,15 @@ pub fn RecentProblems(
                     <For each=move || problems.get() key=problem_row_key children=row />
                 </ul>
             </Show>
-            {on_show_all.map(|on_show_all| view! {
-                <p class="insight-footer">
-                    <button class="link" type="button" on:click=move |_| on_show_all.run(())>
-                        "All problems on the Logs page"
-                    </button>
-                </p>
-            })}
         </div>
     }
 }
 
 /// The dashboard's This run card: the run's head and the newest events of the session, each
-/// with its clock time and age, problem rows with their icon. `events` is merged and ordered
+/// with its clock time and age, problem rows with their icon. `events` is built and ordered
 /// by the caller (newest first).
 #[component]
-pub fn ThisRun(
-    #[prop(into)] events: Signal<Vec<RunEvent>>,
-    #[prop(optional)] on_show_all: Option<Callback<()>>,
-) -> impl IntoView {
+pub fn ThisRun(#[prop(into)] events: Signal<Vec<RunEvent>>) -> impl IntoView {
     let state = AppState::get();
     let run = Memo::new(move |_| {
         state
@@ -417,121 +319,17 @@ pub fn ThisRun(
                     />
                 </ol>
             </Show>
-            {on_show_all.map(|on_show_all| view! {
-                <p class="insight-footer">
-                    <button class="link" type="button" on:click=move |_| on_show_all.run(())>
-                        "All milestones on the Logs page"
-                    </button>
-                </p>
-            })}
         </div>
     }
 }
 
-/// The current run: version and network, the startup milestones with their times since the
-/// run began, and the peer, checkpoint, mempool and shutdown facts.
-#[component]
-pub fn StartupTimeline() -> impl IntoView {
-    let state = AppState::get();
-    let kind = move || state.node().info.with(|info| info.kind);
-    let run = Memo::new(move |_| {
-        state
-            .node()
-            .insights
-            .with(|insights| insights.current_run().cloned())
-    });
-    let facts = Memo::new(move |_| {
-        state
-            .node()
-            .insights
-            .with(|insights| (insights.peers(), insights.checkpoints(), insights.mempool()))
-    });
-    let earlier_runs = Memo::new(move |_| {
-        state
-            .node()
-            .insights
-            .with(|insights| insights.earlier_runs())
-    });
-    // When full validation and the mempool began, dated once that day is over. The clock is
-    // read only here, so the card is not built again every second.
-    let since = Memo::new(move |_| {
-        let now = state.now.get();
-        let (_, checkpoints, mempool) = facts.get();
-        let when = |at| local_when_short(at, now);
-        (
-            checkpoints.final_reached.map(when),
-            mempool.active_since.map(when),
-        )
-    });
-
-    let body = move |run: Run| {
-        let started = run.started_at;
-        let milestones = run
-            .milestones
-            .iter()
-            .map(|(milestone, at)| {
-                let elapsed = at.duration_since(started).unwrap_or_default();
-                view! {
-                    <li>
-                        <span class="insight-ms-label">{milestone.label()}</span>
-                        <span class="insight-ms-at">{elapsed_text(elapsed)}</span>
-                    </li>
-                }
-            })
-            .collect_view();
-        let connected = run
-            .milestones
-            .iter()
-            .any(|(m, _)| *m == crate::insights::Milestone::PeersConnected);
-        let (peers, checkpoints, mempool) = facts.get();
-        let (full_since, mempool_since) = since.get();
-        let mut lines = vec![peers_line(&peers, connected)];
-        lines.extend(checkpoints_line(&checkpoints, full_since));
-        lines.extend(mempool_line(&mempool, mempool_since));
-        lines.extend(earlier_runs_line(earlier_runs.get()));
-        let shutdown = run.clone();
-        view! {
-            <p class="insight-run-head">
-                <strong>{named(&run_head(&run), state.node().info.with(|info| info.kind))}</strong>
-                ", started "
-                {move || relative(started, state.now.get())}
-            </p>
-            <ol class="insight-milestones">{milestones}</ol>
-            <ul class="insight-facts">
-                {lines.into_iter().map(|line| view! { <li>{line}</li> }).collect_view()}
-                {move || {
-                    shutdown_line(&shutdown, state.now.get())
-                        .map(|line| view! { <li class="insight-shutdown">{line}</li> })
-                }}
-            </ul>
-        }
-    };
-
-    view! {
-        <div class="card insight-card insight-timeline">
-            <h3>"This run"</h3>
-            <Show
-                when=move || run.with(Option::is_some)
-                fallback=move || view! {
-                    <p class="muted insight-empty">
-                        {move || named("No start of a run in the log yet. The timeline fills from zebrad's first line.", kind())}
-                    </p>
-                }
-            >
-                {move || run.get().map(body)}
-            </Show>
-        </div>
-    }
-}
-
-/// The four cards in a responsive grid: the Logs page's analysis panel.
+/// The Logs page's analysis panel: the problems, each a filter for the list, beside the lines
+/// per minute.
 #[component]
 pub fn LogInsightsPanel(on_pick: Callback<String>) -> impl IntoView {
     view! {
         <div class="insight-grid">
-            <SyncStageCard />
             <RecentProblems limit=8 on_pick=on_pick />
-            <StartupTimeline />
             <div class="card insight-card insight-activity">
                 <h3>"Lines per minute"</h3>
                 <LogActivityChart />
@@ -595,6 +393,13 @@ mod tests {
             ..on_a.clone()
         };
         assert_eq!(problem_row_key(&on_a), problem_row_key(&later));
+    }
+
+    #[test]
+    fn the_problems_text_counts_them() {
+        assert_eq!(problems_text(0), None);
+        assert_eq!(problems_text(1), Some("1 problem".into()));
+        assert_eq!(problems_text(12), Some("12 problems".into()));
     }
 
     #[test]

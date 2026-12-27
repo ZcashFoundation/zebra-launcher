@@ -40,8 +40,3 @@ pub fn warning_icon() -> impl IntoView {
 pub fn cross_icon() -> impl IntoView {
     icon("cross", CIRCLE, "M5.5 5.5l5 5M10.5 5.5l-5 5")
 }
-
-/// An i in a circle: an explanation, nothing to fix.
-pub fn info_icon() -> impl IntoView {
-    icon("info", CIRCLE, "M8 7.2V11.5M8 4.6v.3")
-}

@@ -1619,6 +1619,15 @@ fn the_website_reads_logs_and_polls_and_never_logs_saves_or_serves_a_secret() {
     assert_eq!(status, "200");
     assert_eq!(poll["nodes"], call(&v, "list_nodes", "{}").2);
     assert_eq!(poll["statuses"][0]["node"], "fake-0");
+    // The file names fake-0 and sets `status_addr` and `[alerts]`, nothing else: the page shows
+    // those read-only.
+    assert_eq!(
+        poll["owns"],
+        serde_json::json!({
+            "nodes": ["fake-0"], "status_addr": true, "alerts": true, "perf": false,
+            "crawl": false, "geoip": false,
+        })
+    );
     assert_eq!(
         poll["statuses"][0]["value"]["phase"],
         call(&v, "get_status", &format!("{{{node}}}")).2["phase"]

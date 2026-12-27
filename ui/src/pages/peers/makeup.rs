@@ -67,20 +67,33 @@ pub(super) fn Makeup(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl 
     let all = history_charts(page, compared, over_time);
     let title = "Address book entries by state over time";
     let node = move |node: NodeState| {
-        let chart = chart(pick(all, node.id(), 0), title, "No entries");
+        let chart = chart(pick(all, node.id()), title, "No entries");
         view! { <div><h4>{name(node)}</h4> {chart}</div> }
     };
+    // No compared node has a book to show: one line instead of a card of empty parts.
+    let empty = move || compared.with(|nodes| nodes.iter().all(|node| gauges(*node).is_none()));
     view! {
-        <section class="card peers-card">
-            <h2>"Makeup"</h2>
-            <h3>"Now"</h3>
-            <p class="muted">"Address book entries by state, out of the 5,000 a book holds at most"</p>
-            {bars}
-            <h3>"Over time"</h3>
-            <div class="peers-multiples">
-                <For each=move || compared.get() key=NodeState::id children=node />
-            </div>
-        </section>
+        <Show
+            when=move || !empty()
+            fallback=|| view! {
+                <section class="card peers-card peers-card-empty">
+                    <p><strong>"Makeup"</strong>" · "<span class="muted">{NO_METRICS}</span></p>
+                </section>
+            }
+        >
+            <section class="card peers-card">
+                <h2>"Makeup"</h2>
+                <h3>"Now"</h3>
+                <p class="muted" title=format!("Out of the {} entries a book holds at most", thousands(CAP))>
+                    "Address book entries by state"
+                </p>
+                {bars}
+                <h3>"Over time"</h3>
+                <div class="peers-multiples">
+                    <For each=move || compared.get() key=NodeState::id children=node />
+                </div>
+            </section>
+        </Show>
     }
 }
 

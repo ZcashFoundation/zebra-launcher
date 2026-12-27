@@ -1,6 +1,7 @@
 //! The mock's log corpus: real zebrad 7.0.0 lines from `crates/launcher-core/tests/fixtures`,
 //! as a startup sequence and a steady state generated from the line's position in its run,
-//! shaped by the [`Scenario`] the page was opened with.
+//! shaped by the [`Scenario`] the page was opened with. The startup's version line names the
+//! version the node reports elsewhere (the status strip's), not the fixtures'.
 
 use launcher_types::{LogLevel, LogStream};
 
@@ -24,6 +25,9 @@ type GeneratedLine = (
     String,
 );
 
+/// The startup line that names zebrad's version: [`sample_line`] writes the node's in.
+const VERSION_LINE: &str = "version: ";
+
 /// The start of a run: the first lines of every mock zebrad, by `seq`.
 const STARTUP_LINES: &[SampleLine] = &[
     (
@@ -40,7 +44,7 @@ const STARTUP_LINES: &[SampleLine] = &[
         Some("zebrad::application"),
         "Diagnostic metadata:",
     ),
-    (LogStream::Stdout, None, None, None, "version: 7.0.0"),
+    (LogStream::Stdout, None, None, None, VERSION_LINE),
     (
         LogStream::Stdout,
         None,
@@ -261,11 +265,19 @@ pub(super) fn startup_left(seq: u64) -> u64 {
 /// line reports progress, every 37th warns, every 101st comes from stderr and the rest is INFO
 /// gossip. Deterministic in its inputs. `Scenario::Stalled` reports the stall in the progress
 /// lines and waits to restart the sync; `Scenario::NoPeers` connects to no one and waits for
-/// peers. Neither commits blocks.
-pub(super) fn sample_line(seq: u64, height: u64, scenario: Scenario) -> GeneratedLine {
+/// peers. Neither commits blocks. The startup names `version`, the node's.
+pub(super) fn sample_line(
+    seq: u64,
+    height: u64,
+    scenario: Scenario,
+    version: &str,
+) -> GeneratedLine {
     if let Some(&(stream, level, spans, target, message)) =
         STARTUP_LINES.get(usize::try_from(seq).unwrap_or(usize::MAX))
     {
+        if message == VERSION_LINE {
+            return (stream, level, spans, target, format!("{message}{version}"));
+        }
         let message = if scenario == Scenario::NoPeers
             && message.starts_with("finished connecting to initial seed")
         {
@@ -461,13 +473,17 @@ mod sample_line_tests {
     const BASE: u64 = 2_950_000;
 
     fn line(seq: u64) -> GeneratedLine {
-        sample_line(seq, BASE, Scenario::Normal)
+        sample_line(seq, BASE, Scenario::Normal, "8.0.0")
     }
 
     #[test]
     fn mock_lines_follow_the_schedule() {
         assert_eq!(line(0).3, Some("zebrad::components::tracing::component"));
-        assert_eq!(line(2).4, "version: 7.0.0");
+        assert_eq!(
+            line(2).4,
+            "version: 8.0.0",
+            "the node's version, not the fixtures'"
+        );
         let startup = STARTUP_LINES.len() as u64;
         assert!(line(startup - 1).4.starts_with("activating mempool"));
         // Steady state: 40 is the first progress line after the startup sequence.
@@ -481,12 +497,12 @@ mod sample_line_tests {
         assert!(progress.4.contains("remaining_sync_blocks=170000"));
         // The height is the caller's: a later run continues from where the last one stopped.
         assert!(
-            sample_line(40, 3_000_000, Scenario::Normal)
+            sample_line(40, 3_000_000, Scenario::Normal, "8.0.0")
                 .4
                 .contains("current_height=Height(3000000)")
         );
         assert!(
-            sample_line(40, MOCK_TIP_HEIGHT, Scenario::Normal)
+            sample_line(40, MOCK_TIP_HEIGHT, Scenario::Normal, "8.0.0")
                 .4
                 .contains("remaining_sync_blocks=0"),
             "the tip is the limit"
@@ -503,7 +519,7 @@ mod sample_line_tests {
 
     #[test]
     fn scenarios_change_the_story() {
-        let stalled = sample_line(40, BASE, Scenario::Stalled);
+        let stalled = sample_line(40, BASE, Scenario::Stalled, "8.0.0");
         assert_eq!(stalled.1, Some(LogLevel::Warn));
         assert!(
             stalled.4.starts_with("chain updates have stalled"),
@@ -520,7 +536,7 @@ mod sample_line_tests {
             stalled.4
         );
         assert!(
-            sample_line(41, BASE, Scenario::Stalled)
+            sample_line(41, BASE, Scenario::Stalled, "8.0.0")
                 .4
                 .contains("Height(2950000)")
         );
@@ -530,11 +546,11 @@ mod sample_line_tests {
             .position(|line| line.4.starts_with("finished connecting"))
             .unwrap() as u64;
         assert_eq!(
-            sample_line(connected, BASE, Scenario::NoPeers).4,
+            sample_line(connected, BASE, Scenario::NoPeers, "8.0.0").4,
             NO_PEERS_CONNECTED
         );
         assert!(line(connected).4.contains("handshake_success_total=12"));
-        let waiting = sample_line(42, BASE, Scenario::NoPeers);
+        let waiting = sample_line(42, BASE, Scenario::NoPeers, "8.0.0");
         assert!(
             waiting.4.starts_with("network request with no ready peers"),
             "{}",
@@ -542,26 +558,26 @@ mod sample_line_tests {
         );
         for seq in [44, 46] {
             assert!(
-                sample_line(seq, BASE, Scenario::NoPeers)
+                sample_line(seq, BASE, Scenario::NoPeers, "8.0.0")
                     .4
                     .contains("outbound_connections=0"),
                 "{seq}"
             );
         }
         assert!(
-            sample_line(45, BASE, Scenario::NoPeers)
+            sample_line(45, BASE, Scenario::NoPeers, "8.0.0")
                 .4
                 .starts_with("failed to make outbound connection")
         );
         assert!(line(45).4.starts_with("fetched mempool"));
         assert!(
-            sample_line(47, BASE, Scenario::NoPeers)
+            sample_line(47, BASE, Scenario::NoPeers, "8.0.0")
                 .4
                 .starts_with("trying to obtain")
         );
         assert!(line(47).4.starts_with("committed block"));
         assert!(
-            sample_line(43, BASE, Scenario::Stalled)
+            sample_line(43, BASE, Scenario::Stalled, "8.0.0")
                 .4
                 .starts_with("waiting to restart sync")
         );

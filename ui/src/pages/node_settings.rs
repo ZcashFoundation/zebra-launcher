@@ -1,26 +1,41 @@
-//! A node's own settings, a tab of the node header with several nodes and of the tab bar with
-//! one: its name, whether it starts when Zeal opens, its program and ports, which it takes at
-//! its next start ("Restart now" while it runs), and removing it, keeping or deleting its data
-//! (Zeal keeps at least one node).
+//! A node's Settings tab, for any number of nodes: every field of the node in one place.
+//! General (its name, whether it starts when Zeal opens, its stop grace period), its program,
+//! its network (while it is stopped) and data folder, its ports, its config file ("Advanced",
+//! the config editor) and removing it or deleting its chain data. One sticky save bar saves
+//! the node's fields with `update_node` and then the config draft; a program or ports saved
+//! while the node runs wait for its next start ("Restart now"). The data folder and the
+//! removals act at once, each behind its own button. On the website, a node headless.toml names
+//! shows its program, ports, network, data folder and start when Zeal opens read-only, tagged
+//! "set in headless.toml", and has no Remove node ([`sendable`]).
 
-use launcher_types::{NodeInfo, NodePort, NodeProgram, NodeUpdate, Status};
-use leptos::{prelude::*, task::spawn_local};
+pub(crate) mod fields;
+
+use launcher_types::{
+    Network, NodeInfo, NodePort, NodeProgram, NodeUpdate, STOP_GRACE_SECS, Status,
+};
+use leptos::{html, prelude::*, task::spawn_local};
 
 use crate::{
     api,
     app::{AppState, Tab},
     backend,
     components::{
+        file_tag::file_tag,
         outcome_note::OutcomeNote,
         ports_editor::{PortsEditor, ports_problem},
         program_picker::{ProgramChoice, ProgramPicker},
-        rows::Rows,
         transient::Transient,
         typed_confirm::TypedConfirm,
     },
+    config_editor::{ConfigEditor, save_label},
     format::state_dir,
     node_state::NodeState,
-    pages::settings::DELETE_WORD,
+    pages::{
+        configure::{ConfigSection, config_changes, config_notice, config_saved},
+        node_settings::fields::{
+            DELETE_WORD, DataDirRow, DeleteNodeData, Mutation, data_change_open, parse_stop_grace,
+        },
+    },
 };
 
 /// What the form edits.
@@ -28,6 +43,9 @@ use crate::{
 struct Fields {
     name: String,
     autostart: bool,
+    /// The stop grace period in seconds, as typed ([`parse_stop_grace`]).
+    stop_grace: String,
+    network: Network,
     ports: Vec<NodePort>,
     program: NodeProgram,
 }
@@ -37,23 +55,88 @@ impl Fields {
         Self {
             name: info.name.clone(),
             autostart: info.autostart,
+            stop_grace: info.stop_grace_secs.to_string(),
+            network: info.network,
             ports: info.ports.clone(),
             program: info.program.clone(),
         }
     }
 
     /// What `update_node` changes to make `stored` read as `self`; `None` when nothing does.
-    /// The name is compared as it would be saved, trimmed.
+    /// The name is compared as it would be saved, trimmed; a stop grace that does not parse is
+    /// left out (the form refuses to save it).
     fn update(&self, stored: &NodeInfo) -> Option<NodeUpdate> {
         let name = self.name.trim();
+        let grace = parse_stop_grace(&self.stop_grace).ok();
         let update = NodeUpdate {
             name: (name != stored.name).then(|| name.to_owned()),
             autostart: (self.autostart != stored.autostart).then_some(self.autostart),
+            stop_grace_secs: grace.filter(|grace| *grace != stored.stop_grace_secs),
+            network: (self.network != stored.network).then_some(self.network),
             ports: (self.ports != stored.ports).then(|| self.ports.clone()),
             program: (self.program != stored.program).then(|| self.program.clone()),
             ..NodeUpdate::default()
         };
         (update != NodeUpdate::default()).then_some(update)
+    }
+
+    /// The names of the fields that read differently from `stored`, for the save bar: a stop
+    /// grace that does not parse counts.
+    fn changed(&self, stored: &NodeInfo) -> Vec<&'static str> {
+        let grace = parse_stop_grace(&self.stop_grace).ok() != Some(stored.stop_grace_secs);
+        [
+            (self.name.trim() != stored.name, "Name"),
+            (self.autostart != stored.autostart, "Start when Zeal opens"),
+            (grace, "Stop grace"),
+            (self.program != stored.program, "Program"),
+            (self.network != stored.network, "Network"),
+            (self.ports != stored.ports, "Ports"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, name)| changed.then_some(name))
+        .collect()
+    }
+}
+
+/// `update` without what headless.toml owns on a node it names (`declared`): its program, ports
+/// and network, and turning off its start when Zeal opens, which the website's server refuses
+/// (422). The form shows those read-only, but one filled before a reload made the node the
+/// file's may hold an edit. `None` when nothing is left to send.
+fn sendable(update: NodeUpdate, declared: bool) -> Option<NodeUpdate> {
+    let update = match declared {
+        true => NodeUpdate {
+            program: None,
+            ports: None,
+            network: None,
+            autostart: update.autostart.filter(|on| *on),
+            ..update
+        },
+        false => update,
+    };
+    (update != NodeUpdate::default()).then_some(update)
+}
+
+/// The save bar's count of the node's fields that changed, joined with the config draft's
+/// (`config`: its count and list), as `(count, list)`.
+fn bar_text(node: &[&str], config: Option<(String, String)>) -> (String, String) {
+    let node_count = match node.len() {
+        0 => None,
+        1 => Some("1 change".to_owned()),
+        count => Some(format!("{count} changes")),
+    };
+    let node_list = node.join(", ");
+    match (node_count, config) {
+        (None, None) => ("No changes".to_owned(), String::new()),
+        (Some(count), None) => (count, node_list),
+        (None, Some(config)) => config,
+        (Some(count), Some((config_count, config_list))) => (
+            format!("{count} · config: {config_count}"),
+            [node_list, config_list]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
     }
 }
 
@@ -66,14 +149,18 @@ enum Field {
 
 /// The field a refusal of `update` goes under: the ports when it names one of them, as the
 /// backend's port checks do ("the RPC port 8232 is in use by another program"), the program
-/// when nothing else sent can be refused; `None` for the form's own note.
+/// when nothing else sent can be refused; `None` for the bar's own note.
 fn refused_field(update: &NodeUpdate, error: &str) -> Option<Field> {
     let mut ports = update.ports.iter().flatten();
     if ports.any(|port| error.contains(&format!("{} port", port.role.label()))) {
         return Some(Field::Ports);
     }
-    (update.program.is_some() && update.ports.is_none() && update.name.is_none())
-        .then_some(Field::Program)
+    (update.program.is_some()
+        && update.ports.is_none()
+        && update.name.is_none()
+        && update.network.is_none()
+        && update.stop_grace_secs.is_none())
+    .then_some(Field::Program)
 }
 
 /// What a node stored as `info` and now in `status` takes only when it starts again, in words,
@@ -151,6 +238,10 @@ pub fn NodeSettings() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
     let kind = Memo::new(move |_| node().info.with(|info| info.kind));
+    // headless.toml names the node: what the file sets reads as it is ([`sendable`]).
+    let declared = Memo::new(move |_| state.node_declared());
+    let tag = move || declared.get().then(file_tag);
+    let write = backend::can_write();
     // The page stays mounted (Tab::stays_mounted), so its picker reads the releases each time
     // it comes on screen, and as a start of the node downloads its release.
     let on_screen = Memo::new(move |_| state.tab.get() == Tab::NodeSettings && state.shown.get());
@@ -159,7 +250,10 @@ pub fn NodeSettings() -> impl IntoView {
     let beta_unavailable = crate::backend::is_mock() && crate::mock::force_beta_unavailable();
     let fields = RwSignal::new(None::<Fields>);
     let choice = ProgramChoice::new();
-    let saving = RwSignal::new(false);
+    // The change in flight: a Save, a data folder change or a chain data deletion; the backend
+    // runs one at a time for a node.
+    let busy = RwSignal::new(None::<Mutation>);
+    let saving = move || busy.get() == Some(Mutation::Save);
     // The nodes whose "Restart now" is under way.
     let restarting = RwSignal::new(Vec::<NodeState>::new());
     let outcome = Transient::<Result<String, String>>::new();
@@ -167,6 +261,10 @@ pub fn NodeSettings() -> impl IntoView {
     let refused = RwSignal::new(None::<(NodeUpdate, Field, String)>);
     // Per node, the run its ports were first saved in, with the ports that run listens on.
     let ports_saved = RwSignal::new(Vec::<(NodeState, u64, Vec<NodePort>)>::new());
+    let editor = ConfigEditor::new();
+    let footer = NodeRef::<html::Div>::new();
+    // A running node keeps the network it started on, as it keeps its data folder.
+    let network_open = data_change_open(state);
     // The form as edited, with the program picked, or what the program still needs.
     let edited = move || {
         let program = choice.program(kind.get());
@@ -210,30 +308,54 @@ pub fn NodeSettings() -> impl IntoView {
                 .and_then(|fields| name_problem(&fields.name, &others()))
         })
     };
+    let grace_error = move || {
+        fields.with(|f| {
+            f.as_ref()
+                .and_then(|f| parse_stop_grace(&f.stop_grace).err())
+        })
+    };
     let bad_ports = move || fields.with(|f| f.as_ref().and_then(|f| ports_problem(&f.ports)));
     let program_problem = move || choice.program(kind.get()).err();
+    let blocked = move || problem().is_some() || grace_error().is_some() || bad_ports().is_some();
     let update = move || {
         let fields = edited()?.ok()?;
-        node().info.with(|stored| fields.update(stored))
+        let update = node().info.with(|stored| fields.update(stored))?;
+        sendable(update, declared.get())
     };
-    let save = move |event: leptos::ev::SubmitEvent| {
-        event.prevent_default();
-        // Enter in a field submits the form, which a website viewer has no Save for.
-        if !backend::can_write()
-            || saving.get_untracked()
-            || untrack(problem).is_some()
-            || untrack(bad_ports).is_some()
-        {
+    // The fields that differ from what is stored, for the bar and Discard.
+    let changed = move || {
+        let Some(fields) = fields.get() else {
+            return Vec::new();
+        };
+        let program = choice
+            .program(kind.get())
+            .unwrap_or_else(|_| fields.program.clone());
+        let mut names = node()
+            .info
+            .with(|stored| Fields { program, ..fields }.changed(stored));
+        if program_problem().is_some() && !names.contains(&"Program") {
+            names.push("Program");
+        }
+        names
+    };
+    // Saves the node's fields, then the config draft once they are stored.
+    let save = move || {
+        // A website viewer has no Save; Enter in a field still submits the form.
+        if !backend::can_write() || busy.get_untracked().is_some() || untrack(blocked) {
             return;
         }
+        let config = untrack(|| editor.can_save());
         let Some(change) = untrack(update) else {
+            if config {
+                editor.save();
+            }
             return;
         };
         let target = state.node_untracked();
         let (name, ports) =
             (target.info).with_untracked(|info| (info.name.clone(), info.ports.clone()));
         let run = target.status.with_untracked(|status| status.run);
-        saving.set(true);
+        busy.set(Some(Mutation::Save));
         outcome.clear();
         spawn_local(async move {
             let result = api::update_node(&target.id(), change.clone()).await;
@@ -247,6 +369,7 @@ pub fn NodeSettings() -> impl IntoView {
             if let Some(form) = form {
                 show(form);
             }
+            let stored = result.is_ok();
             match result {
                 Ok(info) => {
                     // The run listens on the ports stored before its first save.
@@ -276,8 +399,16 @@ pub fn NodeSettings() -> impl IntoView {
             if let Some(note) = note {
                 outcome.report(note);
             }
-            saving.set(false);
+            busy.set(None);
+            if stored && config && target == shown {
+                editor.save();
+            }
         });
+    };
+    let discard = move || {
+        show(node().info.with_untracked(Fields::of));
+        outcome.clear();
+        editor.discard();
     };
     // Why the save was refused, under `field`, while the form would send the same again.
     let refusal = move |field: Field| {
@@ -315,103 +446,172 @@ pub fn NodeSettings() -> impl IntoView {
             restarting.update(|nodes| nodes.retain(|node| *node != target));
         });
     };
+    // The bar: what changed in the node's fields and in the config draft.
+    let bar = move || {
+        let config = config_changes(editor);
+        let config_error = config.as_ref().is_some_and(|(_, _, error)| *error);
+        let (count, list) = bar_text(&changed(), config.map(|(count, list, _)| (count, list)));
+        (count, list, config_error)
+    };
+    let can_save = move || {
+        let node_ready = update().is_some() && !blocked();
+        let config_ok = editor.errors.with(|errors| errors.is_empty());
+        backend::can_write()
+            && busy.get().is_none()
+            && !editor.saving()
+            && config_ok
+            && !blocked()
+            && (node_ready || editor.can_save())
+    };
+    let can_discard = move || {
+        busy.get().is_none()
+            && !editor.saving()
+            && (!changed().is_empty() || editor.edited.get() || editor.has_invalid_edit())
+    };
+    let save_text = move || {
+        if saving() || editor.saving() {
+            "Saving…".to_owned()
+        } else if editor.dirty.get() {
+            save_label(editor.restarts(), editor.program())
+        } else {
+            "Save".to_owned()
+        }
+    };
+    // Ctrl (or Cmd) + S saves, from anywhere on the page.
+    let on_key = move |event: web_sys::KeyboardEvent| {
+        if (event.ctrl_key() || event.meta_key())
+            && !event.alt_key()
+            && event.key().eq_ignore_ascii_case("s")
+        {
+            event.prevent_default();
+            save();
+        }
+    };
+    let on_toggle = move |event: web_sys::Event| {
+        let open = event_target::<web_sys::Element>(&event).has_attribute("open");
+        state.config_open.set(open);
+    };
+    let field_value = move |pick: fn(&Fields) -> String| {
+        move || fields.with(|f| f.as_ref().map(pick).unwrap_or_default())
+    };
+    let edit = move |change: Box<dyn FnOnce(&mut Fields)>| {
+        fields.update(|f| {
+            if let Some(f) = f {
+                change(f);
+            }
+        });
+        outcome.clear();
+    };
 
     view! {
         <Show
             when=move || fields.with(Option::is_some)
             fallback=|| view! { <p class="muted">"Loading the node…"</p> }
         >
-            <form class="settings node-settings" on:submit=save>
-                <h2>"Node settings"</h2>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Node"</legend>
+            <div class="configure node-settings-page" on:keydown=on_key>
+            <form
+                class="settings node-settings"
+                on:submit=move |event: leptos::ev::SubmitEvent| {
+                    event.prevent_default();
+                    save();
+                }
+            >
+                <fieldset disabled=!write>
+                    <legend>"General"</legend>
                     <label class="field">
                         <span>"Name"</span>
                         <input
                             type="text"
                             maxlength=NodeInfo::MAX_NAME_LEN
                             class:invalid=move || problem().is_some()
-                            prop:value=move || {
-                                fields.with(|f| f.as_ref().map(|f| f.name.clone()).unwrap_or_default())
-                            }
+                            prop:value=field_value(|f| f.name.clone())
                             on:input=move |event| {
-                                fields.update(|f| {
-                                    if let Some(f) = f {
-                                        f.name = event_target_value(&event);
-                                    }
-                                });
-                                outcome.clear();
+                                let name = event_target_value(&event);
+                                edit(Box::new(move |f| f.name = name));
                             }
                         />
-                        <span class="muted">"How the sidebar, the overview and the tray name it."</span>
+                        <span class="muted">"How Zeal names this node"</span>
                         {move || problem().map(|text| view! { <span class="error">{text}</span> })}
                     </label>
                     <label class="check">
                         <input
                             type="checkbox"
+                            disabled=declared
                             prop:checked=move || fields.with(|f| f.as_ref().is_some_and(|f| f.autostart))
                             on:change=move |event| {
-                                fields.update(|f| {
-                                    if let Some(f) = f {
-                                        f.autostart = event_target_checked(&event);
-                                    }
-                                });
-                                outcome.clear();
+                                let on = event_target_checked(&event);
+                                edit(Box::new(move |f| f.autostart = on));
                             }
                         />
                         "Start this node when Zeal opens"
+                        {tag}
+                    </label>
+                    <label class="field">
+                        <span>"Stop grace period (seconds)"</span>
+                        <input
+                            type="number"
+                            min=*STOP_GRACE_SECS.start()
+                            max=*STOP_GRACE_SECS.end()
+                            class:invalid=move || grace_error().is_some()
+                            prop:value=field_value(|f| f.stop_grace.clone())
+                            on:input=move |event| {
+                                let grace = event_target_value(&event);
+                                edit(Box::new(move |f| f.stop_grace = grace));
+                            }
+                        />
+                        <span class="muted">
+                            {move || format!("How long {} gets to stop before Zeal ends it", kind.get().label())}
+                        </span>
+                        {move || grace_error().map(|e| view! { <span class="error">{e}</span> })}
                     </label>
                 </fieldset>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Program"</legend>
-                    <ProgramPicker choice kind on_screen downloading beta_unavailable />
+                <fieldset disabled=move || !write || declared.get()>
+                    <legend>"Program and updates"{tag}</legend>
+                    <ProgramPicker choice kind on_screen downloading beta_unavailable existing=true locked=declared />
                     {refusal(Field::Program)}
                 </fieldset>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Ports"</legend>
+                <fieldset disabled=!write>
+                    <legend>"Network and storage"{tag}</legend>
+                    <label class="field">
+                        <span>"Network"</span>
+                        <select
+                            disabled=move || !network_open() || declared.get()
+                            prop:value=move || {
+                                fields.with(|f| match f.as_ref().map(|f| f.network) {
+                                    Some(Network::Testnet) => "testnet",
+                                    _ => "mainnet",
+                                })
+                            }
+                            on:change=move |event| {
+                                let network = match event_target_value(&event).as_str() {
+                                    "testnet" => Network::Testnet,
+                                    _ => Network::Mainnet,
+                                };
+                                edit(Box::new(move |f| f.network = network));
+                            }
+                        >
+                            <option value="mainnet">"Mainnet"</option>
+                            <option value="testnet">"Testnet"</option>
+                        </select>
+                        {move || {
+                            (write && !network_open() && !declared.get())
+                                .then(|| view! { <span class="muted">"Stop the node to change"</span> })
+                        }}
+                    </label>
+                    <DataDirRow busy declared />
+                </fieldset>
+                <fieldset disabled=move || !write || declared.get()>
+                    <legend>"Ports"{tag}</legend>
                     <PortsEditor
                         ports=Signal::derive(move || {
                             fields.with(|f| f.as_ref().map(|f| f.ports.clone()).unwrap_or_default())
                         })
                         on_change=Callback::new(move |ports| {
-                            fields.update(|f| {
-                                if let Some(f) = f {
-                                    f.ports = ports;
-                                }
-                            });
-                            outcome.clear();
+                            edit(Box::new(move |f| f.ports = ports));
                         })
                     />
-                    <p class="muted form-note">
-                        "Checked as you save: a port another node or program holds is refused."
-                    </p>
                     {refusal(Field::Ports)}
                 </fieldset>
-                {backend::can_write().then(|| view! {
-                    <div class="buttons">
-                        <button
-                            type="button"
-                            disabled=move || saving.get() || (update().is_none() && program_problem().is_none())
-                            on:click=move |_| {
-                                show(node().info.with_untracked(Fields::of));
-                                outcome.clear();
-                            }
-                        >
-                            "Revert"
-                        </button>
-                        <button
-                            type="submit"
-                            class="primary"
-                            disabled=move || {
-                                saving.get() || update().is_none() || problem().is_some() || bad_ports().is_some()
-                            }
-                            title=move || program_problem().unwrap_or_default()
-                        >
-                            {move || if saving.get() { "Saving…" } else { "Save" }}
-                        </button>
-                        <OutcomeNote outcome=outcome.signal() />
-                    </div>
-                })}
                 {move || restart_due().map(|what| view! {
                     <div class="banner" role="status">
                         {format!("The node takes its new {what} when it starts again. ")}
@@ -426,29 +626,66 @@ pub fn NodeSettings() -> impl IntoView {
                         })}
                     </div>
                 })}
-                <fieldset>
-                    <legend>"Files"</legend>
-                    <Rows rows=vec![
-                        ("Id", (move || node().info.with(|info| info.id.to_string())).into_any()),
-                        (
-                            "Data folder",
-                            (move || view! { <code>{node().info.with(|info| info.data_dir.clone())}</code> })
-                                .into_any(),
-                        ),
-                    ] />
-                    {move || {
-                        let (program, file) = (kind.get().program(), kind.get().config_file());
-                        view! {
-                            <p class="muted">
-                                {format!("{program}'s own settings, its {file}, are on the Configure tab.")}
-                            </p>
-                        }
-                    }}
-                </fieldset>
             </form>
+            <details
+                class="node-advanced"
+                open=move || state.config_open.get()
+                on:toggle=on_toggle
+            >
+                <summary>{move || format!("Advanced: {}", kind.get().config_file())}</summary>
+                <ConfigSection editor footer />
+            </details>
             {backend::can_write().then(|| view! {
-                <section class="settings node-settings"><RemoveNode /></section>
+                <section class="settings node-settings">
+                    <fieldset>
+                        <legend>"Remove"</legend>
+                        // headless.toml keeps the node it names: only its chain data goes.
+                        {move || (!declared.get()).then(|| view! { <RemoveNode /> })}
+                        <DeleteNodeData busy />
+                    </fieldset>
+                </section>
             })}
+            // Sticky at the page's bottom, so the outcome of a save is seen from wherever Save
+            // was pressed. A viewer saves nothing: no bar.
+            {write.then(|| view! {
+                <div class="cfg-footer" node_ref=footer>
+                    {config_notice(editor)}
+                    <div class="cfg-bar">
+                        <div class="cfg-changes">
+                            {move || {
+                                let (count, list, error) = bar();
+                                view! {
+                                    <span>{count}</span>
+                                    <span class="cfg-changed-list" class:error=error class:muted=!error>
+                                        {list}
+                                    </span>
+                                }
+                            }}
+                        </div>
+                        <p class="cfg-status ok" role="status">{move || config_saved(editor)}</p>
+                        <OutcomeNote outcome=outcome.signal() />
+                        <div class="buttons">
+                            <button
+                                type="button"
+                                disabled=move || !can_discard()
+                                on:click=move |_| discard()
+                            >
+                                "Discard"
+                            </button>
+                            <button
+                                type="button"
+                                class="primary"
+                                disabled=move || !can_save()
+                                title=move || program_problem().unwrap_or_default()
+                                on:click=move |_| save()
+                            >
+                                {save_text}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            })}
+            </div>
         </Show>
     }
 }
@@ -527,8 +764,7 @@ fn RemoveNode() -> impl IntoView {
         }
     };
     view! {
-        <fieldset>
-            <legend>"Remove"</legend>
+        <div class="remove-node">
             <p class="muted">
                 {move || {
                     if last() {
@@ -606,7 +842,7 @@ fn RemoveNode() -> impl IntoView {
                                     ". The node leaves the list."
                                 }
                                 .into_any(),
-                                None => "; its stored history goes too, and the rest of its data folder and the launcher's own files stay. The node leaves the list."
+                                None => "; its stored history goes too, and the rest of its data folder and Zeal's own files stay. The node leaves the list."
                                     .into_any(),
                             }
                         }}
@@ -614,7 +850,7 @@ fn RemoveNode() -> impl IntoView {
                 </TypedConfirm>
             </Show>
             <OutcomeNote outcome=outcome.signal() block=true />
-        </fieldset>
+        </div>
     }
 }
 
@@ -660,6 +896,8 @@ mod tests {
         let edited = Fields {
             name: "Test bench".into(),
             autostart: false,
+            stop_grace: " 120 ".into(),
+            network: Network::Mainnet,
             ports: ports.clone(),
             program: release.clone(),
         };
@@ -668,11 +906,37 @@ mod tests {
             Some(NodeUpdate {
                 name: Some("Test bench".into()),
                 autostart: Some(false),
+                stop_grace_secs: Some(120),
+                network: Some(Network::Mainnet),
                 ports: Some(ports.clone()),
                 program: Some(release.clone()),
                 ..NodeUpdate::default()
             })
         );
+        assert_eq!(
+            edited.changed(&stored),
+            [
+                "Name",
+                "Start when Zeal opens",
+                "Stop grace",
+                "Program",
+                "Network",
+                "Ports"
+            ]
+        );
+        // R42: the stop grace and the network are the node's, for any number of nodes. A
+        // stop grace that does not parse is not sent, and the bar counts it as a change.
+        let bad_grace = Fields {
+            stop_grace: "4".into(),
+            ..Fields::of(&stored)
+        };
+        assert_eq!(bad_grace.update(&stored), None);
+        assert_eq!(bad_grace.changed(&stored), ["Stop grace"]);
+        let padded_grace = Fields {
+            stop_grace: " 60 ".into(),
+            ..Fields::of(&stored)
+        };
+        assert!(padded_grace.changed(&stored).is_empty(), "the same seconds");
         let ports_only = Fields {
             ports: ports.clone(),
             ..Fields::of(&stored)
@@ -697,6 +961,50 @@ mod tests {
             }),
             "nor the ports it has"
         );
+    }
+
+    /// The website's server refuses a change to what headless.toml owns on a node it names
+    /// (422): no save sends one, from a form filled before the file named the node either. The
+    /// name, the stop grace and turning its start on are still the website's.
+    #[test]
+    fn no_save_changes_what_headless_toml_owns_on_a_declared_node() {
+        let stored = info();
+        let mut ports = stored.ports.clone();
+        ports[1].port = 28_232;
+        let edited = Fields {
+            name: "Test bench".into(),
+            autostart: false,
+            stop_grace: "120".into(),
+            network: Network::Mainnet,
+            ports,
+            program: NodeProgram::Release {
+                tag: "v7.3.0".into(),
+            },
+        };
+        let update = edited.update(&stored).expect("every field changed");
+        assert_eq!(sendable(update.clone(), false), Some(update.clone()));
+        assert_eq!(
+            sendable(update, true),
+            Some(NodeUpdate {
+                name: Some("Test bench".into()),
+                stop_grace_secs: Some(120),
+                ..NodeUpdate::default()
+            })
+        );
+        let owned_only = Fields {
+            name: stored.name.clone(),
+            stop_grace: stored.stop_grace_secs.to_string(),
+            ..edited
+        };
+        let update = owned_only
+            .update(&stored)
+            .expect("the file's fields changed");
+        assert_eq!(sendable(update, true), None, "nothing to send");
+        let start = NodeUpdate {
+            autostart: Some(true),
+            ..NodeUpdate::default()
+        };
+        assert_eq!(sendable(start.clone(), true), Some(start));
     }
 
     #[test]
@@ -779,6 +1087,25 @@ mod tests {
         assert_eq!(
             refused_field(&program, "this is zakurad, not zebrad"),
             Some(Field::Program)
+        );
+    }
+
+    /// One bar for the node's fields and the config draft: each counted, then listed.
+    #[test]
+    fn the_save_bar_counts_the_node_fields_and_the_config_draft() {
+        assert_eq!(bar_text(&[], None), ("No changes".into(), String::new()));
+        assert_eq!(
+            bar_text(&["Name", "Ports"], None),
+            ("2 changes".into(), "Name, Ports".into())
+        );
+        let config = ("1 change".to_owned(), "network.listen_addr".to_owned());
+        assert_eq!(bar_text(&[], Some(config.clone())), config.clone());
+        assert_eq!(
+            bar_text(&["Stop grace"], Some(config)),
+            (
+                "1 change · config: 1 change".into(),
+                "Stop grace, network.listen_addr".into()
+            )
         );
     }
 

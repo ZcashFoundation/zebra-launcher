@@ -38,12 +38,13 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   with its own data folder, ports, configuration and logs; an overview of each network's
   nodes with their recent alerts, and a dialog that adds a node with ports no other node uses
   ([MULTI-NODE.md](docs/MULTI-NODE.md), [ALERTS.md](docs/ALERTS.md)).
-- **Dashboard:** a health verdict with the actions that fix it, sync progress with the
-  block rate and the time left to the tip, stat tiles, charts of blocks behind the tip,
-  peers and the node's CPU, memory and disk I/O from the history Zeal keeps on disk, over
-  the last 15 minutes, hour or 4 hours or all of it (the peers by direction in the table
-  while the dashboard was shown), recent problems and this run's events read from zebrad's
-  and the launcher's log, the connected peers, and the node and chain details.
+- **Dashboard:** a health verdict with the actions that fix it, the node's sync, peers,
+  uptime and chain size in one line, sync progress with the block rate and the time left to
+  the tip, the node's CPU, memory, disk I/O and processes, charts of those and of blocks
+  behind the tip and peers from the history Zeal keeps on disk, over the last 15 minutes,
+  hour or 4 hours or all of it (the peers by direction in the table while the dashboard was
+  shown), this run's events, a count of the log's problems that opens them on the Logs page,
+  and the node and chain details behind a disclosure.
 - **Peers:** the peers of a network's Running nodes, up to eight, side by side: their
   connected peers or, from a zebrad with `getnodeaddresses`, their address books by state,
   how much the nodes' sets overlap, the history of each book and of its peers joining
@@ -51,16 +52,16 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   from a GeoIP table downloaded on request and read on this computer, with the reachable nodes
   and where each new block was first announced, with its pool tag, while the opt-in Network
   crawling is on ([MAP.md](docs/MAP.md)).
-- **Performance:** with several nodes, a sidebar page per network on how soon each synced node
-  sees a new block and how fast it answers `getblock`, against a baseline you pick: the last
-  24 hours' headline, distribution and reliability, 7-day tables by block size and by
-  transactions, and the latest 10 blocks ([PERF.md](docs/PERF.md)).
+- **Compare:** with several nodes, a sidebar page per network that sets them side by side:
+  each node's efficiency (sync time and cost per block, the cost at the tip), its cost over the
+  blocks all of them synced, and how soon each synced node sees a new block and how fast it
+  answers `getblock`, against a baseline you pick ([PERF.md](docs/PERF.md)).
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
-  and an analysis panel (sync stage, deduplicated warnings and errors, lines per
-  minute, the startup timeline of the current run).
+  and an analysis panel, closed until you open it (deduplicated warnings and errors, each a
+  filter for the list, and lines per minute).
 - **Grafana:** your own Grafana embedded, with a picker for the 14 Zebra dashboards the
   repository ships, a time range and a refresh interval ([GRAFANA.md](docs/GRAFANA.md)).
-- **Configure:** zebrad's settings as a form beside the live `zebrad.toml`, with an
+- **Node settings:** every field of a node on its Settings tab; under Advanced, zebrad's settings as a form beside the live `zebrad.toml`, with an
   explanation of each one; a form edit rewrites only its line in the file, the file can
   also be edited as text, and saving validates, restarts zebrad and rolls back
   automatically when zebrad rejects the change.
@@ -69,13 +70,15 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)). Its website serves this same
   interface to a browser signed in with a token: an admin has every control, a viewer reads
   ([WEB.md](docs/WEB.md)).
-- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, opt-in
+- **Zeal settings:** app-wide settings only; each node's are on its Settings tab and the
+  Grafana URL on the Grafana page. Zeal updates (off, notify, automatic) with the updater's
+  state in one line; the tray and the theme (on the website, each browser's own); opt-in
   Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
-  [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
-  with its free space, the alerts' webhook, heartbeat and digest and the status server,
-  measuring block arrival while two synced nodes share a network (on by default: about 60 tip
-  probes a minute and 2 calls per block to each measured node; [PERF.md](docs/PERF.md#cost)),
-  diagnostics for bug reports, and deleting the node data.
+  [MAP.md](docs/MAP.md#network-crawling)) and measuring block arrival while two synced nodes
+  share a network (on by default: about 60 tip probes a minute and 2 calls per block to each
+  measured node; [PERF.md](docs/PERF.md#cost)), each stored as it changes; the alerts'
+  webhook, heartbeat and digest and the status server, saved together; and Help: Copy
+  diagnostics for bug reports, Open logs folder and Zeal's version.
 
 ## Documentation
 

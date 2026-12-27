@@ -16,6 +16,8 @@ const HEADS: &str = "Height,Age,Tag,Template,First announced in,Lead,Heard from"
 /// The announcers' implementations, in `Origins::first_by`'s order.
 const KINDS: [&str; 4] = ["Zebra", "Zakura", "zcashd", "other"];
 const WAITING: &str = "Waiting for the next block";
+/// The card's one line under the table; [`CAPTIONS`] are its tooltip.
+const LINE: &str = "Where blocks first reached this computer, not where they were mined";
 /// The captions of docs/MAP.md#block-origins, a paragraph each.
 const CAPTIONS: &str = "Where blocks entered the network as seen from this computer, not where \
     they were mined. Pools publish through gateways, often in data centres, and may run several.
@@ -84,7 +86,7 @@ pub(super) fn BlockList(blocks: Memo<Vec<Origin>>, first_by: Signal<[u32; 4]>) -
             </table>
         </Show>
         <p class="muted">{move || first_heard(first_by.get())}</p>
-        {CAPTIONS.lines().map(|text| view! { <p class="map-caption muted">{text}</p> }).collect_view()}
+        <p class="map-caption muted" title=CAPTIONS.replace('\n', " ")>{LINE}</p>
     }
 }
 

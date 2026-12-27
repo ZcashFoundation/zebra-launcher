@@ -68,7 +68,7 @@ the registry and the UI stay generic:
 | Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101), and one it catches and outlives by 10 s is not how its run ends. Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
 | Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_state_static_files_total_disk_size_bytes` (from 1.9.1 its finalized transactions, most of the chain, are in static files outside RocksDB) added to the database's disk size; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
-| Configure page | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
+| Settings → Advanced (the config editor) | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
 
 A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules and is
 moved to `launcher.json.corrupt`. A port it gives twice, in one node or two, is dropped from
@@ -96,10 +96,11 @@ The Zcash Foundation's node is bundled in three pinned channels: **Stable**
 **Beta** (7.1.0-alpha.0 at commit `9889683`, dated 2026-10-30), and **Nightly**
 (7.1.0-alpha.0 at commit `7ae1a82`, dated 2026-11-02). Stable is the default and
 recommended choice. Beta and Nightly are each offered only when their semantic
-version is newer than stable's; otherwise the channel is visible as unavailable
-and disabled, a non-fatal state that leaves Stable selectable, and a node
-already on it keeps running it. Beta and Nightly both show their version, short
-commit, pin date and an explicit development-software warning. At these pins
+version is newer than stable's; otherwise they share one line, "Beta/Nightly: none
+newer than Stable", a non-fatal state that leaves Stable selectable, and a node
+already on one keeps running it. Each channel is one radio line: its name, version and
+a short tag (recommended, preview, development build), with the short commit and pin
+date in its tooltip. At these pins
 both are older than Stable, so neither is offered: they halt on Mainnet after
 block 3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been
 off Testnet since block 4,726,000. See
@@ -107,8 +108,8 @@ off Testnet since block 4,726,000. See
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
-in Node settings, where the database format matters, and the UI explains the
-risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
+in the node's Settings, where the database format matters: there the database
+warning shows once, under the channels, when the pick changes the node's channel. Stable 8.0.0 moves a node's `state/v29` database to
 `state/v30`, which the older Beta and Nightly pins do not read: a node on
 either can be switched to Stable, but not back. In general, a newer Zebra can
 upgrade the database to a format that an older one cannot reopen.
@@ -338,8 +339,7 @@ range a port moves up by one. The result is stored in
 the node's spec. The managed config keys or flags carry the ports, so zebrad's managed
 `rpc.listen_addr` becomes "this node's RPC port" instead of a constant. Ports are checked
 again at every start; a port taken by something outside Zeal fails the start as
-`PortInUse` with the owner named where the OS tells. The overview lists every node's ports
-in one table.
+`PortInUse` with the owner named where the OS tells. Each node's Settings list its ports.
 
 Every node also has a health port, 8080 (18080 on Testnet), probed on loopback like the RPC
 and metrics ports: zebrad serves `/healthy` and `/ready` there (`health.listen_addr`, with
@@ -368,7 +368,7 @@ edited, and an edit undone before the node restarts. The node takes them at
 its next start. Zeal writes them into its `zebrad.toml` at once while it is stopped or failed
 and nothing starts it, as for a new network; otherwise its next spawn, a crash restart's
 included, writes them and checks and records the ports from the same reading of the node.
-Node settings edits them, a field per role, and offers "Restart now" while the node runs.
+The node's Settings tab edits them under Ports, a field per role, and offers "Restart now" while the node runs.
 
 ### Data and disk
 
@@ -410,10 +410,10 @@ shown, and the backend's warning and error counts badge it meanwhile.
 
 ### Principles
 
-- **One node looks like today.** With a single node there is no overview to get through:
-  the window opens on that node's dashboard. The way to add another is one click away, not
-  in the way: an "Add a node…" button in a Nodes section of Settings, and the same item in
-  the tray menu, open the add-node dialog; once a second node exists the sidebar takes over.
+- **One layout for any number of nodes.** One node, three or none, the window has the same
+  sidebar and node header, so adding a second node moves nothing on screen. It opens on the
+  overview; with one node that is a short summary, and the node's pages are one click away.
+  Add node in the sidebar, and the same item in the tray menu, open the add-node dialog.
 - **Every node is recognisable at a glance.** A node keeps a colour and a kind badge
   everywhere it appears: overview, sidebar, tray, log lines in a combined view.
 - **Problems are explained before they happen.** Port, folder and disk conflicts show in
@@ -421,15 +421,16 @@ shown, and the backend's warning and error counts badge it meanwhile.
 
 ### Layout
 
-A sidebar replaces the top tab bar once there is more than one node:
+A sidebar beside the page, for any number of nodes:
 
 ```text
 +------------------------+------------------------------------------------------------+
 | (zebra) Zeal           |  Zebra · Mainnet  zebrad 8.0.0  [Running] [Stop] [Restart] |
-|                        |  Dashboard   Peers   Logs   Configure   Node settings      |
+|                        |  Dashboard   Peers   Logs   Docs   Settings                 |
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
 |  Overview          2/3 | |                                                        | |
+|  Compare               | |                                                        | |
 |  * Zebra          94 % | |                                                        | |
 |  * Zakura         97 % | |                                                        | |
 |  o Zebra 2     stopped | |                                                        | |
@@ -439,34 +440,46 @@ A sidebar replaces the top tab bar once there is more than one node:
 |  + Add node            | |                                                        | |
 |                        | |                                                        | |
 |  Grafana               | |                                                        | |
-|  Settings              | +--------------------------------------------------------+ |
+|  Zeal settings         | +--------------------------------------------------------+ |
 +------------------------+------------------------------------------------------------+
 ```
 
-- Mainnet and Testnet tabs at the top of the sidebar, each with its node count, scope the
-  whole window to one network: the sidebar, the overview, the node pages, and later the
-  herd's health. Testnet is marked everywhere in the warning
+- A tab for each network with nodes at the top of the sidebar, with its node count, scopes
+  the whole window to one network: the sidebar, the overview, the node pages, and the herd's
+  health. A network without nodes has no tab (none at all shows the network shown, whose
+  overview says so); Add node offers it. Testnet is marked everywhere in the warning
   tone (a band over the page, the tab, the network chips), so Testnet coins are never
-  mistaken for real ones; a single Testnet node, which keeps the tab bar, gets the band too.
+  mistaken for real ones.
   The window shows the backend node's network and moves with it when that changes; the
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
-- The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
+- Under the overview, the Compare page compares the network's nodes, so the sidebar
+  offers it only while the network has two or more.
+- The sidebar lists the network's nodes with a status dot, the name and one fact (sync percentage,
   "at tip", "stopped", "downloading" while a start downloads its release, or "no answer"
   once a running node's RPC has been quiet for
-  30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
-  of dots.
-- A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
-  settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
+  30 s, a problem after 5 min, like the dashboard's verdict). The fact gives way first: a
+  long name is cut only once the fact is gone. A badge counts the node's warnings and errors
+  since its Logs page was looked at. Under 900 px the sidebar folds to a rail of dots.
+- A node's page has tabs scoped to it: Dashboard, Peers, Logs, Docs (only for a bundled
+  zebrad) and Settings. Settings holds every field of the node, for any number of nodes:
+  General (name, start when Zeal opens, stop grace), Program and updates, Network and storage
+  (the network while the node is stopped, the data folder with Change… and Open), Ports,
+  "Advanced: zebrad.toml" (the config editor, closed by default, under the file's path and, on
+  the desktop, Open folder; the ports Zeal assigns are read-only there, "Set by Zeal") and Remove (remove the node, or delete its chain data and keep it). One
+  sticky save bar saves the fields and the config draft together. Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
   network. The status strip becomes the page header, and prerelease version, short commit,
   date and warning stay visible with the node's identity.
-- Grafana and Settings stay global.
+- Grafana and Zeal settings (the app-wide ones) stay global, at the foot of the sidebar.
+- Ctrl (Cmd on macOS) and a digit follow the sidebar's order: 1 the overview, 2 the
+  Compare page, 3 to 7 the node's tabs (Dashboard, Peers, Logs, Docs, Settings). Grafana
+  and Zeal settings have no digit.
 - The pages' breakpoints follow the page's width, not the window's (CSS container queries
   on the page area), so the sidebar narrows them as it narrows the page: a window of
   1,400 px has a page 1,184 px wide, and the dashboard lays out two cards across, not
-  three. With one node the page is as wide as the window, so nothing changes there. Every
+  three. Every
   webview Zeal supports has container queries (WebKitGTK 2.38, Safari 16, WebView2); an
   older one would ignore them and keep each page's base layout, which still works.
 
@@ -476,67 +489,66 @@ stops every node, each within its own stop grace.
 
 ### Overview
 
-```text
-  Mainnet · 3 nodes · 2 running · 1 stopped           [Start all] [Stop all] [+ Add node]
+The Overview answers "how are my nodes doing and what do they cost" for the network shown.
 
-  Compare   (o) Now  ( ) Efficiency  ( ) Peers
-  | Node                    | State                  | Height     | Sync    | Peers ... |
-  | - Zebra   zebrad archive| 94 % agrees     [Stop] | 2,950,000  | 120/min | 12 · ...  |
-  | - Zakura  zakura pruned | at tip agrees   [Stop] | 3,030,000  | at tip  | 9 · ...   |
-  | - Zebra 2 zebrad        | stopped        [Start] | —          | —       | —         |
-  | Zeal    0.05 cores · 90 MiB · writes 10.0 kB/s · 36 requests a minute to its nodes |
+```text
+  3 running · agree on 2,500,001                                     [Start all] [Stop all]
+
+  ● Zebra · Mainnet 2   Crash loop · 3 crashes in a row
+  14:05  [Unreachable]  Zakura · Mainnet  Zeal's Running nodes on Mainnet had no inbound peer in 6h
+  > History (3)
+
+  Now
+  | Node               | Sync               | Peers | CPU        | Memory  | Chain size | Disk I/O  | Network   |
+  | ● Zebra · Mainnet  | 2,500,001 · at tip |    12 | 1.1 cores  | 2.4 GiB | 248.3 GB   | 1.3 MB/s  | 700 kB/s  |
+  | ● Zakura · Mainnet | 2,500,001 · at tip |     9 | 3.4 cores  | 4.4 GiB | 12.7 GB    | 80.0 MB/s | 875 kB/s  |
+  | Total              |                    |       | 4.6 cores  | 6.9 GiB | 261.0 GB   | 81.3 MB/s | 1.6 MB/s  |
+  Total includes Zeal: 0.05 cores · 90 MiB · writes 10.0 kB/s · ...
+
+  Over time   [CPU] Memory Disk I/O Network              Show the last  15 min [1 h] 4 h All
 ```
 
-The head line counts the network's nodes as running (starting included), restarting (in crash
-backoff), failed and stopped (stopping included), each only when there are some.
+- **Header line.** The network's nodes as running (starting included), restarting (in crash
+  backoff), failed and stopped (stopping included), each only when there are some, then the
+  herd: "agree on" the top block while the nodes agree, its state in a few words while they do
+  not, nothing while it checks or without a herd. The network is not repeated: the sidebar
+  and the page header name it. A visually hidden live region speaks only when the herd's state
+  or level changes, never a second copy of the line. Start all and Stop all sit beside it; Add
+  node is in the sidebar, and in the empty state, "No Testnet nodes yet. [Add node]".
+- **Problems strip** (`ui/src/pages/overview/problems.rs`). One line per node that is not
+  healthy, cause before symptom as the Dashboard's verdict orders them: a crash loop (3
+  crashes in a row), a full disk (under 2 GB free), a failure or a silent RPC (the sidebar's
+  summary), no peers for 2 minutes, a stalled sync (STALLED open), then a disk running low.
+  Each starts with its display name, which opens the node. The herd's sentence follows when it
+  asks for attention, with a line per split (sides, tips, hashes, Copy). Then the alerts still
+  open ([ALERTS.md](ALERTS.md#on-the-desktop)): time, kind and the node's display name, then
+  what the alert says; an alert about a node already listed adds nothing. Without any of
+  these the strip reads "All 3 nodes healthy" ("No problems" while one is stopped). Every
+  alert about the network or about none sits behind "History (n)", newest first.
+- **Now** (`ui/src/pages/overview/table.rs`). A row per node in the list's order: its dot in
+  the tone of its problem or of its state, its name (which opens its Dashboard), Sync (height
+  and how far, or its state in a word, from the live status, so it never contradicts the
+  sidebar), Peers (inbound and outbound in the tooltip), CPU, Memory, Chain size, Disk I/O
+  (read plus written a second) and Network (in plus out a second). A node that does not run
+  shows only its chain size. The bold Total row adds all the nodes and Zeal; one line under it
+  gives Zeal's own figures. Start and Stop are on each node's page. The table fits 1280 px with
+  the sidebar.
+- **Over time** (`ui/src/pages/overview/overlay.rs`). One chart: CPU, Memory, Disk I/O or
+  Network, picked by a segmented switch, each node in its colour and Zeal dashed, in the
+  table's units on the axis and at each line's end, over the Dashboard's ranges. Disk I/O and
+  Network add two series each (reads and writes, in and out) at each point. A node without
+  samples is listed in the legend as "<name> · no history yet". Until two samples exist the
+  chart's place is a compact line ("Reading the nodes' history…"), about 80 px high.
 
-The network's nodes share one table (`ui/src/pages/overview/table.rs`), a row each in the
-list's order, and Zeal's own row last, shaded. A row's swatch is the node's colour in every
-chart; its name opens its Dashboard; its state is the card's summary with a meter while it
-syncs, its word in the herd, STALLED while that alert is open, and Start or Stop. State,
-height and the peer count follow each tick; the other figures follow the status document
-([ALERTS.md](ALERTS.md#status-document)), which the Overview asks for at once and every 30 s
-while it is shown, one ask for the table and the alert list. A switch, kept for the session,
-picks the columns:
-
-| Group | Columns |
-|---|---|
-| Now | height (and how far below the herd's top), blocks a minute or "at tip", peers with inbound and outbound, CPU, memory now and its run's peak, data size and writes, reads, network in and out |
-| Efficiency | sync time (wall and running, "partial from" a height, and the load beside it; while it syncs, the wall time from its first start "so far"), sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU at the tip (its peak memory and hours in the tooltip), bytes written per block at the tip, data per block (archive or pruned), restarts |
-| Peers | TCP peers turned away per hour (by reason in the tooltip), mean TCP handshake time, ping p50 · p90 with the stalled pings, bytes and CPU-ms per peer·minute at the tip with the mean peers, open files against the soft limit |
-
-A header sorts its column, a second click the other way, empty values last; Zeal's row stays
-last. In each Efficiency column and in "Per peer at tip" the lowest value is bold when 2 rows
-or more qualify and another is higher: sync figures among full syncs (from height 0) only,
-data per block among one storage mode. A figure under its threshold reads "—", with why in its
-tooltip ("812 blocks so far; it needs 1,000"). When two full syncs ran beside loads elsewhere
-on the computer that differ by over 1 core and over 25 %, their Sync time says "synced under
-different load"; the other nodes' load is shown, never marked. The two TCP columns say in their
-tooltip how many QUIC (P2P v2) connections they leave out. The table scrolls sideways inside
-its card with the Node column held.
-
-Under the table, "Compare over time" (`ui/src/pages/overview/overlay.rs`) draws every node's
-history of one kind on one chart, each in its colour, with Zeal's own line, muted and dashed,
-for its CPU, memory, disk and P2P bytes: CPU, memory, height, blocks behind, writes, reads,
-network in and out, data size and peers by time, over the Dashboard's ranges (15 min, 1 h, 4 h,
-All); or the CPU-seconds and bytes written against the height, each line from 0 at the height
-all of them have reached, so the cursor reads each node's cost over the same blocks (a node
-whose height fell more than 1,000 blocks, synced again, from that fall on, as "Over the same
-blocks" reads it). The lines
-are read on one grid of at most 720 x values (`series::one_grid`), as their own x values
-differ. While it is shown it asks `get_series` for the network's nodes (and `zeal`) at once
-and every 30 s, each time only for the rows after those it holds, as the Dashboard does; by
-height, whose x is no time, it asks for the whole range each time. After a change of kind,
-range or nodes it draws nothing until the answer for them lands: never the last answer's lines
-under the new title and unit.
-
-"Over the same blocks" (`ui/src/pages/overview/common.rs`) asks `compare_nodes` for the
-network's nodes only when its Compare button is pressed, as it reads every stored row of each
-node's chain ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Common range"): the block
-range all of them synced, and per node its two rows' heights, CPU-seconds per 1,000 blocks,
-bytes written and received per block, wall and running time, and the load beside it; no
-figures under 10,000 blocks in common. The answer shows only on the network it was asked on:
-after a switch, Compare asks again.
+The Overview asks for the status document ([ALERTS.md](ALERTS.md#status-document)) at once and
+every 30 s while it is shown, one ask for the strip and the table, and `get_series` for the
+chart's kinds at once and every 30 s, each time only for the rows after those it holds. Each
+node's state, height and peer count follow its tick. The analysis that compares the nodes,
+Efficiency and Peers (a sortable table: sync time and cost per block, the cost at the tip,
+data per block, restarts; TCP turn-aways, handshakes, ping, per-peer cost and open files,
+each cell the figure alone with what it counts in its tooltip) and "Over the same blocks"
+(`compare_nodes`, asked only on its Calculate button), is on the Compare page ([PERF.md](PERF.md#the-compare-page)). Each node's
+ports and data folder are in its Settings.
 
 Start all starts the nodes side by side, since each start
 waits for its node's RPC (up to 30 s); Stop all stops them one after the other.
@@ -555,8 +567,8 @@ A dialog in three steps, each validated as it is filled in:
      time the dialog opens), so a removed node's kept folder is not shown as the new node's.
      Change… picks another folder.
    - **Program.** A bundled channel (Zebra only): Stable by default, or Beta or Nightly
-     only when semver-newer than Stable; prerelease choices show version, short commit, pin
-     date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
+     only when semver-newer than Stable, one radio line each with its version and a short
+     tag. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
      Zakura publish Linux binaries only"): the kind's releases from `list_releases`, each with
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
      download failed and when it is tried again, failed verification, does not run here), or a
@@ -581,6 +593,17 @@ A dialog in three steps, each validated as it is filled in:
 
 ### First run
 
-Unchanged for one Stable zebrad node: the steps end by creating `zebrad-mainnet` (or
-Testnet). The last step mentions that other nodes and channels can be added later from
-Settings → Nodes.
+The first run opens over an empty window: no page, alert or banner shows until it is done.
+Its second step, "What to run", picks the nodes (Zebra, Zakura, or Zebra and Zakura), the
+network, and Zebra's data folder. The backend always starts with one bundled Zebra node
+(`zebrad-mainnet`, or Testnet once the network is saved):
+
+- **Zebra:** Finish starts it, as before.
+- **Zebra and Zakura:** Finish starts Zebra, then opens the add-node dialog on its details
+  step for Zakura on the network chosen. Zakura's program, folder and ports are picked there.
+- **Zakura:** Finish turns off Zebra's "Start this node when Zeal opens", does not start
+  it, and opens the same dialog. Once Zakura is added, the Zebra node is removed, keeping its
+  folder (it never ran). If the dialog is cancelled, Zebra stays, stopped, also at the next
+  launch. Zakura's suggested ports are the ones chosen while Zebra was listed.
+
+The last step names where the logs are (Zeal settings → Help → Open logs folder).

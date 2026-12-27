@@ -1,19 +1,27 @@
-//! The first-run flow: a modal wizard shown while `settings.first_run_done` is false. It cannot
-//! be dismissed; Finish records completion (`complete_first_run`) and starts the first node,
-//! which the backend does not start at launch until then. The network and the data folder
-//! chosen here are the first node's (`update_node`, `choose_data_dir`).
+//! The first-run flow: a modal wizard shown while `settings.first_run_done` is false, over an
+//! empty window (the app shell is not mounted meanwhile). It cannot be dismissed; Finish
+//! records completion (`complete_first_run`) and starts the first node, a bundled Zebra, which
+//! the backend does not start at launch until then. The network and the data folder chosen
+//! here are the first node's (`update_node`, `choose_data_dir`).
 //!
-//! Steps: welcome, data location and network, update mode, and notes (firewall prompt, logs).
+//! The second step also picks what to run: Zebra, Zakura or both. Zakura is added through the
+//! add-node dialog, which opens on its details once the wizard closes ([`AddPreset`]); with
+//! Zakura alone, the Zebra node is removed once Zakura is added, and stays, stopped, if the
+//! dialog is cancelled.
+//!
+//! Steps: welcome, what to run (nodes, network, data folder), update mode, and notes.
 //! [`Wizard`] holds the choices and makes the backend calls; each step's body is a plain
 //! function over it, and [`FirstRun`] is the shell: the step count, the title, the error line
 //! and the Back, Next and Finish footer, which saves what a step chose.
 
-use launcher_types::{FirstRunInfo, Network, NodeUpdate, OpenTarget, Phase, Settings, UpdateMode};
+use launcher_types::{
+    FirstRunInfo, Network, NodeId, NodeInfo, NodeKind, NodeUpdate, Phase, Settings, UpdateMode,
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use steps::{data_step, notes_step, updates_step, welcome_step};
 
-use crate::{api, app::AppState};
+use crate::{api, app::AppState, components::add_node::AddPreset};
 
 mod steps;
 
@@ -30,15 +38,70 @@ impl Step {
     fn title(self) -> &'static str {
         match self {
             Step::Welcome => "Welcome to Zeal",
-            Step::Data => "Where to keep the chain",
-            Step::Updates => "Launcher updates",
-            Step::Notes => "Before the node starts",
+            Step::Data => "What to run",
+            Step::Updates => "Zeal updates",
+            Step::Notes => "Before you finish",
         }
     }
 }
 
 /// The steps shown, in order.
 const STEPS: [Step; 4] = [Step::Welcome, Step::Data, Step::Updates, Step::Notes];
+
+/// Which node implementations the first run sets up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Zebra,
+    Zakura,
+    Both,
+}
+
+impl Pick {
+    /// The choices, with their labels and hints, in the order shown.
+    const OPTIONS: [(Pick, &'static str, &'static str); 3] = [
+        (
+            Pick::Zebra,
+            "Zebra",
+            "the Zcash Foundation's node, bundled with Zeal",
+        ),
+        (
+            Pick::Zakura,
+            "Zakura",
+            "a Zebra fork with pruning and snapshots",
+        ),
+        (
+            Pick::Both,
+            "Zebra and Zakura",
+            "side by side, to compare how they do and what they cost",
+        ),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::OPTIONS
+            .iter()
+            .find(|(pick, _, _)| *pick == self)
+            .map_or("", |(_, label, _)| label)
+    }
+
+    /// Whether the bundled Zebra node, which the wizard sets up, is kept and started.
+    fn runs_zebra(self) -> bool {
+        self != Pick::Zakura
+    }
+
+    /// Whether the add-node dialog opens for Zakura once the wizard closes.
+    fn adds_zakura(self) -> bool {
+        self != Pick::Zebra
+    }
+
+    /// The label of the last step's button.
+    fn finish_label(self) -> &'static str {
+        match self {
+            Pick::Zebra => "Finish and start Zebra",
+            Pick::Zakura => "Finish and add Zakura",
+            Pick::Both => "Finish, start Zebra and add Zakura",
+        }
+    }
+}
 
 /// True when the backend reports the first node starting or running.
 async fn already_running(state: AppState) -> bool {
@@ -59,6 +122,22 @@ async fn save_network(state: AppState, network: Network) -> Result<(), String> {
     api::update_node(&node, update)
         .await
         .map_err(|error| format!("Could not save the network: {error}"))?;
+    if let Ok(list) = api::list_nodes().await {
+        state.apply_nodes(list);
+    }
+    Ok(())
+}
+
+/// Turns off starting the first (Zebra) node when Zeal opens.
+async fn keep_zebra_stopped(state: AppState) -> Result<(), String> {
+    let node = state.nodes.with_untracked(|nodes| nodes[0].id());
+    let update = NodeUpdate {
+        autostart: Some(false),
+        ..NodeUpdate::default()
+    };
+    api::update_node(&node, update)
+        .await
+        .map_err(|error| format!("Could not keep Zebra stopped: {error}"))?;
     if let Ok(list) = api::list_nodes().await {
         state.apply_nodes(list);
     }
@@ -97,6 +176,8 @@ struct Wizard {
     /// True while the free space of a folder chosen in an earlier run is being read.
     probing: RwSignal<bool>,
     network: RwSignal<Network>,
+    /// Data step: which nodes to set up.
+    pick: RwSignal<Pick>,
     /// Updates step: Notify is preselected.
     update_mode: RwSignal<UpdateMode>,
     /// Set when the settings were saved but zebrad did not start.
@@ -114,6 +195,7 @@ impl Wizard {
             chosen: RwSignal::new(None),
             probing: RwSignal::new(false),
             network: RwSignal::new(Network::Mainnet),
+            pick: RwSignal::new(Pick::Zebra),
             update_mode: RwSignal::new(UpdateMode::Notify),
             start_error: RwSignal::new(None),
         }
@@ -216,22 +298,12 @@ impl Wizard {
             self.busy.set(false);
         });
     }
-
-    /// Opens the launcher's log folder.
-    fn open_logs(self) {
-        spawn_local(async move {
-            if let Err(failure) = api::open_path(OpenTarget::LogDir, None).await {
-                self.error
-                    .set(Some(format!("Could not open the log folder: {failure}")));
-            }
-        });
-    }
 }
 
-/// The first-run wizard. `open` is true while it is shown; the caller makes the rest of the
-/// app inert meanwhile.
+/// The first-run wizard. `open` is true while it is shown; the caller mounts nothing behind it
+/// meanwhile. `on_add` opens the add-node dialog for Zakura.
 #[component]
-pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
+pub fn FirstRun(open: RwSignal<bool>, on_add: Callback<AddPreset>) -> impl IntoView {
     let wizard = Wizard::new();
     let Wizard {
         state,
@@ -299,6 +371,50 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    // With Zakura alone, the Zebra node the wizard set up goes once Zakura is added. Its data
+    // is kept: it never ran, and the folder may be one the user chose.
+    let remove_zebra = Callback::new(move |_added: NodeId| {
+        spawn_local(async move {
+            let zebra = state.nodes.with_untracked(|nodes| {
+                nodes
+                    .iter()
+                    .map(|node| node.info.get_untracked())
+                    .find(|info| info.kind == NodeKind::Zebrad)
+            });
+            let Some(NodeInfo {
+                id: zebra, name, ..
+            }) = zebra
+            else {
+                return;
+            };
+            match api::remove_node(&zebra, false).await {
+                Ok(_) => {
+                    if let Ok(list) = api::list_nodes().await {
+                        state.apply_nodes(list);
+                    }
+                }
+                Err(failure) => state
+                    .backend_error
+                    .set(Some(format!("Could not remove {name}: {failure}"))),
+            }
+        });
+    });
+    // Closing the wizard opens the add-node dialog when Zakura was chosen.
+    let close = move || {
+        if !open.get_untracked() {
+            return;
+        }
+        open.set(false);
+        let pick = wizard.pick.get_untracked();
+        if pick.adds_zakura() {
+            on_add.run(AddPreset {
+                kind: NodeKind::Zakura,
+                network: wizard.network.get_untracked(),
+                then: (!pick.runs_zebra()).then_some(remove_zebra),
+            });
+        }
+    };
+
     // Finish closes the wizard once the first node is starting: the start's own answer waits
     // for zebrad's RPC, up to 30 s. A start refused before zebrad ran is answered before that.
     let finishing = RwSignal::new(false);
@@ -310,7 +426,7 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
             })
         });
         if finishing.get() && started {
-            open.set(false);
+            close();
         }
     });
 
@@ -318,6 +434,15 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
         busy.set(true);
         error.set(None);
         spawn_local(async move {
+            // With Zakura alone, Zebra must not start at the next launch if the add-node
+            // dialog is cancelled or Zeal closes before Zakura is added.
+            if !wizard.pick.get_untracked().runs_zebra()
+                && let Err(failure) = keep_zebra_stopped(state).await
+            {
+                busy.set(false);
+                error.set(Some(failure));
+                return;
+            }
             match api::complete_first_run().await {
                 Ok(()) => {
                     state.settings.update(|settings| {
@@ -325,13 +450,18 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                             settings.first_run_done = true;
                         }
                     });
+                    if !wizard.pick.get_untracked().runs_zebra() {
+                        busy.set(false);
+                        close();
+                        return;
+                    }
                     finishing.set(true);
                     let node = state.nodes.with_untracked(|nodes| nodes[0].id());
                     match api::start_node(&node).await {
-                        Ok(()) => open.set(false),
+                        Ok(()) => close(),
                         // Nothing starts zebrad before the first run is done, but if it runs
                         // anyway, the start failing is not a problem: the node is up.
-                        Err(_) if already_running(state).await => open.set(false),
+                        Err(_) if already_running(state).await => close(),
                         // The wizard closed when the node began starting: its status shows
                         // how the start ended.
                         Err(_) if !open.get_untracked() => {}
@@ -356,13 +486,13 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
             return view! {
                 <div class="banner banner-error" role="alert">
                     {format!(
-                        "Setup is saved, but the node did not start: {failure}. You can start it from the dashboard."
+                        "Setup is saved, but Zebra did not start: {failure}. You can start it from its Dashboard."
                     )}
                 </div>
                 <div class="buttons wizard-nav">
                     <span class="spacer"></span>
-                    <button type="button" class="primary" on:click=move |_| open.set(false)>
-                        "Go to the dashboard"
+                    <button type="button" class="primary" on:click=move |_| close()>
+                        "Close"
                     </button>
                 </div>
             }
@@ -391,7 +521,13 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                             disabled=move || busy.get()
                             on:click=finish
                         >
-                            {move || if busy.get() { "Finishing…" } else { "Finish and start the node" }}
+                            {move || {
+                                if busy.get() {
+                                    "Finishing…"
+                                } else {
+                                    wizard.pick.get().finish_label()
+                                }
+                            }}
                         </button>
                     }
                         .into_any()
@@ -450,5 +586,29 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_pick_keeps_zebra_or_adds_zakura_or_both() {
+        let does = |pick: Pick| (pick.runs_zebra(), pick.adds_zakura());
+        assert_eq!(does(Pick::Zebra), (true, false));
+        assert_eq!(does(Pick::Zakura), (false, true));
+        assert_eq!(does(Pick::Both), (true, true));
+    }
+
+    #[test]
+    fn the_finish_button_names_what_happens() {
+        assert_eq!(Pick::Zebra.finish_label(), "Finish and start Zebra");
+        assert_eq!(Pick::Zakura.finish_label(), "Finish and add Zakura");
+        assert_eq!(
+            Pick::Both.finish_label(),
+            "Finish, start Zebra and add Zakura"
+        );
+        assert_eq!(Pick::Both.label(), "Zebra and Zakura");
     }
 }

@@ -1,4 +1,4 @@
-//! Where a node's program comes from, as the add-node dialog and Node settings pick it
+//! Where a node's program comes from, as the add-node dialog and the node's Settings pick it
 //! (docs/MULTI-NODE.md): a bundled Zebra channel, a release that Zeal downloads and verifies
 //! (Linux only), or a file the user picks, which the backend runs with `--version` before a
 //! node takes it.
@@ -264,7 +264,7 @@ fn bundled_offered() -> bool {
 
 /// Reads `kind`'s releases with `read` each time the picker comes `on_screen`, and while it is
 /// on screen, when the kind changes or a start of the node begins or ends the download of its
-/// release (`downloading`). Node settings stays mounted ([`crate::app::Tab::stays_mounted`]):
+/// release (`downloading`). The node's Settings stays mounted ([`crate::app::Tab::stays_mounted`]):
 /// its picker's first read, while Zeal opens, would otherwise be its last.
 fn read_on_screen(
     kind: Signal<NodeKind>,
@@ -300,8 +300,24 @@ pub fn ProgramPicker(
     #[prop(into, optional)]
     downloading: Signal<Option<String>>,
     beta_unavailable: bool,
+    /// Whether the picker shows an existing node's program, whose channel a pick may change:
+    /// only then does the channel choice warn about the database.
+    #[prop(optional)]
+    existing: bool,
+    /// Whether headless.toml sets the program: the picker reads as it is, with no "Choose…".
+    #[prop(into, optional)]
+    locked: Signal<bool>,
 ) -> impl IntoView {
     let offered = api::releases_offered();
+    let runs = Signal::derive(move || {
+        existing
+            .then(|| {
+                choice
+                    .runs
+                    .with(|runs| runs.as_ref().and_then(NodeProgram::channel))
+            })
+            .flatten()
+    });
     let picking = RwSignal::new(false);
     let failure = RwSignal::new(None::<String>);
     // A download or refresh may end after the picker went: it reads nothing then, and the
@@ -429,7 +445,12 @@ pub fn ProgramPicker(
         match (choice.file.get(), choice.check.get()) {
             (None, _) => None,
             (Some(path), None) if choice.keeps(&NodeProgram::File { path: path.clone() }) => Some(view! {
-                <p class="muted form-note">"The node runs this file. Unverified: picked by you."</p>
+                <p class="muted form-note">
+                    {move || match locked.get() {
+                        true => "The node runs this file. Unverified: named in headless.toml.",
+                        false => "The node runs this file. Unverified: picked by you.",
+                    }}
+                </p>
             }.into_any()),
             (Some(_), None) => Some(view! { <p class="muted form-note">"Checking it with --version…"</p> }.into_any()),
             (Some(_), Some(Ok(version))) => Some(view! {
@@ -444,7 +465,7 @@ pub fn ProgramPicker(
         view! {
             <div class="form-row">
                 <code>{move || choice.file.get().unwrap_or_else(|| "No file chosen".to_owned())}</code>
-                {backend::can_write().then(|| view! { <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button> })}
+                {move || (backend::can_write() && !locked.get()).then(|| view! { <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button> })}
             </div>
             {file_note}
         }
@@ -488,7 +509,7 @@ pub fn ProgramPicker(
             })}
             {move || match choice.source.get() {
                 Source::Bundled => view! {
-                    <ZebradChannelPicker selected=choice.channel beta_unavailable=beta_unavailable />
+                    <ZebradChannelPicker selected=choice.channel beta_unavailable=beta_unavailable runs />
                 }
                 .into_any(),
                 Source::Release => release_pick().into_any(),
@@ -535,7 +556,7 @@ mod tests {
         }
     }
 
-    /// Sweep 2's T15: Node settings stays mounted, so its picker read the releases once, while
+    /// Sweep 2's T15: The node's Settings stays mounted, so its picker read the releases once, while
     /// Zeal opened. A release that a start of the node downloaded still said "not downloaded
     /// yet", and the releases listed since never showed.
     #[test]
@@ -552,7 +573,7 @@ mod tests {
             read_on_screen(kind.into(), on_screen.into(), downloading.into(), read);
             run_tasks();
             assert_eq!(reads.get_value(), [NodeKind::Zakura], "the page shows");
-            // The Dashboard, then Node settings again.
+            // The Dashboard, then the node's Settings again.
             on_screen.set(false);
             run_tasks();
             on_screen.set(true);
@@ -670,7 +691,7 @@ mod tests {
         };
         let mine = choice.new_read().expect("the choice lives");
         choice.take_releases(vec![unsupported("v1.9.1"), unsupported("v1.9.0")], mine);
-        // Node settings saves the node's other fields: its release is not sent again.
+        // The node's Settings saves the node's other fields: its release is not sent again.
         assert_eq!(choice.program(NodeKind::Zakura), Ok(own));
         choice.tag.set("v1.9.0".into());
         assert_eq!(
@@ -692,7 +713,7 @@ mod tests {
         assert_eq!(choice.file.get_untracked(), None);
     }
 
-    /// M4 review: Node settings keeps its choice across nodes, so a file chosen after another
+    /// M4 review: the node's Settings keeps its choice across nodes, so a file chosen after another
     /// node was picked became that node's edit, checked against its kind.
     #[test]
     fn a_file_picked_after_another_node_was_shown_is_dropped() {

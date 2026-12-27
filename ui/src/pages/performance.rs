@@ -1,33 +1,40 @@
-//! The Performance page (docs/PERF.md, "The Performance page"): how soon each synced node of the
-//! network shown sees a new block and how fast it answers `getblock`, against a baseline, as
-//! perf.zfnd.org does. While on screen it asks for the network's page (`get_perf_view`) every
-//! [`ASK_EVERY`], with only the points it lacks, and takes an answer only when its `rev` or
-//! `seq` moved, so an answer repeated (the website's) re-renders nothing. Its parts by block
-//! are in [`blocks`].
+//! The Compare page (docs/PERF.md, "The Compare page"): the network shown's nodes side by side.
+//! Its sections, in order: Efficiency from the status document ([`efficiency`]), the cost over
+//! the same blocks on demand ([`common`]), then block arrival and `getblock` against a
+//! baseline, as perf.zfnd.org measures them, or one card that says why there are none. While on
+//! screen it asks for the network's page (`get_perf_view`) every [`ASK_EVERY`], with only the
+//! points it lacks, and takes an answer only when its `rev` or `seq` moved, so an answer
+//! repeated (the website's) re-renders nothing. Its parts by block are in [`blocks`].
 
 mod blocks;
+mod common;
+mod efficiency;
 
 use std::time::{Duration, UNIX_EPOCH};
 
 use launcher_types::{
-    Network, NodeId, Settings,
+    Network, NodeId, Phase, Settings,
     herd::HerdView,
     perf::{POINTS, PerfView, Point},
     status::{PerfNode, PerfStatus},
 };
 use leptos::{prelude::*, task::spawn_local};
+use wasm_bindgen::JsCast;
 
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
     backend,
     charts::{ChartData, Series, Unit, XKind, line_chart::LineChart, node_class},
-    components::log_insights::local_hhmm,
-    format::share,
+    components::{file_tag::file_tag, log_insights::local_hhmm},
+    format::{is_synced, share},
     node_state::NodeState,
-    pages::dashboard::ask_while,
+    node_summary::summarize,
+    pages::{dashboard::ask_while, overview, settings::MEASURE_SWITCH_ID},
 };
 use launcher_types::thousands;
+
+pub use efficiency::Group;
 
 /// How often the page asks for the network's page while it is shown.
 const ASK_EVERY: Duration = Duration::from_secs(30);
@@ -111,8 +118,8 @@ struct PerfPage {
     answers: RwSignal<Vec<(Network, bool)>>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
     out: StoredValue<bool>,
-    /// The last ask failed: only the first failure of a streak goes to the banner.
-    failing: StoredValue<bool>,
+    /// Why the last ask failed, shown on the page until an ask succeeds; `None` after a success.
+    failed: RwSignal<Option<String>>,
 }
 
 impl PerfPage {
@@ -123,7 +130,7 @@ impl PerfPage {
             held: RwSignal::new(None),
             answers: RwSignal::new(Vec::new()),
             out: StoredValue::new(false),
-            failing: StoredValue::new(false),
+            failed: RwSignal::new(None),
         }
     }
 
@@ -156,23 +163,21 @@ impl PerfPage {
     /// Asks with `call` for the wanted network's page, with the `since` of the points held, and
     /// lands the answer: at once again without `since` when its `rev` is new, and for the
     /// network wanted now when it changed meanwhile. Nothing is asked while an ask is out, nor
-    /// once the page went. The text for the banner, for the first failure of a streak only.
-    async fn ask(
-        self,
-        call: impl AsyncFn(Network, Option<u64>) -> ApiResult<Option<PerfView>>,
-    ) -> Option<String> {
+    /// once the page went. A failure stays on the page, in [`Self::failed`], until an ask
+    /// succeeds: it concerns this page only, so it does not take the app's error banner.
+    async fn ask(self, call: impl AsyncFn(Network, Option<u64>) -> ApiResult<Option<PerfView>>) {
         if self.out.try_get_value() != Some(false) {
-            return None;
+            return;
         }
         self.out.set_value(true);
-        let (mut banner, mut fresh) = (None, false);
+        let mut fresh = false;
         while let Some(network) = self.wanted.try_get_untracked().flatten() {
             let held = |held: &Held| since_of(held, network).filter(|_| !fresh);
             let since = self.held.with_untracked(held);
             let result = call(network, since).await;
-            let was_failing = self
-                .failing
-                .try_update_value(|f| std::mem::replace(f, result.is_err()));
+            let failed = result.as_ref().err().map(ToString::to_string);
+            self.failed
+                .try_maybe_update(|was| (*was != failed, *was = failed));
             let landed = match result {
                 Ok(answer) => {
                     self.note(network, answer.is_some());
@@ -182,12 +187,7 @@ impl PerfPage {
                     };
                     self.held.try_maybe_update(land)
                 }
-                Err(error) => {
-                    if was_failing == Some(false) {
-                        banner = Some(format!("Reading the Performance page: {error}"));
-                    }
-                    None
-                }
+                Err(_) => None,
             };
             fresh = landed == Some(Landed::AskAgain);
             let moved = self.wanted.try_get_untracked().flatten() != Some(network);
@@ -196,7 +196,6 @@ impl PerfPage {
             }
         }
         self.out.try_set_value(false);
-        banner
     }
 }
 
@@ -212,36 +211,131 @@ fn with_baseline(mut settings: Settings, network: Network, node: NodeId) -> Sett
     settings
 }
 
-/// Why nothing is measured on `network` now, in the banner's words; `None` while it is, and
-/// while the page knows nothing of it.
-fn banner(enabled: bool, split: bool, measured: Measured, network: Network) -> Option<String> {
-    let text = match (enabled, split, measured) {
-        (false, _, _) => "Measuring is off in Settings".to_owned(),
-        (true, true, _) => format!("Measuring is paused: chain split on {network}"),
-        (true, false, Measured::Page(false)) => {
-            format!("Measuring needs two synced nodes on {network}")
-        }
-        (true, false, Measured::NoRecord) => format!("No block measured yet on {network}"),
-        (true, false, Measured::Page(true) | Measured::Unknown) => return None,
-    };
-    Some(format!("{text}."))
+/// The nodes of a network that measuring needs: synced (their last answer at the tip) and
+/// answering RPC now, each counted on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Ready {
+    synced: usize,
+    answering: usize,
 }
 
-/// The banner's text for the network shown: the herd's events (up to once a second) and new
+/// The nodes measuring needs: 2 synced nodes that answer RPC.
+const NEEDED: usize = 2;
+
+/// Why the network shows no block timings now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cause {
+    /// Measuring is off in Zeal settings, which the page links to.
+    Off,
+    /// Anything else, in words.
+    Text(String),
+}
+
+/// Why nothing is measured on `network` now; `None` while it is, and while the page knows
+/// nothing of it and enough nodes are ready.
+fn cause(
+    enabled: bool,
+    split: bool,
+    measured: Measured,
+    ready: Ready,
+    network: Network,
+) -> Option<Cause> {
+    let short = ready.synced < NEEDED || ready.answering < NEEDED;
+    let text = match (enabled, split, measured) {
+        (false, _, _) => return Some(Cause::Off),
+        (true, true, _) => format!("Measuring is paused: chain split on {network}."),
+        (true, false, Measured::Page(false) | Measured::NoRecord | Measured::Unknown) if short => {
+            format!(
+                "Needs {NEEDED} synced nodes on {network} that answer RPC: {} synced, {} answering.",
+                ready.synced, ready.answering
+            )
+        }
+        (true, false, Measured::Page(false)) => {
+            format!("Measuring starts once {NEEDED} synced nodes on {network} keep answering.")
+        }
+        (true, false, Measured::NoRecord) => format!(
+            "No block measured yet on {network}. The charts appear after the first measurement."
+        ),
+        (true, false, Measured::Page(true) | Measured::Unknown) => return None,
+    };
+    Some(Cause::Text(text))
+}
+
+/// The cause for the network shown: the herd's events (up to once a second), the clock and new
 /// records leave it while its words stay, so its live region is not inserted again.
 fn warning(
     page: PerfPage,
     network: RwSignal<Network>,
     settings: RwSignal<Option<Settings>>,
     herds: RwSignal<Vec<HerdView>>,
-) -> Memo<Option<String>> {
+    ready: Signal<Ready>,
+) -> Memo<Option<Cause>> {
     Memo::new(move |_| {
         let network = network.get();
         let enabled = settings.with(|s| s.as_ref().is_none_or(|s| s.perf.enabled));
         let split = |herd: &HerdView| herd.network == network && !herd.splits.is_empty();
         let split = herds.with(|herds| herds.iter().any(split));
-        banner(enabled, split, page.measured(network), network)
+        cause(enabled, split, page.measured(network), ready.get(), network)
     })
+}
+
+/// The network shown's nodes that measuring needs, from their phase and newest answer.
+fn ready(state: AppState) -> Memo<Ready> {
+    Memo::new(move |_| {
+        let (now, woke_at) = (state.now.get(), state.woke_at.get());
+        let one = |node: &NodeState| {
+            let running = node.status.with(|s| s.phase == Phase::Running);
+            node.status.with(|status| {
+                node.stats.with(|stats| {
+                    let answering = summarize(status, stats.as_ref(), now, woke_at)
+                        .progress
+                        .is_some();
+                    let at_tip = stats
+                        .as_ref()
+                        .is_some_and(|stats| is_synced(stats.verification_progress));
+                    (running && at_tip, answering)
+                })
+            })
+        };
+        let counts = state.scoped_nodes().iter().map(one).collect::<Vec<_>>();
+        Ready {
+            synced: counts.iter().filter(|(synced, _)| *synced).count(),
+            answering: counts.iter().filter(|(_, answering)| *answering).count(),
+        }
+    })
+}
+
+/// Opens Zeal settings at the switch that turns measuring on (or its line, for a viewer).
+fn open_measuring(state: AppState) {
+    state.tab.set(Tab::Settings);
+    request_animation_frame(|| {
+        let document = web_sys::window().and_then(|window| window.document());
+        let Some(line) = document.and_then(|d| d.get_element_by_id(MEASURE_SWITCH_ID)) else {
+            return;
+        };
+        let input = line.query_selector("input").ok().flatten();
+        match input.and_then(|input| input.dyn_into::<web_sys::HtmlElement>().ok()) {
+            Some(input) => drop(input.focus()),
+            None => line.scroll_into_view(),
+        }
+    });
+}
+
+/// Why nothing is measured where headless.toml turns measuring off: Zeal settings cannot.
+const OFF_IN_FILE: &str = "Arrival measuring is off in headless.toml ([perf] enabled)";
+
+/// The words of `cause`, linking to the measuring switch when it is off, or naming
+/// headless.toml when the file sets it.
+fn cause_view(state: AppState, cause: Cause) -> AnyView {
+    match cause {
+        Cause::Off if state.owns.with(|owns| owns.perf) => OFF_IN_FILE.into_any(),
+        Cause::Off => view! {
+            "Arrival measuring is off · "
+            <button type="button" class="link" on:click=move |_| open_measuring(state)>"Zeal settings"</button>
+        }
+        .into_any(),
+        Cause::Text(text) => text.into_any(),
+    }
 }
 
 /// "Updated 14:05 · probes every 1 s": the newest record's time and the probes' tick.
@@ -277,11 +371,10 @@ fn at_ticks(node: &PerfNode, ticks: usize) -> String {
     (node.lag.shares).map_or_else(|| "—".to_owned(), |shares| share(shares[ticks]))
 }
 
-/// The distribution table (the 24 h window, `getblock` over the common block set): arrival,
-/// `getblock`, then the peers.
-const DISTRIBUTION: [(&str, Measure); 13] = [
+/// The arrival table (the 24 h window, each node over its own blocks), with the peers.
+const ARRIVAL: [(&str, Measure); 7] = [
     // A Testnet miner shows its own blocks at once: its arrival is never timed.
-    ("Arrival: blocks", |n| {
+    ("Blocks", |n| {
         if n.mines {
             "mines: arrival not compared".to_owned()
         } else {
@@ -293,15 +386,19 @@ const DISTRIBUTION: [(&str, Measure); 13] = [
     ("At 1 tick", |n| at_ticks(n, 1)),
     ("At 2 ticks", |n| at_ticks(n, 2)),
     ("At 3 ticks or more", |n| at_ticks(n, 3)),
-    ("getblock: blocks", |n| count(n.getblock_ms.n)),
+    ("Median peers", |n| {
+        n.peers_median.map_or("—".into(), |p| format!("{p:.1}"))
+    }),
+];
+
+/// The `getblock` table (the 24 h window, over the common block set).
+const GETBLOCK: [(&str, Measure); 6] = [
+    ("Blocks", |n| count(n.getblock_ms.n)),
     ("Mean", |n| ms(n.getblock_ms.mean, 2)),
     ("Median", |n| ms(n.getblock_ms.median, 2)),
     ("Mode", |n| ms(n.getblock_ms.mode, 2)),
     ("95th percentile", |n| ms(n.getblock_ms.p95, 2)),
     ("99th percentile", |n| ms(n.getblock_ms.p99, 2)),
-    ("Median peers", |n| {
-        n.peers_median.map_or("—".into(), |p| format!("{p:.1}"))
-    }),
 ];
 
 /// The reliability table: the node's blocks, probes and `getblock` failures.
@@ -360,43 +457,94 @@ pub(crate) fn node_name(state: AppState, id: &NodeId) -> String {
     state.nodes.with(named).map_or_else(|| id.to_string(), name)
 }
 
-/// Each comparator against the baseline, in the digest's words; `None` without one.
-fn headline(state: AppState, view: &PerfView) -> Option<AnyView> {
-    let base = node_name(state, view.summary.baseline.as_ref()?);
-    let pair = |id: &NodeId| {
-        let line = view.headline.get(id)?;
-        Some(view! {
-            <h4>{format!("{base} vs {}", node_name(state, id))}</h4>
-            <p>{format!("Arrival: {}", line.arrival)}</p>
-            <p>{format!("getblock: {}. {}", line.getblock, line.saving)}</p>
-        })
-    };
-    let pairs: Vec<_> = view.ids.iter().filter_map(pair).collect();
-    (!pairs.is_empty()).then(|| pairs.collect_view().into_any())
+/// Which section a headline line belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Arrival,
+    Getblock,
 }
 
-/// The distribution and reliability tables.
-fn tables(state: AppState, view: &PerfView) -> AnyView {
+/// Each comparator against the baseline in the digest's words, for `part`: "{baseline} vs
+/// {comparator}: …".
+fn headline(state: AppState, view: &PerfView, part: Part) -> Vec<String> {
+    let Some(base) = view.summary.baseline.as_ref() else {
+        return Vec::new();
+    };
+    let base = node_name(state, base);
+    let line = |id: &NodeId| {
+        let line = view.headline.get(id)?;
+        let words = match part {
+            Part::Arrival => line.arrival.clone(),
+            Part::Getblock => format!("{}. {}", line.getblock, line.saving),
+        };
+        Some(format!("{base} vs {}: {words}", node_name(state, id)))
+    };
+    view.ids.iter().filter_map(line).collect()
+}
+
+/// The Block arrival and getblock cards (24 h), each beside its chart once a block is charted,
+/// then reliability and the tables by block.
+fn timings(state: AppState, view: &PerfView, charts: [Memo<ChartData>; 2]) -> AnyView {
     let names: Vec<String> = view.ids.iter().map(|id| node_name(state, id)).collect();
     let (summary, ids) = (&view.summary, &view.ids);
     let common = count(summary.common_n);
     let (stale, split, dropped) = (summary.stale, summary.split, summary.dropped);
+    let charted = !view.points.is_empty();
+    let lines = |part| {
+        headline(state, view, part)
+            .into_iter()
+            .map(|line| view! { <p>{line}</p> })
+            .collect_view()
+    };
+    let [arrival, getblock] = charts;
     view! {
-        <section class="card overview-table" aria-labelledby="perf-distribution">
-            <h3 id="perf-distribution">"Distribution (24 h)"</h3>
-            <p class="muted">
-                {format!("getblock over the {common} blocks every measured node has a time for; arrival over each node's own.")}
-            </p>
-            {node_table("", names.clone(), rows(summary, ids, &DISTRIBUTION))}
-            <p class="muted">
-                "Mode is the half-sample mode: the densest half of the times, halved until 3 remain. Percentiles need at least 100 blocks."
-            </p>
-        </section>
-        <section class="card overview-table" aria-labelledby="perf-reliability">
-            <h3 id="perf-reliability">"Reliability (24 h)"</h3>
-            {node_table("", names, rows(summary, ids, &RELIABILITY))}
-            <p class="muted">{format!("Stale blocks {stale} · split {split} · sightings dropped {dropped}")}</p>
-        </section>
+        <div class="chart-grid">
+            <section class="card overview-table" aria-labelledby="compare-arrival">
+                <h3 id="compare-arrival">"Block arrival (24 h)"</h3>
+                {lines(Part::Arrival)}
+                {node_table("", names.clone(), rows(summary, ids, &ARRIVAL))}
+            </section>
+            {charted.then(|| view! {
+                <LineChart
+                    title="Arrival lag"
+                    subtitle="Each block's lag (dots) and the mean of its last 15 (line)"
+                    data=arrival
+                    empty="No block measured yet."
+                    unit=Unit::Ms
+                    from_zero=true
+                    separate=true
+                    dots=true
+                />
+            })}
+        </div>
+        <div class="chart-grid">
+            <section class="card overview-table" aria-labelledby="compare-getblock">
+                <h3 id="compare-getblock">"getblock (24 h)"</h3>
+                {lines(Part::Getblock)}
+                <p class="muted">{format!("Over the {common} blocks every measured node has a time for.")}</p>
+                {node_table("", names.clone(), rows(summary, ids, &GETBLOCK))}
+            </section>
+            {charted.then(|| view! {
+                <LineChart
+                    title="getblock"
+                    subtitle="Each block's time (dots) and the median of its last 15 (line), log scale"
+                    data=getblock
+                    empty="No block measured yet."
+                    unit=Unit::Ms
+                    y_log=true
+                    separate=true
+                    dots=true
+                />
+            })}
+        </div>
+        <div class="overview-tables">
+            <section class="card overview-table" aria-labelledby="compare-reliability">
+                <h3 id="compare-reliability">"Reliability (24 h)"</h3>
+                {node_table("", names, rows(summary, ids, &RELIABILITY))}
+                <p class="muted">{format!("Stale blocks {stale} · split {split} · sightings dropped {dropped}")}</p>
+            </section>
+        </div>
+        <div class="overview-tables">{blocks::tables(state, view)}</div>
     }
     .into_any()
 }
@@ -473,14 +621,23 @@ pub fn Performance() -> impl IntoView {
     let ask = move |_: &Network| {
         spawn_local(async move {
             let call = async |network, since| api::get_perf_view(network, since).await;
-            if let Some(error) = page.ask(call).await {
-                state.backend_error.set(Some(error));
-            }
+            page.ask(call).await;
         });
     };
     ask_while(page.wanted, ASK_EVERY, ask, ask);
-    // A pick that was not stored (a viewer of the website, who may not write the settings): the
-    // picker goes back to the baseline stored, which no signal it follows changed.
+    // A failed read concerns this page only: it stays here, with a retry, not in the app's banner.
+    let failed = move || {
+        let error = page.failed.get()?;
+        let retry = move |_| ask(&state.network.get_untracked());
+        Some(view! {
+            <div class="banner banner-error" role="alert" title=error>
+                "Could not read block timings · "
+                <button type="button" class="link" on:click=retry>"Retry"</button>
+            </div>
+        })
+    };
+    // A pick that was not stored (another tab saved meanwhile, or a reload made `[perf]`
+    // headless.toml's): the picker goes back to the baseline stored, which no signal it follows changed.
     let unsaved = Trigger::new();
     let pick = move |event: leptos::ev::Event| {
         let network = state.network.get_untracked();
@@ -501,17 +658,16 @@ pub fn Performance() -> impl IntoView {
             }
         });
     };
-    let warning = warning(page, state.network, state.settings, state.herds);
-    let warning = move || {
-        let text = warning.get()?;
-        Some(view! { <p class="banner banner-warn" role="status">{text}</p> })
-    };
+    let ready = ready(state);
+    let warning = warning(
+        page,
+        state.network,
+        state.settings,
+        state.herds,
+        ready.into(),
+    );
     let updated =
         Memo::new(move |_| page.read(state.network.get(), |view| updated_text(&view.summary)));
-    let updated = move || {
-        let text = updated.get()?;
-        Some(view! { <p class="overview-line">{text}</p> })
-    };
     let choice = choice(page, state.network, state.settings, move |id| {
         node_name(state, id)
     });
@@ -523,9 +679,28 @@ pub fn Performance() -> impl IntoView {
         };
         Memo::new(move |_| page.read(state.network.get(), build).unwrap_or_default())
     };
-    let (arrival, getblock) = (chart([0, 1], "mean of 15"), chart([2, 3], "median of 15"));
-    let head = move || {
+    let charts = [chart([0, 1], "mean of 15"), chart([2, 3], "median of 15")];
+    // The status document, for the nodes' efficiency and peer figures.
+    let doc = overview::status_doc(Memo::new(move |_| {
+        (state.tab.get() == Tab::Performance && state.shown.get()).then_some(())
+    }));
+    // The baseline: a picker for those who may change it, its name for a viewer and where
+    // headless.toml sets `[perf]`.
+    let baseline = move || {
         let (named, picked) = choice.get()?;
+        let file = state.owns.with(|owns| owns.perf);
+        if !backend::can_write() || file {
+            let name = named
+                .into_iter()
+                .find(|(id, _)| picked.as_ref() == Some(id))
+                .map(|(_, name)| name)?;
+            return Some(
+                view! {
+                    <p class="overview-line">{format!("Baseline: {name}")}{file.then(file_tag)}</p>
+                }
+                .into_any(),
+            );
+        }
         let options = named.into_iter().map(|(id, name)| {
             let selected = picked.as_ref() == Some(&id);
             view! { <option value=id.to_string() selected=selected>{name}</option> }
@@ -537,62 +712,65 @@ pub fn Performance() -> impl IntoView {
             unsaved.track();
             stored.clone()
         };
-        Some(view! {
-            <label class="field">
-                <span>"Baseline"</span>
-                <select on:change=pick prop:value=value disabled=!backend::can_write()>{options.collect_view()}</select>
-            </label>
-        })
+        Some(
+            view! {
+                <label class="field">
+                    <span>"Baseline"</span>
+                    <select on:change=pick prop:value=value>{options.collect_view()}</select>
+                </label>
+            }
+            .into_any(),
+        )
+    };
+    // Block arrival and getblock: their sections once the network has a page, else one card
+    // that says why not.
+    let held = Memo::new(move |_| page.read(state.network.get(), |_| ()).is_some());
+    let timings = move || {
+        if !held.get() {
+            let text = move || match warning.get() {
+                Some(cause) => cause_view(state, cause),
+                None => "Reading block timings…".into_any(),
+            };
+            return view! {
+                <section class="card compare-empty" aria-labelledby="compare-timings">
+                    <h3 id="compare-timings">"Block arrival and getblock"</h3>
+                    <p role="status">{text}</p>
+                </section>
+            }
+            .into_any();
+        }
+        let banner = move || {
+            let cause = warning.get()?;
+            Some(
+                view! { <p class="banner banner-warn" role="status">{cause_view(state, cause)}</p> },
+            )
+        };
+        view! {
+            <div class="overview-head">
+                <div>{move || updated.get().map(|text| view! { <p class="overview-line">{text}</p> })}{baseline}</div>
+            </div>
+            {banner}
+            {move || page.read(state.network.get(), |view| timings(state, view, charts))}
+        }
+        .into_any()
     };
     view! {
-        <div class="overview">
-            <div class="overview-head">
-                <div>{updated}{head}</div>
-            </div>
-            {warning}
-            <section class="card" aria-labelledby="perf-headline">
-                <h3 id="perf-headline">"Headline (24 h)"</h3>
-                {move || {
-                    let pairs = page.read(state.network.get(), |view| headline(state, view));
-                    pairs.flatten().unwrap_or_else(|| view! { <p class="muted">"No comparison yet."</p> }.into_any())
-                }}
-            </section>
-            <div class="chart-grid">
-                <LineChart
-                    title="Arrival lag"
-                    subtitle="The last 720 blocks: each block's lag (dots) and the mean of its last 15 (line)"
-                    data=arrival
-                    empty="No block measured yet."
-                    unit=Unit::Ms
-                    from_zero=true
-                    separate=true
-                    dots=true
-                />
-                <LineChart
-                    title="getblock"
-                    subtitle="The last 720 blocks: each block's time (dots) and the median of its last 15 (line), log scale"
-                    data=getblock
-                    empty="No block measured yet."
-                    unit=Unit::Ms
-                    y_log=true
-                    separate=true
-                    dots=true
-                />
-            </div>
-            <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
-            <div class="overview-tables">
-                {move || page.read(state.network.get(), |view| blocks::tables(state, view))}
-            </div>
-            <section class="card" aria-labelledby="perf-method">
-                <h3 id="perf-method">"Method"</h3>
+        <div class="overview compare">
+            <efficiency::NodeTable doc />
+            <common::CommonRange />
+            {failed}
+            {timings}
+            <details class="card compare-method">
+                <summary>"How this is measured"</summary>
                 <ul class="muted">
                     <li>"Each synced node is asked for its tip on one grid of ticks; a block's time on a node is the first tick that shows it, as visible over RPC."</li>
-                    <li>"Arrival is a node's lag behind the first node that showed the block, in whole ticks; getblock is the round trip of one call per new block."</li>
+                    <li>"Arrival is a node's lag behind the first node that showed the block, in whole ticks; getblock is the round trip of one call per new block, over the blocks every measured node has a time for."</li>
                     <li>"The baseline is compared with each other node over the blocks both measured; stale and split blocks are left out."</li>
+                    <li>"Mode is the half-sample mode: the densest half of the times, halved until 3 remain. Percentiles need at least 100 blocks."</li>
                     <li>"A node's figures restart when its build changes."</li>
                     <li>"The nodes share one machine, its cores and its network, and their peer counts differ."</li>
                 </ul>
-            </section>
+            </details>
         </div>
     }
 }
@@ -710,10 +888,10 @@ mod tests {
             view(7, 3, &[]),
         ]);
         let call = async |_, _| Ok(Some(answers.borrow_mut().remove(0)));
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
         assert_eq!((seq.get(), renders.get_untracked()), (Some(3), 1));
-        assert_eq!(ready(page.ask(call)), None);
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
+        ready(page.ask(call));
         assert_eq!(
             (seq.get(), renders.get_untracked()),
             (Some(3), 1),
@@ -740,7 +918,7 @@ mod tests {
             };
             Ok(Some(view(8, 4, points)))
         };
-        assert_eq!(ready(page.ask(call)), None);
+        ready(page.ask(call));
         assert_eq!(
             asked.take(),
             [(Network::Mainnet, Some(3)), (Network::Mainnet, None)]
@@ -749,16 +927,19 @@ mod tests {
             .with_untracked(|held| assert_eq!(seqs(held), [2, 4]));
         // No record on the network: the page held goes.
         let none = async |_, _| Ok(None);
-        assert_eq!(ready(page.ask(none)), None);
+        ready(page.ask(none));
         assert_eq!(page.held.get_untracked(), None);
         assert_eq!(page.answers.get_untracked(), [(Network::Mainnet, false)]);
-        // Only the first failure of a streak reaches the banner.
+        // A failure stays on the page, not in the app's banner, until an ask succeeds; the
+        // page held stays too.
+        assert_eq!(page.failed.get_untracked(), None);
         let failing = async |_, _| Err(api::ApiError("down".into()));
-        assert_eq!(
-            ready(page.ask(failing)),
-            Some("Reading the Performance page: down".into())
-        );
-        assert_eq!(ready(page.ask(failing)), None);
+        ready(page.ask(failing));
+        assert_eq!(page.failed.get_untracked().as_deref(), Some("down"));
+        ready(page.ask(failing));
+        assert_eq!(page.failed.get_untracked().as_deref(), Some("down"));
+        ready(page.ask(none));
+        assert_eq!(page.failed.get_untracked(), None, "a success clears it");
     }
 
     /// Audit of M6: the per-block charts draw the page's points, a pair of lines per node in its
@@ -827,33 +1008,62 @@ mod tests {
         assert_eq!(picked(None, &page), Some(id("zebrad-a")));
     }
 
+    fn words(text: &str) -> Option<Cause> {
+        Some(Cause::Text(text.to_owned()))
+    }
+
+    /// The empty-state card and the banner say why nothing is measured: measuring off (a link
+    /// to Zeal settings), a split, too few synced nodes that answer RPC (counted), or no block
+    /// yet.
     #[test]
-    fn the_banner_says_why_nothing_is_measured() {
+    fn the_cause_says_why_nothing_is_measured() {
         let net = Network::Testnet;
-        assert_eq!(banner(true, false, Measured::Page(true), net), None);
+        let ready = Ready {
+            synced: 2,
+            answering: 2,
+        };
+        assert_eq!(cause(true, false, Measured::Page(true), ready, net), None);
         assert_eq!(
-            banner(false, true, Measured::Page(false), net).as_deref(),
-            Some("Measuring is off in Settings.")
+            cause(false, true, Measured::Page(false), ready, net),
+            Some(Cause::Off)
+        );
+        // Where headless.toml turns measuring off, the card names the file, not Zeal settings,
+        // which cannot change it.
+        assert!(OFF_IN_FILE.contains("headless.toml") && !OFF_IN_FILE.contains("settings"));
+        assert_eq!(
+            cause(true, true, Measured::Page(true), ready, net),
+            words("Measuring is paused: chain split on Testnet.")
+        );
+        let short = Ready {
+            synced: 2,
+            answering: 0,
+        };
+        let needs =
+            words("Needs 2 synced nodes on Testnet that answer RPC: 2 synced, 0 answering.");
+        assert_eq!(cause(true, false, Measured::Page(false), short, net), needs);
+        assert_eq!(cause(true, false, Measured::NoRecord, short, net), needs);
+        assert_eq!(
+            cause(true, false, Measured::Unknown, short, net),
+            needs,
+            "the nodes' own state says so before any answer"
         );
         assert_eq!(
-            banner(true, true, Measured::Page(true), net).as_deref(),
-            Some("Measuring is paused: chain split on Testnet.")
-        );
-        assert_eq!(
-            banner(true, false, Measured::Page(false), net).as_deref(),
-            Some("Measuring needs two synced nodes on Testnet.")
+            cause(true, false, Measured::Page(false), ready, net),
+            words("Measuring starts once 2 synced nodes on Testnet keep answering.")
         );
         // S12 review: before any answer, and after a failed ask, the page knows nothing, and an
         // answer of `null` (no record yet, as in the first 10 minutes of measuring) is not "not
         // measuring".
-        assert_eq!(banner(true, false, Measured::Unknown, net), None);
+        assert_eq!(cause(true, false, Measured::Unknown, ready, net), None);
         assert_eq!(
-            banner(true, false, Measured::NoRecord, net).as_deref(),
-            Some("No block measured yet on Testnet.")
+            cause(true, false, Measured::NoRecord, ready, net),
+            words(
+                "No block measured yet on Testnet. The charts appear after the first measurement."
+            )
         );
         assert_eq!(
-            banner(false, false, Measured::Unknown, net).as_deref(),
-            Some("Measuring is off in Settings.")
+            cause(false, false, Measured::Unknown, short, net),
+            Some(Cause::Off)
         );
     }
 
@@ -894,7 +1104,11 @@ mod tests {
         let page = PerfPage::new(tab, shown, network);
         let herd = HerdView::off(Network::Mainnet, SystemTime::UNIX_EPOCH);
         let (settings, herds) = (RwSignal::new(None), RwSignal::new(vec![herd]));
-        let warning = warning(page, network, settings, herds);
+        let ready = RwSignal::new(Ready {
+            synced: 2,
+            answering: 2,
+        });
+        let warning = warning(page, network, settings, herds, ready.into());
         let renders = RwSignal::new(0);
         let text = Memo::new(move |_| {
             renders.update_untracked(|n| *n += 1);
@@ -904,7 +1118,7 @@ mod tests {
         let mut idle = view(7, 3, &[]);
         idle.summary.measuring = false;
         page.held.set(Some((Network::Mainnet, idle)));
-        let needs = Some("Measuring needs two synced nodes on Mainnet.".to_owned());
+        let needs = words("Measuring starts once 2 synced nodes on Mainnet keep answering.");
         assert_eq!(text.get(), needs);
         for secs in 1..=3 {
             let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
@@ -912,10 +1126,15 @@ mod tests {
             assert_eq!(text.get(), needs);
         }
         assert_eq!(renders.get_untracked(), 2, "no run for the herd's events");
+        ready.set(Ready {
+            synced: 2,
+            answering: 2,
+        });
+        assert_eq!(renders.get_untracked(), 2, "no run for the same counts");
         let mut off = Settings::default();
         off.perf.enabled = false;
         settings.set(Some(off));
-        assert_eq!(text.get().as_deref(), Some("Measuring is off in Settings."));
+        assert_eq!(text.get(), Some(Cause::Off));
     }
 
     /// S12 review: the baseline picker was built again with every record, which took a user's
@@ -984,7 +1203,11 @@ mod tests {
         let mut summary = view(7, 3, &[]).summary;
         summary.nodes.insert(id("zakura-b"), node.clone());
         let ids = [id("zebrad-a"), id("zakura-b")];
-        let rows = rows(&summary, &ids, &DISTRIBUTION);
+        let rows: Rows = [
+            rows(&summary, &ids, &ARRIVAL),
+            rows(&summary, &ids, &GETBLOCK),
+        ]
+        .concat();
         let cells = |label: &str| {
             rows.iter()
                 .find(|row| row.0 == label)
@@ -992,7 +1215,7 @@ mod tests {
                 .1
                 .clone()
         };
-        assert_eq!(cells("Arrival: blocks"), ["—", "1,198"]);
+        assert_eq!(cells("Blocks"), ["—", "1,198"], "arrival's first");
         assert_eq!(cells("Mean lag"), ["—", "240 ms"]);
         assert_eq!(cells("At 1 tick"), ["—", "25 %"]);
         assert_eq!(cells("Mean"), ["—", "1.62 ms"]);
@@ -1009,7 +1232,7 @@ mod tests {
             ..node
         };
         summary.nodes.insert(id("zebrad-a"), miner);
-        let rows = super::rows(&summary, &ids, &DISTRIBUTION);
+        let rows = super::rows(&summary, &ids, &ARRIVAL);
         assert_eq!(rows[0].1, ["mines: arrival not compared", "1,198"]);
     }
 }

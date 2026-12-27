@@ -40,6 +40,7 @@ mod web;
 mod components {
     pub mod add_node;
     pub mod config_form_view;
+    pub mod file_tag;
     pub mod herd_header;
     pub mod icons;
     pub mod log_insights;

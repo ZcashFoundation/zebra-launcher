@@ -1,4 +1,4 @@
-//! A node's ports as fields, one per role, in the add-node dialog and Node settings. A port of 0
+//! A node's ports as fields, one per role, in the add-node dialog and the node's Settings. A port of 0
 //! and a port given twice are pointed out here; the backend checks again, against the other
 //! nodes' ports and the ports in use on this computer.
 

@@ -4,7 +4,7 @@
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
 //! [`updates`], the `zebrad.toml` simulation in [`config`], the resource samples and the
-//! stored history `get_series` reads in [`resources`], and the Performance page in [`perf`].
+//! stored history `get_series` reads in [`resources`], and the Compare page in [`perf`].
 //!
 //! # URL flags
 //!
@@ -41,9 +41,11 @@
 //! | `?lowmem=restart` | As `?lowmem`, on an 8 GiB computer whose syncing zebrad holds most of it, as in zebra#9699: the verdict offers Restart. |
 //! | `?nofit` | The volume with the main node's data has 40 GB free beside its 248.3 GB of state while it syncs Mainnet: "The chain may not fit" after a minute, at once with `?backfill`. |
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
-//! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). The status document's alerts and peer sets give the Overview's alert list and both of Churn's captions ([`nodes::status_doc`]). |
+//! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the sidebar, the Overview and the node pages show several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). The status document's alerts and peer sets give the Overview's problems strip and both of Churn's captions ([`nodes::status_doc`]). Its nodes sync, so the Compare page has no block timings and says why; with `?attip` or `?agree` they are at the tip and it has them ([`perf`]). |
 //! | `?map` | The map's GeoIP table is installed from the start; without it the map offers its download, which the mock runs in 10 s ([`peers`]). |
-//! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, Block origins a Mainnet block every 25 s ([`peers`]), and Settings the crawler's cost. |
+//! | `?viewer` | The page plays a website viewer's session: [`backend::can_write`](crate::backend::can_write) is false, so the pages show what a viewer sees (plain values in Zeal settings, no save bars or node commands). The commands still reach the mock. |
+//! | `?declared` | The page plays the website of a zeal-headless whose `headless.toml` owns the nodes the page starts with and every setting it can set ([`file_owns`]): node Settings and Zeal settings show those read-only, with no Remove node or "Change…". `update_node`, `remove_node` and `choose_data_dir` refuse a change to them as the server does. |
+//! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, Block origins a Mainnet block every 25 s ([`peers`]), and Zeal settings the crawler's cost. |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
 //! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
 //! | `?tip=<h>` | Like `?attip`, at height `h`, a block per the era's target spacing. |
@@ -52,7 +54,8 @@
 //!
 //! The launcher's own notes (`zebrad started (pid N)`, `stop requested (SIGTERM)`,
 //! `zebrad exited (exit code 0, Clean, stop requested)`, `restarting zebrad in 5s`) join the
-//! log stream as they do in the real backend, so the dashboard's "This run" has content.
+//! log stream as they do in the real backend, each with its typed `event`
+//! ([`SupervisorEvent`]): the Dashboard's "This run" reads those events, not the notes' text.
 
 mod config;
 mod details;
@@ -81,9 +84,11 @@ use launcher_types::{
     ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, LogCounts, LogLevel, LogLine,
     LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice, NodeDetails, NodeId,
     NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem, RpcProblemKind, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+    StaleProcessInfo, Status, StopHow, SupervisorEvent, UpdateHealthFailure, UpdateInfo,
+    UpdateMode, UpdateState,
     history::{CompareReply, NodeRange},
     metrics::METRICS_INTERVAL,
+    web::FileOwns,
 };
 use leptos::prelude::*;
 
@@ -237,6 +242,10 @@ struct Flags {
     map: bool,
     /// `?crawl`.
     crawl: bool,
+    /// `?viewer`.
+    viewer: bool,
+    /// `?declared`.
+    declared: bool,
 }
 
 impl Flags {
@@ -291,6 +300,8 @@ impl Flags {
             beta_unavailable: value("beta") == Some("unavailable"),
             map: flag("map"),
             crawl: flag("crawl"),
+            viewer: flag("viewer"),
+            declared: flag("declared"),
             tip: value("tip")
                 .and_then(|tip| tip.parse().ok())
                 .or_else(|| (flag("attip") || flag("agree")).then_some(AT_TIP_HEIGHT)),
@@ -420,6 +431,27 @@ fn mock() -> Mock {
 /// Whether `?beta=unavailable` overrides Beta's pin in the browser mock.
 pub fn force_beta_unavailable() -> bool {
     mock().flags.beta_unavailable
+}
+
+/// What `?declared` makes `headless.toml` own: the nodes the page starts with, and every setting
+/// the file can set. Without the flag, nothing, as on the desktop.
+pub fn file_owns() -> FileOwns {
+    if !mock().flags.declared {
+        return FileOwns::default();
+    }
+    FileOwns {
+        nodes: nodes::declared(),
+        status_addr: true,
+        alerts: true,
+        perf: true,
+        crawl: true,
+        geoip: true,
+    }
+}
+
+/// Whether `?viewer` makes the browser mock play a website viewer.
+pub fn plays_viewer() -> bool {
+    mock().flags.viewer
 }
 
 impl Mock {
@@ -584,7 +616,7 @@ impl Mock {
         target: Option<&str>,
         message: String,
     ) {
-        self.push_line_at(stream, level, target, message, clock::now());
+        self.push_line_at(stream, level, target, message, clock::now(), None);
     }
 
     /// [`Mock::push_line`], stamped `at` rather than now.
@@ -595,6 +627,7 @@ impl Mock {
         target: Option<&str>,
         message: String,
         at: SystemTime,
+        event: Option<SupervisorEvent>,
     ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let line = LogLine {
@@ -606,6 +639,7 @@ impl Mock {
             target: target.map(Into::into),
             message,
             dropped: None,
+            event,
         };
         self.count_line(&line);
         self.log.push(line);
@@ -620,19 +654,20 @@ impl Mock {
     }
 
     /// Adds a launcher note to the log stream, as the supervisor's `note` does: stamped now,
-    /// at INFO, from the supervisor's target.
-    fn note(&self, text: impl Into<String>) {
-        self.note_at(clock::now(), text);
+    /// at INFO, from the supervisor's target, with the typed `event` it tells of.
+    fn note(&self, text: impl Into<String>, event: SupervisorEvent) {
+        self.note_at(clock::now(), text, event);
     }
 
     /// [`Mock::note`], stamped `at`.
-    fn note_at(&self, at: SystemTime, text: impl Into<String>) {
+    fn note_at(&self, at: SystemTime, text: impl Into<String>, event: SupervisorEvent) {
         self.push_line_at(
             LogStream::Launcher,
             Some(LogLevel::Info),
             Some("launcher_core::supervisor"),
             text.into(),
             at,
+            Some(event),
         );
     }
 
@@ -667,15 +702,31 @@ impl Mock {
         });
         self.log_counts
             .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
-        self.note_at(started_at, format!("zebrad started (pid {pid})"));
+        self.note_at(
+            started_at,
+            format!("zebrad started (pid {pid})"),
+            SupervisorEvent::Started { pid },
+        );
         // The run's own lines start after the note, from the startup sequence.
         self.run_first_seq
             .store(self.next_seq.load(Ordering::Relaxed), Ordering::Relaxed);
         if self.flags.eos == EosFlag::Halt {
             // zebrad 7.0.0 refuses to run past its end of support and exits with code 1.
             self.after(Duration::from_millis(1500), |mock| {
-                mock.note("zebrad exited (exit code 1, EosHalt)");
-                mock.note("not restarting zebrad (EosHalt)");
+                mock.note(
+                    "zebrad exited (exit code 1, EosHalt)",
+                    SupervisorEvent::Exited {
+                        code: Some(1),
+                        class: ExitClass::EosHalt,
+                        requested: false,
+                    },
+                );
+                mock.note(
+                    "not restarting zebrad (EosHalt)",
+                    SupervisorEvent::NotRestarting {
+                        class: ExitClass::EosHalt,
+                    },
+                );
                 mock.status.update(|status| {
                     status.phase = Phase::Failed {
                         class: ExitClass::EosHalt,
@@ -752,12 +803,24 @@ impl Mock {
             return;
         }
         self.status.update(|status| status.phase = Phase::Stopping);
-        self.note("stop requested (SIGTERM)");
+        self.note(
+            "stop requested (SIGTERM)",
+            SupervisorEvent::StopRequested {
+                how: StopHow::Graceful,
+            },
+        );
         self.after(Duration::from_millis(1500), move |mock| {
             mock.stdout("zebrad::signal", "received SIGTERM, starting shutdown");
             mock.stdout("zebrad::components::tokio", "shutting down Zebra");
             mock.stdout("zebrad::commands::start", "stopping zebrad");
-            mock.note("zebrad exited (exit code 0, Clean, stop requested)");
+            mock.note(
+                "zebrad exited (exit code 0, Clean, stop requested)",
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    class: ExitClass::Clean,
+                    requested: true,
+                },
+            );
             mock.status.update(|status| {
                 status.phase = Phase::Stopped;
                 status.pid = None;
@@ -791,13 +854,33 @@ impl Mock {
         let killed =
             self.flags.low_memory.is_some_and(LowMemory::kills) && self.flags.os != OsFlag::Windows;
         if killed {
-            self.note("zebrad exited (no exit code, Crash)");
+            self.note(
+                "zebrad exited (no exit code, Crash)",
+                SupervisorEvent::Exited {
+                    code: None,
+                    class: ExitClass::Crash,
+                    requested: false,
+                },
+            );
         } else {
             self.push_line(LogStream::Stderr, None, None, PANIC_LINE.to_owned());
             self.push_line(LogStream::Stderr, None, None, PANIC_DETAIL.to_owned());
-            self.note("zebrad exited (exit code 101, Crash)");
+            self.note(
+                "zebrad exited (exit code 101, Crash)",
+                SupervisorEvent::Exited {
+                    code: Some(101),
+                    class: ExitClass::Crash,
+                    requested: false,
+                },
+            );
         }
-        self.note(format!("restarting zebrad in {delay:?}"));
+        self.note(
+            format!("restarting zebrad in {delay:?}"),
+            SupervisorEvent::Restarting {
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                crashes,
+            },
+        );
         self.status.update(|status| {
             status.phase = Phase::Backoff {
                 until: clock::now() + delay,
@@ -976,8 +1059,9 @@ impl Mock {
             .stats
             .with_untracked(|stats| stats.as_ref().map(|stats| stats.height))
             .unwrap_or_else(|| self.height_base.load(Ordering::Relaxed));
+        let version = self.info.with_untracked(herd::version);
         let (stream, level, spans, target, message) =
-            sample_line(seq_in_run, height, self.flags.scenario());
+            sample_line(seq_in_run, height, self.flags.scenario(), &version);
         let has_prefix = level.is_some();
         LogLine {
             seq,
@@ -989,6 +1073,7 @@ impl Mock {
             target: target.map(Into::into),
             message,
             dropped: None,
+            event: None,
         }
     }
 }
@@ -1015,7 +1100,7 @@ async fn start_zebrad() -> Result<(), String> {
     let mock = mock();
     if let Some(stale) = mock.status.with_untracked(|status| status.stale.clone()) {
         return Err(format!(
-            "a zebrad from an earlier launcher run is still running (pid {})",
+            "a zebrad from an earlier Zeal run is still running (pid {})",
             stale.pid
         ));
     }
@@ -1332,7 +1417,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable&map&crawl"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable&map&crawl&viewer&declared"
             ),
             Flags {
                 first_run: true,
@@ -1363,6 +1448,8 @@ mod tests {
                 beta_unavailable: true,
                 map: true,
                 crawl: true,
+                viewer: true,
+                declared: true,
             }
         );
         // A scenario of the herd's agreement brings the herd and the tip along.

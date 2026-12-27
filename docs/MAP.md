@@ -27,7 +27,8 @@ loopback, link-local, documentation and the other special-purpose ranges) is nev
 
 **Licence and attribution.** The database is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), which asks for credit and a note of
-the changes. The map card shows, on the desktop and the website alike:
+the changes. Once a table is installed, the map card shows, on the desktop and the website
+alike (before that the card is one row, "Show peers on a map · downloads 84 MB"):
 
 > IP Geolocation by DB-IP (CC BY 4.0), reduced to 1° cells by Zeal · Land: Natural Earth
 
@@ -289,8 +290,9 @@ again, however quickly, Origins starts empty.
   space; spaces collapse, the ": " after a mark goes, and the first 32 characters stay. Nothing
   left is "untagged". A tag is shown as text, never as markup, and never logged.
 
-**Accuracy.** The block list under the map ([PEERS.md](PEERS.md#the-block-list)) shows these
-captions, the one for a block as its row's title:
+**Accuracy.** The block list under the map ([PEERS.md](PEERS.md#the-block-list)) shows one
+line, "Where blocks first reached this computer, not where they were mined", whose tooltip
+holds these captions; the one for a block is its row's title:
 
 - "Where blocks entered the network as seen from this computer, not where they were mined. Pools
   publish through gateways, often in data centres, and may run several."

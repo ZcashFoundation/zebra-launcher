@@ -310,7 +310,7 @@ included (their payloads take a `serde_wasm_bindgen` round trip), as do `clock::
 
 An `on:` handler's body inside a component is out of reach of these tests: the component
 needs a page to build. Read what an `async` handler needs from a node's state before its
-first await, as the Settings and Node settings handlers do: a poll can dispose of the
+first await, as the Zeal settings and node Settings handlers do: a poll can dispose of the
 node's state meanwhile, and reading it then aborts the UI.
 
 A local run without the WebKitGTK packages excludes the `zeal` crate
@@ -402,7 +402,7 @@ chromium --headless=new --window-size=1280,900 --virtual-time-budget=5000 \
 The query flags in [ui/README.md](../ui/README.md#develop-in-a-browser-mock-mode) select
 the state to capture (`?firstrun`, `?stale`, `?eos=halt`, `?update=ready`, `?stalled`,
 `?crashloop`, ...). The mock's appearance follows the browser's `prefers-color-scheme`;
-choose Light or Dark in Settings first, or emulate the media feature through the DevTools
+choose Light or Dark in Zeal settings first, or emulate the media feature through the DevTools
 protocol, to capture a specific theme.
 
 ## Log fixtures

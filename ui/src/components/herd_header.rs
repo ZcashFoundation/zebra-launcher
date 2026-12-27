@@ -1,18 +1,19 @@
-//! The header row of a launcher that runs several nodes, in place of the tab bar: on a node's
-//! pages, the node (its status, name, kind, channel and network) and its tabs; on the overview
-//! and the Performance page, the page's name and the network; on the launcher's own pages, the
-//! page's name.
+//! The header row beside the sidebar, for any number of nodes: on a node's pages, the node (its
+//! status, name, channel, and its kind and network unless its name holds them) and its tabs; on
+//! the overview and the Compare page, the page's name and the network; on Zeal's own pages, the
+//! page's name. Zeal's version and Sign out end it.
 
+use launcher_types::{Network, NodeKind};
 use leptos::prelude::*;
 
 use crate::{
     app::{AppState, Tab},
     backend,
     components::{
-        nav::{focus_tab, network_class, tab_for_key_in},
+        nav::{badge_class, focus_tab, is_mac, network_class, tab_for_key_in},
         zebrad_channel::ProgramChip,
     },
-    format::version_tag,
+    format::{shortcut_label, version_tag},
     node_summary::summarize,
     pages::sign_in::SignOut,
 };
@@ -27,9 +28,18 @@ fn node_tabs(bundled: bool) -> Vec<Tab> {
 }
 
 /// Whether the header of a page not about one node names the network: the overview and the
-/// Performance page are about one; Grafana and Settings are the launcher's own.
+/// Compare page are about one; Grafana and Settings are the launcher's own.
 fn names_network(tab: Tab) -> bool {
     matches!(tab, Tab::Overview | Tab::Performance)
+}
+
+/// Which of the kind and network chips a node's header shows: only those its `name` does not
+/// already hold ("Zakura · Mainnet" holds both).
+fn chips(name: &str, kind: NodeKind, network: Network) -> (bool, bool) {
+    (
+        !name.contains(kind.label()),
+        !name.contains(network.as_str()),
+    )
 }
 
 /// Whether the node runs a bundled zebrad, which has offline documentation, where the backend
@@ -42,6 +52,7 @@ fn bundled(node: &crate::node_state::NodeState) -> bool {
 pub fn HerdHeader() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
+    let mac = is_mac();
     // A node without a Docs tab shows its dashboard when picked from it.
     Effect::new(move |_| {
         let tabs = node_tabs(bundled(&state.node()));
@@ -73,15 +84,18 @@ pub fn HerdHeader() -> impl IntoView {
                         aria-hidden="true"
                     ></span>
                     <h1>{move || node.info.with(|info| info.name.clone())}</h1>
-                    <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
                     {move || {
                         node.info.with(|info| {
-                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
+                            let (kind, network) = chips(&info.name, info.kind, info.network);
+                            view! {
+                                {kind.then(|| view! { <span class="chip">{info.kind.label()}</span> })}
+                                <ProgramChip kind=info.kind program=info.program.clone() />
+                                {network.then(|| view! {
+                                    <span class=network_class(info.network)>{info.network.as_str()}</span>
+                                })}
+                            }
                         })
                     }}
-                    <span class=move || node.info.with(|info| network_class(info.network))>
-                        {move || node.info.with(|info| info.network.as_str())}
-                    </span>
                 </div>
                 <nav class="tabs" role="tablist" aria-label="Node pages">
                     {node_tabs(bundled(&node))
@@ -107,10 +121,24 @@ pub fn HerdHeader() -> impl IntoView {
                                     aria-selected=move || selected().to_string()
                                     aria-controls=tab.page_id()
                                     tabindex=move || if selected() { "0" } else { "-1" }
+                                    title=tab.number().map(|number| shortcut_label(number, mac))
                                     on:click=move |_| state.tab.set(tab)
                                     on:keydown=keydown
                                 >
                                     {tab.label()}
+                                    {move || {
+                                        tab.badge(&state).map(|badge| {
+                                            view! {
+                                                <span
+                                                    class=badge_class(badge)
+                                                    role="img"
+                                                    aria-label=badge.label()
+                                                >
+                                                    {badge.text()}
+                                                </span>
+                                            }
+                                        })
+                                    }}
                                 </button>
                             }
                         })
@@ -147,34 +175,27 @@ pub fn HerdHeader() -> impl IntoView {
 mod tests {
     use super::*;
 
-    /// M4 review: a Zakura node had no Configure tab, though Configure edits its zakura.toml,
-    /// and a zebrad node on a release or a picked file had a Docs tab Zeal has nothing for.
+    /// M4 review: a zebrad node on a release or a picked file had a Docs tab Zeal has nothing
+    /// for. Every node has Settings, whose Advanced section edits its config file.
     #[test]
-    fn every_node_has_configure_and_only_a_bundled_zebrad_offline_docs() {
+    fn every_node_has_settings_and_only_a_bundled_zebrad_offline_docs() {
         assert_eq!(
             node_tabs(true),
             [
                 Tab::Dashboard,
                 Tab::Peers,
                 Tab::Logs,
-                Tab::Configure,
                 Tab::Docs,
                 Tab::NodeSettings
             ]
         );
         assert_eq!(
             node_tabs(false),
-            [
-                Tab::Dashboard,
-                Tab::Peers,
-                Tab::Logs,
-                Tab::Configure,
-                Tab::NodeSettings
-            ]
+            [Tab::Dashboard, Tab::Peers, Tab::Logs, Tab::NodeSettings]
         );
     }
 
-    /// S12 review: the Performance page, scoped to the network shown like the overview, named no
+    /// S12 review: the Compare page, scoped to the network shown like the overview, named no
     /// network in its header.
     #[test]
     fn the_overview_and_the_performance_page_name_the_network() {
@@ -184,11 +205,20 @@ mod tests {
         assert!(!names_network(Tab::Settings));
     }
 
+    /// Step 10: the header repeated "Zakura · Mainnet" in a Zakura chip and a Mainnet chip.
+    #[test]
+    fn the_header_drops_the_chips_its_title_holds() {
+        let (zakura, mainnet) = (NodeKind::Zakura, Network::Mainnet);
+        assert_eq!(chips("Zakura · Mainnet", zakura, mainnet), (false, false));
+        assert_eq!(chips("Zakura", zakura, mainnet), (false, true));
+        assert_eq!(chips("archive box", zakura, mainnet), (true, true));
+    }
+
     #[test]
     fn node_tabs_keep_the_arrow_key_order() {
         let tabs = node_tabs(true);
         assert_eq!(
-            tab_for_key_in(&tabs, Tab::Configure, "ArrowRight"),
+            tab_for_key_in(&tabs, Tab::Logs, "ArrowRight"),
             Some(Tab::Docs)
         );
         assert_eq!(

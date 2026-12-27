@@ -11,13 +11,18 @@ Above the cards are a chip per node, the Connected / Address book toggle, the bo
 Zeal does not know) and the Dashboard's ranges. While the tab is shown it asks Zeal, not the
 nodes, for a report and for the history once a minute.
 
+Each card has a one-line caption; the longer notes on what its figures mean are the caption's
+tooltip.
+
 - **Makeup.** Each node's address book by state, from its metrics gauges, in either set: now,
   as a bar up to the book's cap of 5,000 entries, with a patterned segment per state; over
-  time, as stacked columns per node on one y scale.
-- **Churn.** Per node, an inbound and an outbound row of columns: the peers that joined stand
-  above zero, those that left below it. The heading adds the node's connected peers in and out.
-  Under the inbound row, a node that has had no inbound peer in 6 h of Running gets a caption
-  ([Alerts](#alerts)): with UNREACHABLE open, "No inbound peers in 6 h, on this node or your
+  time, as stacked columns per node on one y scale. While no compared node has the gauges the
+  card is one line: "Makeup · Needs the node's metrics endpoint".
+- **Churn.** One chart per node, inbound and outbound on one axis: the peers that joined
+  (in, then out) stand above zero, those that left below it, each direction with its own
+  pattern. The heading adds the node's connected peers in and out. Under the chart, a node
+  that has had no inbound peer in 6 h of Running gets the line "No inbound peers in 6 h"
+  ([Alerts](#alerts)), whose tooltip says why: with UNREACHABLE open, "…on this node or your
   other nodes on this network: other nodes cannot connect to this machine (NAT, a firewall, or
   a listen address on 127.0.0.1)…"; when another node of its network has had one, "Your other
   node on this IP may hold the inbound slots …, or port N is not forwarded", N being its P2P
@@ -52,8 +57,8 @@ entries" or that no peer came or went only when every column was recorded.
 `getpeerinfo` once a minute (`PEERS_EVERY`), whether the Peers tab is shown or not, each node at
 its own second of the minute. With it the budget is ≤17 requests a minute while a node syncs and
 ≤12 once synced, for every node, the one on screen included
-([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's peer table reads
-PeerWatch's latest list, so its ping and last-seen values can be a minute old. Makeup's gauges
+([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's Peers chart splits its
+count by direction from PeerWatch's latest list, which can be a minute old. Makeup's gauges
 come with the metrics page Zeal reads every 30 s, at no extra request.
 
 From one list to the next PeerWatch counts the peers that joined and left, inbound and outbound
@@ -127,15 +132,16 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   crawl found, and the block origins every block of the range, each with those not placed in
   brackets: "reachable nodes 114 (114 not placed)" before a table.
 - **Toggles.** Reachable nodes and Block origins, both on whenever the tab opens. While Network
-  crawling is off both are disabled, and the card says "Turn on Network crawling in Settings";
+  crawling is off both are disabled, and the card says "Turn on Network crawling in Zeal settings";
   on Testnet, which is never crawled, it says "Network crawling covers Mainnet only".
 - **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names the countries of
   its layers shown, and its entries in each, a bubble's blocks among them ("connected peers:
   1").
-- **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
-  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs
-  and are never sent anywhere." That click is the only way the download starts; a website
-  viewer, who has no such button, sees neither. While it runs,
+- **GeoIP.** Before any table the card is one row: **Show peers on a map** · "downloads
+  84 MB", whose tooltip says "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are
+  looked up where Zeal runs and are never sent anywhere." That click is the only way the
+  download starts; a website viewer, who has no such button, sees "Map: no GeoIP database
+  yet". While it runs,
   the card shows its progress with Cancel and asks for the report every 5 s until the table is
   built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
   installed before stays in use under it. Once a newer month is out, **Update** offers it.
@@ -175,7 +181,8 @@ A row's title is its caption: "First announced by a node in {country}. Lead {ms}
 of {n} sampled nodes. One vantage point." With no block in the range the list says "Waiting for
 the next block". Its footer gives the first sightings by the announcer's implementation since
 crawling started ("First heard from: Zakura 69 %, Zebra 31 %"), so the lean towards nearby nodes
-can be read, then the captions of [MAP.md](MAP.md#block-origins).
+can be read, then one line, "Where blocks first reached this computer, not where they were
+mined", whose tooltip holds the captions of [MAP.md](MAP.md#block-origins).
 
 ### The Network crawling setting
 

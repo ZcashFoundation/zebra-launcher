@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{NodeEvent, NodeInfo, Status, Tick, herd::HerdView};
+use crate::{NodeEvent, NodeId, NodeInfo, Status, Tick, herd::HerdView};
 
 /// What a session may do: a viewer reads, and an admin also changes things.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +58,36 @@ pub struct WebSession {
     pub default_data_dir: String,
 }
 
+/// [`WebPoll::owns`]'s key in the answer, and the event the UI's page feeds it to.
+pub const OWNS: &str = "owns";
+
+/// What `headless.toml` owns now (docs/WEB.md, "What headless.toml owns"): the website shows it
+/// read-only, and the server refuses a change to it (422). The desktop has no such file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileOwns {
+    /// The nodes the file names, or follow mode runs: their program, ports, network, data
+    /// folder and start when Zeal opens are the file's, and they cannot be removed.
+    pub nodes: Vec<NodeId>,
+    /// `status_addr`.
+    pub status_addr: bool,
+    /// `[alerts]`.
+    pub alerts: bool,
+    /// `[perf]`: measuring block arrival.
+    pub perf: bool,
+    /// `[map] crawl`: network crawling.
+    pub crawl: bool,
+    /// `[map] geoip = true` in the file Zeal started with: Zeal keeps the GeoIP table current.
+    pub geoip: bool,
+}
+
+impl FileOwns {
+    /// Whether the file owns `node`.
+    pub fn node(&self, node: &NodeId) -> bool {
+        self.nodes.contains(node)
+    }
+}
+
 /// `web_poll`: whole, what the desktop's `nodes`, `status`, `herd` and `tick` events bring.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebPoll {
@@ -69,6 +99,9 @@ pub struct WebPoll {
     /// A full tick; `None`, and no key, while there is nothing to tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<Tick>,
+    /// What `headless.toml` owns now.
+    #[serde(default)]
+    pub owns: FileOwns,
 }
 
 #[cfg(test)]

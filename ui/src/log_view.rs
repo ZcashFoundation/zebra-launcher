@@ -5,6 +5,15 @@ use std::{collections::VecDeque, time::SystemTime};
 
 use launcher_types::{LogLevel, LogLine, LogStream};
 
+/// What another page asks the Logs page to show. The Logs page takes the request and clears it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogRequest {
+    /// A text filter: a problem picked from the verdict.
+    Text(String),
+    /// Problems only: the Dashboard's problems line.
+    ProblemsOnly,
+}
+
 /// How many lines the UI keeps. The backend keeps more; this bounds the DOM.
 pub const MAX_LINES: usize = 1000;
 
@@ -359,6 +368,7 @@ mod tests {
             target: level.map(|_| "zebrad::commands::start".into()),
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 

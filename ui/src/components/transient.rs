@@ -7,7 +7,7 @@
 //!
 //! Used by the copy notes on the Logs and Grafana pages, the config editor's notices (`show`
 //! for `Notice::Saved`, `hold` for the rest) and the Settings outcomes (`report`). The
-//! Configure page's line flash toggles a class on an element instead, a different pattern.
+//! config editor's line flash toggles a class on an element instead, a different pattern.
 
 use std::time::Duration;
 

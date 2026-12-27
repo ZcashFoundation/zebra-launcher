@@ -21,7 +21,7 @@ use crate::{
     node_state::NodeState,
     update_text::{
         NOTES_EXCERPT_CHARS, download_progress, notes_excerpt, update_failure_title,
-        update_state_text,
+        update_state_text, update_status_line,
     },
 };
 
@@ -42,7 +42,7 @@ fn banner_kind(state: &UpdateState) -> BannerKind {
             BannerKind::Hidden
         }
         // Keyed by version: dismissing an available update also hides its download and the
-        // "ready" note, which the user can still find in Settings.
+        // "ready" note, which the user can still find in Zeal settings.
         UpdateState::Available { version, .. }
         | UpdateState::Downloading { version, .. }
         | UpdateState::ReadyToInstall {
@@ -197,7 +197,7 @@ pub fn UpdateBanner() -> impl IntoView {
             .into_any(),
             Headline::Ready { version } => view! {
                 <strong>{format!("Zeal {version} is ready to install.")}</strong>
-                " It is downloaded and its signature verified. Installing stops the node and restarts the launcher."
+                " It is downloaded and its signature verified. Installing stops the node and restarts Zeal."
             }
             .into_any(),
             Headline::Countdown { version } => view! {
@@ -216,12 +216,12 @@ pub fn UpdateBanner() -> impl IntoView {
                     </span>
                     "."
                 </strong>
-                " This zebrad release is near its end of support. The node will be stopped and the launcher restarts. Cancel to install later."
+                " This zebrad release is near its end of support. The node will be stopped and Zeal restarts. Cancel to install later."
             }
             .into_any(),
             Headline::Installing { version } => view! {
                 <strong>{format!("Installing Zeal {version}…")}</strong>
-                " The node is being stopped; the launcher restarts next."
+                " The node is being stopped; Zeal restarts next."
             }
             .into_any(),
             Headline::Error { step, message, at } => view! {
@@ -261,7 +261,7 @@ pub fn UpdateBanner() -> impl IntoView {
             (!info.can_install && matches!(info.state, UpdateState::Available { .. })).then(|| {
                 view! {
                     <p class="muted">
-                        "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself: download the new version from the releases page."
+                        "This installation (the .deb package, a development build, or a Zeal in a folder it cannot write, such as its disk image) cannot update itself: download the new version from the releases page."
                     </p>
                 }
             })
@@ -492,36 +492,23 @@ pub fn CheckForUpdate(
     }
 }
 
-/// The updater in Settings: the running version, the state, "Check now", the update buttons,
+/// The updater in Zeal settings: the running version, the state, "Check now", the update buttons,
 /// the stale-check warning and, after a failed update, the recovery options.
 #[component]
 pub fn UpdateStatus() -> impl IntoView {
     let state = AppState::get();
 
-    // Built with the updater info; the two times in it follow the clock on their own.
+    // One line, which follows the clock.
     let summary = move || {
-        with_info(state, |info| {
-            let Some(info) = info else {
-                return view! { <p class="muted">"Reading the updater state…"</p> }.into_any();
-            };
-            let last_check = info.last_successful_check;
-            let update_state = info.state.clone();
-            view! {
-                <p class="muted">
-                    {format!(
-                        "This is Zeal {}. Last successful check: ",
-                        info.current_version,
-                    )}
-                    {move || {
-                        last_check.map_or_else(|| "never".to_owned(), |at| relative(at, state.now.get()))
-                    }}
-                    "."
-                </p>
-                <p class="update-state">
-                    {move || update_state_text(&update_state, state.now.get())}
-                </p>
-            }
-            .into_any()
+        with_info(state, |info| match info {
+            None => "Reading the updater state…".to_owned(),
+            Some(info) => update_status_line(
+                &info.current_version,
+                info.mode,
+                info.last_successful_check,
+                &info.state,
+                state.now.get(),
+            ),
         })
     };
     let notes = move || {
@@ -537,19 +524,11 @@ pub fn UpdateStatus() -> impl IntoView {
         with_info(state, |info| {
             let info = info?;
             Some(view! {
-                {(info.mode == launcher_types::UpdateMode::Off)
-                    .then(|| {
-                        view! {
-                            <p class="muted">
-                                "Updates are off: the launcher only contacts the update server when you click Check now."
-                            </p>
-                        }
-                    })}
                 {(!info.can_install)
                     .then(|| {
                         view! {
                             <p class="muted">
-                                "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself. When an update is available, download it from the releases page."
+                                "This installation (the .deb package, a development build, or a Zeal in a folder it cannot write, such as its disk image) cannot update itself. When an update is available, download it from the releases page."
                             </p>
                         }
                     })}
@@ -558,7 +537,7 @@ pub fn UpdateStatus() -> impl IntoView {
                     .then(|| {
                         view! {
                             <div class="banner banner-warn stale-check" role="status">
-                                "This zebrad release is near its end of support, and the launcher has not reached the update server for more than 14 days. Check now for a launcher with a newer zebrad."
+                                "This zebrad release is near its end of support, and Zeal has not reached the update server for more than 14 days. Check now for a Zeal update with a newer zebrad."
                             </div>
                         }
                     })}
@@ -568,7 +547,7 @@ pub fn UpdateStatus() -> impl IntoView {
 
     view! {
         <div class="update-status">
-            {summary}
+            <p class="update-state">{summary}</p>
             {notes}
             <div class="buttons">
                 <CheckForUpdate label="Check now" show_result=false />
@@ -581,7 +560,7 @@ pub fn UpdateStatus() -> impl IntoView {
 }
 
 /// The header banner after an update that did not come back healthy; the details and recovery
-/// options are in Settings.
+/// options are in Zeal settings.
 #[component]
 pub fn HealthFailureBanner() -> impl IntoView {
     let state = AppState::get();
@@ -619,7 +598,7 @@ pub fn HealthFailureBanner() -> impl IntoView {
     }
 }
 
-/// The node a post-update recovery (a config reset, the config folder, Configure) acts on: the
+/// The node a post-update recovery (a config reset, the config folder, the config editor) acts on: the
 /// node that did not come back, else the selected node, when the update itself did not
 /// complete.
 pub fn recovery_node(failure: &UpdateHealthFailure, selected: &NodeId) -> NodeId {
@@ -649,7 +628,7 @@ fn HealthFailurePanel() -> impl IntoView {
                 <button type="button" on:click=move |_| open(OpenTarget::LogDir, None, "the log folder")>
                     "Open the log folder"
                 </button>
-                <span class="muted">"The launcher and zebrad logs show what went wrong."</span>
+                <span class="muted">"Zeal and zebrad logs show what went wrong."</span>
             </li>
         }
         .into_any(),
@@ -671,19 +650,19 @@ fn HealthFailurePanel() -> impl IntoView {
                         .then(|| {
                             view! {
                                 <span>
-                                    "Or reset the zebrad configuration by hand: remove the keys you added on the Configure page, or delete "
+                                    "Or reset the zebrad configuration by hand: remove the keys you added in the node's Settings → Advanced, or delete "
                                     <code>"zebrad.toml"</code>
-                                    " from the config folder and restart the launcher, which then writes a fresh default file."
+                                    " from the config folder and restart Zeal, which then writes a fresh default file."
                                 </span>
                                 <div class="buttons">
                                     <button
                                         type="button"
                                         on:click=move |_| {
                                             state.selected.set(node);
-                                            state.tab.set(Tab::Configure);
+                                            state.open_config();
                                         }
                                     >
-                                        "Open Configure"
+                                        "Edit the configuration"
                                     </button>
                                     <button
                                         type="button"
@@ -725,7 +704,7 @@ fn HealthFailurePanel() -> impl IntoView {
         Some(view! {
             <div class="banner banner-error health-panel" role="alert">
                 <p>
-                    <strong>"The last launcher update did not come back healthy."</strong>
+                    <strong>"The last Zeal update did not come back healthy."</strong>
                 </p>
                 <p>{failure.message}</p>
                 <Rows rows=text_rows([

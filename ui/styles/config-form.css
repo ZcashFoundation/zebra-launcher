@@ -1,4 +1,4 @@
-/* The zebrad configuration editor on the Configure page (ui/src/pages/configure.rs and
+/* The config editor in a node's Settings tab (ui/src/pages/configure.rs and
    ui/src/components/config_form.rs) and its tooltips (ui/src/components/tooltip.rs). Class
    prefixes: cfg-, help-. The page's base classes (.configure, .page-head, .path, .config-edit,
    .toml-*) are in styles.css. Tokens only: both themes come from styles.css. */
@@ -372,12 +372,6 @@
   font-weight: 600;
 }
 
-.cfg-key {
-  margin-left: auto;
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
 .cfg-badge {
   padding: 0 7px;
   border: 1px solid var(--border);
@@ -608,4 +602,19 @@
 .cfg-settings-pointer {
   margin: 6px 0 0;
   font-size: 12px;
+}
+
+.help-key {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
+.cfg-advanced {
+  margin-top: 8px;
+}
+
+.cfg-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
 }

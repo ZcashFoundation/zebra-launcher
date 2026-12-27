@@ -17,6 +17,7 @@ use launcher_types::{
     peers::{PeerHistory, PeersQuery, PeersReport},
     perf::PerfView,
     status::StatusDoc,
+    web::{FileOwns, OWNS},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -262,6 +263,23 @@ pub async fn on_herd(
     Ok(tauri::listen(events::HERD, on_view, on_error).await?)
 }
 
+/// Calls `on_owns` with what `headless.toml` owns whenever it changes: on the website, from
+/// each `web_poll`; in the mock, once, with what `?declared` makes the file own. The desktop
+/// has no such file and owns nothing.
+pub async fn on_owns(
+    on_owns: impl Fn(FileOwns) + 'static,
+    on_error: impl Fn(String) + 'static,
+) -> ApiResult<()> {
+    if is_mock() {
+        mock_handler("`owns` event", on_owns, on_error)(mock::file_owns());
+        return Ok(());
+    }
+    if is_web() {
+        return Ok(tauri::listen(OWNS, on_owns, on_error).await?);
+    }
+    Ok(())
+}
+
 /// Calls `on_shown` with every `window_shown` event: Zeal itself hid (`false`) or showed
 /// (`true`) its window, which a webview may not report to the page. The mock's window is the
 /// browser tab, whose `visibilitychange` says it all, so it sends none.
@@ -303,7 +321,7 @@ struct PerfViewArgs {
     since: Option<u64>,
 }
 
-/// `network`'s Performance page ([`PerfView`]) with only the chart points after `since` (a
+/// `network`'s Compare page ([`PerfView`]) with only the chart points after `since` (a
 /// point's `seq`; when the page's `rev` changes, ask again without one); `None` without a record.
 pub async fn get_perf_view(network: Network, since: Option<u64>) -> ApiResult<Option<PerfView>> {
     if is_mock() {

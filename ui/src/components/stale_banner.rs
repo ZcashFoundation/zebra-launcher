@@ -12,7 +12,7 @@ use crate::{api, app::AppState, backend, components::node_commands::NodeCommands
 /// `zebrad` in the binary's path.
 pub fn stale_text(stale: &StaleProcessInfo, kind: NodeKind) -> String {
     format!(
-        "A {} from an earlier launcher run is still running (pid {}, {}), so the launcher cannot start its own. ",
+        "A {} from an earlier Zeal run is still running (pid {}, {}), so Zeal cannot start its own. ",
         kind.program(),
         stale.pid,
         stale.binary,
@@ -72,7 +72,7 @@ mod tests {
         };
         assert_eq!(
             stale_text(&stale, NodeKind::Zakura),
-            "A zakurad from an earlier launcher run is still running (pid 4242, /opt/zakura/zakurad), so the launcher cannot start its own. "
+            "A zakurad from an earlier Zeal run is still running (pid 4242, /opt/zakura/zakurad), so Zeal cannot start its own. "
         );
         let stale = StaleProcessInfo {
             pid: 7,
@@ -80,7 +80,7 @@ mod tests {
         };
         assert_eq!(
             stale_text(&stale, NodeKind::Zebrad),
-            "A zebrad from an earlier launcher run is still running (pid 7, /opt/zebrad), so the launcher cannot start its own. "
+            "A zebrad from an earlier Zeal run is still running (pid 7, /opt/zebrad), so Zeal cannot start its own. "
         );
     }
 }

@@ -1,5 +1,6 @@
 //! The log viewer: zebrad's output with level colours, filters, follow-at-bottom and copy,
-//! and the analysis panel built from [`crate::insights::Insights`].
+//! and the analysis panel built from [`crate::insights::Insights`], closed until it is opened
+//! and remembered per browser ([`ANALYSIS_OPEN`]).
 
 use launcher_types::{LogLevel, LogLine, LogStream, NodeKind};
 use leptos::{html, prelude::*, task::spawn_local};
@@ -8,10 +9,44 @@ use crate::{
     app::{AppState, Tab},
     charts::tz_offset_min_at,
     clipboard::copy_to_clipboard,
-    components::{log_insights::LogInsightsPanel, outcome_note::OutcomeNote, transient::Transient},
+    components::{
+        log_insights::{LogInsightsPanel, problems_text},
+        outcome_note::OutcomeNote,
+        transient::Transient,
+    },
     format::named,
-    log_view::{LogBuffer, LogEntry, LogFilter, entries_text, log_time, split_matches},
+    log_view::{LogBuffer, LogEntry, LogFilter, LogRequest, entries_text, log_time, split_matches},
 };
+
+/// The `localStorage` key that keeps the analysis panel open in this browser.
+const ANALYSIS_OPEN: &str = "zeal.logs.analysis";
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Whether this browser left the analysis panel open; closed by default.
+fn analysis_remembered() -> bool {
+    storage()
+        .and_then(|storage| storage.get_item(ANALYSIS_OPEN).ok().flatten())
+        .is_some_and(|value| value == "1")
+}
+
+/// Keeps the panel's state for this browser. A failure (storage disabled or full) is ignored:
+/// the panel still opens or closes on this page.
+fn remember_analysis(open: bool) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(ANALYSIS_OPEN, if open { "1" } else { "0" });
+    }
+}
+
+/// The analysis button's label: `Analysis · 3 problems`, or `Analysis` while the log has none.
+fn analysis_label(problems: usize) -> String {
+    match problems_text(problems) {
+        Some(problems) => format!("Analysis · {problems}"),
+        None => "Analysis".to_owned(),
+    }
+}
 
 /// The list's empty state, before the node's first line.
 fn waiting_text(kind: NodeKind) -> String {
@@ -145,7 +180,13 @@ pub fn Logs() -> impl IntoView {
     let target = RwSignal::new(None::<String>);
     let text = RwSignal::new(String::new());
     let following = RwSignal::new(true);
-    let analysis_open = RwSignal::new(true);
+    let analysis_open = RwSignal::new(analysis_remembered());
+    let problem_count = Memo::new(move |_| {
+        state
+            .node()
+            .insights
+            .with(|insights| insights.problem_count())
+    });
     let nowrap = RwSignal::new(false);
     let copy_note = Transient::<Result<String, String>>::new();
     let scroller = NodeRef::<html::Div>::new();
@@ -245,14 +286,22 @@ pub fn Logs() -> impl IntoView {
         text.set(filter);
     };
     let on_pick = Callback::new(apply_pick);
-    // A problem picked on another page: apply its filter and take the request.
+    // A request from another page: a problem's filter, or Problems only. Taken once applied.
     Effect::new(move |_| {
-        if let Some(filter) = state.log_filter_request.get() {
-            apply_pick(filter);
-            state
-                .log_filter_request
-                .update_untracked(|request| *request = None);
+        let Some(request) = state.log_request.get() else {
+            return;
+        };
+        match request {
+            LogRequest::Text(filter) => apply_pick(filter),
+            LogRequest::ProblemsOnly => {
+                text.set(String::new());
+                target.set(None);
+                min_level.set(Some(LogLevel::Warn));
+            }
         }
+        state
+            .log_request
+            .update_untracked(|request| *request = None);
     });
 
     view! {
@@ -261,9 +310,13 @@ pub fn Logs() -> impl IntoView {
                 class="logs-analysis-toggle"
                 aria-expanded=move || analysis_open.get().to_string()
                 aria-controls="logs-analysis"
-                on:click=move |_| analysis_open.update(|open| *open = !*open)
+                on:click=move |_| {
+                    let open = !analysis_open.get_untracked();
+                    analysis_open.set(open);
+                    remember_analysis(open);
+                }
             >
-                "Analysis"
+                {move || analysis_label(problem_count.get())}
             </button>
             <select
                 aria-label="Minimum level"
@@ -408,6 +461,13 @@ mod tests {
     }
 
     #[test]
+    fn the_analysis_button_counts_the_problems() {
+        assert_eq!(analysis_label(0), "Analysis");
+        assert_eq!(analysis_label(1), "Analysis · 1 problem");
+        assert_eq!(analysis_label(4), "Analysis · 4 problems");
+    }
+
+    #[test]
     fn a_pick_drops_only_a_level_filter_that_hides_warnings() {
         // "ERROR only" would hide a picked WARN problem; "Problems only" and wider filters
         // show every problem and stay as they are.
@@ -430,6 +490,7 @@ mod tests {
             target: None,
             message: "m".into(),
             dropped: None,
+            event: None,
         };
         let mut logs = LogBuffer::default();
         logs.merge(vec![line(0), LogLine::gap_marker(3, 3), line(4)]);
@@ -465,6 +526,7 @@ mod tests {
                 ),
                 message: "m".into(),
                 dropped: None,
+                event: None,
             })
             .collect();
         batch.push(LogLine {
@@ -476,6 +538,7 @@ mod tests {
             target: None,
             message: "thread 'main' panicked".into(),
             dropped: None,
+            event: None,
         });
         let mut logs = LogBuffer::default();
         logs.merge(batch);

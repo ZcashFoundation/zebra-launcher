@@ -1,13 +1,14 @@
 //! The Grafana tab: the user's Grafana dashboards embedded in the app, behind a toolbar with a
 //! dashboard picker, time range and refresh interval. While no Grafana URL is set, a setup card
-//! explains the shipped observability stack and saves a URL into the settings.
+//! explains the shipped observability stack and saves a URL into the settings. The URL lives
+//! only here: the toolbar's "Change" opens the same card with it, to edit or disconnect.
 
 use launcher_types::{OpenTarget, is_loopback_http_url};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
-    app::{AppState, Tab},
+    app::AppState,
     clipboard::copy_to_clipboard,
     components::{outcome_note::OutcomeNote, transient::Transient},
     grafana_url::{
@@ -63,21 +64,36 @@ pub fn Grafana() -> impl IntoView {
                 .map(|settings| settings.grafana_url.clone())
         })
     });
+    // Whether the toolbar's "Change" opened the card over the dashboards.
+    let changing = RwSignal::new(false);
+    let done = Callback::new(move |()| changing.set(false));
+    let change = Callback::new(move |()| changing.set(true));
     view! {
-        {move || match url.get() {
-            None => view! { <p class="muted grafana-loading">"Loading…"</p> }.into_any(),
-            Some(None) => view! { <Setup /> }.into_any(),
-            Some(Some(url)) => view! { <Embedded url /> }.into_any(),
+        {move || match (url.get(), changing.get()) {
+            (None, _) => view! { <p class="muted grafana-loading">"Loading…"</p> }.into_any(),
+            (Some(None), _) => view! { <Setup current=None on_done=done /> }.into_any(),
+            (Some(Some(url)), true) => view! { <Setup current=Some(url) on_done=done /> }.into_any(),
+            (Some(Some(url)), false) => view! { <Embedded url on_change=change /> }.into_any(),
         }}
     }
 }
 
-/// The card shown while no Grafana URL is set: how to start the shipped stack, and a URL field
-/// that saves into the settings.
+/// Stores `url` as the Grafana URL (`None` disconnects) over the settings read again first, so
+/// a change made elsewhere meanwhile stays.
+async fn store_url(url: Option<String>) -> api::ApiResult<launcher_types::Settings> {
+    let mut settings = api::get_settings().await?;
+    settings.grafana_url = url;
+    api::set_settings(settings).await
+}
+
+/// The card shown while no Grafana URL is set (`current`): how to start the shipped stack, and
+/// a URL field that saves into the settings. With a URL, only the field, filled with it, and
+/// Cancel and Disconnect; `on_done` closes it.
 #[component]
-fn Setup() -> impl IntoView {
+fn Setup(current: Option<String>, on_done: Callback<()>) -> impl IntoView {
     let state = AppState::get();
-    let input = RwSignal::new(SUGGESTED_URL.to_owned());
+    let connected = current.is_some();
+    let input = RwSignal::new(current.unwrap_or_else(|| SUGGESTED_URL.to_owned()));
     let saving = RwSignal::new(false);
     let save_error = RwSignal::new(None::<String>);
     let copy_note = Transient::<Result<String, String>>::new();
@@ -108,22 +124,16 @@ fn Setup() -> impl IntoView {
         });
     };
 
-    let use_this = move |event: leptos::ev::SubmitEvent| {
-        event.prevent_default();
-        let url = input.with_untracked(|input| input.trim().to_owned());
-        if saving.get_untracked() || !is_loopback_http_url(&url) {
-            return;
-        }
-        let Some(mut settings) = state.settings.get_untracked() else {
-            return;
-        };
-        settings.grafana_url = Some(url);
+    let store = move |url: Option<String>| {
         saving.set(true);
         save_error.set(None);
         spawn_local(async move {
-            match api::set_settings(settings).await {
-                // Storing the URL swaps this card for the dashboards, which disposes its signals.
-                Ok(stored) => state.settings.set(Some(stored)),
+            match store_url(url).await {
+                // A new URL swaps this card for the dashboards, which disposes its signals.
+                Ok(stored) => {
+                    state.settings.set(Some(stored));
+                    on_done.run(());
+                }
                 Err(error) => {
                     save_error.try_set(Some(format!("Could not save: {error}")));
                 }
@@ -131,13 +141,22 @@ fn Setup() -> impl IntoView {
             saving.try_set(false);
         });
     };
+    let use_this = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        let url = input.with_untracked(|input| input.trim().to_owned());
+        if saving.get_untracked() || !is_loopback_http_url(&url) {
+            return;
+        }
+        store(Some(url));
+    };
 
     view! {
         <div class="grafana-setup-wrap">
             <div class="card grafana-setup">
-                <h2>"Connect Grafana"</h2>
+                <h2>{if connected { "Change Grafana" } else { "Connect Grafana" }}</h2>
+                <Show when=move || !connected>
                 <p>
-                    "zebrad exports Prometheus metrics while it runs. The launcher's source repository ships a Prometheus and Grafana stack with 14 Zebra dashboards in "
+                    "zebrad exports Prometheus metrics while it runs. Zeal's source repository ships a Prometheus and Grafana stack with 14 Zebra dashboards in "
                     <code>"docs/observability/"</code>
                     ". Clone or download " <code>{REPO_URL}</code>
                     ", then start the stack with Docker from its root:"
@@ -160,6 +179,7 @@ fn Setup() -> impl IntoView {
                     <code>"GF_SECURITY_ALLOW_EMBEDDING=true"</code>
                     " and an anonymous viewer, so the dashboards load here without a login."
                 </p>
+                </Show>
                 <form class="grafana-connect" novalidate on:submit=use_this>
                     <label class="grafana-field">
                         <span>"Grafana URL"</span>
@@ -184,6 +204,14 @@ fn Setup() -> impl IntoView {
                         >
                             {move || if saving.get() { "Saving…" } else { "Use this Grafana" }}
                         </button>
+                        {connected.then(|| view! {
+                            <button type="button" disabled=move || saving.get() on:click=move |_| on_done.run(())>
+                                "Cancel"
+                            </button>
+                            <button type="button" class="danger" disabled=move || saving.get() on:click=move |_| store(None)>
+                                "Disconnect"
+                            </button>
+                        })}
                         <OutcomeNote outcome=Signal::derive(move || save_error.get().map(Err)) />
                     </div>
                 </form>
@@ -195,7 +223,7 @@ fn Setup() -> impl IntoView {
 /// The toolbar and the embedded dashboard for one Grafana URL. Mounted anew when the URL
 /// changes, so everything derived from it is plain data here.
 #[component]
-fn Embedded(url: String) -> impl IntoView {
+fn Embedded(url: String, on_change: Callback<()>) -> impl IntoView {
     let state = AppState::get();
     let host = host_in(&url);
     // The user's own dashboard first, when the URL names one this repository does not ship.
@@ -305,7 +333,7 @@ fn Embedded(url: String) -> impl IntoView {
             <OutcomeNote outcome=Signal::derive(move || open_error.get().map(Err)) />
             <span class="grafana-host">
                 <span class="muted">{host}</span>
-                <button type="button" class="link" on:click=move |_| state.tab.set(Tab::Settings)>
+                <button type="button" class="link" on:click=move |_| on_change.run(())>
                     "Change"
                 </button>
             </span>
@@ -332,5 +360,33 @@ fn Embedded(url: String) -> impl IntoView {
                 }
             }
         />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The card's field takes what the backend and the CSP's `frame-src` take, trimmed.
+    #[test]
+    fn the_url_field_uses_the_shared_rule() {
+        let valid = |input: &str| is_loopback_http_url(input.trim());
+        for good in [
+            " http://127.0.0.1:3000/d/zebra-overview ",
+            "http://LOCALHOST:3000?orgId=1",
+            SUGGESTED_URL,
+        ] {
+            assert!(valid(good), "{good} was refused");
+        }
+        for bad in [
+            "",
+            "https://127.0.0.1:3000",
+            "http://[::1]:3000",
+            "http://grafana.example.com",
+            "http://example.com@127.0.0.1:3000",
+            "127.0.0.1:3000",
+        ] {
+            assert!(!valid(bad), "{bad} was accepted");
+        }
     }
 }

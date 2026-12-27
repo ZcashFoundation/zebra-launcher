@@ -7,10 +7,9 @@ Alerts task keeps, and the records it makes of what the probers see, one per blo
 (`perf/tracker.rs`), which the Recorder stores for the 7 days the statistics read, the
 statistics over them
 (`crates/launcher-types/src/perf/stats.rs`, which the UI's mock uses too), and the figures the status document and the digest show, with the
-Performance page (`perf/summary.rs`).
+Compare page (`perf/summary.rs`).
 Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
-[zeal-headless](HEADLESS.md#config); on the desktop, Settings' "Measure block arrival while 2
-synced nodes share a network").
+[zeal-headless](HEADLESS.md#config); on the desktop and for a website admin, Zeal settings' "Measure block arrival").
 
 ## What a node is asked
 
@@ -242,11 +241,11 @@ keeps its `seq`. The task loads them from the Recorder when it starts, and adds 
 finalizes. Only then, or when what the figures are summed with changes (a node, its build,
 which a start knows only once the binary is hashed, the baseline set, the probe set, or whether
 it is measured), does it sum them again (`Store::refresh`), into the figures the status
-document reads and the network's [Performance page](#the-performance-page) (`PerfPages`).
+document reads and the network's [Compare page](#the-compare-page) (`PerfPages`).
 
 | Rule | Detail |
 |---|---|
-| Window | The 24 h up to the newest record. The 7 days are for the Performance page's tables |
+| Window | The 24 h up to the newest record. The 7 days are for the Compare page's tables |
 | Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, figures or not; else its first zebrad node in the list with figures (records of the build it runs in the window), else its first node with figures: a syncing or halted zebrad listed first is passed over. Every other node is compared with it |
 | Nodes shown | The network's nodes now, each with the records of the build it runs now: its figures restart at a new build, as perf.zfnd.org's history restarts at a release. A node not spawned since Zeal started, whose build is not known yet, is shown with the build of its newest record, so a stopped baseline stays one across a restart. A node with no such record is not shown |
 | Stale and split | Counted, and left out of every other figure |
@@ -271,7 +270,7 @@ difference (lo to hi ms, n blocks)" when the interval spans 0, or "Needs 100 blo
 far)", or "mines: arrival not compared" when the comparator or the baseline mines, then
 `comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#digest)).
 
-## The Performance page
+## The Compare page
 
 With the figures the task builds each network's page (`PerfView`), and publishes both
 networks' in a `watch` (`PerfPages`, which `Zeal` holds as `perf`). The `get_perf_view(network,
@@ -308,26 +307,28 @@ test checks under 120 KB) and each page holds about 0.15 MB in memory (0.25 MB w
 Every answer also carries the summary, the headline, the tables and the latest blocks: about 10
 KB with 4 nodes, 20 KB with 8 (estimates).
 
-The desktop's page (`ui/src/pages/performance.rs`) is a sidebar entry under the Overview,
-offered with several nodes, outside the tab bar's eight, so Ctrl+1–8 keep their pages. It shows
+The desktop's page (`ui/src/pages/performance.rs`), Compare, is a sidebar entry under the
+Overview, offered while the network shown has two nodes or more, at Ctrl+2. It shows
 the network the window shows, whose chip its header has, as the overview's, and the
 sidebar's network switch picks it. While it is on screen in a shown window it asks at once and every
 30 s, one ask at a time, and takes an answer only when `rev` or `summary.seq` moved or a point is
-new, so the website's repeated answers re-render nothing. The banner and the baseline picker are
-built again only when their words or their nodes and pick change, not with each record or herd
-event. The tables by block span the page, and a table wider than its card, with many nodes,
-scrolls sideways inside it, its cells on one line. Its parts:
+new, so the website's repeated answers re-render nothing. The cause line and the baseline picker are
+built again only when their words or their nodes and pick change, not with each record, herd
+event or clock tick. A table wider than its card, with many nodes, scrolls sideways inside it,
+its cells on one line. Its sections, in order:
 
-| Part | Shows |
+| Section | Shows |
 |---|---|
-| Head | "Updated hh:mm" (the newest record) and the probes' tick; the baseline picker, which reads the settings again and writes only `perf.baseline` of the network with `set_settings`, and goes back to the baseline stored when the write fails (on the website a viewer may not write settings, nor an admin when `headless.toml` sets `[perf]`); a banner while nothing is measured: "off in Settings", "paused: chain split" (the herd reports a split on the network) or "needs two synced nodes" (the page's `summary.measuring` is false), and "No block measured yet" after a `null` answer, measured or not; none before the network's first answer, nor after only failed asks |
-| Headline (24 h) | each comparator's `headline`: "{baseline} vs {comparator}", its arrival, then its `getblock` words and saving; "No comparison yet." without one |
-| Distribution (24 h) | a column per node: arrival blocks ("mines: arrival not compared" for a Testnet miner), mean lag and the shares at 0, 1, 2 and 3 or more ticks; `getblock` blocks (`common_n` for the nodes measured now), mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks); the median peer count |
-| Per-block charts | the page's points, the last 720 blocks by time, each node in its colour (its place in the list): "Arrival lag", each block's lag as a dot and the rolling mean of its last 15 as a line, from 0; "getblock", each block's time as a dot and the rolling median of its last 15 as a line, on a log axis (ticks at 1, 2 and 5 of each decade; a value at or below 0 is not drawn). The legend, the tooltip and the Table button name every line |
+| Efficiency | the status document's figures per node, asked at once and every 30 s while the page is shown: a switch between Costs (sync time, sync CPU-seconds per 1,000 blocks, sync bytes written and received per block, CPU and bytes written per block at the tip, data per block, restarts; the lowest bold among the rows that qualify) and Peers (TCP turn-aways per hour, TCP handshake, median ping, bytes per peer·minute at the tip, open files), each column sortable, with the node's state and herd word ([MULTI-NODE.md](MULTI-NODE.md#overview)). Each cell is the figure alone ("2 days", "250.0 kB"); its tooltip says what it counts and how: the wall and running time of a sync, a partial sync's start, the load beside it and "synced under different load", the mode beside data per block, ping p90 and stalled pings, the CPU and peers per peer·minute, the soft file limit |
+| Over the same blocks | each node's cost over the block range all of them synced, from `compare_nodes`, asked only when its Calculate button is pressed |
+| Block timings, without a page | one card, "Block arrival and getblock", that says why there are none: "Arrival measuring is off · Zeal settings" (the link opens Zeal settings at the switch), "Measuring is paused: chain split on {network}" (the herd reports a split), "Needs 2 synced nodes on {network} that answer RPC: n synced, m answering" (counted from the nodes' own state: synced is running with its last answer at the tip, answering is running with an answer under 30 s old), "Measuring starts once 2 synced nodes on {network} keep answering" (the page's `summary.measuring` is false with enough nodes), "No block measured yet on {network}. The charts appear after the first measurement." (a `null` answer), or "Reading block timings…" before the first answer |
+| Head | with a page: "Updated hh:mm" (the newest record) and the probes' tick; the baseline: a picker that reads the settings again and writes only `perf.baseline` of the network with `set_settings`, and goes back to the baseline stored when the write fails (on the website an admin may not write it while `headless.toml` sets `[perf]`); a viewer sees "Baseline: {name}" as text. A cause above still shows as a line under it while a page is held. A failed ask shows "Could not read block timings · Retry" (the error in its tooltip) until an ask succeeds, not in the app's error banner, and the page held stays |
+| Block arrival (24 h) | each comparator's `headline` arrival as "{baseline} vs {comparator}: …"; a column per node: blocks ("mines: arrival not compared" for a Testnet miner), mean lag, the shares at 0, 1, 2 and 3 or more ticks, and the median peer count. Beside it, once a point is charted, "Arrival lag": each block's lag as a dot and the rolling mean of its last 15 as a line, from 0 |
+| getblock (24 h) | each comparator's `getblock` words and saving; a column per node over the `common_n` blocks every measured node has a time for: blocks, mean, median, the half-sample mode and the 95th and 99th percentiles (from 100 blocks). Beside it, once a point is charted, "getblock": each block's time as a dot and the rolling median of its last 15 as a line, on a log axis (ticks at 1, 2 and 5 of each decade; a value at or below 0 is not drawn). Each chart draws the page's points, the last 720 blocks by time, each node in its colour (its place in the list); the legend, the tooltip and the Table button name every line |
 | Reliability (24 h) | a column per node: seen, untimed, missing, probes with their errors and timeouts and mean time, and `getblock` errors, timeouts and skips; under it the network's stale and split blocks and dropped sightings |
-| By size and by transactions (7 days) | a row per bin with a figure: its blocks every measured node has a `getblock` time for, as the distribution's (which may be 0), each node's median `getblock` over them (a node not measured now, over its own) and its mean lag over its own, then for each comparator "{baseline} vs {comparator}", with the baseline the subject as in the headline: the ratio's words, and how much sooner or later the baseline shows a block on average ("240 ms sooner", "no clear difference" when the 95 % interval spans 0; from `min_n` blocks, else "—") |
+| By size and by transactions (7 days) | a row per bin with a figure: its blocks every measured node has a `getblock` time for (which may be 0), each node's median `getblock` over them (a node not measured now, over its own) and its mean lag over its own, then for each comparator "{baseline} vs {comparator}", with the baseline the subject as in the headline: the ratio's words, and how much sooner or later the baseline shows a block on average ("240 ms sooner", "no clear difference" when the 95 % interval spans 0; from `min_n` blocks, else "—") |
 | Latest 10 blocks | newest first: the height, marked "stale" or "split" for a flagged block, the size in kB to 3 decimals, and per node its lag in s and `getblock` in ms ("missing" for a block not on its chain, an error, timeout or skip by name), "—" where neither was measured |
-| Method | the measuring rules in 5 lines |
+| How this is measured | closed by default: the measuring rules in 6 lines |
 
 ## Cost
 

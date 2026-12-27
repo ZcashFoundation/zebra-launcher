@@ -84,7 +84,7 @@ fn header(keys: &ManagedKeys) -> Result<String, ConfigError> {
     );
     let last = names.pop().expect("the entries are never empty");
     let text = format!(
-        "The launcher keeps {} and {last} up to date. Add your own settings below; the \
+        "Zeal keeps {} and {last} up to date. Add your own settings below; the \
          reference shows every option with its default. Keys you do not set use {program}'s \
          defaults.",
         names.join(", ")
@@ -297,7 +297,7 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
 /// `doc` as text, with the line endings of `original`, the text it was parsed from: toml_edit
 /// ends the lines it writes (keys and headers) with LF but keeps the CRLF of the comments and
 /// blank lines it read, so a CRLF file would come back with mixed endings. A text with any
-/// CRLF gets CRLF throughout, as the Configure page writes it (`restore_line_endings`).
+/// CRLF gets CRLF throughout, as the config editor writes it (`restore_line_endings`).
 fn with_line_endings_of(original: &str, doc: &DocumentMut) -> String {
     let text = doc.to_string();
     if original.contains("\r\n") {
@@ -1628,7 +1628,7 @@ tx_cost_limit = 1000
 
     /// A file saved from a Windows editor ends its lines with CRLF. Rewritten by toml_edit, it
     /// came back with LF after keys and headers and CRLF in comments and blank lines, and the
-    /// Configure page, which writes every line of such a file with CRLF, never matched it.
+    /// config editor, which writes every line of such a file with CRLF, never matched it.
     #[test]
     fn a_crlf_file_keeps_crlf_line_endings() {
         let (_dir, paths, keys) = setup();
@@ -1648,7 +1648,7 @@ tx_cost_limit = 1000
         assert!(all_crlf(&ensured.text), "{:?}", ensured.text);
         assert_eq!(ensured.text, user.replace("127.0.0.1:1", "127.0.0.1:9999"));
 
-        // A save of the draft the Configure page makes of it.
+        // A save of the draft the config editor makes of it.
         let edited = ensured.text.replace("1000", "2000");
         begin_apply_with_managed(&paths, &edited, &ensured.token, &keys)
             .expect("begin")
@@ -1667,7 +1667,7 @@ tx_cost_limit = 1000
     }
 
     /// A `zebrad.toml` kept in a dotfiles folder and linked into place stays linked: a save
-    /// from Configure and an `ensure` that sets a managed key again write the linked file.
+    /// from the config editor and an `ensure` that sets a managed key again write the linked file.
     #[cfg(unix)]
     #[test]
     fn saves_write_through_a_linked_zebrad_toml() {

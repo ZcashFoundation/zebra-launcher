@@ -1,4 +1,4 @@
-//! The app shell: shared state, backend subscriptions, the header or the sidebar, the pages
+//! The app shell: shared state, backend subscriptions, the sidebar and the header, the pages
 //! and the first-run wizard.
 
 use std::time::{Duration, SystemTime};
@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use launcher_types::{
     ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
     NodeTick, Settings, Status, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState,
-    herd::HerdView,
+    herd::HerdView, web::FileOwns,
 };
 use leptos::{
     ev,
@@ -20,9 +20,8 @@ use crate::{
     backend::{self, Backend},
     clock,
     components::{
-        add_node::AddNode,
+        add_node::{AddNode, AddPreset},
         herd_header::HerdHeader,
-        nav::Nav,
         sidebar::Sidebar,
         stale_banner::StaleBanner,
         status_strip::StatusStrip,
@@ -39,7 +38,6 @@ use crate::{
     machine_history::MachineHistory,
     node_state::{self, NodeState},
     pages::{
-        configure::Configure,
         dashboard::Dashboard,
         docs::{Docs, DocsSection},
         first_run::FirstRun,
@@ -56,8 +54,9 @@ use crate::{
     web,
 };
 
-/// The pages: the eight of the tab bar, and the overview and the Performance page of a launcher
-/// that runs several nodes, which the sidebar and the node header show instead of the tab bar.
+/// The pages: the overview and the Compare page of the network shown, the selected node's
+/// pages under the node header, and Grafana and Settings at the foot of the sidebar
+/// (docs/MULTI-NODE.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
@@ -66,7 +65,6 @@ pub enum Tab {
     Peers,
     Logs,
     Grafana,
-    Configure,
     Docs,
     NodeSettings,
     Settings,
@@ -101,24 +99,24 @@ impl Badge {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    /// The pages with a keyboard shortcut, in the sidebar's order: Ctrl (or Cmd) plus 1 shows
+    /// the first ([`Tab::number`]). Grafana and Settings, at the sidebar's foot, have none.
+    pub const SHORTCUTS: [Tab; 7] = [
+        Tab::Overview,
+        Tab::Performance,
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
-        Tab::Grafana,
-        Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
-        Tab::Settings,
     ];
 
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
     /// Peers compares it with the other Running nodes on its network.
-    pub const NODE: [Tab; 6] = [
+    pub const NODE: [Tab; 5] = [
         Tab::Dashboard,
         Tab::Peers,
         Tab::Logs,
-        Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
     ];
@@ -127,59 +125,57 @@ impl Tab {
         Tab::NODE.contains(&self)
     }
 
-    /// Whether the shell offers the page: the overview and the Performance page compare a
-    /// network's nodes, so only a shell with several nodes (`herd`) has them.
-    pub fn offered(self, herd: bool) -> bool {
-        herd || !matches!(self, Tab::Overview | Tab::Performance)
-    }
-
     /// Whether `backend` has the page: the website has no Grafana, which only the server's own
     /// browser could embed, and no offline docs, which come with a bundled zebrad.
     pub fn visible(self, backend: Backend) -> bool {
         backend != Backend::Web || !matches!(self, Tab::Grafana | Tab::Docs)
     }
 
-    /// The page the shell shows for `self` with `nodes` nodes on `backend`: `self` if offered
-    /// ([`Tab::offered`]) and there ([`Tab::visible`]); else the node's Dashboard, or with no
-    /// node (a website whose server runs none) the overview, which says so.
-    pub fn or_home(self, nodes: usize, backend: Backend) -> Tab {
-        if nodes == 0 && (self.is_node_tab() || !self.visible(backend)) {
+    /// The page the shell shows for `self` with `nodes` nodes, `scoped` of them on the network
+    /// shown, on `backend`: `self` if `backend` has it ([`Tab::visible`]), unless it is a node
+    /// page and there is no node, or the Compare page and the network has fewer than two
+    /// nodes to compare. Else the overview, which says so when there is nothing to show.
+    pub fn or_home(self, nodes: usize, scoped: usize, backend: Backend) -> Tab {
+        let missing =
+            (self.is_node_tab() && nodes == 0) || (self == Tab::Performance && scoped < 2);
+        if missing || !self.visible(backend) {
             Tab::Overview
-        } else if self.offered(nodes != 1) && self.visible(backend) {
-            self
         } else {
-            Tab::Dashboard
+            self
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
-            Tab::Performance => "Performance",
+            Tab::Performance => "Compare",
             Tab::Dashboard => "Dashboard",
             Tab::Peers => "Peers",
             Tab::Logs => "Logs",
             Tab::Grafana => "Grafana",
-            Tab::Configure => "Configure",
             Tab::Docs => "Docs",
-            Tab::NodeSettings => "Node settings",
-            Tab::Settings => "Settings",
+            Tab::NodeSettings => "Settings",
+            Tab::Settings => "Zeal settings",
         }
     }
 
-    /// The tab's position, 1 to 8: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
-    pub fn number(self) -> usize {
-        Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
+    /// The tab's position among [`Tab::SHORTCUTS`], 1 to 7: its keyboard shortcut is Ctrl (or
+    /// Cmd) plus this digit. `None` for a page without one.
+    pub fn number(self) -> Option<usize> {
+        Tab::SHORTCUTS
+            .iter()
+            .position(|tab| *tab == self)
+            .map(|index| index + 1)
     }
 
     /// Whether the tab's page stays mounted while another page is on screen: the pages that
-    /// hold an unsaved draft do, Configure (the config editor's draft), Node settings and
-    /// Settings (their forms), so the draft survives a switch of tabs. Every other page exists
+    /// hold an unsaved draft do, the node's Settings (its fields and the config editor's
+    /// draft) and Zeal settings (its form), so the draft survives a switch of tabs. Every other page exists
     /// only while it is shown, so a hidden one reads no signal and runs no clock, chart or
     /// frame (M3 §2.7).
     pub fn stays_mounted(self) -> bool {
         match self {
-            Tab::Configure | Tab::NodeSettings | Tab::Settings => true,
+            Tab::NodeSettings | Tab::Settings => true,
             Tab::Overview
             | Tab::Performance
             | Tab::Dashboard
@@ -205,14 +201,13 @@ impl Tab {
             Tab::Peers => "peers",
             Tab::Logs => "logs",
             Tab::Grafana => "grafana",
-            Tab::Configure => "configure",
             Tab::Docs => "docs",
             Tab::NodeSettings => "node-settings",
             Tab::Settings => "settings",
         }
     }
 
-    /// The id of the tab's button in the tab bar; its page names it in `aria-labelledby`.
+    /// The id of the tab's button in the node header; its page names it in `aria-labelledby`.
     pub fn button_id(self) -> String {
         format!("tab-{}", self.slug())
     }
@@ -223,19 +218,26 @@ impl Tab {
     }
 
     /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `8`, or the
-    /// layout-independent `Digit1` to `Digit8`, unless a shell with `nodes` nodes on `backend`
-    /// shows another page for it ([`Tab::or_home`]). The caller checks the modifier.
-    pub fn from_shortcut(key: &str, code: &str, nodes: usize, backend: Backend) -> Option<Tab> {
+    /// layout-independent `Digit1` to `Digit7`, unless a shell with `nodes` nodes, `scoped` of
+    /// them on the network shown, on `backend` shows another page for it ([`Tab::or_home`]).
+    /// The caller checks the modifier.
+    pub fn from_shortcut(
+        key: &str,
+        code: &str,
+        nodes: usize,
+        scoped: usize,
+        backend: Backend,
+    ) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
         } else {
             code.strip_prefix("Digit")?
         };
         let number: usize = digit.parse().ok()?;
-        Tab::ALL
+        Tab::SHORTCUTS
             .get(number.checked_sub(1)?)
             .copied()
-            .filter(|tab| tab.or_home(nodes, backend) == *tab)
+            .filter(|tab| tab.or_home(nodes, scoped, backend) == *tab)
     }
 
     /// The mark on the tab, if anything there wants a look.
@@ -259,7 +261,6 @@ impl Tab {
             | Tab::Dashboard
             | Tab::Peers
             | Tab::Grafana
-            | Tab::Configure
             | Tab::Docs
             | Tab::NodeSettings => None,
         }
@@ -270,6 +271,8 @@ impl Tab {
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub tab: RwSignal<Tab>,
+    /// Whether the node Settings tab's "Advanced" section, the config editor, is open.
+    pub config_open: RwSignal<bool>,
     /// The document section shown by the Docs tab and selected by its toolbar or a docs link.
     pub docs_section: RwSignal<DocsSection>,
     /// The nodes the backend runs, in its order: until its list arrives, a placeholder for the
@@ -280,7 +283,7 @@ pub struct AppState {
     /// The launcher's own data folder (`FirstRunInfo::default_data_dir`), where the first
     /// node keeps its chain unless another folder was chosen; `None` until read.
     pub default_data_dir: RwSignal<Option<String>>,
-    /// The node the node pages (Dashboard, Logs, Configure, Docs, Node settings) show and the
+    /// The node the node pages (Dashboard, Peers, Logs, Docs, Settings) show and the
     /// node commands act on; read it with [`AppState::node`].
     pub selected: RwSignal<NodeState>,
     /// The network the shell shows when it runs several nodes: the sidebar, the overview and
@@ -291,9 +294,10 @@ pub struct AppState {
     /// Whether the resolved appearance is dark (the setting, or the system preference when
     /// the setting follows it). Embedded pages pick their theme from it.
     pub resolved_dark: RwSignal<bool>,
-    /// The appearance chosen in the Settings form while it differs from the stored one, so the
-    /// choice shows at once; `None` otherwise. Set by the Settings page, read by `theme`.
-    pub preview_theme: RwSignal<Option<Theme>>,
+    /// On the website, this browser's theme (`localStorage`, [`theme::keep_in_browser`]), which
+    /// every session chooses for itself and which wins over the server's setting; `None` on
+    /// the desktop, where the stored setting is the theme. Set by `theme` and Zeal settings.
+    pub browser_theme: RwSignal<Option<Theme>>,
     /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
     /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
@@ -311,9 +315,9 @@ pub struct AppState {
     /// An `update_health_failed` event. The same failure is usually in
     /// `update.health_failure` too; see [`AppState::health_failure`].
     pub update_health: RwSignal<Option<UpdateHealthFailure>>,
-    /// A text filter another page asks the Logs page to apply (a problem picked on the
-    /// dashboard). The Logs page takes it and clears it.
-    pub log_filter_request: RwSignal<Option<String>>,
+    /// What another page asks the Logs page to show ([`crate::log_view::LogRequest`]). The
+    /// Logs page takes it and clears it.
+    pub log_request: RwSignal<Option<crate::log_view::LogRequest>>,
     /// The computer's CPU and memory, read every 5 s; `None` until the first reading, and on
     /// platforms the backend cannot read.
     pub machine: RwSignal<Option<MachineResources>>,
@@ -323,12 +327,13 @@ pub struct AppState {
     /// for the app, so every page agrees, and its previous value keeps the verdict on one of
     /// two nodes that use about as much memory.
     pub memory_carrier: Memo<Option<NodeId>>,
-    /// Opens the add-node dialog: the sidebar, the overview and Settings → Nodes.
-    pub add_node: Callback<()>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
-    /// The columns the Overview's table shows, kept for the session.
-    pub overview_group: RwSignal<crate::pages::overview::Group>,
+    /// What `headless.toml` owns, which the website shows read-only ([`api::on_owns`]): nothing
+    /// on the desktop.
+    pub owns: RwSignal<FileOwns>,
+    /// The columns the Compare page's Efficiency table shows, kept for the session.
+    pub compare_group: RwSignal<crate::pages::performance::Group>,
     /// The `set_ui_visible` calls ([`AppState::send_shown`]).
     shown_calls: Serial,
 }
@@ -336,6 +341,19 @@ pub struct AppState {
 impl AppState {
     pub fn get() -> Self {
         expect_context()
+    }
+
+    /// Whether `headless.toml` owns the selected node: its program, ports, network, data folder
+    /// and start when Zeal opens read-only, and no Remove.
+    pub fn node_declared(&self) -> bool {
+        let id = self.node().id();
+        self.owns.with(|owns| owns.node(&id))
+    }
+
+    /// Opens the selected node's config editor: the Advanced section of its Settings tab.
+    pub fn open_config(&self) {
+        self.config_open.set(true);
+        self.tab.set(Tab::NodeSettings);
     }
 
     /// Opens the selected node's offline documentation at `section`.
@@ -369,8 +387,8 @@ impl AppState {
         })
     }
 
-    /// Whether the backend runs several nodes, or none (on the website), tracked: the sidebar
-    /// then replaces the tab bar.
+    /// Whether the backend runs several nodes, or none (on the website), tracked: the shell
+    /// then stays on the network picked, and texts name the node they are about.
     pub fn herd(&self) -> bool {
         self.nodes.with(|nodes| nodes.len() != 1)
     }
@@ -491,13 +509,13 @@ impl AppState {
         }
     }
 
-    /// The Configure page saved `node`'s config: the outcome joins its timeline
+    /// The config editor (the node's Settings) saved `node`'s config: the outcome joins its timeline
     /// ("Configuration applied", or rolled back when zebrad rejected it).
     pub fn record_config_outcome(&self, node: NodeState, outcome: &ApplyOutcome) {
         node.record_event(config_outcome_event(outcome, clock::now()));
     }
 
-    /// A save of `node`'s config failed where the Configure page did not show it (another node
+    /// A save of `node`'s config failed where the config editor did not show it (another node
     /// was shown when the failure arrived): the failure joins its timeline instead, so it is
     /// not lost.
     pub fn record_config_failure(&self, node: NodeState, error: &ApplyError) {
@@ -579,7 +597,6 @@ impl AppState {
                 }
             }
         }
-        let several = next.len() > 1;
         let selected = self.selected.get_untracked();
         // The placeholder [`AppState::clear_nodes_at`] selected, which no list held.
         let unlisted = !current.contains(&selected);
@@ -592,13 +609,10 @@ impl AppState {
                 .collect();
             let index = pick_in_scope(None, &networks, self.network.get_untracked()).unwrap_or(0);
             self.selected.set(next[index]);
-            if several && self.tab.get_untracked().is_node_tab() {
+            // The node shown left: the overview, rather than another node's page.
+            if self.tab.get_untracked().is_node_tab() {
                 self.tab.set(Tab::Overview);
             }
-        }
-        // Several nodes open on the overview; one node opens on its dashboard, as before.
-        if first_load && several && self.tab.get_untracked() == Tab::Dashboard {
-            self.tab.set(Tab::Overview);
         }
         // A node that left the list goes with its state (seeds 27 and 31), last: the list, the
         // selection and the tab no longer name it, so the views that showed it run again before
@@ -1053,15 +1067,6 @@ impl LogStreams {
     }
 }
 
-/// The network the window shows: the chosen scope with several nodes, the node's own with one.
-fn shown_network(state: AppState, herd: bool) -> Network {
-    if herd {
-        state.network.get()
-    } else {
-        state.first_node().info.with(|info| info.network)
-    }
-}
-
 /// Feeds a node's state: its status and its other values ([`fetch_status`]; the listeners for
 /// the `status` events and the ticks are already in place) and the run events that a replaced
 /// config adds. Its log streams while its page is shown ([`LogStreams`]). Both under the node's
@@ -1151,7 +1156,7 @@ pub fn App() -> impl IntoView {
     // A placeholder for the first node until the backend's list arrives: the pages render it
     // while connecting, and the list fills it in.
     let node = NodeState::new(node_state::placeholder());
-    // The add-node dialog, opened from the sidebar, the overview and Settings → Nodes. What had
+    // The add-node dialog, opened from the sidebar and the overview. What had
     // focus before it opened: the app turns inert under it, which takes focus away, so the
     // opener notes it first.
     let adding = RwSignal::new(false);
@@ -1163,6 +1168,12 @@ pub fn App() -> impl IntoView {
             .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok());
         return_focus.set_value(active);
         adding.set(true);
+    });
+    // The first run opens the dialog for Zakura with what the wizard chose.
+    let add_preset = RwSignal::new(None::<AddPreset>);
+    let open_add_preset = Callback::new(move |preset: AddPreset| {
+        add_preset.set(Some(preset));
+        open_add.run(());
     });
     let nodes = RwSignal::new(vec![node]);
     let memory_carrier = Memo::new(move |previous: Option<&Option<NodeId>>| {
@@ -1178,7 +1189,9 @@ pub fn App() -> impl IntoView {
         memory_carrier(&memory, previous.and_then(Option::as_ref))
     });
     let state = AppState {
-        tab: RwSignal::new(Tab::Dashboard),
+        // Home: the overview, for any number of nodes.
+        tab: RwSignal::new(Tab::Overview),
+        config_open: RwSignal::new(false),
         docs_section: RwSignal::new(DocsSection::Book),
         nodes,
         nodes_loaded: RwSignal::new(false),
@@ -1187,20 +1200,20 @@ pub fn App() -> impl IntoView {
         network: RwSignal::new(Network::Mainnet),
         settings: RwSignal::new(None),
         resolved_dark: RwSignal::new(true),
-        preview_theme: RwSignal::new(None),
+        browser_theme: RwSignal::new(None),
         now: RwSignal::new(clock::now()),
         shown: RwSignal::new(!page_hidden()),
         woke_at: RwSignal::new(None),
         backend_error: RwSignal::new(None),
         update: RwSignal::new(None),
         update_health: RwSignal::new(None),
-        log_filter_request: RwSignal::new(None),
+        log_request: RwSignal::new(None),
         machine: RwSignal::new(None),
         machine_history: RwSignal::new(machine_history()),
         memory_carrier,
-        add_node: open_add,
         herds: RwSignal::new(Vec::new()),
-        overview_group: RwSignal::new(Default::default()),
+        owns: RwSignal::new(FileOwns::default()),
+        compare_group: RwSignal::new(Default::default()),
         shown_calls: Serial::new(),
     };
     provide_context(state);
@@ -1334,6 +1347,10 @@ pub fn App() -> impl IntoView {
         "Reading the update state",
         move |info| state.record_update(info),
     ));
+    spawn_local(async move {
+        let result = api::on_owns(move |owns| state.owns.set(owns), state.payload_error()).await;
+        state.report("Listening for what headless.toml owns", result);
+    });
     // Each network's herd comes as an event of its own, plus a snapshot of both: the snapshot
     // keeps only the networks no event has brought yet.
     spawn_local(async move {
@@ -1362,11 +1379,14 @@ pub fn App() -> impl IntoView {
             Err(error) => state.report("Reading the herd", Err(error)),
         }
     });
+    // Until the settings are read, whether the first run is due is not known.
+    let settings_read = RwSignal::new(false);
     spawn_local(async move {
         match api::get_settings().await {
             Ok(settings) => state.settings.set(Some(settings)),
             Err(error) => state.report("Reading settings", Err(error)),
         }
+        settings_read.set(true);
     });
     spawn_local(async move {
         if let Ok(info) = api::get_first_run_info().await {
@@ -1381,7 +1401,9 @@ pub fn App() -> impl IntoView {
             return;
         }
         let nodes = state.nodes.with_untracked(Vec::len);
-        if let Some(tab) = Tab::from_shortcut(&event.key(), &event.code(), nodes, backend::get()) {
+        let scoped = untrack(|| state.scoped_nodes().len());
+        let (key, code) = (event.key(), event.code());
+        if let Some(tab) = Tab::from_shortcut(&key, &code, nodes, scoped, backend::get()) {
             event.prevent_default();
             state.tab.set(tab);
         }
@@ -1429,12 +1451,12 @@ pub fn App() -> impl IntoView {
         }
         network
     });
-    // With one node left there is no overview, no Performance page and no node header: its
-    // pages are the tab bar's. The website has no Grafana or Docs page, and no node page while
-    // its server runs no node ([`Tab::or_home`]).
+    // The Compare page needs two nodes on the network shown. The website has no Grafana or
+    // Docs page, and no node page while its server runs no node ([`Tab::or_home`]).
     Effect::new(move |_| {
         let tab = state.tab.get();
-        let home = tab.or_home(state.nodes.with(Vec::len), backend::get());
+        let (nodes, scoped) = (state.nodes.with(Vec::len), state.scoped_nodes().len());
+        let home = tab.or_home(nodes, scoped, backend::get());
         if home != tab {
             state.tab.set(home);
         }
@@ -1457,7 +1479,7 @@ pub fn App() -> impl IntoView {
                 }
             }
             None => {
-                if state.tab.get_untracked().is_node_tab() && nodes.len() > 1 {
+                if state.tab.get_untracked().is_node_tab() && !nodes.is_empty() {
                     state.tab.set(Tab::Overview);
                 }
             }
@@ -1477,34 +1499,37 @@ pub fn App() -> impl IntoView {
 
     // Only the page on screen is mounted, and the pages with an unsaved draft
     // ([`Tab::stays_mounted`]), which are hidden instead so the draft survives a switch of
-    // tabs. Each page is the tab panel of its tab button in the header.
+    // tabs. A node's page is the tab panel of its tab in the node header; the others are named
+    // regions the sidebar opens.
     let mounted =
         move |tab: Tab| move || tab.visible(backend::get()) && tab.mounted(state.tab.get());
     let hidden = move |tab: Tab| move || state.tab.get() != tab;
-    // While the first-run wizard is open, the app behind it takes no input.
+    // While the first-run wizard is open, or may be due, nothing is behind it: no page, alert
+    // or banner of a node not set up yet. The desktop's shell waits for the settings, so it is
+    // mounted once, not mounted and then taken down for the wizard.
     let first_run_open = RwSignal::new(false);
-    // Several nodes: a sidebar of nodes replaces the tab bar (docs/MULTI-NODE.md).
-    let herd = Memo::new(move |_| state.herd());
-    // The launcher's own pages are tab panels of the tab bar; with several nodes the sidebar
-    // opens them instead, so they are named regions without a tab.
-    let panel_role = move || if herd.get() { "region" } else { "tabpanel" };
-    let labelled_by = move |tab: Tab| move || (!herd.get()).then(|| tab.button_id());
-    let labelled = move |tab: Tab| move || herd.get().then(|| tab.label());
-
+    let first_run_due = move || {
+        first_run_open.get()
+            || (!backend::is_web()
+                && (!settings_read.get()
+                    || state
+                        .settings
+                        .with(|settings| settings.as_ref().is_some_and(|s| !s.first_run_done))))
+    };
     view! {
         <style>{crate::CHANNELS_CSS}</style>
         <style>{crate::DOCS_CSS}</style>
+        <Show when=move || !first_run_due()>
         <div
             class="app"
-            class:app-herd=herd
-            class:scope-testnet=move || shown_network(state, herd.get()) == Network::Testnet
-            inert=move || first_run_open.get() || adding.get()
+            class:scope-testnet=move || state.network.get() == Network::Testnet
+            inert=move || adding.get()
         >
-            {move || herd.get().then(|| view! { <Sidebar on_add=open_add /> })}
+            <Sidebar on_add=open_add />
             <div class="app-body">
             <header class="app-header">
-                {move || if herd.get() { view! { <HerdHeader /> }.into_any() } else { view! { <Nav /> }.into_any() }}
-                <Show when=move || !herd.get() || state.tab.get().is_node_tab()>
+                <HerdHeader />
+                <Show when=move || state.tab.get().is_node_tab()>
                     <StatusStrip />
                 </Show>
                 <StaleBanner />
@@ -1557,7 +1582,7 @@ pub fn App() -> impl IntoView {
                         class="page"
                         role="region"
                         id=Tab::Performance.page_id()
-                        aria-label="Performance"
+                        aria-label=Tab::Performance.label()
                         hidden=hidden(Tab::Performance)
                     >
                         <Performance />
@@ -1599,24 +1624,12 @@ pub fn App() -> impl IntoView {
                 <Show when=mounted(Tab::Grafana)>
                     <section
                         class="page page-grafana"
-                        role=panel_role
+                        role="region"
                         id=Tab::Grafana.page_id()
-                        aria-labelledby=labelled_by(Tab::Grafana)
-                        aria-label=labelled(Tab::Grafana)
+                        aria-label=Tab::Grafana.label()
                         hidden=hidden(Tab::Grafana)
                     >
                         <Grafana />
-                    </section>
-                </Show>
-                <Show when=mounted(Tab::Configure)>
-                    <section
-                        class="page"
-                        role="tabpanel"
-                        id=Tab::Configure.page_id()
-                        aria-labelledby=Tab::Configure.button_id()
-                        hidden=hidden(Tab::Configure)
-                    >
-                        <Configure />
                     </section>
                 </Show>
                 <Show when=mounted(Tab::Docs)>
@@ -1644,10 +1657,9 @@ pub fn App() -> impl IntoView {
                 <Show when=mounted(Tab::Settings)>
                     <section
                         class="page"
-                        role=panel_role
+                        role="region"
                         id=Tab::Settings.page_id()
-                        aria-labelledby=labelled_by(Tab::Settings)
-                        aria-label=labelled(Tab::Settings)
+                        aria-label=Tab::Settings.label()
                         hidden=hidden(Tab::Settings)
                     >
                         <SettingsPage />
@@ -1656,9 +1668,10 @@ pub fn App() -> impl IntoView {
             </main>
             </div>
         </div>
+        </Show>
         // The website's server was set up with its file: it has no first run.
-        {(!backend::is_web()).then(|| view! { <FirstRun open=first_run_open /> })}
-        <AddNode open=adding return_focus />
+        {(!backend::is_web()).then(|| view! { <FirstRun open=first_run_open on_add=open_add_preset /> })}
+        <AddNode open=adding return_focus preset=add_preset />
     }
 }
 
@@ -1939,7 +1952,6 @@ pub(crate) mod tests {
         for tab in [
             Tab::Overview,
             Tab::Grafana,
-            Tab::Configure,
             Tab::Docs,
             Tab::NodeSettings,
             Tab::Settings,
@@ -1988,7 +2000,7 @@ pub(crate) mod tests {
 
     /// A reloaded page may find the backend still streaming a node's log to the page before
     /// it, whose channel the backend cannot tell is gone, while the first page shows no node's
-    /// log (several nodes open on the Overview): its first target makes a call even when it is
+    /// log (the window opens on the Overview): its first target makes a call even when it is
     /// none, and only the first.
     #[test]
     fn the_first_target_ends_an_earlier_pages_stream_even_when_it_is_none() {
@@ -2290,34 +2302,53 @@ pub(crate) mod tests {
         });
     }
 
-    /// Peers comes after Dashboard (M4.5), so the tabs after it moved one number on.
+    /// Simplify: the shortcuts follow the sidebar, the overview and the Compare page and
+    /// then the node's tabs; Grafana and Settings, at the sidebar's foot, have none.
     #[test]
-    fn tabs_are_numbered_in_order() {
-        let numbers: Vec<(Tab, usize)> = Tab::ALL.map(|tab| (tab, tab.number())).to_vec();
+    fn tabs_are_numbered_in_the_sidebars_order() {
+        let numbers: Vec<(Tab, Option<usize>)> =
+            Tab::SHORTCUTS.map(|tab| (tab, tab.number())).to_vec();
         assert_eq!(
             numbers,
             [
-                (Tab::Dashboard, 1),
-                (Tab::Peers, 2),
-                (Tab::Logs, 3),
-                (Tab::Grafana, 4),
-                (Tab::Configure, 5),
-                (Tab::Docs, 6),
-                (Tab::NodeSettings, 7),
-                (Tab::Settings, 8)
+                (Tab::Overview, Some(1)),
+                (Tab::Performance, Some(2)),
+                (Tab::Dashboard, Some(3)),
+                (Tab::Peers, Some(4)),
+                (Tab::Logs, Some(5)),
+                (Tab::Docs, Some(6)),
+                (Tab::NodeSettings, Some(7)),
             ]
         );
+        assert_eq!(Tab::Grafana.number(), None);
+        assert_eq!(Tab::Settings.number(), None);
         assert!(Tab::Peers.is_node_tab(), "it compares the selected node");
         assert_eq!(Tab::Peers.label(), "Peers");
+        // The node's own Settings tab and Zeal's settings are told apart by name.
+        assert_eq!(Tab::NodeSettings.label(), "Settings");
+        assert_eq!(Tab::Settings.label(), "Zeal settings");
     }
+
+    /// Every page.
+    const EVERY: [Tab; 9] = [
+        Tab::Overview,
+        Tab::Performance,
+        Tab::Dashboard,
+        Tab::Peers,
+        Tab::Logs,
+        Tab::Grafana,
+        Tab::Docs,
+        Tab::NodeSettings,
+        Tab::Settings,
+    ];
 
     #[test]
     fn ids_link_each_tab_to_its_page() {
-        for tab in Tab::ALL {
-            assert_eq!(
-                tab.slug(),
-                tab.label().to_ascii_lowercase().replace(' ', "-")
-            );
+        let mut slugs: Vec<&str> = EVERY.iter().map(|tab| tab.slug()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), EVERY.len(), "every page has an id of its own");
+        for tab in EVERY {
             assert_eq!(tab.button_id(), format!("tab-{}", tab.slug()));
             assert_eq!(tab.page_id(), format!("page-{}", tab.slug()));
         }
@@ -2327,28 +2358,17 @@ pub(crate) mod tests {
         assert_eq!(Tab::Docs.page_id(), "page-docs");
     }
 
-    /// M3 §2.7: a page with an unsaved draft (Configure's config, the Settings and Node
-    /// settings forms) stays mounted, so its draft survives a switch of tabs; every other page
+    /// M3 §2.7: a page with an unsaved draft (the node's Settings with its config draft, and
+    /// Zeal settings) stays mounted, so its draft survives a switch of tabs; every other page
     /// exists only while it is the one on screen.
     #[test]
     fn pages_with_drafts_stay_mounted_and_others_only_when_shown() {
-        let every = [
-            Tab::Overview,
-            Tab::Performance,
-            Tab::Dashboard,
-            Tab::Peers,
-            Tab::Logs,
-            Tab::Grafana,
-            Tab::Configure,
-            Tab::Docs,
-            Tab::NodeSettings,
-            Tab::Settings,
-        ];
+        let every = EVERY;
         let kept: Vec<Tab> = every
             .into_iter()
             .filter(|tab| tab.stays_mounted())
             .collect();
-        assert_eq!(kept, [Tab::Configure, Tab::NodeSettings, Tab::Settings]);
+        assert_eq!(kept, [Tab::NodeSettings, Tab::Settings]);
         for shown in every {
             for tab in every {
                 assert_eq!(
@@ -2362,111 +2382,101 @@ pub(crate) mod tests {
             !Tab::Grafana.mounted(Tab::Dashboard),
             "its frame goes with it"
         );
-        assert!(Tab::Configure.mounted(Tab::Logs), "its draft stays");
+        assert!(Tab::NodeSettings.mounted(Tab::Logs), "its draft stays");
     }
 
     #[test]
     fn shortcuts_map_digits_to_tabs() {
-        let shortcut = |key, code| Tab::from_shortcut(key, code, 1, Backend::Tauri);
-        assert_eq!(shortcut("1", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(shortcut("2", "Digit2"), Some(Tab::Peers));
-        assert_eq!(shortcut("4", "Digit4"), Some(Tab::Grafana));
+        let shortcut = |key, code| Tab::from_shortcut(key, code, 2, 2, Backend::Tauri);
+        assert_eq!(shortcut("1", "Digit1"), Some(Tab::Overview));
+        assert_eq!(shortcut("2", "Digit2"), Some(Tab::Performance));
+        assert_eq!(shortcut("3", "Digit3"), Some(Tab::Dashboard));
         assert_eq!(shortcut("6", "Digit6"), Some(Tab::Docs));
         assert_eq!(shortcut("7", "Digit7"), Some(Tab::NodeSettings));
-        assert_eq!(shortcut("8", "Digit8"), Some(Tab::Settings));
+        assert_eq!(shortcut("8", "Digit8"), None);
         // Layouts where Ctrl changes the key: the code still names the digit.
-        assert_eq!(shortcut("&", "Digit1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("&", "Digit1"), Some(Tab::Overview));
         assert_eq!(shortcut("0", "Digit0"), None);
         assert_eq!(shortcut("9", "Digit9"), None);
         assert_eq!(shortcut("a", "KeyA"), None);
         assert_eq!(shortcut("Enter", "Enter"), None);
-        assert_eq!(shortcut("1", "Numpad1"), Some(Tab::Dashboard));
+        assert_eq!(shortcut("1", "Numpad1"), Some(Tab::Overview));
     }
 
-    /// M8: the website has no Grafana or Docs page, so their tabs and shortcuts are gone there,
-    /// and the other tabs keep their numbers.
+    /// M8: the website has no Grafana or Docs page, so their items and shortcuts are gone there,
+    /// and the other pages keep their numbers.
     #[test]
     fn the_website_has_no_grafana_or_docs() {
-        for tab in Tab::ALL {
+        for tab in EVERY {
             assert!(tab.visible(Backend::Tauri), "{tab:?}");
             assert!(tab.visible(Backend::Mock), "{tab:?}");
             let web = !matches!(tab, Tab::Grafana | Tab::Docs);
             assert_eq!(tab.visible(Backend::Web), web, "{tab:?}");
         }
-        let web = |key: &str| Tab::from_shortcut(key, "", 1, Backend::Web);
+        let web = |key: &str| Tab::from_shortcut(key, "", 2, 2, Backend::Web);
         let shown: Vec<_> = (1..=8).filter_map(|n: u8| web(&n.to_string())).collect();
         assert_eq!(
             shown,
             [
+                Tab::Overview,
+                Tab::Performance,
                 Tab::Dashboard,
                 Tab::Peers,
                 Tab::Logs,
-                Tab::Configure,
-                Tab::NodeSettings,
-                Tab::Settings
+                Tab::NodeSettings
             ]
         );
-        assert_eq!(web("4"), None);
         assert_eq!(web("6"), None);
-        assert_eq!(web("5"), Some(Tab::Configure));
         assert_eq!(
-            Tab::from_shortcut("4", "", 1, Backend::Mock),
-            Some(Tab::Grafana)
+            Tab::from_shortcut("6", "", 2, 2, Backend::Mock),
+            Some(Tab::Docs)
         );
+        assert_eq!(Tab::Grafana.or_home(2, 2, Backend::Web), Tab::Overview);
     }
 
     /// Review of M8 S10: a website whose server ran no node still opened a node's pages on
-    /// Ctrl+1, 2, 3, 5 or 7, for the placeholder or a node a SIGHUP removed. With no node, a
-    /// node page gives way to the overview and its shortcut changes nothing.
+    /// their shortcuts, for the placeholder or a node a SIGHUP removed. With no node, a node
+    /// page gives way to the overview and its shortcut changes nothing.
     #[test]
     fn with_no_node_the_website_shows_no_node_page() {
-        for tab in Tab::NODE.into_iter().chain([Tab::Grafana]) {
-            assert_eq!(tab.or_home(0, Backend::Web), Tab::Overview, "{tab:?}");
+        for tab in Tab::NODE
+            .into_iter()
+            .chain([Tab::Grafana, Tab::Performance])
+        {
+            assert_eq!(tab.or_home(0, 0, Backend::Web), Tab::Overview, "{tab:?}");
         }
-        for tab in [Tab::Overview, Tab::Performance, Tab::Settings] {
-            assert_eq!(tab.or_home(0, Backend::Web), tab, "{tab:?}");
+        for tab in [Tab::Overview, Tab::Settings] {
+            assert_eq!(tab.or_home(0, 0, Backend::Web), tab, "{tab:?}");
         }
         let shown: Vec<_> = (1..=8)
-            .filter_map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 0, Backend::Web))
+            .filter_map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 0, 0, Backend::Web))
             .collect();
-        assert_eq!(shown, [Tab::Settings]);
-        // Otherwise as before: one node has no overview, and every node page is offered.
-        assert_eq!(Tab::Overview.or_home(1, Backend::Web), Tab::Dashboard);
-        assert_eq!(Tab::Docs.or_home(2, Backend::Web), Tab::Dashboard);
-        for tab in Tab::ALL {
-            assert_eq!(tab.or_home(1, Backend::Tauri), tab, "{tab:?}");
-            assert_eq!(tab.or_home(3, Backend::Tauri), tab, "{tab:?}");
-        }
+        assert_eq!(shown, [Tab::Overview]);
     }
 
-    /// M6: the Performance page sits under the overview in the sidebar, outside the tab bar's
-    /// eight, so Ctrl+1–8 keep their pages; like the overview, only a shell with several nodes
-    /// offers it.
+    /// Simplify: one shell for any number of nodes. One node has the overview too, and every
+    /// page but the Compare page, which needs two nodes on the network shown to compare.
     #[test]
-    fn the_performance_page_needs_several_nodes_and_moves_no_shortcut() {
-        let digits = (1..=8)
-            .map(|n: u8| Tab::from_shortcut(&n.to_string(), "", 2, Backend::Tauri))
-            .collect::<Vec<_>>();
-        assert_eq!(digits, Tab::ALL.map(Some));
+    fn one_node_has_every_page_but_the_performance_page() {
+        for tab in EVERY {
+            let one = if tab == Tab::Performance {
+                Tab::Overview
+            } else {
+                tab
+            };
+            assert_eq!(tab.or_home(1, 1, Backend::Tauri), one, "{tab:?}");
+            assert_eq!(tab.or_home(3, 2, Backend::Tauri), tab, "{tab:?}");
+        }
+        // Two nodes, one on each network: nothing to compare on either.
         assert_eq!(
-            Tab::ALL,
-            [
-                Tab::Dashboard,
-                Tab::Peers,
-                Tab::Logs,
-                Tab::Grafana,
-                Tab::Configure,
-                Tab::Docs,
-                Tab::NodeSettings,
-                Tab::Settings
-            ]
+            Tab::Performance.or_home(2, 1, Backend::Tauri),
+            Tab::Overview
         );
-        for tab in Tab::ALL {
-            assert!(tab.offered(false) && tab.offered(true), "{tab:?}");
-        }
-        for tab in [Tab::Overview, Tab::Performance] {
-            assert!(!tab.offered(false) && tab.offered(true), "{tab:?}");
-        }
+        assert_eq!(
+            Tab::from_shortcut("2", "", 1, 1, Backend::Tauri),
+            None,
+            "the Compare page's shortcut changes nothing"
+        );
         assert_eq!(Tab::Performance.page_id(), "page-performance");
     }
 
@@ -2543,6 +2553,7 @@ pub(crate) mod tests {
         let placeholder = NodeState::new_at(node_state::placeholder(), now);
         AppState {
             tab: RwSignal::new(Tab::Dashboard),
+            config_open: RwSignal::new(false),
             docs_section: RwSignal::new(DocsSection::Book),
             nodes: RwSignal::new(vec![placeholder]),
             nodes_loaded: RwSignal::new(false),
@@ -2551,20 +2562,20 @@ pub(crate) mod tests {
             network: RwSignal::new(Network::Mainnet),
             settings: RwSignal::new(None),
             resolved_dark: RwSignal::new(true),
-            preview_theme: RwSignal::new(None),
+            browser_theme: RwSignal::new(None),
             now: RwSignal::new(now),
             shown: RwSignal::new(true),
             woke_at: RwSignal::new(None),
             backend_error: RwSignal::new(None),
             update: RwSignal::new(None),
             update_health: RwSignal::new(None),
-            log_filter_request: RwSignal::new(None),
+            log_request: RwSignal::new(None),
             machine: RwSignal::new(None),
             machine_history: RwSignal::new(MachineHistory::default()),
             memory_carrier: Memo::new(|_| None),
-            add_node: Callback::new(|()| {}),
             herds: RwSignal::new(Vec::new()),
-            overview_group: RwSignal::new(Default::default()),
+            owns: RwSignal::new(FileOwns::default()),
+            compare_group: RwSignal::new(Default::default()),
             shown_calls: Serial::new(),
         }
     }
@@ -2638,6 +2649,7 @@ pub(crate) mod tests {
                     target: None,
                     message: "a warning".into(),
                     dropped: None,
+                    event: None,
                 }],
                 at(3),
             );

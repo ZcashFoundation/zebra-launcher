@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, ExitClass, ExitInfo, Network,
-    NodeInfo, Phase, PortRole,
+    NodeInfo, Phase, PortRole, SupervisorEvent,
 };
 use leptos::prelude::*;
 
@@ -14,7 +14,7 @@ use crate::clock;
 
 /// The config document the mock starts with: what the launcher's minimal managed file looks like.
 pub(super) const SAMPLE_CONFIG: &str = r#"# Managed by Zeal. Keys you add are kept; the RPC, metrics and
-# network keys below are enforced by the launcher.
+# network keys below are enforced by Zeal.
 
 [network]
 network = "Mainnet"
@@ -51,7 +51,7 @@ pub(super) fn minimal_config(info: &NodeInfo, cookie_dir: &str) -> String {
     format!(
         r#"# zebrad configuration managed by Zeal.
 #
-# The launcher keeps network.network, the port of network.listen_addr,
+# Zeal keeps network.network, the port of network.listen_addr,
 # network.cache_dir, rpc.listen_addr, rpc.enable_cookie_auth,
 # rpc.cookie_dir, metrics.endpoint_addr, health.listen_addr,
 # health.enforce_on_test_networks and state.cache_dir up to date.
@@ -126,7 +126,13 @@ pub async fn apply_config(text: String, token: String) -> Result<ApplyOutcome, A
     sleep(2000).await;
     if port_taken {
         let detail = "the RPC port 127.0.0.1:8232 is already in use by another program";
-        mock.note(format!("not starting zebrad: {detail}"));
+        mock.note(
+            format!("not starting zebrad: {detail}"),
+            SupervisorEvent::NotStarted {
+                class: ExitClass::PortInUse,
+                detail: detail.to_owned(),
+            },
+        );
         mock.status.update(|status| {
             status.phase = Phase::Failed {
                 class: ExitClass::PortInUse,

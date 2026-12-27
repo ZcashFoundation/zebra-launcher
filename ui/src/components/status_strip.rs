@@ -1,4 +1,5 @@
-//! The strip under the tabs: zebrad's phase, chain progress and the Start/Stop/Restart buttons.
+//! The strip under the node header: the node's state, height, peers and version, and the
+//! Start/Stop/Restart buttons. The sync progress, mempool and process live on the Dashboard.
 
 use std::time::SystemTime;
 
@@ -9,10 +10,7 @@ use crate::{
     app::{AppState, Tab},
     backend,
     components::node_commands::NodeCommands,
-    format::{
-        self, Controls, controls, exit_class_text, is_synced, named, percent, phase_class,
-        phase_label, sync_percent,
-    },
+    format::{self, Controls, controls, exit_class_text, named, phase_class, phase_label},
     health::rpc_problem_text,
     node_state::NodeState,
     pages::docs::DocsSection,
@@ -197,18 +195,6 @@ pub fn StatusStrip() -> impl IntoView {
             }}
             <dl class="stats">
                 <div>
-                    <dt>"PID"</dt>
-                    <dd>
-                        {move || {
-                            state
-                                .node()
-                                .status
-                                .with(|s| s.pid.map(|pid| pid.to_string()))
-                                .unwrap_or_else(|| "—".into())
-                        }}
-                    </dd>
-                </div>
-                <div>
                     <dt>"Height"</dt>
                     <dd>
                         {stat(|s| {
@@ -217,25 +203,12 @@ pub fn StatusStrip() -> impl IntoView {
                     </dd>
                 </div>
                 <div>
-                    <dt>"Synced"</dt>
-                    <dd>{stat(|s| percent(s.verification_progress))}</dd>
-                </div>
-                <div>
                     <dt>"Peers"</dt>
                     <dd>{stat(|s| s.peers.to_string())}</dd>
                 </div>
                 <div>
-                    <dt>"Mempool"</dt>
-                    <dd>{stat(|s| thousands(s.mempool_transactions))}</dd>
-                </div>
-                <div>
-                    <dt>
-                        {move || {
-                            state
-                                .node()
-                                .info
-                                .with(|info| info.kind.program())
-                        }}
+                    <dt title=move || state.node().info.with(|info| info.kind.program())>
+                        {move || state.node().info.with(|info| info.kind.label())}
                     </dt>
                     <dd>
                         {move || {
@@ -280,31 +253,6 @@ pub fn StatusStrip() -> impl IntoView {
                     </button>
                 </div>
             })}
-            {move || {
-                state
-                    .node()
-                    .stats
-                    .with(|stats| stats.as_ref().map(|stats| stats.verification_progress))
-                    .map(|progress| {
-                        let percent = sync_percent(progress);
-                        view! {
-                            <div
-                                class="sync-bar"
-                                role="progressbar"
-                                aria-label="Chain sync progress"
-                                aria-valuemin="0"
-                                aria-valuemax="100"
-                                aria-valuenow=format!("{percent:.0}")
-                            >
-                                <div
-                                    class="sync-bar-fill"
-                                    class:synced=is_synced(progress)
-                                    style:width=format!("{percent:.2}%")
-                                ></div>
-                            </div>
-                        }
-                    })
-            }}
         </div>
         {move || {
             let node = state.node();
@@ -384,7 +332,7 @@ mod tests {
         };
 
         // Start finds a zebrad from an earlier launcher run and spawns nothing: run 3 stays.
-        let stale = "Could not start zebrad: a zebrad from an earlier launcher run is still \
+        let stale = "Could not start zebrad: a zebrad from an earlier Zeal run is still \
                      running (pid 4242)";
         let start = failed(stale, 3);
         assert_eq!(

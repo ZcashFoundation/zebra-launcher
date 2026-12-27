@@ -88,6 +88,14 @@ fn captions(set: PeerSetKind, sources: &[SetSource]) -> Vec<&'static str> {
     captions
 }
 
+/// The card's one line under the table; [`captions`] are its tooltip.
+fn caption_line(set: PeerSetKind) -> &'static str {
+    match set {
+        PeerSetKind::Connected => "IPs the nodes are connected to · one connection per IP",
+        PeerSetKind::Book { .. } => "IPs in the nodes' address books",
+    }
+}
+
 /// The Overlap card of the report's chosen nodes, or which node to pick.
 #[component]
 pub(super) fn Overlap(page: PeersPage, network: Signal<Network>) -> impl IntoView {
@@ -121,14 +129,17 @@ pub(super) fn Overlap(page: PeersPage, network: Signal<Network>) -> impl IntoVie
         let v2 =
             |(id, ..): &Column| v2_caption(&name(id), AppState::get().find(id).and_then(gauges));
         let v2 = (set == PeerSetKind::Connected).then(|| columns.iter().filter_map(v2));
-        let captions = captions(set, &sources).into_iter().map(String::from);
-        let captions = captions.chain(v2.into_iter().flatten());
+        // One short line, the set's notes in its tooltip; Zakura's v2 counts are figures and stay.
+        let line = caption_line(set);
+        let detail = captions(set, &sources).join(" ");
+        let v2 = v2.into_iter().flatten();
         Some(view! {
             <table class="peers-upset">
                 <thead><tr>{columns.iter().map(head).collect_view()}<th scope="col" colspan="2">"IPs"</th></tr></thead>
                 <tbody>{rows.into_iter().map(row).collect_view()}{rest}</tbody>
             </table>
-            {captions.map(|text| view! { <p class="muted">{text}</p> }).collect_view()}
+            <p class="muted" title=detail>{line}</p>
+            {v2.map(|text| view! { <p class="muted">{text}</p> }).collect_view()}
         }
         .into_any())
     };

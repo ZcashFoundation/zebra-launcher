@@ -62,23 +62,6 @@ impl Sample {
             self.verification_progress,
         )
     }
-
-    /// A counted field's value, for deltas and charts.
-    pub fn get(&self, field: Field) -> u64 {
-        match field {
-            Field::Height => self.height,
-            Field::Peers => u64::from(self.peers),
-            Field::Mempool => self.mempool_transactions,
-        }
-    }
-}
-
-/// The counted fields of a [`Sample`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    Height,
-    Peers,
-    Mempool,
 }
 
 /// A peer list's counts of connected peers by direction, and when the list was asked for.
@@ -229,14 +212,9 @@ impl StatsHistory {
         &window[start..]
     }
 
-    /// Blocks verified per minute between the first and last sample of the window. `None`
-    /// until the window spans [`MIN_RATE_SPAN`].
-    pub fn block_rate(&self, span: Option<Duration>, now: SystemTime) -> Option<f64> {
-        self.block_rate_from(span, None, now)
-    }
-
-    /// [`StatsHistory::block_rate`] over the window's samples at or after `from`: a run's
-    /// pace, not diluted by the downtime before it, when `from` is the run start.
+    /// Blocks verified per minute between the first and last of the window's samples at or
+    /// after `from`: a run's pace, not diluted by the downtime before it, when `from` is the
+    /// run start. `None` until they span [`MIN_RATE_SPAN`].
     pub fn block_rate_from(
         &self,
         span: Option<Duration>,
@@ -281,18 +259,6 @@ impl StatsHistory {
         Duration::try_from_secs_f64(minutes * 60.0).ok()
     }
 
-    /// Newest minus oldest value of `field` in the window; `None` with fewer than two samples.
-    pub fn delta(&self, field: Field, span: Option<Duration>, now: SystemTime) -> Option<i64> {
-        let window = self.window(span, now);
-        let (first, last) = (window.first()?, window.last()?);
-        if window.len() < 2 {
-            return None;
-        }
-        let first = i64::try_from(first.get(field)).unwrap_or(i64::MAX);
-        let last = i64::try_from(last.get(field)).unwrap_or(i64::MAX);
-        Some(last.saturating_sub(first))
-    }
-
     /// When the height last went up: the `at` of the newest sample whose height exceeds its
     /// predecessor's (5 s resolution). `None` while no rise was seen.
     pub fn last_height_change_at(&self) -> Option<SystemTime> {
@@ -300,16 +266,6 @@ impl StatsHistory {
             .windows(2)
             .rev()
             .find(|pair| pair[1].height > pair[0].height)
-            .map(|pair| pair[1].at)
-    }
-
-    /// When `field` last changed: the `at` of the newest sample whose value differs from its
-    /// predecessor's. `None` while it never did.
-    pub fn last_change_at(&self, field: Field) -> Option<SystemTime> {
-        self.samples
-            .windows(2)
-            .rev()
-            .find(|pair| pair[1].get(field) != pair[0].get(field))
             .map(|pair| pair[1].at)
     }
 
@@ -337,41 +293,6 @@ impl StatsHistory {
         at.duration_since(list.at)
             .is_ok_and(|age| age <= PEER_LIST_REACH)
             .then_some((list.inbound, list.outbound))
-    }
-
-    /// Whether the peer lists of the run that began at `from` (every list for `None`) show no
-    /// inbound peer for `span` up to `now`. The lists must cover that time: the newest at most
-    /// [`PEER_LIST_REACH`] before `now`, each at most that long after the one before it, back
-    /// to one at or before `now - span`, and none of them with an inbound peer. One list, lists
-    /// of a shorter time, or lists with a gap between them (the Dashboard was not shown, an ask
-    /// failed) say nothing: inbound peers take minutes to find a node that just started, and
-    /// come and go meanwhile.
-    pub fn no_inbound_over(
-        &self,
-        span: Duration,
-        from: Option<SystemTime>,
-        now: SystemTime,
-    ) -> bool {
-        let Some(cutoff) = now.checked_sub(span) else {
-            return false;
-        };
-        let start = from.map_or(0, |from| self.peer_lists.partition_point(|l| l.at < from));
-        let end = self.peer_lists.partition_point(|l| l.at <= now);
-        let Some(run) = self.peer_lists.get(start..end) else {
-            return false;
-        };
-        let mut later = now;
-        for list in run.iter().rev() {
-            let gap = later.duration_since(list.at).unwrap_or(Duration::ZERO);
-            if gap > PEER_LIST_REACH || list.inbound > 0 {
-                return false;
-            }
-            if list.at <= cutoff {
-                return true;
-            }
-            later = list.at;
-        }
-        false
     }
 }
 
@@ -484,8 +405,7 @@ mod tests {
         }
         let (hour, now) = (Some(Duration::from_secs(3_600)), at(1_200));
         assert_eq!(history.window(hour, now).len(), 2);
-        assert_eq!(history.delta(Field::Height, hour, now), Some(2_000));
-        assert_eq!(history.block_rate(hour, now), Some(400.0));
+        assert_eq!(history.block_rate_from(hour, None, now), Some(400.0));
     }
 
     /// M3 review: the monitor's `getinfo` and `getmempoolinfo` tiers publish their answers with
@@ -567,9 +487,9 @@ mod tests {
             .map(|s| (s.at, s.height))
             .collect();
         assert_eq!(samples, [(at(40), 200)]);
-        assert_eq!(short.block_rate(None, now), None);
+        assert_eq!(short.block_rate_from(None, None, now), None);
         short.push(&stats(70, 230));
-        let rate = short.block_rate(None, at(70)).unwrap();
+        let rate = short.block_rate_from(None, None, at(70)).unwrap();
         assert!((rate - 60.0).abs() < 1e-9, "30 blocks in 30 s: {rate}");
     }
 
@@ -586,11 +506,10 @@ mod tests {
             history.push(&stats(secs, height));
         }
         let rate = history
-            .block_rate(Some(HERO_RATE_WINDOW), at(7200))
+            .block_rate_from(Some(HERO_RATE_WINDOW), None, at(7200))
             .unwrap();
         assert!((rate - 100.0).abs() < 1e-9, "{rate}");
         let top = history.latest().unwrap().height;
-        let hour = Some(Duration::from_secs(3600));
         // The clock steps back 1 h; the node goes on at the same pace.
         let push_from = |history: &mut StatsHistory, from: u64, to: u64| {
             for secs in (from..=to).step_by(6) {
@@ -599,48 +518,32 @@ mod tests {
         };
         push_from(&mut history, 3606, 3606);
         let now = at(3606);
-        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), now), None);
+        assert_eq!(
+            history.block_rate_from(Some(HERO_RATE_WINDOW), None, now),
+            None
+        );
         assert_eq!(
             history.eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now),
             None
         );
-        assert_eq!(history.delta(Field::Height, hour, now), None);
         // Until the samples after the step span MIN_RATE_SPAN.
         push_from(&mut history, 3612, 3630);
-        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), at(3630)), None);
+        assert_eq!(
+            history.block_rate_from(Some(HERO_RATE_WINDOW), None, at(3630)),
+            None
+        );
         push_from(&mut history, 3636, 3636);
         let now = at(3636);
-        let rate = history.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        let rate = history
+            .block_rate_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
         assert!((rate - 100.0).abs() < 1e-9, "{rate}");
-        assert_eq!(history.delta(Field::Height, hour, now), Some(50));
         let remaining = history.latest().unwrap().remaining();
         let eta = history
             .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
             .unwrap();
         let expected = remaining as f64 * 60.0 / 100.0;
         assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
-    }
-
-    /// Review of bugs-deferred row 18's fix: the lists kept that are dated before the first one
-    /// after a step back were asked for before the lists it dropped, so they joined the lists
-    /// after it with no gap. Here the dropped lists had an inbound peer: the lists said 15
-    /// minutes without one after only 10. The lists start again from the step.
-    #[test]
-    fn peer_lists_from_before_a_backward_step_do_not_count() {
-        let mut history = StatsHistory::default();
-        for secs in (0..=600).step_by(15) {
-            let inbound = (450..=600).contains(&secs);
-            history.record_peers(at(secs), &[peer(inbound, None)]);
-        }
-        // The clock steps back 5 min.
-        for secs in (300..=900).step_by(15) {
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(!history.no_inbound_over(NO_INBOUND, None, at(900)));
-        for secs in (915..=1200).step_by(15) {
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(history.no_inbound_over(NO_INBOUND, None, at(1200)));
     }
 
     #[test]
@@ -689,27 +592,27 @@ mod tests {
     #[test]
     fn rate_needs_thirty_seconds() {
         let now = at(100);
-        assert_eq!(history(&[]).block_rate(None, now), None);
-        assert_eq!(history(&[(0, 100)]).block_rate(None, now), None);
+        assert_eq!(history(&[]).block_rate_from(None, None, now), None);
+        assert_eq!(history(&[(0, 100)]).block_rate_from(None, None, now), None);
         assert_eq!(
-            history(&[(0, 100), (25, 200)]).block_rate(None, now),
+            history(&[(0, 100), (25, 200)]).block_rate_from(None, None, now),
             None,
             "25 s is too short"
         );
         let rate = history(&[(0, 100), (30, 130), (60, 190)])
-            .block_rate(None, now)
+            .block_rate_from(None, None, now)
             .unwrap();
         assert!((rate - 90.0).abs() < 1e-9, "90 blocks in a minute: {rate}");
         // Only the window counts.
         let rate = history(&[(0, 0), (30, 1000), (60, 1030), (90, 1090)])
-            .block_rate(Some(Duration::from_secs(60)), at(90))
+            .block_rate_from(Some(Duration::from_secs(60)), None, at(90))
             .unwrap();
         assert!((rate - 90.0).abs() < 1e-9, "{rate}");
         // The hero's window is shorter than the range control's longest and covers a short
         // history whole.
         assert_eq!(HERO_RATE_WINDOW, Duration::from_secs(900));
         let rate = history(&[(0, 100), (30, 130), (60, 190)])
-            .block_rate(Some(HERO_RATE_WINDOW), now)
+            .block_rate_from(Some(HERO_RATE_WINDOW), None, now)
             .unwrap();
         assert!((rate - 90.0).abs() < 1e-9, "{rate}");
     }
@@ -723,7 +626,7 @@ mod tests {
         }
         let now = at(420);
         let span = Some(Duration::from_secs(900));
-        let diluted = history.block_rate(span, now).unwrap();
+        let diluted = history.block_rate_from(span, None, now).unwrap();
         assert!((diluted - 3100.0 / 7.0).abs() < 1e-9, "{diluted}");
         let run = history.block_rate_from(span, Some(at(360)), now).unwrap();
         assert!((run - 3000.0).abs() < 1e-9, "{run}");
@@ -803,7 +706,9 @@ mod tests {
             "1,006 left and growing"
         );
         // The pace shown stays the node's own.
-        let rate = slow.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        let rate = slow
+            .block_rate_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
         assert!((rate - 2.0).abs() < 1e-9, "{rate}");
         // 150 blocks verified and 36 more estimated: 886 left, closing at 7.6 a minute.
         let eta = history(10)
@@ -862,30 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn delta_is_newest_minus_oldest() {
-        let history = history(&[(0, 100), (60, 130), (120, 190)]);
-        let now = at(120);
-        assert_eq!(history.delta(Field::Height, None, now), Some(90));
-        assert_eq!(
-            history.delta(Field::Height, Some(Duration::from_secs(60)), now),
-            Some(60)
-        );
-        assert_eq!(
-            history.delta(Field::Height, Some(Duration::from_secs(10)), now),
-            None,
-            "one sample is no delta"
-        );
-        assert_eq!(history.delta(Field::Mempool, None, now), Some(120));
-        // Peers: 8 + secs % 3, so 8 then 8 then 8 here; make one differ.
-        let mixed = self::history(&[(0, 1), (1, 1), (2, 1)]);
-        assert_eq!(mixed.delta(Field::Peers, None, now), Some(2));
-        assert_eq!(
-            StatsHistory::default().delta(Field::Height, None, now),
-            None
-        );
-    }
-
-    #[test]
     fn behind_is_the_estimate_minus_the_height() {
         let sample = Sample::from_stats(&stats(0, 2_952_680));
         assert_eq!(sample.remaining(), 167_320);
@@ -907,15 +788,6 @@ mod tests {
         // A fall is not a rise, a rise after it is.
         let fell = history(&[(0, 100), (5, 90), (10, 95), (15, 95)]);
         assert_eq!(fell.last_height_change_at(), Some(at(10)));
-        // Any change counts for the general accessor.
-        assert_eq!(fell.last_change_at(Field::Height), Some(at(10)));
-        let mut peers_moved = fell.clone();
-        peers_moved.push(&NodeStats {
-            peers: 30,
-            ..stats(20, 95)
-        });
-        assert_eq!(peers_moved.last_change_at(Field::Peers), Some(at(20)));
-        assert_eq!(peers_moved.last_height_change_at(), Some(at(10)));
         let _ = now;
     }
 
@@ -1001,103 +873,5 @@ mod tests {
             newest.duration_since(at(600)).ok(),
             Some(Duration::from_secs(14_340))
         );
-    }
-
-    /// The caption's "not reachable" rule: no inbound peer over 15 minutes.
-    const NO_INBOUND: Duration = Duration::from_secs(15 * 60);
-
-    /// Bugs-deferred row 19: a node restarted at the tip lists its outbound peers first, and
-    /// inbound peers take minutes to come back. One list without them is no evidence that the
-    /// P2P port is unreachable. Before, `no_inbound_over` said it was from that first list on.
-    #[test]
-    fn one_list_without_inbound_peers_is_not_unreachable() {
-        let mut history = StatsHistory::default();
-        history.push(&stats(0, 3_120_000));
-        history.record_peers(at(0), &outbound(8));
-        assert!(!history.no_inbound_over(NO_INBOUND, Some(at(0)), at(5)));
-        assert!(!history.no_inbound_over(NO_INBOUND, None, at(5)));
-        assert!(!StatsHistory::default().no_inbound_over(NO_INBOUND, None, at(5)));
-    }
-
-    /// Bugs-deferred row 19: the lists must cover the whole span, the Dashboard's asks every
-    /// 60 s from the start of the run.
-    #[test]
-    fn lists_covering_fifteen_minutes_without_inbound_are_unreachable() {
-        let from = Some(at(0));
-        let mut history = StatsHistory::default();
-        for secs in (0..=840).step_by(60) {
-            history.push(&stats(secs, 3_120_000));
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(899)));
-        history.record_peers(at(900), &outbound(8));
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(900)));
-        // A list with an inbound peer in the span says it is reachable, until the lists after
-        // it cover the span again.
-        history.record_peers(at(960), &[peer(true, None)]);
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(960)));
-        for secs in (1020..=1860).step_by(60) {
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1919)));
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(1920)));
-        // Lists that stopped (the Dashboard is not shown) say nothing of the time since.
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(1980)));
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1981)));
-        // A gap between lists is no evidence either: inbound peers may have come and gone.
-        history.record_peers(at(3000), &outbound(8));
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(3000)));
-        // One failed ask leaves two intervals between lists, which still count; two failed
-        // asks in a row do not.
-        let skipping = |missing: &[u64]| {
-            let mut history = StatsHistory::default();
-            for secs in (0..=900).step_by(60).filter(|secs| !missing.contains(secs)) {
-                history.record_peers(at(secs), &outbound(8));
-            }
-            history
-        };
-        assert!(skipping(&[420]).no_inbound_over(NO_INBOUND, from, at(900)));
-        assert!(!skipping(&[420, 480]).no_inbound_over(NO_INBOUND, from, at(900)));
-    }
-
-    /// Review of bugs-deferred row 19's fix: two snapshots 20 minutes apart, the Dashboard
-    /// shown for a minute each time, both without an inbound peer at that moment, are not 15
-    /// minutes without one. Before, the older one "covered" the span and the caption said the
-    /// P2P port was not reachable.
-    #[test]
-    fn two_snapshots_far_apart_are_not_fifteen_minutes_without_inbound() {
-        let from = Some(at(0));
-        let mut history = StatsHistory::default();
-        for secs in (1200..=1260).step_by(60) {
-            history.push(&stats(secs, 3_120_000));
-            history.record_peers(at(secs), &outbound(8));
-        }
-        history.record_peers(at(2400), &outbound(8));
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2400)));
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2410)));
-    }
-
-    /// Bugs-deferred row 19: a node started again has no inbound peers yet, so the lists of the
-    /// run before, however long without them, do not cover its first minutes.
-    #[test]
-    fn lists_from_an_earlier_run_do_not_count() {
-        let mut history = StatsHistory::default();
-        for secs in (0..=1200).step_by(60) {
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(history.no_inbound_over(NO_INBOUND, Some(at(0)), at(1200)));
-        // Restarted at 1210 s.
-        let run = Some(at(1210));
-        history.record_peers(at(1215), &outbound(8));
-        assert!(!history.no_inbound_over(NO_INBOUND, run, at(1220)));
-        assert!(
-            history.no_inbound_over(NO_INBOUND, None, at(1220)),
-            "every list counts without a run start"
-        );
-        for secs in (1275..=2115).step_by(60) {
-            history.record_peers(at(secs), &outbound(8));
-        }
-        assert!(!history.no_inbound_over(NO_INBOUND, run, at(2114)));
-        assert!(history.no_inbound_over(NO_INBOUND, run, at(2115)));
     }
 }

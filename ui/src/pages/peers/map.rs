@@ -42,8 +42,15 @@ const ORIGINS_EVERY: Duration = Duration::from_secs(10);
 /// How long after its first announcement a block still pulses when drawn: Origins adds it 10 to
 /// 20 s after that, and the page asks every 10 s.
 const FRESH: Duration = Duration::from_secs(60);
+/// The one row of the card while Zeal has no GeoIP database, beside its button; [`ABSENT`] is
+/// its tooltip.
+const ABSENT_LINE: &str = "downloads 84 MB";
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs and are never sent anywhere.";
-const NO_CRAWL: &str = "Turn on Network crawling in Settings";
+const NO_CRAWL: &str = "Turn on Network crawling in Zeal settings";
+/// [`NO_CRAWL`] where headless.toml sets crawling.
+const NO_CRAWL_FILE: &str = "Network crawling is off in headless.toml ([map] crawl)";
+/// The collapsed card's row where headless.toml's `[map] geoip` fetches the table itself.
+const GEOIP_FILE: &str = "Map: Zeal downloads the GeoIP table (headless.toml's [map] geoip)";
 const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
 const NOTHING: &str = "No peers to place yet";
 /// The crawl's first pass lasts until its first reprobes, 6 h after crawling started.
@@ -181,8 +188,8 @@ fn geo_line(state: &GeoState) -> (String, Option<(&'static str, GeoCmd)>) {
     };
     match *state {
         GeoState::Absent => (
-            ABSENT.into(),
-            Some(("Show peers on the map", GeoCmd::Fetch)),
+            ABSENT_LINE.into(),
+            Some(("Show peers on a map", GeoCmd::Fetch)),
         ),
         GeoState::Fetching { done, total } => {
             let of = total.map_or(String::new(), |total| format!(" of {}", bytes(total)));
@@ -202,11 +209,13 @@ fn geo_line(state: &GeoState) -> (String, Option<(&'static str, GeoCmd)>) {
     }
 }
 
-/// Why the crawl's toggles are off while a report has no crawl: the setting is off, or it is on
-/// and the network is not Mainnet; on Mainnet the crawl's first view is on its way.
-fn crawl_off(on: bool, network: Network) -> Option<&'static str> {
+/// Why the crawl's toggles are off while a report has no crawl: the setting is off, where
+/// headless.toml sets it when `file`, or it is on and the network is not Mainnet; on Mainnet the
+/// crawl's first view is on its way.
+fn crawl_off(on: bool, file: bool, network: Network) -> Option<&'static str> {
     let other = (network != Network::Mainnet).then_some(ONLY_MAINNET);
-    (!on).then_some(NO_CRAWL).or(other)
+    let off = if file { NO_CRAWL_FILE } else { NO_CRAWL };
+    (!on).then_some(off).or(other)
 }
 
 /// The crawl's lines: paused by the daily budget, waiting for the own nodes, or in its first
@@ -280,6 +289,10 @@ pub(super) fn MapCard(
     let crawl = move || layer.with(|held| Some(held.as_ref()?.1.crawl.as_ref()?.clone()));
     let crawling = move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.crawl.is_some()));
     let (settings, now) = (AppState::get().settings, AppState::get().now);
+    let owns = AppState::get().owns;
+    // Fetch and Cancel write the server's GeoIP table, which a website viewer may not, and which
+    // headless.toml's `[map] geoip` keeps current itself (Cancel would be refused).
+    let may_fetch = move || backend::can_write() && !owns.with(|owns| owns.geoip);
     let on = move || settings.with(|s| s.as_ref().is_some_and(|s| s.crawl_network));
     // The network whose block origins the page shows and asks for every 10 s: each ask is for
     // those added since the last answer.
@@ -412,7 +425,7 @@ pub(super) fn MapCard(
         let geo = layer.with(|held| Some(held.as_ref()?.1.geo.clone()))?;
         let (text, button) = geo_line(&geo);
         // The line before any table tells of a Fetch, which a website viewer does not have.
-        let told = backend::can_write() || geo != GeoState::Absent;
+        let told = may_fetch() || geo != GeoState::Absent;
         // With no size known the bar has no value either, so it runs without one.
         let progress = match geo {
             GeoState::Fetching { done, total } => {
@@ -420,8 +433,7 @@ pub(super) fn MapCard(
             }
             _ => None,
         };
-        // Fetch and Cancel write the server's GeoIP table, which a website viewer may not.
-        let button = button.filter(|_| backend::can_write()).map(|(label, cmd)| {
+        let button = button.filter(|_| may_fetch()).map(|(label, cmd)| {
             view! { <button type="button" on:click=move |_| send(cmd)>{label}</button> }
         });
         let any = (told && !text.is_empty()) || button.is_some();
@@ -446,14 +458,36 @@ pub(super) fn MapCard(
     };
     let month =
         move || layer.with(|held| Some(format!(" · GeoIP {}", held.as_ref()?.1.month.as_ref()?)));
+    // Without a GeoIP database nothing can be placed: the card is one row with its button.
+    let absent =
+        move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.geo == GeoState::Absent));
+    let collapsed = move || {
+        let fetch = may_fetch().then(|| {
+            view! { <button type="button" on:click=move |_| send(GeoCmd::Fetch)>"Show peers on a map"</button> }
+        });
+        let text = if fetch.is_some() {
+            ABSENT_LINE
+        } else if owns.with(|owns| owns.geoip) {
+            GEOIP_FILE
+        } else {
+            "Map: no GeoIP database yet"
+        };
+        view! {
+            <section class="card peers-card map-card map-card-collapsed">
+                <p class="map-state" title=ABSENT>{fetch}" "<span class="muted">{text}</span></p>
+            </section>
+        }
+    };
     view! {
+        <Show when=move || !absent() fallback=collapsed>
         <section class="card peers-card map-card">
             <div class="peers-head">
                 <h2>"Map"</h2>
                 <div class="map-toggles">
                     {toggle("Reachable nodes", reachable)} {toggle("Block origins", origins)}
                     {move || {
-                        let off = (!crawling()).then(|| crawl_off(on(), network.get())).flatten();
+                        let file = owns.with(|owns| owns.crawl);
+                        let off = (!crawling()).then(|| crawl_off(on(), file, network.get())).flatten();
                         off.map(|why| view! { <span class="muted">{why}</span> })
                     }}
                 </div>
@@ -484,6 +518,7 @@ pub(super) fn MapCard(
             {move || crawl().map(|crawl| view! { <p class="map-foot muted">{cost_line(&crawl)}</p> })}
             {move || shown.get()[4].then(|| view! { <BlockList blocks first_by /> })}
         </section>
+        </Show>
     }
 }
 
@@ -709,8 +744,8 @@ mod tests {
         assert_eq!(
             text(GeoState::Absent),
             (
-                ABSENT.into(),
-                Some(("Show peers on the map", GeoCmd::Fetch))
+                ABSENT_LINE.into(),
+                Some(("Show peers on a map", GeoCmd::Fetch))
             )
         );
         assert!(ABSENT.starts_with("Downloads DB-IP City Lite once (84 MB, CC BY 4.0)."));
@@ -753,12 +788,18 @@ mod tests {
             assert_eq!(failed.1, Some(("Retry", GeoCmd::Fetch)));
         }
         assert_eq!(NOTHING, "No peers to place yet");
-        assert_eq!(crawl_off(false, Network::Mainnet), Some(NO_CRAWL));
-        assert_eq!(NO_CRAWL, "Turn on Network crawling in Settings");
-        assert_eq!(crawl_off(true, Network::Testnet), Some(ONLY_MAINNET));
+        assert_eq!(crawl_off(false, false, Network::Mainnet), Some(NO_CRAWL));
+        assert_eq!(NO_CRAWL, "Turn on Network crawling in Zeal settings");
+        // Where headless.toml sets crawling, the hint names the file: Settings cannot change it.
+        assert_eq!(
+            crawl_off(false, true, Network::Mainnet),
+            Some(NO_CRAWL_FILE)
+        );
+        assert!(NO_CRAWL_FILE.contains("headless.toml") && !NO_CRAWL_FILE.contains("Settings"));
+        assert_eq!(crawl_off(true, true, Network::Testnet), Some(ONLY_MAINNET));
         assert_eq!(ONLY_MAINNET, "Network crawling covers Mainnet only");
         assert_eq!(
-            crawl_off(true, Network::Mainnet),
+            crawl_off(true, false, Network::Mainnet),
             None,
             "its first view comes"
         );

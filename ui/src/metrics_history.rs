@@ -107,14 +107,6 @@ impl MetricsHistory {
             .collect()
     }
 
-    /// Newest minus oldest value of the gauge `name` over the window; `None` with fewer than
-    /// two readings.
-    fn gauge_delta(&self, name: &str, span: Option<Duration>, now: SystemTime) -> Option<f64> {
-        let series = self.series(name, span, now);
-        let (first, last) = (series.first()?, series.last()?);
-        (series.len() >= 2).then_some(last.1 - first.1)
-    }
-
     /// The counter `name` over the window: the sum of its rises between consecutive readings
     /// and the time those rises took. A fall (the counter was reset by a restart) is left
     /// out, with its interval, so a rate is never negative. `None` without a pair.
@@ -141,12 +133,6 @@ impl MetricsHistory {
             pairs += 1;
         }
         (pairs > 0).then_some((growth, elapsed))
-    }
-
-    /// Bytes the state database grew by over the window.
-    pub fn disk_delta(&self, span: Option<Duration>, now: SystemTime) -> Option<i64> {
-        self.gauge_delta(names::DISK_BYTES, span, now)
-            .map(|delta| delta.round() as i64)
     }
 
     /// Network bytes per second in and out over the window, skipping counter resets.
@@ -367,7 +353,6 @@ mod tests {
         let times: Vec<_> = history.window(None, now).iter().map(|s| s.at).collect();
         assert_eq!(times, [at(30), at(60)], "only the snapshots after the step");
         assert_eq!(history.disk_bytes(), Some(2100));
-        assert_eq!(history.disk_delta(None, now), Some(100));
         let (rate_in, rate_out) = history.net_rate(None, now).unwrap();
         assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
         assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
@@ -376,11 +361,10 @@ mod tests {
 
     /// Review of bugs-deferred row 16's fix: the wall clock steps back 1 h. The snapshots kept
     /// that are dated before the first one after the step were read more than an hour before
-    /// it, so the pair across the join added an hour of network bytes in 10 s of dates, and the
-    /// disk delta an hour of growth, until the window moved past the
-    /// step. No rate or delta spans the step.
+    /// it, so the pair across the join added an hour of network bytes in 10 s of dates, until
+    /// the window moved past the step. No rate spans the step.
     #[test]
-    fn no_rate_or_delta_spans_a_backward_step() {
+    fn no_rate_spans_a_backward_step() {
         // A snapshot every 30 s: 100 kB/s in, 10 kB/s out, a block and 1 kB of state each.
         let read = |secs: u64, count: u32| {
             let count = f64::from(count);
@@ -397,14 +381,12 @@ mod tests {
         history.push(&read(3630, 241));
         let now = at(3630);
         assert_eq!(history.net_rate(span, now), None);
-        assert_eq!(history.disk_delta(span, now), None);
         history.push(&read(3660, 242));
         history.push(&read(3690, 243));
         let now = at(3690);
         let (rate_in, rate_out) = history.net_rate(span, now).unwrap();
         assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
         assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
-        assert_eq!(history.disk_delta(span, now), Some(2000));
     }
 
     #[test]
@@ -441,28 +423,6 @@ mod tests {
         assert_eq!(history.value_at(names::DISK_BYTES, at(119)), Some(2.0));
         assert_eq!(history.value_at(names::DISK_BYTES, at(500)), Some(4.0));
         assert_eq!(history.value_at("missing", at(500)), None);
-    }
-
-    #[test]
-    fn disk_delta_is_last_minus_first() {
-        let now = at(30);
-        assert_eq!(MetricsHistory::default().disk_delta(None, now), None);
-        assert_eq!(
-            history(&[(0, 100.0, 0.0, 0.0, 0.0)]).disk_delta(None, now),
-            None,
-            "one reading is no delta"
-        );
-        let history = history(&[
-            (0, 100.0, 0.0, 0.0, 0.0),
-            (10, 150.0, 0.0, 0.0, 0.0),
-            (20, 130.0, 0.0, 0.0, 0.0),
-        ]);
-        assert_eq!(history.disk_delta(None, now), Some(30));
-        assert_eq!(
-            history.disk_delta(Some(Duration::from_secs(25)), now),
-            Some(-20)
-        );
-        assert_eq!(history.disk_delta(Some(Duration::from_secs(5)), now), None);
     }
 
     #[test]

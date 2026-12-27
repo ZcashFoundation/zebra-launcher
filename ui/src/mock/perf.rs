@@ -1,8 +1,9 @@
-//! The mock's Performance page (`get_perf_view`): each network with 2 nodes or more (`?herd`)
-//! has a block every 25 s, made up from its seq alone, so that every call agrees on the blocks
-//! it shares with the one before. The baseline is the one Settings name for the network (the
-//! Performance page's picker), else the zebrad node listed first, and a new baseline makes a new
-//! `rev`; Settings' `perf.enabled` is whether the network is measured: while it is off no block
+//! The mock's block timings for the Compare page (`get_perf_view`): each network with 2 nodes or
+//! more whose nodes are at the tip (`?herd&attip`, `?herd&agree`) has a block every 25 s, made
+//! up from its seq alone, so that every call agrees on the blocks it shares with the one before;
+//! without the tip the nodes sync and no block is measured (`None`). The baseline is the one
+//! Settings name for the network (the Compare page's picker), else the zebrad node listed
+//! first, and a new baseline makes a new `rev`; Settings' `perf.enabled` is whether the network is measured: while it is off no block
 //! comes after the one it was turned off at, and the page has another `rev`, as the backend's.
 //! Every node draws its lags and `getblock` times from one distribution, each with its own noise,
 //! and has the same reliability figures, so that no node reads as faster than another (the public
@@ -92,12 +93,17 @@ fn block(seq: u64, nodes: usize) -> Block {
 
 /// A page's `rev`. The blocks follow from their seq alone, so only the node list (the baseline
 /// first, with each node's kind) and measuring change the page otherwise, as the backend's
-/// `Store::changed` notes them.
+/// `Store::changed` notes them. The hash keeps its low 53 bits: the page crosses to the UI as
+/// JSON-compatible JavaScript, where a `u64` above 2^53 - 1 is refused (the backend's `rev`
+/// starts at a clock in ms and counts up, far below that).
 fn rev(ids: &[(NodeId, NodeKind)], measuring: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     (ids, measuring).hash(&mut hasher);
-    hasher.finish()
+    hasher.finish() & MAX_SAFE_INTEGER
 }
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, 2^53 - 1.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The mock's clock in ms since 1970.
 pub(super) fn clock_ms() -> Option<u64> {
@@ -115,10 +121,12 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         .map(|info| (info.id, info.kind))
         .collect();
     ids.sort_by_key(|(_, kind)| *kind != NodeKind::Zebrad);
-    if ids.len() < 2 {
+    let mock = super::mock();
+    // The backend measures only synced nodes: without `?attip` (or `?agree`, `?tip=`) the
+    // herd's nodes sync, and no block is ever measured.
+    if ids.len() < 2 || mock.flags.tip.is_none() {
         return None;
     }
-    let mock = super::mock();
     let perf = mock
         .settings
         .with_untracked(|settings| settings.perf.clone());
@@ -367,5 +375,24 @@ mod tests {
             rev(&[a, node("zakura-b", NodeKind::Zebrad)], true),
         ];
         assert!(!revs.contains(&rev(&two, true)), "{revs:?}");
+    }
+
+    /// The `rev` crosses to the page as a JavaScript number, so it stays at or below 2^53 - 1
+    /// whatever the node list.
+    #[test]
+    fn the_rev_is_a_safe_javascript_integer() {
+        let kinds = [NodeKind::Zebrad, NodeKind::Zakura];
+        for n in 0..64_usize {
+            let ids: Vec<_> = (0..n % 7)
+                .map(|i| {
+                    let id = NodeId::new(format!("node-{n}-{i}")).expect("a valid id");
+                    (id, kinds[(n + i) % 2])
+                })
+                .collect();
+            for measuring in [false, true] {
+                let r = rev(&ids, measuring);
+                assert!(r <= MAX_SAFE_INTEGER, "{n} nodes: {r}");
+            }
+        }
     }
 }

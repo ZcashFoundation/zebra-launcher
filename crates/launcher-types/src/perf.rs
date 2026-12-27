@@ -139,7 +139,9 @@ pub struct MeanDiff {
 pub struct PerfView {
     /// New at each start of the Alerts task, and whenever the page changes other than by a new
     /// record. A client memoizes the page on `rev` and `summary.seq`, and when `rev` changes
-    /// drops its points and asks again with no `since`.
+    /// drops its points and asks again with no `since`. It starts at a clock in ms since 1970
+    /// and counts up by one per change, so it stays below 2^53, the largest integer the page's
+    /// JavaScript holds exactly.
     pub rev: u64,
     /// The status document's figures of the network.
     pub summary: PerfStatus,

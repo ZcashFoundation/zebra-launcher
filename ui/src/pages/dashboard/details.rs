@@ -1,7 +1,8 @@
-//! The details cards (specification 3.11 Node and 3.12 Chain): label and value rows, each
-//! absent when its source is absent, never an em dash. A stopped node keeps its phase, last
-//! exit, restarts and last known version; the chain card keeps the last values, muted. The
-//! sentences are pure functions, tested natively.
+//! The Details disclosure, closed until it is opened: the node's rows and the chain's
+//! (specification 3.11 and 3.12), label and value, each absent when its source is absent,
+//! never an em dash. A stopped node keeps its phase, last exit, restarts and last known
+//! version; the chain's rows keep the last values, muted. The sentences are pure functions,
+//! tested natively.
 
 use std::time::{Duration, SystemTime};
 
@@ -88,7 +89,7 @@ pub fn restarts_text(restarts: u32) -> Option<String> {
 
 /// The Data folder row: the chosen folder, or the launcher's own.
 pub fn data_folder_text(data_dir: Option<&str>) -> String {
-    data_dir.map_or_else(|| "the launcher's data folder".to_owned(), str::to_owned)
+    data_dir.map_or_else(|| "Zeal's data folder".to_owned(), str::to_owned)
 }
 
 /// The Network row: `1.2 MB/s in · 300.0 kB/s out`, from bytes per second.
@@ -231,7 +232,7 @@ pub fn chain_rows(
         });
     }
     if let Some(size) = details.and_then(|details| details.size_on_disk) {
-        rows.push(chain_row("Size on disk", bytes(size)));
+        rows.push(chain_row("Chain size", bytes(size)));
     }
     rows.push(chain_row(
         "Mempool",
@@ -255,7 +256,7 @@ fn note_for<T>(held: Option<(NodeId, T)>, node: &NodeId) -> Option<T> {
     held.and_then(|(about, note)| (about == *node).then_some(note))
 }
 
-/// The Node and Chain cards.
+/// The Details disclosure: the node's rows beside the chain's.
 #[component]
 pub(super) fn Details(dash: Dash) -> impl IntoView {
     let state = dash.state;
@@ -325,7 +326,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             });
             if let Some(version) = version.or(last_version) {
                 rows.push((
-                    status.kind.program(),
+                    status.kind.label(),
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
@@ -403,7 +404,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             }
         } else if let Some(version) = version.or(last_version) {
             rows.push((
-                status.kind.program(),
+                status.kind.label(),
                 view! { <span class="muted">{version}</span> }.into_any(),
             ));
         }
@@ -499,31 +500,31 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
     };
 
     view! {
-        <div class="cards dash-details">
-            <div class="card dash-node">
-                <h3>"Node"</h3>
-                {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
+        <details class="card dash-details">
+            <summary>"Details"</summary>
+            <div class="dash-details-body">
+                <div class="dash-node">
+                    <h4>"Node"</h4>
+                    {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
+                </div>
+                <div class="dash-chain" class:dash-stopped=move || !dash.running()>
+                    <h4>"Chain"</h4>
+                    <Show
+                        when=move || chain.with(|rows| !rows.is_empty())
+                        fallback=move || view! {
+                            <p class="muted">
+                                {move || {
+                                    let kind = state.node().status.with(|status| status.kind);
+                                    named("No data from zebrad's RPC yet.", kind)
+                                }}
+                            </p>
+                        }
+                    >
+                        {chain_view}
+                    </Show>
+                </div>
             </div>
-            <div
-                class="card dash-chain"
-                class:dash-stopped=move || !dash.running()
-            >
-                <h3>"Chain"</h3>
-                <Show
-                    when=move || chain.with(|rows| !rows.is_empty())
-                    fallback=move || view! {
-                        <p class="muted">
-                            {move || {
-                                let kind = state.node().status.with(|status| status.kind);
-                                named("No data from zebrad's RPC yet.", kind)
-                            }}
-                        </p>
-                    }
-                >
-                    {chain_view}
-                </Show>
-            </div>
-        </div>
+        </details>
     }
 }
 
@@ -748,7 +749,7 @@ mod tests {
         );
         assert_eq!(network_text(-1.0, 0.4), "0 bytes/s in · 0 bytes/s out");
         assert_eq!(data_folder_text(Some("/mnt/zebra")), "/mnt/zebra");
-        assert_eq!(data_folder_text(None), "the launcher's data folder");
+        assert_eq!(data_folder_text(None), "Zeal's data folder");
     }
 
     #[test]
@@ -877,7 +878,7 @@ mod tests {
                 ("Headers", "2,952,681"),
                 ("Best block", "0000…a3f1"),
                 ("Difficulty", "118,462,378"),
-                ("Size on disk", "248.3 GB"),
+                ("Chain size", "248.3 GB"),
                 ("Mempool", "24 transactions, 44.4 kB"),
                 ("Chain supply", "21,234,567.89 ZEC"),
                 (

@@ -1,14 +1,14 @@
-//! The dashboard: the gated end-of-support banners, the status card (health verdict and sync
-//! progress), the range row, the six stat tiles, the two charts, the Resources card, the
-//! activity row (recent problems, this run, peers), the node and chain details and the Grafana
-//! line, in the page specification's order. The cards live in the `dashboard/` modules; this
-//! file holds the signals they share, the chart data and the page order. Every slot but the
-//! Resources card renders in every state: loading, running, stopped and refetching replace
-//! values in place; the card appears with the node's first sample. While the page shows a
-//! running node in a visible window it asks for the node's peer list every
-//! [`PEERS_INTERVAL`]: nothing else asks for it. While it is on screen in a visible window it
-//! asks for the node's and the computer's series of the stored history every
-//! [`SERIES_INTERVAL`], which its charts and sparklines draw ([`crate::series`]).
+//! The dashboard, one home per figure: the gated end-of-support banners, the status card
+//! (health verdict, the figures line and sync progress), the range row, the Resources card,
+//! the two chain charts, This run with the log's problems line, and the node and chain details
+//! behind one closed disclosure. The cards live in the `dashboard/` modules; this file holds
+//! the signals they share, the chart data and the page order. Every slot but the Resources card
+//! renders in every state: loading, running, stopped and refetching replace values in place;
+//! the card appears with the node's first sample. While the page shows a running node in a
+//! visible window it asks for the node's peer list every [`PEERS_INTERVAL`], which the Peers
+//! chart's table splits by direction. While it is on screen in a visible window it asks for
+//! the node's and the computer's series of the stored history every [`SERIES_INTERVAL`], which
+//! its charts draw ([`crate::series`]).
 
 mod activity;
 mod details;
@@ -19,8 +19,8 @@ pub(crate) mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, NodeKind, PeerInfo,
-    Phase, at_tip_behind, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, PeerInfo, Phase,
+    at_tip_behind, eos_within,
     history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
@@ -29,20 +29,18 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api,
     app::{AppState, Tab},
-    backend,
-    charts::{ChartData, Range, Series, line_chart::LineChart},
+    charts::{ChartData, Range, Series, line_chart::LineChart, widgets::CompactEmpty},
     clock,
     components::{
-        icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
+        icons::{check_icon, clock_icon, cross_icon, warning_icon},
         updates::CheckForUpdate,
     },
-    format::{local_date_short, named, relative},
+    format::{local_date_short, relative},
     health::{
         Action, HealthInput, ResourceInput, Verdict, checkpoint_at_work, eos_advice, health_verdict,
     },
     metrics_history::MetricsHistory,
     node_state::NodeState,
-    pages::overview::AlertList,
     series::{self, DashSeries, Line, Of, SERIES_INTERVAL, span_of},
     stats_history::{Sample, StatsHistory},
 };
@@ -50,22 +48,20 @@ use launcher_types::thousands;
 
 use self::{
     activity::ActivityRow, details::Details, resources::ResourcesCard, status_card::StatusCard,
-    tiles::RangeRow, tiles::Tiles,
+    tiles::RangeRow,
 };
 
 /// How often the Dashboard asks for the shown node's peer list (`get_node_peers`): PeerWatch
 /// answers from the list it polls once a minute, so a shorter interval would bring the same.
 pub(crate) const PEERS_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The icons a state is carried by, beside its word; the status colour sits on the icon. The
-/// info mark explains (nothing to fix) and wears no status colour.
+/// The icons a state is carried by, beside its word; the status colour sits on the icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
     Check,
     Clock,
     Warning,
     Cross,
-    Info,
 }
 
 impl Icon {
@@ -75,18 +71,6 @@ impl Icon {
             Icon::Clock => clock_icon().into_any(),
             Icon::Warning => warning_icon().into_any(),
             Icon::Cross => cross_icon().into_any(),
-            Icon::Info => info_icon().into_any(),
-        }
-    }
-
-    /// The class that colours the icon by what it means, as the insight cards do.
-    pub fn tone_class(self) -> &'static str {
-        match self {
-            Icon::Check => "insight-tone-good",
-            Icon::Clock => "insight-tone-neutral",
-            Icon::Warning => "insight-tone-warning",
-            Icon::Cross => "insight-tone-critical",
-            Icon::Info => "insight-tone-info",
         }
     }
 }
@@ -136,14 +120,14 @@ impl MetricsFacts {
 #[derive(Clone, Copy)]
 pub(crate) struct Dash {
     pub state: AppState,
-    /// The range control's value: it scopes the tile deltas and sparklines and the charts,
-    /// never the hero's pace, the current values, the problems or the peers.
+    /// The range control's value: it scopes the charts, never the sync line's pace, the
+    /// current values or the problems.
     pub range: RwSignal<Range>,
     /// The node's and the computer's series of the stored history over the range's span, which
-    /// the charts and sparklines draw.
+    /// the charts draw.
     pub series: RwSignal<DashSeries>,
     /// The newest numbers: the published stats, or the last sample once zebrad stopped
-    /// publishing, so the hero and tiles keep them.
+    /// publishing, so the status card keeps them.
     pub latest: Memo<Option<Sample>>,
     /// The health verdict, recomputed with every signal it reads.
     pub verdict: Memo<Verdict>,
@@ -151,8 +135,7 @@ pub(crate) struct Dash {
     pub metrics: Memo<Option<MetricsFacts>>,
     /// The details behind the statistics (the best block, the chain's supply and pools): the
     /// published ones, or the node's last ones once zebrad stopped publishing, so the Chain
-    /// card keeps its last values, across switches of tabs too ([`shown_details`]). The peer
-    /// table reads the node's peer list, `state.node().peers`.
+    /// details keep their last values, across switches of tabs too ([`shown_details`]).
     pub details: Memo<Option<NodeDetails>>,
 }
 
@@ -163,11 +146,6 @@ impl Dash {
             .node()
             .status
             .with(|status| status.phase == Phase::Running)
-    }
-
-    /// The range's span, `None` for everything.
-    pub fn span(self) -> Option<Duration> {
-        self.range.get().span()
     }
 }
 
@@ -524,7 +502,7 @@ pub(crate) fn eos_banner_text(
 }
 
 /// What moves the selected node past its end of support: a Zeal update for a bundled zebrad,
-/// Node settings for any other program ([`eos_advice`]).
+/// the node's Settings for any other program ([`eos_advice`]).
 #[component]
 fn EosFix() -> impl IntoView {
     let state = AppState::get();
@@ -532,7 +510,7 @@ fn EosFix() -> impl IntoView {
         Action::CheckForUpdates => view! { <CheckForUpdate /> }.into_any(),
         _ => view! {
             <button type="button" on:click=move |_| state.tab.set(Tab::NodeSettings)>
-                "Open Node settings"
+                "Open Settings"
             </button>
         }
         .into_any(),
@@ -668,18 +646,6 @@ pub(crate) fn all_at_tip(behind: &[series::Point], height: &[series::Point]) -> 
         })
 }
 
-/// The Grafana line's sentence, naming the program of a node of `kind`.
-pub(crate) fn grafana_line_text(has_url: bool, kind: NodeKind) -> String {
-    if has_url {
-        named(
-            "Detailed charts of zebrad's metrics live in the Grafana tab.",
-            kind,
-        )
-    } else {
-        "Grafana is optional: the Grafana tab explains how to run it.".to_owned()
-    }
-}
-
 #[component]
 pub fn Dashboard() -> impl IntoView {
     let state = AppState::get();
@@ -693,7 +659,7 @@ pub fn Dashboard() -> impl IntoView {
             Some((stats.zebrad_version.clone(), stats.eos.clone()?))
         })
     });
-    // Only inside the backend's warning window; outside it the date is a Node details row.
+    // Only inside the backend's warning window; outside it the date is a Details row.
     let eos_soon = Memo::new(move |_| {
         let now = state.now.get();
         eos.with(|eos| {
@@ -741,8 +707,8 @@ pub fn Dashboard() -> impl IntoView {
                     </strong>
                     {move || {
                         state.node().info.with(|info| match info.program.channel() {
-                            Some(_) => "It refuses to run, and restarting cannot help. A launcher update brings a newer zebrad.",
-                            None => "It refuses to run, and restarting cannot help. Pick a newer release or file in Node settings.",
+                            Some(_) => "It refuses to run, and restarting cannot help. A Zeal update brings a newer zebrad.",
+                            None => "It refuses to run, and restarting cannot help. Pick a newer release or file in the node's Settings.",
                         })
                     }}
                 </span>
@@ -820,62 +786,52 @@ pub fn Dashboard() -> impl IntoView {
             .then(|| "At the tip for the whole range".to_owned())
     });
 
-    let has_grafana_url = move || {
-        state.settings.with(|settings| {
-            settings
-                .as_ref()
-                .is_some_and(|settings| settings.grafana_url.is_some())
-        })
-    };
+    // Until both chain charts have two points, one compact line holds their place.
+    let charts_empty = Memo::new(move |_| {
+        behind.with(|data| data.xs.len() < 2) && peers.with(|data| data.xs.len() < 2)
+    });
 
     view! {
         <div class="dashboard">
             {banners}
             <StatusCard dash />
             <RangeRow dash />
-            <Tiles dash />
-            <div class="chart-grid">
-                <LineChart
-                    title="Blocks behind the tip"
-                    subtitle=Signal::derive(move || {
-                        let kind = state.node().status.with(|status| status.kind);
-                        named("zebrad's estimate of the tip minus the verified height, recorded every 10 s", kind)
-                    })
-                    data=behind
-                    table_data=behind_rows
-                    empty=empty(SeriesKind::Behind)
-                    note=at_tip_note
-                    from_zero=true
-                    area=true
-                />
-                <LineChart
-                    title="Peers"
-                    subtitle="Connected peers, recorded every 10 s; the table adds them by direction while this page was shown"
-                    data=peers
-                    table_data=peers_rows
-                    empty=empty(SeriesKind::Peers)
-                    from_zero=true
-                    area=true
-                />
-            </div>
             <ResourcesCard dash />
+            <Show
+                when=move || !charts_empty.get()
+                fallback=move || {
+                    let text = empty(SeriesKind::Behind);
+                    view! {
+                        <CompactEmpty text=Signal::derive(move || {
+                            format!("Blocks behind the tip and peers · {}", text.get())
+                        }) />
+                    }
+                }
+            >
+                <div class="chart-grid">
+                    <LineChart
+                        title="Blocks behind the tip"
+                        subtitle="blocks, every 10 s"
+                        data=behind
+                        table_data=behind_rows
+                        empty=empty(SeriesKind::Behind)
+                        note=at_tip_note
+                        from_zero=true
+                        area=true
+                    />
+                    <LineChart
+                        title="Peers"
+                        subtitle="peers, every 10 s"
+                        data=peers
+                        table_data=peers_rows
+                        empty=empty(SeriesKind::Peers)
+                        from_zero=true
+                        area=true
+                    />
+                </div>
+            </Show>
             <ActivityRow dash />
             <Details dash />
-            // One node has no Overview: its alerts are here.
-            {move || (!state.herd()).then(|| view! { <AlertList /> })}
-            {Tab::Grafana.visible(backend::get()).then(|| view! {
-                <p class="dash-grafana muted">
-                    <span>
-                        {move || {
-                            let kind = state.node().status.with(|status| status.kind);
-                            grafana_line_text(has_grafana_url(), kind)
-                        }}
-                    </span>
-                    <button class="link" on:click=move |_| state.tab.set(Tab::Grafana)>
-                        "Open the Grafana tab"
-                    </button>
-                </p>
-            })}
         </div>
     }
 }
@@ -960,7 +916,7 @@ mod tests {
         let bundled = crate::node_state::placeholder();
         assert_eq!(
             eos_banner_text(&bundled, "7.0.0", &eos, "3 Dec 2026", now),
-            "End of support in 12 days. zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update the launcher before then."
+            "End of support in 12 days. zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update Zeal before then."
         );
         // M4 review: a Zeal update does not move a release or a picked file on.
         let zakura = NodeInfo {
@@ -972,7 +928,7 @@ mod tests {
         };
         assert_eq!(
             eos_banner_text(&zakura, "1.9.0", &eos, "3 Dec 2026", now),
-            "End of support in 12 days. zakurad 1.9.0 stops working at block 3,160,000 (about 3 Dec 2026). Pick a newer release or file in Node settings before then."
+            "End of support in 12 days. zakurad 1.9.0 stops working at block 3,160,000 (about 3 Dec 2026). Pick a newer release or file in the node's Settings before then."
         );
     }
 
@@ -1973,14 +1929,5 @@ mod tests {
             ),
             "Collecting samples… updates every 30 s"
         );
-        assert_eq!(
-            grafana_line_text(true, NodeKind::Zebrad),
-            "Detailed charts of zebrad's metrics live in the Grafana tab."
-        );
-        assert_eq!(
-            grafana_line_text(true, NodeKind::Zakura),
-            "Detailed charts of zakurad's metrics live in the Grafana tab."
-        );
-        assert!(grafana_line_text(false, NodeKind::Zakura).starts_with("Grafana is optional"));
     }
 }

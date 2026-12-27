@@ -17,9 +17,9 @@ use crate::{
     components::{
         ports_editor::{PortsEditor, ports_problem},
         program_picker::{ProgramChoice, ProgramPicker},
-        zebrad_channel::{ZebradChannelChip, availability_note, channel_build, channel_warning},
+        zebrad_channel::{ZebradChannelChip, availability_note, channel_build},
     },
-    pages::settings::{free_space_text, free_space_view},
+    pages::node_settings::fields::{free_space_text, free_space_view},
 };
 
 /// A new node's own folder in the launcher's data folder `base`, `<base>/nodes/<id>`, with the
@@ -141,6 +141,16 @@ fn follow_kind(
     });
 }
 
+/// The first run opens the dialog with the kind and network already chosen, on the details
+/// step. `then` gets the added node's id (the first run removes the Zebra node it set up when
+/// only Zakura was chosen).
+#[derive(Clone, Copy)]
+pub struct AddPreset {
+    pub kind: NodeKind,
+    pub network: Network,
+    pub then: Option<Callback<NodeId>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Kind,
@@ -154,6 +164,8 @@ pub fn AddNode(
     /// What had focus before the dialog opened, taken by the opener before the app behind
     /// the dialog turned inert; focus goes back to it on close.
     return_focus: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
+    /// Read, and cleared, when the dialog opens ([`AddPreset`]).
+    preset: RwSignal<Option<AddPreset>>,
 ) -> impl IntoView {
     let state = AppState::get();
     // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
@@ -174,15 +186,26 @@ pub fn AddNode(
     let error = RwSignal::new(None::<String>);
     // The ids whose folder is in Zeal's data folder, which the backend gives no new node.
     let with_files = RwSignal::new(Vec::<NodeId>::new());
+    // The preset's `then`, for this opening.
+    let then = StoredValue::new(None::<Callback<NodeId>>);
 
     // A fresh dialog each time it opens, on the network the window shows; a closed one reads
     // no releases.
     Effect::new(move |_| {
-        choice.start_over(NodeKind::Zebrad);
-        if open.get() {
-            step.set(Step::Kind);
-            kind.set(NodeKind::Zebrad);
-            network.set(state.network.get_untracked());
+        let opened = open.get();
+        let given = opened.then(|| preset.get_untracked()).flatten();
+        let start = given.map_or(NodeKind::Zebrad, |given| given.kind);
+        choice.start_over(start);
+        then.set_value(given.and_then(|given| given.then));
+        if opened {
+            preset.set(None);
+            step.set(if given.is_some() {
+                Step::Details
+            } else {
+                Step::Kind
+            });
+            kind.set(start);
+            network.set(given.map_or_else(|| state.network.get_untracked(), |given| given.network));
             name_edited.set(false);
             edited_ports.set(None);
             prune.set(false);
@@ -429,6 +452,9 @@ pub fn AddNode(
                     busy.set(false);
                     open.set(false);
                     restore_focus();
+                    if let Some(then) = then.get_value() {
+                        then.run(added.id.clone());
+                    }
                     if start
                         && let Some(node) = node
                         && let Err(failure) = node.start().await
@@ -631,9 +657,6 @@ pub fn AddNode(
                 <dt>"Id"</dt>
                 <dd><code>{info.id.to_string()}</code></dd>
             </dl>
-            {channel
-                .and_then(channel_warning)
-                .map(|warning| view! { <div class="banner banner-warn">{warning}</div> })}
         }
     };
 
@@ -643,7 +666,7 @@ pub fn AddNode(
         Step::Review => review_step().into_any(),
     };
     let title = move || match step.get() {
-        Step::Kind => "Add a node".to_owned(),
+        Step::Kind => "Add node".to_owned(),
         Step::Details => format!("A {} node", kind.get().label()),
         Step::Review => format!("Add {}?", draft.with(|info| info.name.clone())),
     };

@@ -12,7 +12,7 @@ use std::{
 
 use launcher_types::{
     BuildId, ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, NodePort,
-    NodeProgram, Phase, PortRole, StaleProcessInfo, Status, StopReport,
+    NodeProgram, Phase, PortRole, StaleProcessInfo, Status, StopHow, StopReport, SupervisorEvent,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -500,12 +500,15 @@ impl Actor {
             stops,
         };
         if let Some(message) = unopened {
-            actor.push_note(Note {
-                at: SystemTime::now(),
-                level: LogLevel::Warn,
-                target: LAUNCHER_TARGET.to_string(),
-                message,
-            });
+            actor.push_note(
+                Note {
+                    at: SystemTime::now(),
+                    level: LogLevel::Warn,
+                    target: LAUNCHER_TARGET.to_string(),
+                    message,
+                },
+                None,
+            );
         }
         Ok(actor)
     }
@@ -626,7 +629,7 @@ impl Actor {
                         .collect(),
                 );
             }
-            Cmd::Note(note) => self.push_note(note),
+            Cmd::Note(note) => self.push_note(note, None),
             Cmd::SetCommand { program, lease } => match program {
                 Ok((binary, program)) => {
                     self.config.command.binary = binary;
@@ -879,9 +882,10 @@ impl Actor {
         if let Some(path) = &self.config.pidfile {
             let _ = pidfile::remove(path);
         }
-        self.note(format!(
-            "terminated a zebrad left behind by an earlier run (pid {pid})"
-        ));
+        self.note_event(
+            format!("terminated a zebrad left behind by an earlier run (pid {pid})"),
+            SupervisorEvent::StaleTerminated { pid },
+        );
         self.launch(pending.options, pending.start_replies, STALE_PORT_WAIT);
     }
 
@@ -993,7 +997,10 @@ impl Actor {
             // Nothing ran, and the stop sent meanwhile is done: the node stays as it was.
             Some(replies) => {
                 let program = self.program();
-                self.note(format!("{what} {program}: {detail}"));
+                self.note_event(
+                    format!("{what} {program}: {detail}"),
+                    SupervisorEvent::NotStarted { class, detail },
+                );
                 for reply in start_replies {
                     let _ = reply.send(Err(SupervisorError::Cancelled));
                 }
@@ -1017,7 +1024,13 @@ impl Actor {
         refused: impl Fn() -> SupervisorError,
     ) {
         let program = self.program();
-        self.note(format!("{what} {program}: {detail}"));
+        self.note_event(
+            format!("{what} {program}: {detail}"),
+            SupervisorEvent::NotStarted {
+                class,
+                detail: detail.clone(),
+            },
+        );
         let info = ExitInfo {
             code: None,
             class,
@@ -1150,7 +1163,10 @@ impl Actor {
             s.ports = ports;
         });
         let program = self.program();
-        self.note(format!("{program} started (pid {pid})"));
+        self.note_event(
+            format!("{program} started (pid {pid})"),
+            SupervisorEvent::Started { pid },
+        );
     }
 
     fn on_stop(&mut self, replies: Vec<oneshot::Sender<()>>) {
@@ -1190,9 +1206,12 @@ impl Actor {
                     let first = run.late_stop.is_none();
                     run.late_stop.get_or_insert_with(Vec::new).extend(replies);
                     if first {
-                        self.note(
+                        self.note_event(
                             "stop requested after zebrad exited; it will not be restarted"
                                 .to_string(),
+                            SupervisorEvent::StopRequested {
+                                how: StopHow::AfterExit,
+                            },
                         );
                     }
                 }
@@ -1204,19 +1223,22 @@ impl Actor {
                     }
                     let mut forced = false;
                     let mut sigterm = false;
-                    let note = match run.handle.request_stop() {
+                    let (note, how) = match run.handle.request_stop() {
                         Ok(StopMethod::Signal) => {
                             sigterm = true;
-                            "stop requested (SIGTERM)".to_string()
+                            ("stop requested (SIGTERM)".to_string(), StopHow::Graceful)
                         }
                         Ok(StopMethod::Terminated) => {
                             forced = true;
-                            "stop requested (terminated: this zebrad cannot stop gracefully on this platform)".to_string()
+                            ("stop requested (terminated: this zebrad cannot stop gracefully on this platform)".to_string(), StopHow::Terminated)
                         }
                         Err(err) => {
                             forced = true;
                             let _ = run.handle.kill();
-                            format!("could not ask zebrad to stop ({err}); killed it")
+                            (
+                                format!("could not ask zebrad to stop ({err}); killed it"),
+                                StopHow::Killed,
+                            )
                         }
                     };
                     let requested = Instant::now();
@@ -1229,7 +1251,7 @@ impl Actor {
                         replies,
                     });
                     self.status.send_modify(|s| s.phase = Phase::Stopping);
-                    self.note(note);
+                    self.note_event(note, SupervisorEvent::StopRequested { how });
                 }
                 RunState::Stopping(stop)
                 | RunState::Exited(Exited {
@@ -1245,9 +1267,12 @@ impl Actor {
                         .get_or_insert_with(Vec::new)
                         .extend(replies);
                     if first {
-                        self.note(
+                        self.note_event(
                             "stop requested after zebrad exited; it will not be restarted"
                                 .to_string(),
+                            SupervisorEvent::StopRequested {
+                                how: StopHow::AfterExit,
+                            },
                         );
                     }
                 }
@@ -1258,7 +1283,10 @@ impl Actor {
         // cancelled above.
         if self.backoff_until.take().is_some() {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
-            self.note("scheduled restart cancelled".to_string());
+            self.note_event(
+                "scheduled restart cancelled".to_string(),
+                SupervisorEvent::RestartCancelled,
+            );
         }
         if self.revive.take().is_some() {
             self.status.send_modify(|s| {
@@ -1319,10 +1347,21 @@ impl Actor {
                     stop.forced = true;
                     let killed = run.handle.kill();
                     let (grace, program) = (self.config.stop_grace, self.program());
-                    self.note(match killed {
-                        Ok(()) => format!("{program} did not stop within {grace:?}; killed it"),
-                        Err(err) => format!("could not kill {program}: {err}"),
-                    });
+                    let (text, event) = match killed {
+                        Ok(()) => (
+                            format!("{program} did not stop within {grace:?}; killed it"),
+                            SupervisorEvent::KilledAfterGrace {
+                                grace_ms: millis(grace),
+                            },
+                        ),
+                        Err(err) => (
+                            format!("could not kill {program}: {err}"),
+                            SupervisorEvent::KillFailed {
+                                error: err.to_string(),
+                            },
+                        ),
+                    };
+                    self.note_event(text, event);
                 }
                 RunState::Exited(exited) if now >= exited.drain_deadline => {
                     self.finalize().await;
@@ -1579,10 +1618,17 @@ impl Actor {
             .code
             .map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
         let program = self.program();
-        self.note(format!(
-            "{program} exited ({code}, {class:?}{})",
-            if requested { ", stop requested" } else { "" }
-        ));
+        self.note_event(
+            format!(
+                "{program} exited ({code}, {class:?}{})",
+                if requested { ", stop requested" } else { "" }
+            ),
+            SupervisorEvent::Exited {
+                code: exit.code,
+                class,
+                requested,
+            },
+        );
 
         // The callers waiting on this run are answered only once the status
         // shows how it ended, so a caller that reads the status after its
@@ -1634,7 +1680,10 @@ impl Actor {
         match self.restarts.on_exit(class, now.into_std()) {
             Decision::GiveUp => {
                 let program = self.program();
-                self.note(format!("not restarting {program} ({class:?})"));
+                self.note_event(
+                    format!("not restarting {program} ({class:?})"),
+                    SupervisorEvent::NotRestarting { class },
+                );
                 let revive_at = self.schedule_revive(class, exited_at);
                 self.status.send_modify(|s| {
                     s.phase = Phase::Failed { class };
@@ -1651,7 +1700,13 @@ impl Actor {
                     }
                 });
                 let program = self.program();
-                self.note(format!("restarting {program} in {delay:?}"));
+                self.note_event(
+                    format!("restarting {program} in {delay:?}"),
+                    SupervisorEvent::Restarting {
+                        delay_ms: millis(delay),
+                        crashes,
+                    },
+                );
             }
         }
         replies.send();
@@ -1689,7 +1744,7 @@ impl Actor {
     /// stamped line and continuation lines, as zebrad's multi-line messages
     /// are: each behind the marker on disk, without timestamp, level or
     /// target in the ring.
-    fn push_note(&mut self, note: Note) {
+    fn push_note(&mut self, note: Note, event: Option<SupervisorEvent>) {
         let timestamp = clock::rfc3339(note.at);
         let mut lines = note
             .message
@@ -1717,6 +1772,7 @@ impl Actor {
             target: Some(note.target),
             message: first.to_string(),
             dropped: None,
+            event,
         }));
         for line in lines {
             self.push_line(LogStream::Launcher, line.to_string());
@@ -1793,12 +1849,20 @@ impl Actor {
     }
 
     fn note(&mut self, text: String) {
-        self.push_note(Note {
-            at: SystemTime::now(),
-            level: LogLevel::Info,
-            target: LAUNCHER_TARGET.to_string(),
-            message: text,
-        });
+        self.note_event(text, None);
+    }
+
+    /// [`Self::note`] with the typed `event` it tells of, for readers that do not parse `text`.
+    fn note_event(&mut self, text: String, event: impl Into<Option<SupervisorEvent>>) {
+        self.push_note(
+            Note {
+                at: SystemTime::now(),
+                level: LogLevel::Info,
+                target: LAUNCHER_TARGET.to_string(),
+                message: text,
+            },
+            event.into(),
+        );
     }
 }
 
@@ -1878,6 +1942,12 @@ async fn first_taken(
             taken => return taken,
         }
     }
+}
+
+/// `duration` in whole milliseconds, for a [`SupervisorEvent`]; saturates at `u64::MAX`, far
+/// past any delay or grace the supervisor uses.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {

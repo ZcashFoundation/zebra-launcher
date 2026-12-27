@@ -1,5 +1,6 @@
-//! The status card: the health verdict with its actions on the left (specification 3.2) and
-//! the sync progress hero on the right (3.3). The verdict itself comes from
+//! The status card: the health verdict with its actions, one line of the node's figures (sync,
+//! peers, uptime, chain size) and the sync progress: a bar while the node is behind, and the
+//! line with the pace, the time left and the last block. The verdict itself comes from
 //! [`crate::health::health_verdict`]; this card maps its level to an icon, a word and a colour
 //! class, and its actions to the backend calls. The pure parts are tested natively.
 
@@ -12,15 +13,16 @@ use crate::{
     api,
     app::Tab,
     backend,
-    charts::{phase_note, sync_summary, widgets::Meter},
+    charts::{phase_note, sync_summary, uptime_text, widgets::Meter},
     clipboard::copy_to_clipboard,
     components::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::{local_when_short, named},
+    format::{bytes, local_when_short, named},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
+    log_view::LogRequest,
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
 };
 use launcher_types::thousands;
@@ -123,19 +125,22 @@ pub fn stage_prefix(
     }
 }
 
-/// The hero's line: the stage words, the summary's own line and the last block's age, with
-/// middle dots between them. A waiting line (no sample yet) stands alone.
+/// The hero's line: the stage words, the percentage while behind the tip (`synced`), the
+/// summary's own line and the last block's age, with middle dots between them. A waiting line
+/// (no sample yet) stands alone.
 pub fn hero_line(
     line: &str,
     waiting: bool,
     stage: Option<&str>,
+    synced: Option<&str>,
     last_block: Option<&str>,
 ) -> String {
     if waiting {
         return line.to_owned();
     }
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(4);
     parts.extend(stage);
+    parts.extend(synced);
     parts.push(line);
     parts.extend(last_block);
     parts.join(" · ")
@@ -153,6 +158,25 @@ pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> O
         )),
         None => full_since.map(|since| format!("Full validation since {since}")),
     }
+}
+
+/// The card's figures line: `8 peers · up 2 h 14 min · chain 245.3 GB`, each part left out
+/// while it is unknown: `peers` and `uptime` while the node runs, `chain` once the metrics or
+/// the RPC gave the state's size. The sync figures are on the hero line, beside the meter.
+pub fn facts_line(peers: Option<u32>, uptime: Option<Duration>, chain: Option<u64>) -> String {
+    let mut parts = Vec::with_capacity(3);
+    match peers {
+        Some(1) => parts.push("1 peer".to_owned()),
+        Some(peers) => parts.push(format!("{peers} peers")),
+        None => {}
+    }
+    if let Some(uptime) = uptime {
+        parts.push(format!("up {}", uptime_text(uptime)));
+    }
+    if let Some(chain) = chain {
+        parts.push(format!("chain {}", bytes(chain)));
+    }
+    parts.join(" · ")
 }
 
 /// Ends `id`'s command in the card's `commands`, with `failure` as its outcome. The card may
@@ -176,12 +200,14 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
     let state = dash.state;
     match &action {
         Action::ShowInLogs(filter) => {
-            state.log_filter_request.set(Some(filter.clone()));
+            state
+                .log_request
+                .set(Some(LogRequest::Text(filter.clone())));
             state.tab.set(Tab::Logs);
             return;
         }
         Action::OpenConfigure => {
-            state.tab.set(Tab::Configure);
+            state.open_config();
             return;
         }
         Action::OpenNodeSettings => {
@@ -320,10 +346,12 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     });
     let line = Memo::new(move |_| {
         hero.with(|hero| {
+            let synced = (!hero.at_tip).then_some(hero.figure.as_str());
             hero_line(
                 &hero.line,
                 hero.waiting,
                 stage.get(),
+                synced,
                 last_block.get().as_deref(),
             )
         })
@@ -350,73 +378,89 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
         full_since.with(|since| verification_note(checkpoint, since.as_deref()))
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
+    // The figures line: peers and uptime while running, the chain's size.
+    let facts = Memo::new(move |_| {
+        let running = dash.running();
+        let peers = dash
+            .latest
+            .get()
+            .filter(|_| running)
+            .map(|sample| sample.peers);
+        let uptime = state
+            .node()
+            .status
+            .with(|status| status.started_at)
+            .filter(|_| running)
+            .map(|started| state.now.get().duration_since(started).unwrap_or_default());
+        let chain = dash
+            .metrics
+            .get()
+            .and_then(|facts| facts.disk_bytes)
+            .or_else(|| dash.details.with(|details| details.as_ref()?.size_on_disk));
+        facts_line(peers, uptime, chain)
+    });
 
     view! {
         <section
             class=move || format!("card dash-status {}", level_class(level.get()))
             aria-label="Status"
         >
-            <div class="dash-verdict">
-                <div class="dash-verdict-head">
-                    // Only the level and the headline are live: the reason counts seconds.
-                    <span class="dash-verdict-state" role="status">
-                        <span class="dash-chip">
-                            {move || level_icon(level.get()).view()}
-                            <strong>{move || chip_word(level.get(), &headline.get())}</strong>
-                        </span>
-                        {move || {
-                            chip_rest(level.get(), &headline.get())
-                                .map(|rest| view! { <span class="dash-verdict-headline">" · " {rest}</span> })
-                        }}
+            <div class="dash-verdict-head">
+                // Only the level and the headline are live: the reason counts seconds.
+                <span class="dash-verdict-state" role="status">
+                    <span class="dash-chip">
+                        {move || level_icon(level.get()).view()}
+                        <strong>{move || chip_word(level.get(), &headline.get())}</strong>
                     </span>
-                    <span class="dash-copy">
-                        <button class="link" type="button" on:click=copy>
-                            "Copy summary"
-                        </button>
-                        <span class="dash-copy-note" role="status">
-                            {move || copied.get().map(|()| "Copied")}
-                        </span>
+                    {move || {
+                        chip_rest(level.get(), &headline.get())
+                            .map(|rest| view! { <span class="dash-verdict-headline">" · " {rest}</span> })
+                    }}
+                </span>
+                <span class="dash-copy">
+                    <button class="link" type="button" on:click=copy>
+                        "Copy summary"
+                    </button>
+                    <span class="dash-copy-note" role="status">
+                        {move || copied.get().map(|()| "Copied")}
                     </span>
-                </div>
+                </span>
+            </div>
+            // A reason that is only the sync figures would repeat the hero line.
+            <Show when=move || verdict.with(|verdict| !verdict.reason_is_sync_figures())>
                 <p class="dash-verdict-reason">
                     {move || verdict.with(|verdict| verdict.reason.clone())}
                 </p>
-                <div class="buttons dash-verdict-actions">
-                    {move || {
-                        actions
-                            .get()
-                            .into_iter()
-                            .map(|action| action_view(dash, action, commands))
-                            .collect_view()
-                    }}
-                </div>
-                {move || {
-                    commands
-                        .with(|commands| commands.outcome(&state.node().id()).cloned())
-                        .map(|text| view! { <p class="error dash-verdict-failure" role="alert">{text}</p> })
-                }}
-            </div>
-            <div class="dash-hero">
-                <div class="dash-hero-head">
-                    <h3 id="dash-hero-label">"Sync progress"</h3>
-                    <span class=move || {
-                        if muted_hero() { "dash-hero-figure muted" } else { "dash-hero-figure" }
-                    }>
-                        {move || hero.with(|hero| hero.figure.clone())}
-                    </span>
-                </div>
+            </Show>
+            <p class="dash-facts" class:muted=move || !dash.running()>{move || facts.get()}</p>
+            // At the tip the bar would be full: the line says so instead.
+            <Show when=move || hero.with(|hero| !hero.at_tip && !hero.waiting)>
                 <Meter
                     fraction=Signal::derive(move || hero.with(|hero| hero.fraction))
                     label="Sync progress"
                 />
-                <p class=move || {
-                    if muted_hero() { "dash-hero-line muted" } else { "dash-hero-line" }
-                }>
-                    {move || hero.with(|hero| hero.at_tip).then(|| Icon::Check.view())}
-                    <span>{move || line.get()}</span>
-                </p>
-                <p class="dash-hero-sub muted">{move || note.get().unwrap_or_default()}</p>
+            </Show>
+            <p class=move || {
+                if muted_hero() { "dash-hero-line muted" } else { "dash-hero-line" }
+            }>
+                {move || hero.with(|hero| hero.at_tip).then(|| Icon::Check.view())}
+                <span>{move || line.get()}</span>
+            </p>
+            {move || note.get().map(|note| view! { <p class="dash-hero-sub muted">{note}</p> })}
+            <div class="buttons dash-verdict-actions">
+                {move || {
+                    actions
+                        .get()
+                        .into_iter()
+                        .map(|action| action_view(dash, action, commands))
+                        .collect_view()
+                }}
             </div>
+            {move || {
+                commands
+                    .with(|commands| commands.outcome(&state.node().id()).cloned())
+                    .map(|text| view! { <p class="error dash-verdict-failure" role="alert">{text}</p> })
+            }}
         </section>
     }
 }
@@ -593,7 +637,13 @@ mod tests {
     #[test]
     fn hero_lines() {
         assert_eq!(
-            hero_line("Waiting for zebrad's RPC…", true, Some("x"), Some("y")),
+            hero_line(
+                "Waiting for zebrad's RPC…",
+                true,
+                Some("x"),
+                Some("z"),
+                Some("y")
+            ),
             "Waiting for zebrad's RPC…"
         );
         assert_eq!(
@@ -601,14 +651,16 @@ mod tests {
                 "2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left",
                 false,
                 None,
+                Some("94.6 %"),
                 Some("last block 5 s ago")
             ),
-            "2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left · last block 5 s ago"
+            "94.6 % · 2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left · last block 5 s ago"
         );
         assert_eq!(
             hero_line(
                 "At the chain tip · height 3,120,012",
                 false,
+                None,
                 None,
                 Some("last block 48 s ago")
             ),
@@ -619,10 +671,30 @@ mod tests {
                 "2,952,680 of 3,120,000 blocks · estimating…",
                 false,
                 Some("Close to the chain tip"),
+                Some("99.9 %"),
                 None
             ),
-            "Close to the chain tip · 2,952,680 of 3,120,000 blocks · estimating…"
+            "Close to the chain tip · 99.9 % · 2,952,680 of 3,120,000 blocks · estimating…"
         );
+    }
+
+    #[test]
+    fn the_facts_line_leaves_out_what_is_unknown() {
+        assert_eq!(
+            facts_line(
+                Some(8),
+                Some(Duration::from_secs(2 * 3600 + 14 * 60)),
+                Some(245_300_000_000)
+            ),
+            "8 peers · up 2 h 14 min · chain 245.3 GB"
+        );
+        // Stopped: only the chain's size.
+        assert_eq!(
+            facts_line(None, None, Some(245_300_000_000)),
+            "chain 245.3 GB"
+        );
+        assert_eq!(facts_line(Some(1), None, None), "1 peer");
+        assert_eq!(facts_line(None, None, None), "");
     }
 
     #[test]

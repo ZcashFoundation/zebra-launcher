@@ -30,7 +30,7 @@ use crate::{
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
     pages::dashboard::tiles::rate_text,
-    stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
+    stats_history::{HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 use launcher_types::thousands;
 
@@ -101,7 +101,7 @@ pub enum Action {
     /// Switch to the Logs page with this text filter (empty: no filter).
     ShowInLogs(String),
     OpenConfigure,
-    /// Node settings, where a node's ports and program change.
+    /// The node's Settings tab, where its ports and program change.
     OpenNodeSettings,
     ResetConfig,
     CheckForUpdates,
@@ -122,8 +122,8 @@ impl Action {
             Action::StartNow => "Start now",
             Action::Restart => "Restart",
             Action::ShowInLogs(_) => "Show in logs",
-            Action::OpenConfigure => "Open Configure",
-            Action::OpenNodeSettings => "Open Node settings",
+            Action::OpenConfigure => "Edit the configuration",
+            Action::OpenNodeSettings => "Open Settings",
             Action::ResetConfig => "Reset the configuration",
             Action::CheckForUpdates => "Check for updates",
             Action::Install => "Install",
@@ -199,13 +199,14 @@ impl Verdict {
     /// The verdict before the launcher's first status arrives: rule 0, no actions. The page
     /// shows it until then; [`health_verdict`] needs a status.
     pub fn connecting() -> Self {
-        Verdict::new(
-            Level::Neutral,
-            0,
-            "Connecting to the launcher…",
-            "",
-            Vec::new(),
-        )
+        Verdict::new(Level::Neutral, 0, "Connecting to Zeal…", "", Vec::new())
+    }
+
+    /// True when the reason is only the sync figures (`94.6 % · 3,747 blocks/min · about
+    /// 44 min left`): rule 13, "Syncing slowly", and rule 17's "Syncing". The Dashboard's status
+    /// card shows those figures beside its meter, so it leaves such a reason out.
+    pub fn reason_is_sync_figures(&self) -> bool {
+        self.rule == 13 || (self.rule == 17 && self.headline == "Syncing")
     }
 
     /// The chip and the headline as one line: `Problem · Sync stalled`, or `Syncing`.
@@ -241,17 +242,17 @@ pub struct HealthInput<'a> {
 
 /// What a node's end of support asks of the user: its program's name, the advice and the
 /// action. A Zeal update moves only a bundled zebrad on; a release or a picked file, of either
-/// kind, is replaced in Node settings.
+/// kind, is replaced in the node's Settings.
 pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
     match info.program.channel() {
         Some(_) => (
             "zebrad",
-            "Update the launcher before then.",
+            "Update Zeal before then.",
             Action::CheckForUpdates,
         ),
         None => (
             info.kind.program(),
-            "Pick a newer release or file in Node settings before then.",
+            "Pick a newer release or file in the node's Settings before then.",
             Action::OpenNodeSettings,
         ),
     }
@@ -310,7 +311,7 @@ fn first_rule(input: &HealthInput<'_>) -> Verdict {
         return Verdict::new(
             Level::Problem,
             1,
-            "Launcher update failed",
+            "Zeal update failed",
             failure.message.clone(),
             actions,
         );
@@ -466,18 +467,10 @@ impl<'a> Facts<'a> {
             .filter(|at| self.this_run(*at))
     }
 
-    /// Since when `field` has not changed in this run, as far as the samples show: its last
-    /// change, or else the run's oldest sample (a lower bound).
-    fn unchanged_since(&self, field: Field) -> Option<SystemTime> {
-        let changed = match field {
-            Field::Height => self.last_block_at(),
-            field => self
-                .input
-                .history
-                .last_change_at(field)
-                .filter(|at| self.this_run(*at)),
-        };
-        changed.or_else(|| {
+    /// Since when the height has not changed in this run, as far as the samples show: its last
+    /// rise, or else the run's oldest sample (a lower bound).
+    fn height_unchanged_since(&self) -> Option<SystemTime> {
+        self.last_block_at().or_else(|| {
             self.input
                 .history
                 .oldest_from(self.started_at())
@@ -488,9 +481,7 @@ impl<'a> Facts<'a> {
     /// How long no new block has arrived: from the samples, or longer when zebrad's own
     /// progress line, newer than the last rise we saw, says so; from the last wake at most.
     fn quiet_for(&self) -> Option<Duration> {
-        let own = self
-            .unchanged_since(Field::Height)
-            .map(|since| self.ago(since));
+        let own = self.height_unchanged_since().map(|since| self.ago(since));
         let rise = self.last_block_at();
         let zebrad = self
             .sync_snapshot()
@@ -649,7 +640,7 @@ impl<'a> Facts<'a> {
                 Action::Start,
                 Action::ShowInLogs(log_filter(detail, "state database")),
             ],
-            // The ports change in Node settings: Configure shows them read-only.
+            // The ports change in the node's Settings; its Advanced section shows them read-only.
             ExitClass::PortInUse => vec![
                 Action::OpenNodeSettings,
                 Action::ShowInLogs(log_filter(detail, "already in use")),
@@ -959,7 +950,7 @@ impl<'a> Facts<'a> {
                 11,
                 "Update installs automatically",
                 format!(
-                    "Launcher {version} installs in {secs} s · the launcher restarts and brings zebrad back"
+                    "Zeal {version} installs in {secs} s · Zeal restarts and brings zebrad back"
                 ),
                 vec![Action::Install, Action::CancelUpdate],
             ));
@@ -1035,7 +1026,7 @@ impl<'a> Facts<'a> {
     }
 
     // Rule 15. Only a crash: the supervisor never retries the other classes, so a run after
-    // one of them was started by the user (or by Configure's rollback), not restarted.
+    // one of them was started by the user (or by the config editor's rollback), not restarted.
     fn restarted_after_crash(&self) -> Option<Verdict> {
         let exit = self.status().last_exit.as_ref()?;
         if exit.requested || exit.class != ExitClass::Crash || self.started_at()? <= exit.at {
@@ -1206,7 +1197,7 @@ fn crashes_text(crashes: u32) -> String {
 /// `pid 4242, /opt/zebrad, from an earlier launcher run`.
 fn stale_text(stale: &StaleProcessInfo) -> String {
     format!(
-        "pid {}, {}, from an earlier launcher run",
+        "pid {}, {}, from an earlier Zeal run",
         stale.pid, stale.binary
     )
 }
@@ -1285,7 +1276,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     let run = input.insights.current_run();
     let mut versions = Vec::new();
     if let Some(update) = input.update {
-        versions.push(format!("launcher {}", update.current_version));
+        versions.push(format!("Zeal {}", update.current_version));
     }
     let zebrad = input
         .stats
@@ -1411,7 +1402,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
     if let Some(disk) = facts.metric_count(names::DISK_BYTES) {
-        lines.push(format!("State on disk: {}", bytes(disk)));
+        lines.push(format!("Chain size: {}", bytes(disk)));
     }
     lines.extend(input.resources.summary_lines(now, status.pid));
 
@@ -1469,7 +1460,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
 
-    let events = input.insights.events(SUMMARY_EVENTS);
+    let events = input.insights.events(SUMMARY_EVENTS, input.status.kind);
     if !events.is_empty() {
         lines.push("This run:".to_owned());
         for event in &events {
@@ -1555,8 +1546,8 @@ mod tests {
         }
         let reads = [
             "Show in logs",
-            "Open Configure",
-            "Open Node settings",
+            "Edit the configuration",
+            "Open Settings",
             "Open the releases page",
         ];
         let writes = [
@@ -1647,6 +1638,7 @@ mod tests {
             target: Some(target.into()),
             message: message.into(),
             dropped: None,
+            event: None,
         }
     }
 
@@ -1984,7 +1976,7 @@ mod tests {
         let verdict = Verdict::connecting();
         assert_eq!(verdict.rule, 0);
         assert_eq!(verdict.level, Level::Neutral);
-        assert_eq!(verdict.title(), "Connecting to the launcher…");
+        assert_eq!(verdict.title(), "Connecting to Zeal…");
         assert!(verdict.actions.is_empty());
     }
 
@@ -1998,7 +1990,7 @@ mod tests {
             health_failure: Some(UpdateHealthFailure {
                 expected_version: "0.3.0".into(),
                 running_version: "0.2.0".into(),
-                message: "The launcher 0.3.0 did not start".into(),
+                message: "Zeal 0.3.0 did not start".into(),
                 recovery: vec![
                     RecoveryAction::OpenLogs,
                     RecoveryAction::ResetConfig,
@@ -2012,8 +2004,8 @@ mod tests {
         });
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (1, Level::Problem));
-        assert_eq!(verdict.headline, "Launcher update failed");
-        assert_eq!(verdict.reason, "The launcher 0.3.0 did not start");
+        assert_eq!(verdict.headline, "Zeal update failed");
+        assert_eq!(verdict.reason, "Zeal 0.3.0 did not start");
         assert_eq!(
             verdict.actions,
             vec![
@@ -2022,7 +2014,7 @@ mod tests {
                 Action::OpenReleases
             ]
         );
-        assert_eq!(verdict.title(), "Problem · Launcher update failed");
+        assert_eq!(verdict.title(), "Problem · Zeal update failed");
     }
 
     /// An update info whose post-update gate failed for the node with `id`.
@@ -2115,7 +2107,7 @@ mod tests {
             (
                 ExitClass::PortInUse,
                 "A port zebrad needs is already in use",
-                // M4 review: Configure shows the ports read-only; Node settings changes them.
+                // M4 review: the config editor shows the ports read-only; Ports changes them.
                 vec![
                     Action::OpenNodeSettings,
                     Action::ShowInLogs(
@@ -2184,7 +2176,7 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!(
             verdict.reason,
-            "pid 999, /opt/zebrad, from an earlier launcher run · exited 5 min ago (code 1)"
+            "pid 999, /opt/zebrad, from an earlier Zeal run · exited 5 min ago (code 1)"
         );
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
         // No exit info at all: how long the phase has lasted.
@@ -2277,7 +2269,7 @@ mod tests {
         assert_eq!(verdict.headline, "An earlier zebrad is still running");
         assert_eq!(
             verdict.reason,
-            "pid 999, /opt/zebrad, from an earlier launcher run"
+            "pid 999, /opt/zebrad, from an earlier Zeal run"
         );
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
     }
@@ -2931,7 +2923,7 @@ mod tests {
         assert_eq!(verdict.headline, "End of support in 2 days");
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 25 Oct 2026). Update the launcher before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 25 Oct 2026). Update Zeal before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
         assert_eq!(verdict.title(), "Attention · End of support in 2 days");
@@ -2952,7 +2944,7 @@ mod tests {
         assert_eq!(verdict.headline, "Update installs automatically");
         assert_eq!(
             verdict.reason,
-            "Launcher 0.3.0 installs in 42 s · the launcher restarts and brings zebrad back"
+            "Zeal 0.3.0 installs in 42 s · Zeal restarts and brings zebrad back"
         );
         assert_eq!(verdict.actions, vec![Action::Install, Action::CancelUpdate]);
         // Ready without a countdown waits for the user: the shell's banner, not the verdict.
@@ -2997,6 +2989,18 @@ mod tests {
         assert_eq!(verdict.headline, "Syncing slowly");
         assert_eq!(verdict.reason, "94.5 % · 96 blocks/min · about 29 h left");
         assert!(verdict.actions.is_empty());
+        assert!(verdict.reason_is_sync_figures());
+    }
+
+    #[test]
+    fn only_the_sync_verdicts_have_the_sync_figures_as_their_reason() {
+        let verdict = Scene::syncing(600).verdict();
+        assert_eq!((verdict.rule, verdict.headline.as_str()), (17, "Syncing"));
+        assert!(verdict.reason_is_sync_figures());
+        let mut stopped = Scene::syncing(600);
+        stopped.status = Status::default();
+        assert!(!stopped.verdict().reason_is_sync_figures());
+        assert!(!Verdict::connecting().reason_is_sync_figures());
     }
 
     #[test]
@@ -3169,7 +3173,7 @@ mod tests {
 
     #[test]
     fn rule_15_not_after_an_exit_that_is_never_retried() {
-        // Configure's rollback after zebrad rejected a new file, or Start pressed after a
+        // The config editor's rollback after zebrad rejected a new file, or Start pressed after a
         // port, lock or spawn failure: the supervisor gave up on that exit and the user
         // started zebrad again. Nothing crashed and nothing restarted on its own.
         for (class, code) in [
@@ -3202,7 +3206,7 @@ mod tests {
         assert_eq!(verdict.headline, "End of support in 12 days");
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update the launcher before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update Zeal before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
         // M4 review: a Zeal update does not move a node on a release or a picked file on.
@@ -3212,7 +3216,7 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in Node settings before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in the node's Settings before then."
         );
         assert_eq!(verdict.actions, vec![Action::OpenNodeSettings]);
         scene.info.program = launcher_types::NodeProgram::Bundled;
@@ -3953,7 +3957,7 @@ mod tests {
             &lines[at - 1..=at + 2],
             [
                 "Mempool: 24 transactions",
-                "Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 GiB · 1 process · Disk 35.0 MB/s read, 95.0 MB/s written",
+                "Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 GiB · 1 process · Disk I/O 35.0 MB/s read, 95.0 MB/s written",
                 "This computer: 8 CPUs, 81 % busy · 16 GiB, 4.7 GiB available · swap 0.3 of 2 GiB",
                 "Ports: RPC 127.0.0.1:8232 · metrics 127.0.0.1:9999",
             ]
@@ -4044,13 +4048,13 @@ mod tests {
 Zeal · 23 Oct, 19:20
 Verdict: Attention · Restarted after a crash
   zebrad crashed 21 min ago · thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:
-Versions: launcher 0.2.0 · zebrad 7.0.0 · chain main
+Versions: Zeal 0.2.0 · zebrad 7.0.0 · chain main
 Phase: Running since 23 Oct, 19:00 (pid 4242)
 Last exit: zebrad crashed (code 101), 23 Oct, 18:59 · thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:
 Sync: 2,951,912 of 3,120,000 · 94.6 % · 96 blocks/min · about 29 h left · last block 23 Oct, 19:20 · checkpoints verified to 2,950,000 · RPC answered 23 Oct, 19:20
 Peers: 12 peers · 11 ready
 Mempool: 24 transactions · 44.4 kB
-State on disk: 312.4 GB
+Chain size: 312.4 GB
 Ports: RPC 127.0.0.1:8232 · metrics 127.0.0.1:9999
 End of support: block 3,160,000, about 2 Dec 2026 (in 40 days)
 Recent problems:

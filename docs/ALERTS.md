@@ -9,7 +9,7 @@ The Alerts task ([below](#the-alerts-task)) runs the rules every 30 s, keeps the
 every alert on disk, and publishes the status document (`crates/launcher-core/src/alerts/status.rs`).
 The Notifier sends them to a webhook, with a heartbeat and a daily digest ([below](#webhook)),
 and the [status server](#status-server) serves the document over HTTP. On the desktop the
-Overview lists the alerts and Settings holds the webhook's settings ([below](#on-the-desktop)).
+Overview's problems strip shows the open alerts and Zeal settings holds the webhook's settings ([below](#on-the-desktop)).
 
 ## An alert
 
@@ -254,17 +254,24 @@ automatic restarts since the digest before. The digest goes only to the webhook.
 
 ## On the desktop
 
-- **Alert list.** The Overview, or with one node, which has no Overview, its Dashboard, lists
-  the status document's alerts about the network it shows,
-  and those about no network (Zeal, a volume), newest first, each with its time; the text
-  starts with the kind and names the node. It asks for the document at once and every 30 s
+- **Problems strip.** The Overview's strip ([MULTI-NODE.md](MULTI-NODE.md#overview)) lists the
+  alerts still open about the network it shows and about no network (Zeal, a volume): a raise
+  whose clear (RECOVERED, CHAIN RESUMED, SPLIT RESOLVED, DISK OK, PEERS OK, SPREAD, REACHABLE)
+  has not followed for the same node, network and volume. Each shows its time, its kind, its
+  node by display name and the rest of its text, where every other node id (a DISK LOW's
+  nodes, a CHAIN SPLIT's sides) is a display name too, as in the herd's split lines; a node
+  removed since keeps its id. The alert's `text` keeps the ids, so the webhook and
+  `events.jsonl` stay stable when a node is renamed. Every alert, newest first, is behind
+  History.
+  It asks for the document at once and every 30 s
   while it is on screen in a visible window, with the `get_status_doc {alerts}` command, which
   answers from the Alerts task's newest document and asks no node.
-- **Settings → Alerts.** The webhook URL and format, the heartbeat URL, the digest, whether
+- **Zeal settings → Alerts.** The webhook URL and format, the heartbeat URL, the digest, whether
   UNREACHABLE is sent (off on the desktop by default), and the status server, off by default,
   with its address (`127.0.0.1:9900` offered), read as Zeal starts. A URL that is not `http://`
   or `https://`, longer than 2 KiB or with whitespace, or an address that does not parse, is
-  marked and Save stays off; `set_settings` refuses the same URLs. The desktop's Settings shows
+  marked and Save stays off; `set_settings` refuses the same URLs. The fields are saved
+  together from the form's sticky bar. The desktop's Zeal settings shows
   the URLs; diagnostics carry only their hashes.
 - **Peers.** The Churn card's caption reads each node's `reachable` and `in` and its network's
   `unreachable` ([PEERS.md](PEERS.md#alerts)).

@@ -5,10 +5,15 @@ covers the listener, the files and their headers). A browser signs in with a tok
 session cookie. An admin session has every control the desktop has, but for what only works on
 the server's own screen: the Grafana and Docs pages, the folder buttons, diagnostics, the
 updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
-says "read-only" beside Sign out, shows its forms read-only, and has no control that changes
-anything ([Commands](#commands)). A server with no node, none yet or none left after a
+says "read-only" beside Sign out, shows its forms read-only (Zeal settings as plain values,
+such as "Network crawling: off" and "Webhook: configured"; a node's Settings tab with its
+fields disabled and no save bar), and has no control that changes
+anything ([Commands](#commands)). The theme is each browser's own, kept in its local storage
+and following `prefers-color-scheme` until one is chosen: admins and viewers both choose it in
+Zeal settings, and the sign-in page wears it too. A server with no node, none yet or none left after a
 reload or a removal (an admin may remove the last node, which the desktop keeps), shows the
-overview, which says so, and no node page.
+overview, which says so, and no node page. The layout is the desktop's, one for any number of
+nodes: the sidebar and the node header ([MULTI-NODE.md](MULTI-NODE.md#layout)).
 
 Zeal serves plain HTTP on loopback only by default. Reach it through an SSH tunnel, or serve it
 to other computers through a reverse proxy that does TLS, on a hostname of its own.
@@ -50,6 +55,10 @@ listens only once `admin_token` is set, and binds at the start: the first token 
 
 The sign-in page sends the token once, only from a secure context (https, or `localhost`), and
 keeps it nowhere but its field. The server never takes a token in a URL: `?token=` is ignored.
+Under its title it says where a token comes from: "Use the admin or viewer token from
+`zeal-headless token`". A first sign-in reads "Sign in to Zeal": without a session the server
+names nothing. When it shows over a page whose session ended, that page was told the server's
+name, and the title gives it: "Sign in to Zeal: bench-1".
 
 | Request | Answer |
 |---|---|
@@ -120,8 +129,8 @@ out.
 
 The interface runs the desktop's commands as `POST /api/v1/invoke/<command>`, with the
 argument object the desktop's interface sends (camelCase keys; others are ignored). Its log
-comes from `log_history` every second, and the node list, statuses, herds and a full tick from
-`web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
+comes from `log_history` every second, and the node list, statuses, herds, a full tick and what
+headless.toml owns from `web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
 the network dropped, or the proxy answers an error) the page says it lost contact since its
 last answer, and holds its clock there, so no node reads "RPC not answering" for the server's
 silence, until an answer comes. A page shown again, or signed in again, holds its clock from the
@@ -137,7 +146,7 @@ show until its first answer, and counts its 15 s from the show.
 They differ from the desktop's in a few ways:
 
 - `get_settings` gives no webhook or heartbeat URL, and `set_settings` keeps the current ones
-  whatever it is sent: they often hold a token. Settings shows the first digits of the
+  whatever it is sent: they often hold a token. Zeal settings shows the first digits of the
   webhook URL's sha256 in their place, or says the server has none, read again each time the
   page comes on screen.
 - `read_config` gives a viewer the file with the value of each credential key (Zakura's
@@ -181,15 +190,31 @@ and its node only, never an argument or a path: `web: s3 admin stop_node node=ze
 
 ### What headless.toml owns
 
-A change to what headless.toml names is refused with 422 and the reason, which the interface
-shows as it shows any error; [HEADLESS.md](HEADLESS.md#the-file-and-launcherjson) has the rules.
+A change to what headless.toml names is refused with 422 and the reason;
+[HEADLESS.md](HEADLESS.md#the-file-and-launcherjson) has the rules. The interface does not send
+one: each `web_poll` answer's `owns` says what the file owns now (launcher-types' `FileOwns`),
+and the pages show it read-only with a "set in headless.toml" tag.
+
+| `owns` key | What the page shows read-only |
+|---|---|
+| `nodes`: the ids of the nodes the file names, or follow mode runs | On the node's Settings: its start when Zeal opens, program, network, data folder (no "Change…") and ports. Remove node is gone; "Delete chain data" stays |
+| `crawl` (`[map] crawl`) | Zeal settings' Network crawling. The Peers map says "Network crawling is off in headless.toml" instead of "Turn on Network crawling in Settings" |
+| `perf` (`[perf]`) | Zeal settings' Measure block arrival, and the Compare page's baseline, as its name. Compare's empty card says "Arrival measuring is off in headless.toml" instead of linking to Zeal settings |
+| `alerts` (`[alerts]`) | The Alerts choices (JSON, digest, UNREACHABLE) |
+| `status_addr` | The status server's address, as one line |
+| `geoip` (`[map] geoip = true` in the file Zeal started with) | The map has no download, update or Cancel button: Zeal keeps the table current itself |
+
+A save sends no change to an owned key, even from a form filled before a reload made it the
+file's: Zeal settings keeps those keys as stored, and node Settings leaves the program, ports,
+network and turning off the start out of `update_node`. Alerts' Save bar goes when the file sets
+both `[alerts]` and `status_addr`.
 
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
 `0.0.0.0` or `[::]` (422): one of the two could not listen there.
 
-Settings' Save reads the settings again first and sends the fields changed on the page over
-them, so a Save from a tab opened earlier does not undo another admin's change or the reloaded
-file's keys.
+Zeal settings reads the settings again before each change it stores (a switch as it changes,
+the Alerts form on Save) and sends only that change over them, so a tab opened earlier does not
+undo another admin's change or the reloaded file's keys.
 
 ### What an admin token can do
 
@@ -282,7 +307,7 @@ server {
 }
 ```
 
-- **Long commands.** A Start or Configure save waits for a release to download and for the
+- **Long commands.** A Start or config save waits for a release to download and for the
   node's RPC; a Stop waits up to the node's stop grace, at most an hour. Caddy waits as long as
   it takes; nginx's `proxy_read_timeout` above covers an hour's grace and a quarter hour's
   download. A proxy that stops waiting answers 504: the page then says the command may still be

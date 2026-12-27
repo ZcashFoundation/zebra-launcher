@@ -16,8 +16,8 @@ describes the code.
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Peers, Logs, Grafana, Configure, Docs, Node         commands,     |
-|   |   settings, Settings                                         tray, updater,    |
+|   |   Overview, Compare, Dashboard, Peers, Logs, Docs,               commands,     |
+|   |   node Settings, Grafana, Zeal settings                      tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
 |  crates/launcher-core  (no Tauri)                                                  |
@@ -77,7 +77,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Crawler, one | a task that follows the Network crawling setting and, while it is on, runs the crawl on the thread `zeal-p2p` (a current-thread runtime, whose one blocking thread `zeal-p2p-dns` resolves the seeders); each change of the setting ends that crawl, so off and on again, however quickly, starts a fresh one, and after a panic it waits for the setting to turn off ([MAP.md](MAP.md#network-crawling)) | in that thread's memory only: the crawl table, the probes and listener connections, the first sightings, and the limits and budgets, all dropped when crawling turns off | `watch<Arc<CrawlView>>`: cells and counts, no IP; each block's first sighting over `mpsc<Heard>` (32), with no IP; `Arc<P2pCounters>`, atomics that outlive the crawl | Origins (the sightings); `get_peers` (the view, on Mainnet's map); the Recorder (the counters' bytes, as Zeal's `ni` and `no`) |
 | Origins, one | a task; not started again after a panic | while crawling is on, Mainnet's blocks (≤ 1,000) with their counts, the `getblock` bucket and the blocks due to be asked again, cleared at each change of the setting: off, or off and on again ([MAP.md](MAP.md#block-origins)) | `watch<Arc<OriginsView>>`: places, countries, tags and counts, no IP; `OriginsView::origins` answers from it with no round trip | `get_origins` |
 | Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history, comparison and perf-record answers | `get_series`, `get_peer_history`, `compare_nodes`, the Alerts task |
-| Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder; `watch<Arc<PerfPages>>`, each network's Performance page, built again with its perf figures ([PERF.md](PERF.md#the-performance-page)) | the app's state (`Zeal::status`, `Zeal::perf`), the Notifier, the status server |
+| Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder; `watch<Arc<PerfPages>>`, each network's Compare page, built again with its perf figures ([PERF.md](PERF.md#the-compare-page)) | the app's state (`Zeal::status`, `Zeal::perf`), the Notifier, the status server |
 | Notifier, one | a task, which starts its actor again from `outbox.json` after a panic and counts the restart for ZEAL ERROR; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
 | Status server, one when on | an accept task that gives each connection one of 16 slots and closes one past them, a task per connection, and a task that turns each status document into JSON once ([ALERTS.md](ALERTS.md#status-server)) | its listener | `GET /status` and `/healthz` | HTTP clients |
 | Website, one when on (`zeal-headless`) | an accept task on `http::serve` that gives each connection one of 64 slots and closes one past them, and logs the refusals' counts once a minute, and a task per connection; a task per command, which keeps its permit until it ends, so a command outlives its client. The accept task ends at SIGTERM or SIGINT, then the writes in flight end, 10 s at most, before the nodes stop ([HEADLESS.md](HEADLESS.md#the-website), [WEB.md](WEB.md)) | its listener; the UI's files, embedded in the binary; the sessions, a `watch` each connection changes with `send_modify`, and the refusals' atomic counts; the commands' permits, a `Semaphore` of 4 reads per role and one of 16 writes, held by each answer's body until hyper has written it | the UI's files and the sessions' cookies | browsers, through a reverse proxy; the tokens from SIGHUP's `watch<Arc<Config>>` |
@@ -435,9 +435,9 @@ The herd adds the `herd` event (one network's `HerdView`, at most once a second 
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `get_status_doc {alerts}` returns the Alerts task's newest status document,
 without its alert list unless `alerts` ([ALERTS.md](ALERTS.md#status-document)).
-`get_perf_view {network, since}` returns the network's Performance page (`perf::PerfView`),
+`get_perf_view {network, since}` returns the network's Compare page (`perf::PerfView`),
 with only the chart points whose `seq` is above `since`, or `null` while the network has no
-perf record; a new `rev` voids the points a client holds ([PERF.md](PERF.md#the-performance-page)).
+perf record; a new `rev` voids the points a client holds ([PERF.md](PERF.md#the-compare-page)).
 `set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
 Zeal (`zeal`) or of the computer (`machine`) from the stored history
@@ -585,8 +585,8 @@ is one stamped line followed by continuation lines, each behind the marker on di
 without timestamp, level or target in the stream, as zebrad's own multi-line messages are.
 
 The updater UI: a header banner while an update is available, downloading, ready, counting
-down (not dismissible) or installing (not dismissible), or failed; Settings → Updates with
-the mode, "Check now" (every mode, Off included), the stale-check warning and the
+down (not dismissible) or installing (not dismissible), or failed; Zeal settings → Zeal updates with
+the mode (stored as it changes), the updater's state in one line, "Check now" (every mode, Off included), the stale-check warning and the
 post-update recovery panel (open logs; reset `zebrad.toml` with `reset_config` while
 zebrad is stopped or failed, with the manual steps as a fallback while it runs, for the
 node that did not come back, `UpdateHealthFailure.node`, else the selected node; the
@@ -735,7 +735,7 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `network.zakura.listen_addr` | Zakura only: `0.0.0.0:<the node's QUIC port>` |
 | `state.storage_mode` | Zakura only: `"pruned"` for a node pruned when it was added, `"archive"` otherwise, so an edit cannot prune a node whose status says it keeps every block |
 
-**Configuration form.** The Configure page shows every key of the bundled zebrad's
+**Configuration form.** The config editor (a node's Settings → Advanced) shows every key of the bundled zebrad's
 `zebrad.toml` as a form beside the file itself (`ui/src/config_form.rs`, schema in
 `ui/src/config_form/schema.rs`: section, kind,
 default, control and a plain-words explanation for the tooltip, derived from zebrad's doc
@@ -743,7 +743,10 @@ comments at the pinned commit). The form reads the file with `toml_edit`, shows 
 value or its default, validates per kind (bounds, loopback addresses, humantime durations,
 peer lists) and renders only the changed keys back into the same document, so comments and
 unknown keys survive and a field reset to its default is removed from the file. Managed
-keys and the keys the launcher forces through environment variables are read-only. The form
+keys and the keys Zeal forces through environment variables are read-only ("Set by Zeal").
+Only Network starts open; the other sections are folded until opened or a filter matches
+them, and each section's `debug_*` keys sit under its own Advanced. A key's TOML path is in
+its (?) tooltip, and a field shows its default and "Reset to default" only once it is set. The form
 and the text view edit one draft; saving goes through `apply_config`, with conflict
 detection and rollback. A unit test pins the schema to the `zebrad generate`
 fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo test -p ui`
@@ -790,7 +793,7 @@ Applying an edit:
    rollback runs before the node list is read, and is logged once the list says which
    node uses the launcher's own files: `runtime::recover_launcher_node`).
 
-`reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
+`reset_config` (Settings → Advanced → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one
 `config::ensure` creates, keeping the old file as `zebrad.toml.before-reset` (only the next
 reset replaces it, so the saves that put settings back keep it), and returns the new
@@ -803,7 +806,7 @@ The new file has the node's own peer cache, and a node that kept its own value i
 
 A bundled zebrad version change is not special-cased: the next start runs the existing
 file against the new zebrad, and a key the new version rejects fails that start as
-`ConfigError`, for the user to fix in Configure. `PortInUse` is not remediated either:
+`ConfigError`, for the user to fix in the config editor. `PortInUse` is not remediated either:
 the start fails, the launcher does not retry, and a node's ports cannot be moved in the
 launcher yet (except with its network), so the user frees the port
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-port-is-already-in-use)). The RPC monitor polls
@@ -1042,7 +1045,7 @@ addresses and agents are never logged: errors are logged by kind, and the actor 
 call run under `panics::catch_expected`, so the panic hook logs no message of theirs.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
-`launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
+`launcher_types::metrics`), publishing
 `watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
 (`launcher_types::metrics`), the ones the UI reads, and their samples as exported
 (`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores), except
@@ -1143,9 +1146,9 @@ Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hou
 most 60 columns, for the `get_peer_history` command. So do comparisons over the block range a
 list of nodes all synced (`RecorderHandle::compare` sends `RecMsg::Compare`), for the
 `compare_nodes` command. `Zeal::recorder` keeps its
-handle. The Dashboard's charts and sparklines read it (below).
+handle. The Dashboard's charts read it (below).
 
-**Dashboard.** The Dashboard's charts and sparklines draw the stored history.
+**Dashboard.** The Dashboard's charts draw the stored history.
 `ui/src/series.rs` keeps what `get_series` gave for the shown node and the computer: CPU,
 memory, read and write rates, height, blocks behind and peers (the count; the directions
 come only from the peer lists). The page asks for them at once and every 30 s while it is
@@ -1159,9 +1162,7 @@ none. A node or range
 picked, or the page shown again, while an ask is out is asked for as soon as that ask
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
-all of the stored history. The Height and Peers tiles' deltas come from it over every
-range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
-of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). A
+all of the stored history. A
 node's heights are only those of its network since it last changed, as the backend serves
 them (docs/RESOURCES.md, "Chart series"). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
@@ -1190,11 +1191,8 @@ rates of CPU and disk I/O, each process's rates and the last run's summary. No r
 over more than 15 s of a run without samples, such as a hidden page's.
 `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
 CPU busy over a span and the episodes of the disk and memory verdicts, which it carries past
-the samples it lets go. The tiles read them over the range the user picks up to 4 h (the
-Mempool sparkline and the Mempool and Disk deltas over All too). A figure from them whose
-samples start after the range does, as in the hours after Zeal or the page starts, says
-since when (`Range::since`: more than a minute late), not `in the last 4 h`; the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
-so they do not move with the range control.
+the samples it lets go. The sync line's rate and ETA use a fixed 15 min window
+(`HERO_RATE_WINDOW`), so they do not move with the range control.
 The four histories keep their samples in the order of their dates, which their windows
 search by, and a sample dated before the newest one kept means the wall clock stepped back
 (an NTP step, a dual-boot computer whose clock keeps local time). Every sample kept was then
@@ -1215,7 +1213,7 @@ so a minute after a step is still one minute.
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
 level (healthy, neutral, attention, urgent, problem), the rule that fired, a headline, a
 reason sentence and the actions that fix it (Start, Stop it and start, Start now, Restart,
-Show in logs with a filter, Open Configure, Open Node settings (a port in use, and the end of
+Show in logs with a filter, Edit the configuration, Open Settings (a port in use, and the end of
 support of a release or a picked file, which a Zeal update does not replace), Reset the
 configuration, Check for updates, Install, Cancel, Open data folder, and the recovery actions
 of a failed launcher update).
@@ -1259,27 +1257,24 @@ the run's events, with absolute local times) from the same input, so it cannot d
 the page.
 
 **Dashboard page.** `ui/src/pages/dashboard.rs` holds the signals the cards share, the
-chart data and the page order; the cards are in `ui/src/pages/dashboard/`. `status_card.rs`
-shows the verdict with its actions and the Copy summary button beside the sync hero
-(figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
-metrics and the log). A node runs for days, so the times that are often from an earlier day
-(full validation since, here, in the Chain card and in This run; the mempool's start in This
+chart data and the page order; the cards are in `ui/src/pages/dashboard/`. The page gives
+each figure one home: the status strip above every node tab has the state, height, peers,
+version and the Start, Stop and Restart buttons; the Dashboard has the rest. `status_card.rs`
+shows the verdict with its actions and the Copy summary button (a reason that is only the
+sync figures, `Verdict::reason_is_sync_figures`, is left out), one figures line (peers and
+uptime while running, the chain's size; `facts_line`), and the sync progress: a meter hidden
+at the tip, and the line with the percentage, blocks, rate, ETA and last block, then
+the checkpoint or full-validation line from the metrics and the log. A node runs for days, so the times that are often from an earlier day
+(full validation since, here, in the Details and in This run; the mempool's start in This
 run; the process table's Started) give their day once it is over: `14:02` on the day itself,
-`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its freshness sentence and the
-six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
-from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
-minute from the heights; `count_change`), the statistics history, the metrics and the free space on
-the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
-warning tone while the verdict's peer or disk rules hold. Before a node's first answer of the
-session, the Disk tile's detail and the Peers card's caption wait for zebrad's metrics or RPC
-only while it starts, runs or waits to restart (`Phase::is_active`); a stopping, stopped or
-failed node's say its phase, as the sync hero does (`charts::idle_note`). The page itself
-mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
+`11 Dec, 14:02` after (`format::local_when_short`). `tiles.rs` holds the range row with its
+freshness sentence, and `rate_text`, the blocks-per-minute figure the sync line and the
+verdict share. The page itself mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
 crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
 tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table
 adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere: lists come
-only while the page is shown) and the peer set's ready and unready counts from the metrics. A
-chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
+only while the page is shown) and the peer set's ready and unready counts from the metrics. Until both have two points, one
+compact line (`CompactEmpty`) holds their place. A chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. The x axis has at most four times on a clean step, from 15 s up to
 52 weeks for the All range's two years of stored history (`charts::time_ticks`); on a chart
@@ -1290,9 +1285,9 @@ are numbers (`ChartData.xs`), Unix seconds or, by its `XKind`, block heights: a 
 has whole heights on its axis, at most four on a 1, 2 or 5 step, or five where four would leave
 one and no scale (`charts::height_ticks`), and writes every height with thousands separators
 (`3,651,200`). `resources.rs` is
-the Resources card under the charts (see
+the Resources card, directly under the status card and the range row (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
-over the last minute and sparklines and three charts of the stored history on the range
+over the last minute and three charts of the stored history on the range
 control (CPU and memory beside the computer's, and disk I/O read and written), the table of
 the node's processes in tree order,
 and a line about the computer's CPUs (busy over the last minute), memory and swap (commit on
@@ -1300,11 +1295,10 @@ Windows, memory pressure on macOS). It stays
 hidden until the node's first sample, a stopped node shows its last run instead of live
 values, and a running node whose sampling stopped after a reader panic says it is not measured until
 the next run; only its Memory tile takes a tone, the warning while the verdict's memory rule
-holds. `activity.rs` is the activity row: Recent problems and This run (views from
-`ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of
-connected peers and the handshake and obsolete-peer counters from the metrics. The table and
-the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
-page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
+holds. `activity.rs` is This run (the view is in `ui/src/components/log_insights.rs`) and one
+line that counts the log's problems, "3 problems · see Logs", which opens the Logs page with
+Problems only (`LogRequest::ProblemsOnly`). The Peers chart's table splits the count by
+direction from `NodeState.peers`, the node's newest peer list: the page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
 once and every 60 s (`PEERS_INTERVAL`) while it is
 the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
 `window_shown`) and the node
@@ -1314,13 +1308,12 @@ time it was asked for. A list that lands once the node no longer runs is
 dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
 first failure of each node's streak shows in the error banner. The node keeps where its asks
 stand (`NodeState.peer_ask`), not the page, so a visit while its ask is out sends no second
-one and a streak's banner shows once, however often the page is left. The caption says the P2P port is not
-reachable only at the tip and when the lists of the run cover the last 15 minutes without
-an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
-statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
-card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
+one and a streak's banner shows once, however often the page is left. `details.rs` holds
+the Details disclosure, closed at first: the node's rows and the chain's, with Copy on the
+best block, from the status, the statistics, the details, the settings, the metrics and the
+log facts. A stopped node's chain rows keep their last details, muted: the node keeps them (`NodeState.last_details`), so they
 outlive the page, which is mounted only while it is shown. Delete node data forgets them,
-with the statistics and metrics histories whose newest values the hero and tiles show
+with the statistics and metrics histories whose newest values the status card shows
 (`NodeState::forget_chain`), and starts the page's series over (above), so the page shows no
 figure of the deleted chain, whether it is on screen when the deletion ends or shown after.
 Every other slot renders in every state: loading, running, stopped and refetching replace values in place.
@@ -1388,9 +1381,11 @@ spawn the status shows (`Status.started_at`) starts a run, its facts afresh, eve
 first lines never came (`Insights::run_spawned`); zebrad's first line of a run, when it
 comes, belongs to the run the status started for it, and while that line has not come,
 the lines from before the run's spawn, which a replay brings, tell nothing of it (an earlier
-run's start line among them counts as an earlier run). The Logs page shows these cards in a
-collapsible analysis panel, with the stage card and the activity chart; the dashboard
-shows the recent problems and This run; picking a problem filters the Logs page to it. The
+run's start line among them counts as an earlier run). The Logs page shows the recent
+problems and the lines per minute in its analysis panel, closed until it is opened and
+remembered per browser (`localStorage`), whose button counts the problems ("Analysis · 3
+problems"); picking a problem filters the list to it. The dashboard shows This run and the
+count of problems, which opens the Logs page with Problems only. The
 list's lines show their time in the browser's zone, as these cards do (`log_view::log_time`);
 the hover title keeps the line's UTC timestamp. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
@@ -1403,30 +1398,29 @@ and a new run carries it on, so a run that ended since the look keeps its proble
 even when its last counts never arrived (ticks coalesce, and none go out while the window is
 hidden); counts that went back, from a new supervisor, are all unseen.
 
-**Run events.** This run lists the newest events of the current run, newest first, from two
-sources (`Insights::events`, `ui/src/insights/events.rs`). The log gives the run's
-milestones (those within 2 s of each other on one row), the first appearance of each ERROR
-and stderr problem, one line per earlier run, and the launcher's own notes since the
-previous run stopped: `launcher_event` reads the supervisor's `zebrad started (pid N)`,
-`stop requested`, `zebrad exited (...)`, `restarting zebrad in` and `not restarting zebrad`
-lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
-a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
+**Run events.** This run lists the newest events of the current run, newest first
+(`Insights::events`, `ui/src/insights/events.rs`). Each happening has one source, so nothing
+is merged or deduplicated. The log gives the run's milestones (those within 2 s of each other
+on one row), the first appearance of each ERROR and stderr problem, one line per earlier run,
+and the supervisor's events since the previous run stopped. Those are typed: each note the
+supervisor writes about a step of a run carries a `SupervisorEvent` in `LogLine::event`
+(`Started`, `NotStarted`, `StopRequested`, `KilledAfterGrace`, `KillFailed`, `Exited`,
+`Restarting`, `NotRestarting`, `RestartCancelled`, `StaleTerminated`), next to the message,
+which is for people and which the UI never parses; `supervisor_event` turns one into a row,
+and an `Exited` event also gives an earlier run its line. The field is absent from every
+other line and from a backend that predates it, which then shows no such rows. The texts
+about a node's runs (its verdict, its exit, its
 timeline, its run's header) are written for zebrad and name a Zakura node's program and file
-through `format::named`, with the node's `kind`. So do these Dashboard texts: the Node card's
-hard-stop row, the Chain card's empty state, the Peers caption, the Disk tile's detail, the
-Blocks behind subtitle, This run's empty state and the Grafana line; and on the Logs page the
-Sync stage card, the startup timeline's empty state and the log list's empty state; and the
-verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The Node
-card's version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
+through `format::named`, with the node's `kind`. So do these Dashboard texts: the Details' hard-stop row and
+the chain rows' empty state, and This run's empty state; on the Logs page the log list's
+empty state; and the verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The
+Details' version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
 `named` must not touch) name the program with `kind.program()`.
-The session gives what the UI observed itself, recorded with
-`Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
-zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration
-changes (`config_outcome_event`, `config_replaced_event`). `merge_events` puts both in one
-list: a session event that repeats a logged one of the same kind within `DEDUPE_WINDOW`
-(120 s; problems must also match in text) is dropped, except for exits and restarts, where
-the session's copy carries the backend's exit time and crash count and the log's copy goes
-instead.
+The session gives only what the log does not tell, recorded with
+`Insights::record_session_event`: a stale zebrad found (`status_events`), the updater's steps
+(`update_events`) and the configuration changes (`config_outcome_event`,
+`config_replaced_event`). Events of one instant keep the order in which `Insights::events`
+lists their sources, which is the order they happen in a run.
 
 **Mock states.** Outside Tauri (`trunk serve`), `ui/src/mock.rs` stands in for the backend
 and the page URL's query picks the state it starts in; the table at the top of that file
@@ -1523,9 +1517,11 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   watch as the `herd` event and answers `get_herd` (`src-tauri/src/bridge.rs`,
   `commands.rs`).
 - **The UI** keeps each network's view (`AppState.herds`). For the network the window shows,
-  the overview starts with the herd's sentence and a line per split (sides, tips, the last
-  common block and both first divergent hashes, cut, and whole in its tooltip and Copy), each
-  counted node's row in the overview's table says where it stands ("agrees"), the network's tab in the
+  the overview's header line says "agree on" the top or the herd's state in a few words, and
+  when the herd asks for attention its sentence and a line per split (sides, tips, the last
+  common block and both first divergent hashes, cut, and whole in its tooltip and Copy) open
+  the problems strip; each counted node's row in the Compare page's Efficiency table says
+  where it stands ("agrees"), the network's tab in the
   sidebar has a check while the nodes agree, a warning mark or a cross for a problem, and a
   node's sidebar item has its state in its title
   (`ui/src/herd_view.rs`, pure and tested natively). The sentence names the top block, so a
@@ -1812,7 +1808,7 @@ For the three-channel work on 2026-11-03: bundle Stable, Beta and Nightly on eve
 despite the installer growth, so channel selection and documentation are fully offline;
 keep Stable as the default, offer Beta only while semver-newer, and warn with the pin
 metadata on prereleases. A node's channel is immutable because newer Zebra databases
-cannot safely be reopened by Stable (since M4, Node settings switches it with that warning). Package each exact commit's mdBook, default config
+cannot safely be reopened by Stable (since M4, the node's Settings switches it with that warning). Package each exact commit's mdBook, default config
 and changes as local resources in a sandboxed, themed asset iframe. Keep the existing
 launcher-version update gate and add per-channel RPC zebrad-version checks. Beta and
 Nightly have manual bump scripts, not a new automatic bumping bot.

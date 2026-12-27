@@ -92,8 +92,8 @@ pub struct NodeState {
     /// and "for N min": kept by [`NodeState::record_status`] for every node, selected or not
     /// ([`next_phase_since`]).
     pub phase_since: RwSignal<SystemTime>,
-    /// Bumped whenever the node's config file was replaced outside the Configure page's own
-    /// save (a `reset_config` from any page), so the Configure page (always mounted) re-reads
+    /// Bumped whenever the node's config file was replaced outside the config editor's own
+    /// save (a `reset_config` from any page), so the config editor (always mounted) re-reads
     /// it.
     pub config_changed: RwSignal<u64>,
     /// Bumped by [`NodeState::forget_chain`], so a Dashboard on screen when Delete node data
@@ -280,8 +280,8 @@ impl NodeState {
             .update(|replaced| *replaced = replaced.wrapping_add(1));
     }
 
-    /// Keeps an event the UI observed, for the dashboard's timeline ([`Insights::events`]
-    /// merges it with what the log says).
+    /// Keeps an event the UI observed that the log does not tell, for the dashboard's timeline
+    /// ([`Insights::events`] lists it with the log's).
     pub fn record_event(&self, event: RunEvent) {
         self.insights
             .update(|insights| insights.record_session_event(event));
@@ -842,6 +842,7 @@ mod tests {
             target: Some("zebrad::components::sync".into()),
             message: format!("line {seq}"),
             dropped: None,
+            event: None,
         }
     }
 

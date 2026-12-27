@@ -1,18 +1,30 @@
 //! The website's sign-in page (docs/WEB.md): one field for a token from `zeal-headless token`,
-//! sent once for a session cookie, and kept only in the field. It names no server: without a
-//! session the server tells nothing. The page reloads after sign-out, and after a sign-in
+//! sent once for a session cookie, and kept only in the field. It names the server only over an
+//! app whose session ended, which was told its name: without a session the server tells
+//! nothing. The page reloads after sign-out, and after a sign-in
 //! unless the app under it carries on with the same session ([`web::resume`]), keeping any
-//! unsaved draft.
+//! unsaved draft. It wears this browser's theme, else the system's ([`theme::init_sign_in`]).
 
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsValue;
 
-use crate::{backend, web};
+use crate::{backend, theme, web};
 
 /// Whether the page may send a token: only in a secure context (https, or this computer through
 /// an SSH tunnel), so a token never crosses a network in clear.
 pub fn may_send_token(is_secure_context: bool) -> bool {
     is_secure_context
+}
+
+/// The one line under the title: where a token comes from, and the command that prints one.
+const TOKEN_HINT: (&str, &str) = ("Use the admin or viewer token from ", "zeal-headless token");
+
+/// The page's title: the server's `name`, when a session told it.
+fn title(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("Sign in to Zeal: {name}"),
+        None => "Sign in to Zeal".to_owned(),
+    }
 }
 
 /// What a sign-in's status, or its failure (`None`), means: `Ok` once the cookie is set. A 403
@@ -30,6 +42,9 @@ fn signed_in(status: Option<u16>) -> Result<(), &'static str> {
 /// The sign-in page, over the app once its session ended, with `note` saying why it shows.
 #[component]
 pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
+    // Without a session there is no app under the page to set the theme.
+    theme::init_sign_in();
+    let title = title(web::server_name().as_deref());
     let token = NodeRef::<leptos::html::Input>::new();
     token.on_load(|input| _ = input.focus());
     let error = RwSignal::new(note);
@@ -62,7 +77,8 @@ pub fn SignIn(note: Option<&'static str>) -> impl IntoView {
         <Show when=move || !done.get()>
             <div class="modal-backdrop">
                 <form class="modal sign-in" role="dialog" aria-modal="true" aria-labelledby="sign-in-title" on:submit=submit>
-                    <h2 id="sign-in-title">"Sign in to Zeal"</h2>
+                    <h2 id="sign-in-title">{title.clone()}</h2>
+                    <p class="muted">{TOKEN_HINT.0}<code>{TOKEN_HINT.1}</code></p>
                     <label>
                         <span>"Token"</span>
                         <input node_ref=token type="password" autocomplete="current-password" />
@@ -106,6 +122,13 @@ mod tests {
     fn a_token_goes_only_over_a_secure_connection() {
         assert!(!may_send_token(false));
         assert!(may_send_token(true));
+    }
+
+    #[test]
+    fn the_title_names_the_server_once_a_session_told_its_name() {
+        assert_eq!(title(Some("bench-1")), "Sign in to Zeal: bench-1");
+        assert_eq!(title(None), "Sign in to Zeal");
+        assert_eq!(TOKEN_HINT.1, "zeal-headless token");
     }
 
     #[test]

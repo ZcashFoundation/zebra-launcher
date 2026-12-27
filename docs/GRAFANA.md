@@ -1,7 +1,7 @@
 # Grafana
 
-The launcher's status strip (phase, height, sync %, peers, mempool, versions, EOS
-countdown) comes from zebrad's RPC and works without Grafana. Grafana is optional: if
+The launcher's status strip (state, height, peers, version) and Dashboard come from zebrad's
+RPC and work without Grafana. Grafana is optional: if
 you run it, the launcher's Grafana tab embeds Zebra's dashboards in an iframe, with a
 dashboard picker, a time range and a refresh interval (see [The Grafana tab](#the-grafana-tab)).
 
@@ -22,9 +22,9 @@ only one):
 | `rpc.enable_cookie_auth` | `true` |
 
 Prometheus only needs the metrics endpoint. The launcher never moves these ports (they are
-read-only in Configure), so the targets in `observability/prometheus.yml` and
+read-only in the config editor), so the targets in `observability/prometheus.yml` and
 `observability/prometheus.linux.yml` always match. A node added later gets ports of its own,
-shown in the add-node dialog and in its Node settings (a Testnet node added beside a Mainnet
+shown in the add-node dialog and in its Settings tab (a Testnet node added beside a Mainnet
 one, for example, has its metrics on `127.0.0.1:19999`); the stack scrapes only the first
 node's.
 
@@ -50,7 +50,7 @@ With a URL set, a toolbar sits above the dashboard:
 | Refresh | Off, every 10 s (default), 30 s or minute: `refresh=…`, left out when off. |
 | Reload | Re-creates the iframe with the same URL. |
 | Open in browser | Opens the saved Grafana URL with the system browser (the backend's `open_path("grafana")`, which fails when no URL is set). |
-| Change | Opens Settings, where the URL lives. |
+| Change | Opens the setup card over the dashboards with the URL filled in, to change it ("Use this Grafana"), keep it (Cancel) or remove it (Disconnect). |
 
 The dashboard, time range and refresh choices are remembered in the webview's local
 storage. The embedded dashboard runs in kiosk mode (`kiosk`: no Grafana menus), and its
@@ -63,10 +63,9 @@ screen; opening the tab again loads it again.
 
 ### The URL
 
-The URL is the "Grafana dashboard URL" field in Settings → Metrics. The setup card writes
-the same field, and the Settings page still accepts, validates and clears it. A URL the
-setup card stores while a Settings edit is pending (an appearance chosen and not saved)
-stays: Settings' Save stores only the fields changed on that page. Three forms
+The URL lives only on this page: the setup card stores it, and "Change" opens the card
+again to edit or disconnect it. The card reads the settings again before it stores the URL,
+so a change made meanwhile elsewhere (another window, Zeal settings) stays. Three forms
 work:
 
 | Form | Example | The tab embeds |
@@ -86,8 +85,7 @@ dropped; trailing slashes do not matter. The rules and their tests live in
   (`frame-src http://127.0.0.1:* http://localhost:*`): scheme `http`, host exactly
   `127.0.0.1` or `localhost`, an optional port from 1 to 65535, and any path, query or
   fragment. `https`, `[::1]`, other loopback addresses such as `127.0.0.2`, user info
-  (`user@`), backslashes and spaces are refused. The Grafana tab, the Settings page and
-  the backend all check it with the same function, `launcher_types::is_loopback_http_url`.
+  (`user@`), backslashes and spaces are refused. The Grafana tab and the backend both check it with the same function, `launcher_types::is_loopback_http_url`.
 - The iframe is sandboxed with `allow-scripts allow-same-origin allow-forms` (Grafana
   keeps its own origin, cookies and API calls, and its own forms such as the dashboard
   search work), with no top navigation, popups or referrer, and it gets no access to the

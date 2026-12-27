@@ -340,7 +340,7 @@ summary:focus-visible,
   height: 100vh;
 }
 
-/* Everything but the sidebar of several nodes (herd.css): the header over the page. */
+/* Everything but the sidebar (herd.css): the header over the page. */
 .app-body {
   display: flex;
   flex: 1;
@@ -353,8 +353,8 @@ summary:focus-visible,
   border-bottom: 1px solid var(--border);
 }
 
-/* The pages lay out by their own width, not the window's: with several nodes the sidebar takes
-   part of the window (herd.css). Their breakpoints are `@container page (…)`. */
+/* The pages lay out by their own width, not the window's: the sidebar takes part of the window
+   (herd.css). Their breakpoints are `@container page (…)`. */
 .app-main {
   flex: 1;
   min-height: 0;
@@ -367,7 +367,8 @@ summary:focus-visible,
   padding: var(--page-pad) 20px;
 }
 
-/* Header row: brand, tabs, network and version. The tabs scroll sideways when narrow. */
+/* Header row: the page or the node and its tabs, then the version. The tabs scroll sideways
+   when narrow. */
 
 .nav-bar {
   display: flex;
@@ -495,26 +496,8 @@ summary:focus-visible,
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 16px;
-  padding: 8px 20px 11px;
+  padding: 8px 20px;
   background: var(--panel);
-}
-
-.sync-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: var(--series-track);
-}
-
-.sync-bar-fill {
-  height: 100%;
-  background: var(--series-1);
-}
-
-.sync-bar-fill.synced {
-  background: var(--ok);
 }
 
 .phase {
@@ -856,9 +839,72 @@ summary:focus-visible,
   flex-wrap: wrap;
 }
 
-/* The form's Revert / Save row, before the read-only sections. */
-form.settings > .buttons {
-  margin-bottom: 16px;
+/* Zeal settings: a check box's one-line hint sits under its label, in line with the label's
+   text rather than the box. */
+.settings .hint {
+  margin: -2px 0 6px 24px;
+  font-size: 13px;
+}
+
+/* A website viewer's plain value, where the others have a control. */
+.settings p.readonly {
+  margin: 0;
+}
+
+.settings .theme-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+  padding: 4px 0;
+}
+
+.settings-details {
+  margin: 0 0 6px 24px;
+}
+
+.settings-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* The Alerts form's save bar sticks to the page's bottom while the form is on screen. */
+.alerts-form {
+  margin-bottom: 12px;
+}
+
+.alerts-form > fieldset {
+  margin-bottom: 0;
+}
+
+/* A node's Settings tab: its fields, then its config file behind "Advanced", then Remove, with
+   the config editor's sticky save bar (.cfg-footer) under them all. */
+.node-advanced {
+  margin: 4px 0 16px;
+}
+
+.node-advanced > summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+
+.node-advanced[open] > summary {
+  margin-bottom: 8px;
+}
+
+.delete-node-data {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* Alone in Remove, on a node headless.toml keeps: no line above it. */
+legend + .delete-node-data {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 
 .data-dir-free {

@@ -49,10 +49,6 @@
   flex-direction: column;
 }
 
-.insight-activity {
-  grid-column: 1 / -1;
-}
-
 /* The activity chart is drawn in a fixed 640-unit viewBox and scales with its card; cap the
    scale so a full-width card does not blow its text up. The cap sits on the plot, not the
    svg, so the tooltip layer inside it is exactly as wide as the svg and the tooltip's
@@ -61,10 +57,10 @@
   max-width: 760px;
 }
 
-/* Wide: three cards in a row, the activity chart full width under them. */
+/* Wide: the problems beside the lines per minute. */
 @container page (min-width: 1100px) {
   .insight-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -171,20 +167,6 @@
   align-self: center;
 }
 
-.insight-rows {
-  grid-template-columns: max-content minmax(0, 1fr);
-}
-
-/* Sync stage */
-
-.insight-stage {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-  font-size: 16px;
-}
-
 .insight-tone-good .icon {
   color: var(--status-good);
 }
@@ -199,11 +181,6 @@
 
 .insight-tone-critical .icon {
   color: var(--status-critical);
-}
-
-/* An explanation, not a state: the icon wears the text colour, not a status token. */
-.insight-tone-info .icon {
-  color: var(--text-secondary);
 }
 
 /* Recent problems */
@@ -294,54 +271,3 @@
   color: var(--series-muted);
 }
 
-/* The startup timeline */
-
-.insight-run-head {
-  margin: 0 0 8px;
-}
-
-.insight-milestones {
-  margin: 0 0 8px;
-  padding: 0 0 0 16px;
-  border-left: 2px solid var(--border);
-  list-style: none;
-}
-
-.insight-milestones li {
-  position: relative;
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 2px 0;
-}
-
-.insight-milestones li::before {
-  content: "";
-  position: absolute;
-  left: -21px;
-  top: 9px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--series-1);
-}
-
-.insight-ms-at {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.insight-facts {
-  margin: 0;
-  padding: 0 0 0 16px;
-  color: var(--text-secondary);
-}
-
-.insight-facts li {
-  padding: 2px 0;
-}
-
-.insight-shutdown {
-  color: var(--text);
-}

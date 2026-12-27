@@ -1,4 +1,4 @@
-//! The form pane of the Configure page: the filter, "Show only changed" and the sections with a
+//! The form pane of the config editor: the filter, "Show only changed" and the sections with a
 //! row and a tooltip per key, every row bound to one field of the [`ConfigEditor`] draft
 //! (`crate::config_editor`). The rows follow the schema in `crate::config_form`; the page, the
 //! file view and the action bar are `pages/configure.rs`.
@@ -140,8 +140,9 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
             })
         })
     });
-    // The sections folded by the user; every section starts open.
-    let closed = RwSignal::new(BTreeSet::<&'static str>::new());
+    // The folded sections: all but Network start folded, and a filter opens those it matches.
+    let closed = RwSignal::new(initially_closed());
+    let filtering = Signal::derive(move || filter.with(|filter| !filter.trim().is_empty()));
 
     let notes_view = move || {
         editor.parsed.with(|parsed| {
@@ -190,7 +191,7 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
     let disabled = move || editor.saving() || editor.parsed.with(Result::is_err);
     let sections = SECTIONS
         .iter()
-        .map(|section| section_view(section, editor, shown, closed))
+        .map(|section| section_view(section, editor, shown, closed, filtering))
         .collect_view();
     let nothing_shown = move || shown.with(BTreeSet::is_empty) && !FIELDS.is_empty();
 
@@ -227,13 +228,28 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
     }
 }
 
-/// One section: a `<details>` with its fields in a grid, hidden when the filter leaves none of
-/// them visible.
+/// The sections that start folded: every one but Network, which holds what is changed most.
+fn initially_closed() -> BTreeSet<&'static str> {
+    (SECTIONS.iter())
+        .map(|section| section.key)
+        .filter(|key| *key != "network")
+        .collect()
+}
+
+/// Whether a field is one of zebrad's `debug_*` keys, which sit under a section's Advanced.
+fn is_debug(field: &Field) -> bool {
+    field.key.starts_with("debug_")
+}
+
+/// One section: a `<details>` with its fields in a grid, its `debug_*` keys folded under
+/// Advanced ([`is_debug`]), hidden when the filter leaves none of them visible. A filter opens
+/// it.
 fn section_view(
     section: &'static Section,
     editor: ConfigEditor,
     shown: Memo<BTreeSet<FieldId>>,
     closed: RwSignal<BTreeSet<&'static str>>,
+    filtering: Signal<bool>,
 ) -> impl IntoView {
     let key = section.key;
     let counts = move || {
@@ -258,12 +274,30 @@ fn section_view(
         });
     };
     let rows = fields_of(key)
+        .filter(|field| !is_debug(field))
         .map(|field| field_row(field, editor, shown))
         .collect_view();
+    let debug: Vec<&'static Field> = fields_of(key).filter(|field| is_debug(field)).collect();
+    let debug_ids: Vec<FieldId> = debug.iter().map(|field| field.id()).collect();
+    let advanced = (!debug.is_empty()).then(|| {
+        let rows = (debug.into_iter())
+            .map(|field| field_row(field, editor, shown))
+            .collect_view();
+        view! {
+            <details
+                class="cfg-advanced"
+                open=move || filtering.get()
+                hidden=move || shown.with(|shown| !debug_ids.iter().any(|id| shown.contains(id)))
+            >
+                <summary>"Advanced"</summary>
+                <div class="cfg-grid">{rows}</div>
+            </details>
+        }
+    });
     view! {
         <details
             class="cfg-section"
-            open=move || !closed.with(|closed| closed.contains(key))
+            open=move || filtering.get() || !closed.with(|closed| closed.contains(key))
             hidden=move || shown.with(|shown| !shown.iter().any(|id| id.0 == key))
             on:toggle=on_toggle
         >
@@ -273,6 +307,7 @@ fn section_view(
                 <span class="muted cfg-section-doc">{section.doc}</span>
             </summary>
             <div class="cfg-grid">{rows}</div>
+            {advanced}
         </details>
     }
 }
@@ -323,30 +358,27 @@ fn field_row(
         )
         .into_any(),
         Control::Managed { note } => locked_control(
-            field,
             input_id.clone(),
             hint_id,
             Signal::derive(move || in_file.get().unwrap_or_else(|| display_default(field))),
-            "Managed by the launcher",
+            "Set by Zeal",
             note,
         )
         .into_any(),
         // The value the launcher forces, not the one in the file, which never takes effect.
         Control::Forced { note, value } => locked_control(
-            field,
             input_id.clone(),
             hint_id,
             Signal::derive(move || value.unwrap_or("not set").to_owned()),
-            "Set by the launcher",
+            "Set by Zeal",
             note,
         )
         .into_any(),
         Control::Forbidden { note } => locked_control(
-            field,
             input_id.clone(),
             hint_id,
             Signal::derive(move || in_file.get().unwrap_or_else(|| "not set".to_owned())),
-            "Not allowed by the launcher",
+            "Not allowed by Zeal",
             note,
         )
         .into_any(),
@@ -359,7 +391,7 @@ fn field_row(
         >
             <div class="cfg-field-head">
                 <label for=input_id.clone()>{field.label}</label>
-                <Help id=format!("{input_id}-help") text=field.doc />
+                <Help id=format!("{input_id}-help") text=field.doc key=field.path() />
                 {user
                     .then(|| {
                         view! {
@@ -371,7 +403,6 @@ fn field_row(
                             </span>
                         }
                     })}
-                <code class="muted cfg-key">{field.path()}</code>
             </div>
             {control}
         </div>
@@ -637,7 +668,9 @@ fn user_control(
         <fieldset class="cfg-value" disabled=!backend::can_write()>
             {control}
             <div class="cfg-meta" id=hint_id>
-                <span class="muted">{move || default_text(field.kind, default.get())}</span>
+                <span class="muted" hidden=move || value.get().is_none()>
+                    {move || default_text(field.kind, default.get())}
+                </span>
                 {(field.kind == Kind::Duration)
                     .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
                 <button
@@ -656,7 +689,6 @@ fn user_control(
 
 /// A field the launcher controls: `shown` read-only, with a badge and the schema's note.
 fn locked_control(
-    field: &'static Field,
     input_id: String,
     hint_id: String,
     shown: Signal<String>,
@@ -676,7 +708,6 @@ fn locked_control(
             <span class="cfg-badge">{badge}</span>
         </div>
         <div class="cfg-meta" id=hint_id>
-            <span class="muted">{default_text(field.kind, field.default)}</span>
             {(!note.is_empty()).then(|| view! { <span class="muted">{note}</span> })}
         </div>
     }
@@ -845,6 +876,25 @@ mod tests {
         assert!(
             unreadable_note(&["a.b".to_owned(), "c.d".to_owned()])
                 .is_some_and(|note| note.starts_with("2 keys"))
+        );
+    }
+
+    /// Step 10: only Network starts open, and the `debug_*` keys sit under Advanced.
+    #[test]
+    fn only_network_starts_open_and_debug_keys_are_advanced() {
+        let closed = initially_closed();
+        assert!(!closed.contains("network"));
+        assert_eq!(closed.len(), SECTIONS.len() - 1);
+        let debug: Vec<&str> = FIELDS
+            .iter()
+            .filter(|f| is_debug(f))
+            .map(|f| f.key)
+            .collect();
+        assert!(debug.contains(&"debug_stop_at_height"), "{debug:?}");
+        assert!(
+            !FIELDS
+                .iter()
+                .any(|f| is_debug(f) && !f.key.starts_with("debug_"))
         );
     }
 }
