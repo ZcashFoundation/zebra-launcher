@@ -594,7 +594,7 @@ pub fn NodeSettings() -> impl IntoView {
                             <option value="testnet">"Testnet"</option>
                         </select>
                         {move || {
-                            (!network_open() && !declared.get())
+                            (write && !network_open() && !declared.get())
                                 .then(|| view! { <span class="muted">"Stop the node to change"</span> })
                         }}
                     </label>
@@ -646,24 +646,24 @@ pub fn NodeSettings() -> impl IntoView {
                 </section>
             })}
             // Sticky at the page's bottom, so the outcome of a save is seen from wherever Save
-            // was pressed.
-            <div class="cfg-footer" node_ref=footer>
-                {config_notice(editor)}
-                <div class="cfg-bar">
-                    <div class="cfg-changes">
-                        {move || {
-                            let (count, list, error) = bar();
-                            view! {
-                                <span>{count}</span>
-                                <span class="cfg-changed-list" class:error=error class:muted=!error>
-                                    {list}
-                                </span>
-                            }
-                        }}
-                    </div>
-                    <p class="cfg-status ok" role="status">{move || config_saved(editor)}</p>
-                    <OutcomeNote outcome=outcome.signal() />
-                    {backend::can_write().then(|| view! {
+            // was pressed. A viewer saves nothing: no bar.
+            {write.then(|| view! {
+                <div class="cfg-footer" node_ref=footer>
+                    {config_notice(editor)}
+                    <div class="cfg-bar">
+                        <div class="cfg-changes">
+                            {move || {
+                                let (count, list, error) = bar();
+                                view! {
+                                    <span>{count}</span>
+                                    <span class="cfg-changed-list" class:error=error class:muted=!error>
+                                        {list}
+                                    </span>
+                                }
+                            }}
+                        </div>
+                        <p class="cfg-status ok" role="status">{move || config_saved(editor)}</p>
+                        <OutcomeNote outcome=outcome.signal() />
                         <div class="buttons">
                             <button
                                 type="button"
@@ -682,9 +682,9 @@ pub fn NodeSettings() -> impl IntoView {
                                 {save_text}
                             </button>
                         </div>
-                    })}
+                    </div>
                 </div>
-            </div>
+            })}
             </div>
         </Show>
     }

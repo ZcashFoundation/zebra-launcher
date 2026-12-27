@@ -6,7 +6,8 @@ session cookie. An admin session has every control the desktop has, but for what
 the server's own screen: the Grafana and Docs pages, the folder buttons, diagnostics, the
 updater, the first run and the bundled zebrad. A viewer session reads what the desktop shows,
 says "read-only" beside Sign out, shows its forms read-only (Zeal settings as plain values,
-such as "Network crawling: off" and "Webhook: configured"), and has no control that changes
+such as "Network crawling: off" and "Webhook: configured"; a node's Settings tab with its
+fields disabled and no save bar), and has no control that changes
 anything ([Commands](#commands)). The theme is each browser's own, kept in its local storage
 and following `prefers-color-scheme` until one is chosen: admins and viewers both choose it in
 Zeal settings, and the sign-in page wears it too. A server with no node, none yet or none left after a
