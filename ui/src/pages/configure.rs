@@ -18,10 +18,12 @@
 
 use std::time::Duration;
 
-use leptos::{html, prelude::*};
+use launcher_types::OpenTarget;
+use leptos::{html, prelude::*, task::spawn_local};
 use wasm_bindgen::{JsCast, closure::Closure};
 
 use crate::{
+    api,
     app::{AppState, Tab},
     backend,
     components::{config_form_view::ZebradConfigForm, reset_config::ResetConfigButton},
@@ -162,6 +164,16 @@ pub fn ConfigSection(editor: ConfigEditor, footer: NodeRef<html::Div>) -> impl I
     let state = AppState::get();
     let has_document = move || editor.document.with(Option::is_some);
     let form_offered = move || editor.form.get();
+    let open_folder = move |_| {
+        let id = state.node_untracked().id();
+        spawn_local(async move {
+            if let Err(failure) = api::open_path(OpenTarget::ConfigDir, Some(&id)).await {
+                state
+                    .backend_error
+                    .set(Some(format!("Could not open the config folder: {failure}")));
+            }
+        });
+    };
 
     let load_view = move || {
         match editor.load.get() {
@@ -233,7 +245,18 @@ pub fn ConfigSection(editor: ConfigEditor, footer: NodeRef<html::Div>) -> impl I
             <div class="page-head">
                 <div>
                     <p class="muted path">
-                        {move || editor.path().map(|path| view! { <code>{path}</code> })}
+                        {move || editor.path().map(|path| view! {
+                            <code>{path}</code>
+                            // The folder also holds the files a reset or a failed update
+                            // leaves beside the config. The website cannot open a folder on
+                            // the server's screen.
+                            {(!backend::is_web()).then(|| view! {
+                                " "
+                                <button type="button" class="link" on:click=open_folder>
+                                    "Open folder"
+                                </button>
+                            })}
+                        })}
                     </p>
                     <p class="muted cfg-docs-link" hidden=move || !(form_offered() && Tab::Docs.visible(backend::get()))>
                         <button

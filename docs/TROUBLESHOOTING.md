@@ -255,7 +255,8 @@ writes the file), then press Start. Pressing Start first runs zebrad with the ol
 If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
 exits; if Zeal was killed or the computer shut down then, the next launch restores it.
 Either way the edit is kept as `zebrad.toml.abandoned` next to the node's `zebrad.toml`,
-whose path the node's Settings → Advanced shows; copy what you need from it there.
+whose path the node's Settings → Advanced shows, with an "Open folder" button on the desktop;
+copy what you need from it there.
 
 ## Peers: "no getnodeaddresses"
 

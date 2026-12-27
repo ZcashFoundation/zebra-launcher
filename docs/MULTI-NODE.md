@@ -465,8 +465,8 @@ A sidebar beside the page, for any number of nodes:
   zebrad) and Settings. Settings holds every field of the node, for any number of nodes:
   General (name, start when Zeal opens, stop grace), Program and updates, Network and storage
   (the network while the node is stopped, the data folder with Change… and Open), Ports,
-  "Advanced: zebrad.toml" (the config editor, closed by default; the ports Zeal assigns are
-  read-only there, "Set by Zeal") and Remove (remove the node, or delete its chain data and keep it). One
+  "Advanced: zebrad.toml" (the config editor, closed by default, under the file's path and, on
+  the desktop, Open folder; the ports Zeal assigns are read-only there, "Set by Zeal") and Remove (remove the node, or delete its chain data and keep it). One
   sticky save bar saves the fields and the config draft together. Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
