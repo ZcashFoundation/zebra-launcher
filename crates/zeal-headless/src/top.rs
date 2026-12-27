@@ -1,7 +1,8 @@
 //! `zeal-headless top`: a terminal view of Zeal's nodes, like `top` (docs/HEADLESS.md,
-//! "Terminal view"). It reads the local status server's document every 2 s and draws a
-//! header, the problems, and the Now table with a Total row and Zeal's own cost. `--once`, or
-//! a stdout that is no terminal, prints one frame as plain text.
+//! "Terminal view"). It reads the local status server's document every 2 s, or with `--url` a
+//! remote Zeal's through its website, and draws a header, the problems, and the Now table with
+//! a Total row and Zeal's own cost. `--once`, or a stdout that is no terminal, prints one frame
+//! as plain text.
 
 mod keys;
 mod source;
@@ -12,9 +13,9 @@ mod tests;
 
 use std::{
     ffi::OsString,
-    io::IsTerminal,
+    io::{IsTerminal, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,13 +24,14 @@ use std::{
 };
 
 use launcher_core::{http::DEFAULT_ADDR, settings};
-use launcher_types::status::Mode;
+use launcher_types::{is_loopback_http_url, status::Mode};
 use ratatui::{
     DefaultTerminal,
     buffer::Buffer,
     crossterm::event::{self, Event},
     layout::Rect,
 };
+use reqwest_tls::Url;
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use crate::{
@@ -37,9 +39,11 @@ use crate::{
     headless::{FAILED, INVALID, config_path, paths},
 };
 use keys::{Effect, State};
-use source::{Ask, Snapshot, Source};
+use source::{Ask, Remote, Snapshot, Source};
 
-pub const USAGE: &str = "top [--config PATH] [--once]";
+pub const USAGE: &str = "top [--config PATH] [--url URL [--token-file PATH]] [--once]";
+/// The longest token file read, in bytes: a token is 50.
+const TOKEN_MAX: usize = 256;
 /// How long `--once` waits for the first document.
 const FIRST: Duration = Duration::from_secs(10);
 /// How often the loop looks for a key, and redraws at least, for the header's age.
@@ -50,43 +54,64 @@ const WIDTH: u16 = 100;
 
 /// Runs `top` with the arguments after it, and returns the exit code.
 pub fn main(args: &[OsString]) -> u8 {
-    let (path, once) = match parse(args) {
+    let args = match parse(args) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("zeal-headless top: {err}\nusage: zeal-headless {USAGE}");
             return INVALID;
         }
     };
-    // A file that cannot be read leaves the default address, and says why on the screen.
-    let (addr, data, message) = match config::load(&config_path(path)) {
-        Ok(config) => {
-            let file = config.zeal.status_addr;
-            let saved = file.is_none().then(|| {
-                let saved = settings::peek(&paths(&config.data_dir), Mode::Headless);
-                saved.ok().and_then(|(settings, _)| settings.status_addr)
-            });
-            match status_addr(file, saved.flatten()) {
-                Ok(addr) => (addr, Some(config.data_dir), None),
-                Err(err) => {
-                    eprintln!("zeal-headless top: {err}");
-                    return INVALID;
+    let once = args.once;
+    let (source, message) = match &args.url {
+        Some(url) => match remote(url, &args) {
+            Ok(remote) => (Source::Remote(Box::new(remote)), None),
+            Err(err) => {
+                eprintln!("zeal-headless top: {err}");
+                return INVALID;
+            }
+        },
+        // A file that cannot be read leaves the default address, and says why on the screen.
+        None => match config::load(&config_path(args.config)) {
+            Ok(config) => {
+                let file = config.zeal.status_addr;
+                let saved = file.is_none().then(|| {
+                    let saved = settings::peek(&paths(&config.data_dir), Mode::Headless);
+                    saved.ok().and_then(|(settings, _)| settings.status_addr)
+                });
+                match status_addr(file, saved.flatten()) {
+                    Ok(addr) => {
+                        let data = Some(config.data_dir);
+                        (Source::Local { addr, data }, None)
+                    }
+                    Err(err) => {
+                        eprintln!("zeal-headless top: {err}");
+                        return INVALID;
+                    }
                 }
             }
-        }
-        Err(err) => (
-            DEFAULT_ADDR,
-            None,
-            Some(format!("headless.toml not read: {err}")),
-        ),
+            Err(err) => (
+                Source::Local {
+                    addr: DEFAULT_ADDR,
+                    data: None,
+                },
+                Some(format!("headless.toml not read: {err}")),
+            ),
+        },
     };
+    let remote = matches!(source, Source::Remote(_));
     let quit = Arc::new(AtomicBool::new(false));
-    let (asks, snaps) = match source::spawn(Source::Local { addr, data }, Arc::clone(&quit)) {
+    let (asks, snaps) = match source::spawn(source, Arc::clone(&quit)) {
         Ok(spawned) => spawned,
         Err(err) => {
             eprintln!("zeal-headless top: could not start the fetcher: {err}");
             return FAILED;
         }
     };
+    // A refused token says so before the screen opens.
+    if remote && let Err(err) = signed_in(&snaps, &quit) {
+        eprintln!("zeal-headless top: {}", view::clean(&err));
+        return FAILED;
+    }
     let state = State {
         message,
         ..State::default()
@@ -115,18 +140,34 @@ pub fn main(args: &[OsString]) -> u8 {
     }
 }
 
-/// `--config PATH` and `--once`. A token is never an argument: others can read a command line.
-fn parse(args: &[OsString]) -> Result<(Option<PathBuf>, bool), String> {
-    let (mut path, mut once) = (None, false);
+/// `top`'s arguments.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Args {
+    config: Option<PathBuf>,
+    once: bool,
+    url: Option<String>,
+    token_file: Option<PathBuf>,
+}
+
+/// `--config PATH`, `--url URL`, `--token-file PATH` and `--once`. A token is never an
+/// argument: others can read a command line.
+fn parse(args: &[OsString]) -> Result<Args, String> {
+    let mut parsed = Args::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        let mut value = |what: &str| match args.next() {
+            Some(given) => Ok(given.clone()),
+            None => Err(format!("{what} needs a value")),
+        };
         match arg.to_str() {
-            Some("--once") => once = true,
-            Some("--config") => match args.next() {
-                Some(given) => path = Some(PathBuf::from(given)),
-                None => return Err("--config needs a path".into()),
+            Some("--once") => parsed.once = true,
+            Some("--config") => parsed.config = Some(value("--config")?.into()),
+            Some("--token-file") => parsed.token_file = Some(value("--token-file")?.into()),
+            Some("--url") => match value("--url")?.into_string() {
+                Ok(url) => parsed.url = Some(url),
+                Err(_) => return Err("--url is not text".into()),
             },
-            Some(arg) if arg.starts_with("--token") && arg != "--token-file" => {
+            Some(arg) if arg.starts_with("--token") => {
                 return Err(
                     "a token never goes on the command line: set ZEAL_TOKEN or use --token-file"
                         .into(),
@@ -135,7 +176,67 @@ fn parse(args: &[OsString]) -> Result<(Option<PathBuf>, bool), String> {
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
         }
     }
-    Ok((path, once))
+    Ok(parsed)
+}
+
+/// The website at `url`, with the token from `$ZEAL_TOKEN` or `--token-file`.
+fn remote(url: &str, args: &Args) -> Result<Remote, String> {
+    if args.config.is_some() {
+        return Err("--config is this computer's Zeal: leave it out with --url".into());
+    }
+    let base = url_of(url)?;
+    let token = token_of(std::env::var("ZEAL_TOKEN").ok(), args.token_file.as_deref())?;
+    Remote::new(base, token)
+}
+
+/// `text` as a website's address: https, or plain http to this computer, with no user, no path
+/// but `/` and no query.
+fn url_of(text: &str) -> Result<Url, String> {
+    let url = Url::parse(text).map_err(|err| format!("--url {text}: {err}"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_http_url(text) => {}
+        _ => return Err("plain http only to this computer: use https or an ssh tunnel".into()),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("--url takes no user name or password: the token signs in".into());
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "--url is the website's address alone, such as https://zeal.example.org".into(),
+        );
+    }
+    Ok(url)
+}
+
+/// The token: `$ZEAL_TOKEN` when set and not empty, else the file's text, trimmed.
+fn token_of(env: Option<String>, file: Option<&Path>) -> Result<String, String> {
+    if let Some(token) = env.map(|token| token.trim().to_owned())
+        && !token.is_empty()
+    {
+        return Ok(token);
+    }
+    let Some(file) = file else {
+        return Err("--url needs a token: set ZEAL_TOKEN or --token-file".into());
+    };
+    let shown = file.display();
+    let mut text = String::new();
+    let read = std::fs::File::open(file).and_then(|file| {
+        // One byte past the limit says the file is too long.
+        let limit = u64::try_from(TOKEN_MAX + 1).unwrap_or(u64::MAX);
+        file.take(limit).read_to_string(&mut text)
+    });
+    read.map_err(|err| format!("the token file {shown} cannot be read: {err}"))?;
+    let token = text.trim();
+    if text.len() > TOKEN_MAX {
+        Err(format!(
+            "the token file {shown} is longer than {TOKEN_MAX} bytes"
+        ))
+    } else if token.is_empty() {
+        Err(format!("the token file {shown} is empty"))
+    } else {
+        Ok(token.to_owned())
+    }
 }
 
 /// Where the status server listens: `headless.toml`'s `status_addr` (`file`, `Some(None)` for
@@ -216,6 +317,21 @@ fn run(
         }
     }
     Ok(())
+}
+
+/// Waits until the fetcher has signed in to the website, within [`FIRST`]; else why not.
+fn signed_in(snaps: &watch::Receiver<Snapshot>, quit: &AtomicBool) -> Result<(), String> {
+    let since = Instant::now();
+    loop {
+        let snap = snaps.borrow().clone();
+        match (snap.role, snap.error) {
+            (Some(_), _) => return Ok(()),
+            (None, Some(err)) => return Err(err),
+            _ if since.elapsed() >= FIRST => return Err("the website did not answer".into()),
+            _ if quit.load(Ordering::Relaxed) => return Err("interrupted".into()),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 /// `--once`: the first document as plain text at `$COLUMNS` (else [`WIDTH`]), 0; or the error,

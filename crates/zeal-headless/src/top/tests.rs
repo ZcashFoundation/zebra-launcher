@@ -9,7 +9,8 @@ use std::{
 
 use launcher_core::http::DEFAULT_ADDR;
 use launcher_types::{
-    Network, NodeId, NodeInfo, NodePort, NodeProgram, PortRole, status::StatusDoc,
+    LogLine, LogStream, Network, NodeId, NodeInfo, NodePort, NodeProgram, PortRole,
+    status::StatusDoc, web::Role,
 };
 use ratatui::{
     Terminal,
@@ -18,12 +19,14 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     style::{Color, Modifier},
 };
+use serde_json::json;
 
 use super::{
     keys::{Effect, Mode, State, on_key, settle},
-    source::{Ask, Snapshot},
-    status_addr, view,
+    source::{Ask, LOG_LINES, Logs, Remote, Snapshot, cookie_of},
+    status_addr, token_of, url_of, view,
 };
+use crate::web::tests::{serve_tokens, token};
 
 /// A Testnet zebrad at the tip with 8 peers and a Zakura failed on its port; one STALLED open,
 /// a DISK LOW closed by its DISK OK; the herd agrees.
@@ -242,7 +245,18 @@ fn a_token_is_never_an_argument() {
     assert!(err.contains("ZEAL_TOKEN"), "{err}");
     assert!(super::parse(&args(&["--token=zeal_a_x"])).is_err());
     let parsed = super::parse(&args(&["--once", "--config", "/etc/zeal/headless.toml"]));
-    assert_eq!(parsed, Ok((Some("/etc/zeal/headless.toml".into()), true)));
+    let parsed = parsed.expect("parsed");
+    assert_eq!(parsed.config, Some("/etc/zeal/headless.toml".into()));
+    assert!(parsed.once);
+    let parsed = super::parse(&args(&[
+        "--url",
+        "https://zeal.example.org",
+        "--token-file",
+        "t",
+    ]));
+    let parsed = parsed.expect("parsed");
+    assert_eq!(parsed.url.as_deref(), Some("https://zeal.example.org"));
+    assert_eq!(parsed.token_file, Some("t".into()));
 }
 
 #[test]
@@ -425,4 +439,172 @@ fn the_local_infos_come_from_launcher_json() {
     assert_eq!(infos[0].ports, node.ports);
     std::fs::write(dir.path().join("launcher.json"), "{").expect("written");
     assert!(super::source::infos(dir.path()).is_empty(), "unreadable");
+}
+
+#[test]
+fn a_set_cookie_gives_its_name_and_value() {
+    let local = "zeal-9901=abc_DEF-123; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800";
+    assert_eq!(cookie_of(local).as_deref(), Some("zeal-9901=abc_DEF-123"));
+    let secure = "__Host-zeal=xyz; Secure; Path=/; HttpOnly";
+    assert_eq!(cookie_of(secure).as_deref(), Some("__Host-zeal=xyz"));
+    assert_eq!(cookie_of("no pair; Path=/"), None);
+    assert_eq!(cookie_of("=value"), None);
+}
+
+#[test]
+fn the_url_is_https_or_plain_http_to_this_computer() {
+    for ok in [
+        "https://zeal.example.org",
+        "https://zeal.example.org/",
+        "https://zeal.example.org:8443",
+        "http://127.0.0.1:9901",
+        "http://localhost:9901/",
+    ] {
+        assert!(url_of(ok).is_ok(), "{ok}");
+    }
+    let refused = |url: &str| url_of(url).expect_err(url);
+    assert!(refused("http://zeal.example.org").contains("ssh tunnel"));
+    assert!(refused("ftp://zeal.example.org").contains("ssh tunnel"));
+    assert!(refused("https://zeal.example.org/zeal").contains("address alone"));
+    assert!(refused("https://zeal.example.org/?a=b").contains("address alone"));
+    assert!(refused("https://user:pass@zeal.example.org").contains("user name"));
+    assert!(refused("http://user@127.0.0.1:9901").contains("ssh tunnel"));
+    assert!(refused("zeal.example.org").contains("--url"));
+}
+
+#[test]
+fn the_token_comes_from_the_environment_or_a_file() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let file = dir.path().join("token");
+    std::fs::write(&file, "  zeal_v_abc\n").expect("written");
+    let env = || Some("zeal_a_env".to_string());
+    assert_eq!(token_of(env(), Some(&file)).as_deref(), Ok("zeal_a_env"));
+    assert_eq!(token_of(None, Some(&file)).as_deref(), Ok("zeal_v_abc"));
+    assert_eq!(
+        token_of(Some(String::new()), Some(&file)).as_deref(),
+        Ok("zeal_v_abc")
+    );
+    let err = token_of(Some(String::new()), None).expect_err("no token");
+    assert!(err.contains("set ZEAL_TOKEN or --token-file"), "{err}");
+    std::fs::write(&file, " \n").expect("written");
+    assert!(
+        token_of(None, Some(&file))
+            .expect_err("empty")
+            .contains("empty")
+    );
+    std::fs::write(&file, "a".repeat(300)).expect("written");
+    assert!(
+        token_of(None, Some(&file))
+            .expect_err("long")
+            .contains("256")
+    );
+    let missing = dir.path().join("missing");
+    assert!(
+        token_of(None, Some(&missing))
+            .expect_err("gone")
+            .contains("cannot be read")
+    );
+    let args = |list: &[&str]| list.iter().map(Into::into).collect::<Vec<_>>();
+    let err = super::parse(&args(&[
+        "--url",
+        "https://zeal.example.org",
+        "--token",
+        "x",
+    ]));
+    assert!(
+        err.expect_err("refused")
+            .contains("never goes on the command line")
+    );
+    let config = super::Args {
+        config: Some("/etc/zeal/headless.toml".into()),
+        ..super::Args::default()
+    };
+    let err = super::remote("https://zeal.example.org", &config).expect_err("both");
+    assert!(err.contains("--config"), "{err}");
+}
+
+#[test]
+fn log_lines_keep_the_newest_and_follow_one_node() {
+    let line = |seq: u64| LogLine {
+        seq,
+        stream: LogStream::Stdout,
+        timestamp: None,
+        level: None,
+        spans: None,
+        target: None,
+        message: format!("line {seq}"),
+        dropped: None,
+        event: None,
+    };
+    let mut logs = Logs::default();
+    logs.focus(Some(id("zebra-1")));
+    logs.add((0..150).map(line).collect());
+    logs.add(vec![LogLine::gap_marker(40, 189)]);
+    logs.add((190..250).map(line).collect());
+    assert_eq!(logs.since, 250);
+    assert_eq!(logs.lines.len(), LOG_LINES);
+    assert_eq!(logs.lines.front().map(|line| line.seq), Some(11));
+    // The node made again starts its lines over.
+    logs.add((0..3).map(line).collect());
+    assert_eq!(logs.lines.len(), 3);
+    logs.focus(Some(id("zebra-1")));
+    assert_eq!(logs.since, 3, "the same node keeps its lines");
+    logs.focus(Some(id("zakura-1")));
+    assert_eq!((logs.since, logs.lines.len()), (0, 0));
+}
+
+#[test]
+fn a_gap_shows_as_lines_lost() {
+    let mut snap = snap(TWO_NODES);
+    snap.label = "zeal.example.org · viewer (read-only)".into();
+    let gap = LogLine::gap_marker(12, 99);
+    snap.logs = Some((id("zebrad-testnet"), vec![gap]));
+    let state = State {
+        mode: Mode::Detail(id("zebrad-testnet")),
+        ..State::default()
+    };
+    let lines = lines(&screen(&snap, &state, true, (80, 24)));
+    find(&lines, "… 12 lines lost");
+}
+
+#[test]
+fn a_viewers_header_says_read_only() {
+    let mut snap = snap(TWO_NODES);
+    snap.role = Some(Role::Viewer);
+    snap.label = "zeal.example.org · viewer (read-only)".into();
+    let lines = lines(&screen(&snap, &State::default(), true, (80, 24)));
+    assert!(
+        lines[0].contains("zeal.example.org · viewer (read-only) · Testnet"),
+        "{}",
+        lines[0]
+    );
+}
+
+#[tokio::test]
+async fn the_client_signs_in_with_either_token_and_runs_commands() {
+    let (admin, viewer) = (token("zeal_a_", 'a'), token("zeal_v_", 'v'));
+    let addr = serve_tokens(&admin, &viewer);
+    let base = url_of(&format!("http://{addr}")).expect("a loopback URL");
+    for (token, role) in [(&admin, Role::Admin), (&viewer, Role::Viewer)] {
+        let mut remote = Remote::new(base.clone(), token.clone()).expect("a client");
+        remote.sign_in().await.expect("signed in");
+        let session = remote.session().await.expect("a session");
+        assert_eq!(session.role, role);
+        let said: String = (remote.invoke("get_status", json!({"node": "fake-0"})).await)
+            .expect("the fake answers");
+        assert_eq!(said, "GetStatus");
+    }
+    // A session that ended signs in again.
+    let mut remote = Remote::new(base.clone(), admin.clone()).expect("a client");
+    let said: String = (remote.invoke("get_status", json!({"node": "fake-0"})).await)
+        .expect("signed in on the 401");
+    assert_eq!(said, "GetStatus");
+    let said = remote
+        .invoke::<String>("remove_node", json!({"node": "fake-0"}))
+        .await;
+    assert_eq!(said, Err("refused".into()));
+    let mut wrong = Remote::new(base, token("zeal_a_", 'b')).expect("a client");
+    assert_eq!(wrong.sign_in().await, Err("the token was refused".into()));
+    let err = format!("{wrong:?}");
+    assert!(!err.contains("zeal_a_"), "the token is never shown: {err}");
 }

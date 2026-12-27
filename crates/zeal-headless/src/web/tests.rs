@@ -84,6 +84,18 @@ fn config(web: &str) -> Arc<Config> {
 
 /// Serves `site` on 127.0.0.1:0 from a thread of its own, for the rest of the test binary's run.
 fn serve(site: &'static Assets) -> SocketAddr {
+    serve_with(site, "")
+}
+
+/// Serves the test's own UI with `admin` and `viewer`'s tokens and [`fake`]'s commands, as
+/// [`serve`] does: for `top`'s client.
+pub(crate) fn serve_tokens(admin: &str, viewer: &str) -> SocketAddr {
+    serve_with(site(), &tokens(admin, viewer))
+}
+
+/// [`serve`] with `web` as the config's `[web]` table.
+fn serve_with(site: &'static Assets, web: &str) -> SocketAddr {
+    let web = web.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -94,7 +106,7 @@ fn serve(site: &'static Assets) -> SocketAddr {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
             tx.send(listener.local_addr().expect("the port is bound"))
                 .expect("the test waits for the address");
-            let (_keep, config) = watch::channel(config(""));
+            let (_keep, config) = watch::channel(config(&web));
             let started = Arc::clone(&config.borrow());
             let site = Arc::new(Site::new(
                 site,
@@ -354,7 +366,7 @@ fn hyper_is_built_without_tracing() {
 // Sign-in, sessions and the checks, in process.
 
 /// A token of `prefix` whose 43 characters are all `c`.
-fn token(prefix: &str, c: char) -> String {
+pub(crate) fn token(prefix: &str, c: char) -> String {
     format!("{prefix}{}", String::from(c).repeat(43))
 }
 

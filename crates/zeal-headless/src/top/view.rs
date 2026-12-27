@@ -239,6 +239,9 @@ pub fn detail(
         None => lines.push(Line::from("Logs: loading")),
         Some([]) => lines.push(Line::from("Logs: none yet")),
         Some(logs) => lines.extend(logs[logs.len().saturating_sub(room)..].iter().map(|line| {
+            if let Some(lost) = line.dropped {
+                return Line::from(format!("… {lost} lines lost"));
+            }
             let parts = [
                 line.timestamp.as_deref().map(clean),
                 line.level.map(|level| level.to_string()),
