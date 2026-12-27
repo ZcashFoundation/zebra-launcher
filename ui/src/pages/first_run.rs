@@ -128,6 +128,22 @@ async fn save_network(state: AppState, network: Network) -> Result<(), String> {
     Ok(())
 }
 
+/// Turns off starting the first (Zebra) node when Zeal opens.
+async fn keep_zebra_stopped(state: AppState) -> Result<(), String> {
+    let node = state.nodes.with_untracked(|nodes| nodes[0].id());
+    let update = NodeUpdate {
+        autostart: Some(false),
+        ..NodeUpdate::default()
+    };
+    api::update_node(&node, update)
+        .await
+        .map_err(|error| format!("Could not keep Zebra stopped: {error}"))?;
+    if let Ok(list) = api::list_nodes().await {
+        state.apply_nodes(list);
+    }
+    Ok(())
+}
+
 /// Saves a change to the current settings and publishes what was stored.
 async fn save_settings(state: AppState, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let mut settings = state
@@ -418,6 +434,15 @@ pub fn FirstRun(open: RwSignal<bool>, on_add: Callback<AddPreset>) -> impl IntoV
         busy.set(true);
         error.set(None);
         spawn_local(async move {
+            // With Zakura alone, Zebra must not start at the next launch if the add-node
+            // dialog is cancelled or Zeal closes before Zakura is added.
+            if !wizard.pick.get_untracked().runs_zebra() {
+                if let Err(failure) = keep_zebra_stopped(state).await {
+                    busy.set(false);
+                    error.set(Some(failure));
+                    return;
+                }
+            }
             match api::complete_first_run().await {
                 Ok(()) => {
                     state.settings.update(|settings| {

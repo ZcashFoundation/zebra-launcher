@@ -601,8 +601,9 @@ network, and Zebra's data folder. The backend always starts with one bundled Zeb
 - **Zebra:** Finish starts it, as before.
 - **Zebra and Zakura:** Finish starts Zebra, then opens the add-node dialog on its details
   step for Zakura on the network chosen. Zakura's program, folder and ports are picked there.
-- **Zakura:** Finish does not start Zebra and opens the same dialog. Once Zakura is added,
-  the Zebra node is removed, keeping its folder (it never ran). If the dialog is cancelled,
-  Zebra stays, stopped. Zakura's suggested ports are the ones chosen while Zebra was listed.
+- **Zakura:** Finish turns off Zebra's "Start this node when Zeal opens", does not start
+  it, and opens the same dialog. Once Zakura is added, the Zebra node is removed, keeping its
+  folder (it never ran). If the dialog is cancelled, Zebra stays, stopped, also at the next
+  launch. Zakura's suggested ports are the ones chosen while Zebra was listed.
 
 The last step names where the logs are (Zeal settings → Help → Open logs folder).
