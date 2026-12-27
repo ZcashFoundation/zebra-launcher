@@ -593,6 +593,16 @@ A dialog in three steps, each validated as it is filled in:
 
 ### First run
 
-Unchanged for one Stable zebrad node: the steps end by creating `zebrad-mainnet` (or
-Testnet). The last step mentions that other nodes and channels can be added later with the
-sidebar's Add node.
+The first run opens over an empty window: no page, alert or banner shows until it is done.
+Its second step, "What to run", picks the nodes (Zebra, Zakura, or Zebra and Zakura), the
+network, and Zebra's data folder. The backend always starts with one bundled Zebra node
+(`zebrad-mainnet`, or Testnet once the network is saved):
+
+- **Zebra:** Finish starts it, as before.
+- **Zebra and Zakura:** Finish starts Zebra, then opens the add-node dialog on its details
+  step for Zakura on the network chosen. Zakura's program, folder and ports are picked there.
+- **Zakura:** Finish does not start Zebra and opens the same dialog. Once Zakura is added,
+  the Zebra node is removed, keeping its folder (it never ran). If the dialog is cancelled,
+  Zebra stays, stopped. Zakura's suggested ports are the ones chosen while Zebra was listed.
+
+The last step names where the logs are (Zeal settings → Help → Open logs folder).

@@ -20,7 +20,7 @@ use crate::{
     backend::{self, Backend},
     clock,
     components::{
-        add_node::AddNode,
+        add_node::{AddNode, AddPreset},
         herd_header::HerdHeader,
         sidebar::Sidebar,
         stale_banner::StaleBanner,
@@ -1159,6 +1159,12 @@ pub fn App() -> impl IntoView {
         return_focus.set_value(active);
         adding.set(true);
     });
+    // The first run opens the dialog for Zakura with what the wizard chose.
+    let add_preset = RwSignal::new(None::<AddPreset>);
+    let open_add_preset = Callback::new(move |preset: AddPreset| {
+        add_preset.set(Some(preset));
+        open_add.run(());
+    });
     let nodes = RwSignal::new(vec![node]);
     let memory_carrier = Memo::new(move |previous: Option<&Option<NodeId>>| {
         let memory: Vec<_> = nodes.with(|nodes| {
@@ -1358,11 +1364,14 @@ pub fn App() -> impl IntoView {
             Err(error) => state.report("Reading the herd", Err(error)),
         }
     });
+    // Until the settings are read, whether the first run is due is not known.
+    let settings_read = RwSignal::new(false);
     spawn_local(async move {
         match api::get_settings().await {
             Ok(settings) => state.settings.set(Some(settings)),
             Err(error) => state.report("Reading settings", Err(error)),
         }
+        settings_read.set(true);
     });
     spawn_local(async move {
         if let Ok(info) = api::get_first_run_info().await {
@@ -1480,15 +1489,26 @@ pub fn App() -> impl IntoView {
     let mounted =
         move |tab: Tab| move || tab.visible(backend::get()) && tab.mounted(state.tab.get());
     let hidden = move |tab: Tab| move || state.tab.get() != tab;
-    // While the first-run wizard is open, the app behind it takes no input.
+    // While the first-run wizard is open, or may be due, nothing is behind it: no page, alert
+    // or banner of a node not set up yet. The desktop's shell waits for the settings, so it is
+    // mounted once, not mounted and then taken down for the wizard.
     let first_run_open = RwSignal::new(false);
+    let first_run_due = move || {
+        first_run_open.get()
+            || (!backend::is_web()
+                && (!settings_read.get()
+                    || state
+                        .settings
+                        .with(|settings| settings.as_ref().is_some_and(|s| !s.first_run_done))))
+    };
     view! {
         <style>{crate::CHANNELS_CSS}</style>
         <style>{crate::DOCS_CSS}</style>
+        <Show when=move || !first_run_due()>
         <div
             class="app"
             class:scope-testnet=move || state.network.get() == Network::Testnet
-            inert=move || first_run_open.get() || adding.get()
+            inert=move || adding.get()
         >
             <Sidebar on_add=open_add />
             <div class="app-body">
@@ -1633,9 +1653,10 @@ pub fn App() -> impl IntoView {
             </main>
             </div>
         </div>
+        </Show>
         // The website's server was set up with its file: it has no first run.
-        {(!backend::is_web()).then(|| view! { <FirstRun open=first_run_open /> })}
-        <AddNode open=adding return_focus />
+        {(!backend::is_web()).then(|| view! { <FirstRun open=first_run_open on_add=open_add_preset /> })}
+        <AddNode open=adding return_focus preset=add_preset />
     }
 }
 

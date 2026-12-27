@@ -6,7 +6,7 @@
 use launcher_types::Network;
 use leptos::prelude::*;
 
-use super::Wizard;
+use super::{Pick, Wizard};
 use crate::{
     components::{radio_choice::RadioChoice, rows::Rows, update_mode_choice::UpdateModeChoice},
     format::{bytes, is_low_space, state_dir},
@@ -14,18 +14,16 @@ use crate::{
     update_text::update_mode_text,
 };
 
-/// The welcome step: what the launcher does and what a full node needs.
+/// The welcome step: what Zeal is for and what a full node needs.
 pub(super) fn welcome_step() -> impl IntoView {
     view! {
         <p>
-            "Zeal runs zebrad, the Zcash Foundation's Zcash full node, on this computer. It starts and stops the node, restarts it if it crashes, shows its sync progress and logs, and lets you edit its configuration."
+            "Zeal runs Zcash nodes (Zebra, Zakura) and shows how they are doing and what they cost, side by side."
         </p>
         <p>
             "A full node downloads and verifies the whole Zcash chain. On Mainnet that is hundreds of GB, and the first sync can take a day or more."
         </p>
-        <p class="muted">
-            "The next steps choose where the chain is kept, the network, and how Zeal updates itself. Nothing is downloaded until you finish."
-        </p>
+        <p class="muted">"Nothing is downloaded until you finish."</p>
     }
 }
 
@@ -42,21 +40,63 @@ fn low_space_warning(free_bytes: Option<u64>) -> Option<impl IntoView> {
     })
 }
 
-/// The data step: the folder the chain state goes into, its free space, and the network.
+/// The data step: which nodes to run, the network, and Zebra's data folder with its free space.
+/// Zakura's folder and program are chosen in the add-node dialog after the wizard.
 pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
+    let Wizard { network, pick, .. } = wizard;
+    view! {
+        <fieldset class="choices">
+            <legend>"Nodes"</legend>
+            <RadioChoice
+                name="first-run-nodes"
+                options=Pick::OPTIONS.to_vec()
+                selected=Signal::derive(move || Some(pick.get()))
+                on_select=Callback::new(move |value| pick.set(value))
+            />
+        </fieldset>
+        <fieldset class="choices">
+            <legend>"Network"</legend>
+            <RadioChoice
+                name="first-run-network"
+                options=vec![
+                    (Network::Mainnet, Network::Mainnet.as_str(), "the real Zcash network"),
+                    (
+                        Network::Testnet,
+                        Network::Testnet.as_str(),
+                        "the public test network, with worthless coins and a much smaller chain",
+                    ),
+                ]
+                selected=Signal::derive(move || Some(network.get()))
+                on_select=Callback::new(move |value| network.set(value))
+                value=Network::as_str
+            />
+        </fieldset>
+        {move || {
+            if pick.get().runs_zebra() {
+                zebra_folder(wizard).into_any()
+            } else {
+                view! {
+                    <p class="muted">"Zeal asks for Zakura's program and data folder next."</p>
+                }
+                    .into_any()
+            }
+        }}
+    }
+}
+
+/// The data folder of the Zebra node the wizard sets up: where its chain state goes, the free
+/// space there, and the buttons that change it.
+fn zebra_folder(wizard: Wizard) -> impl IntoView {
     let Wizard {
         info,
         busy,
         chosen,
         probing,
-        network,
+        pick,
         ..
     } = wizard;
     view! {
-        <p>
-            "The chain state goes into a "<code>"state"</code>
-            " folder inside the data folder. Mainnet needs hundreds of GB, so pick a drive with room to spare."
-        </p>
+        <h3>{move || if pick.get().adds_zakura() { "Zebra's data folder" } else { "Data folder" }}</h3>
         {move || match info.get() {
             None => view! { <p class="muted">"Looking at this computer…"</p> }.into_any(),
             Some(Err(failure)) => {
@@ -129,27 +169,10 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
                     .into_any()
             }
         }}
-        <fieldset class="choices">
-            <legend>"Network"</legend>
-            <RadioChoice
-                name="first-run-network"
-                options=vec![
-                    (Network::Mainnet, Network::Mainnet.as_str(), "the real Zcash network"),
-                    (
-                        Network::Testnet,
-                        Network::Testnet.as_str(),
-                        "the public test network, with worthless coins and a much smaller chain",
-                    ),
-                ]
-                selected=Signal::derive(move || Some(network.get()))
-                on_select=Callback::new(move |value| network.set(value))
-                value=Network::as_str
-            />
-        </fieldset>
     }
 }
 
-/// The updates step: how the launcher keeps itself up to date.
+/// The updates step: how Zeal keeps itself up to date.
 pub(super) fn updates_step(wizard: Wizard) -> impl IntoView {
     let update_mode = wizard.update_mode;
     view! {
@@ -163,7 +186,7 @@ pub(super) fn updates_step(wizard: Wizard) -> impl IntoView {
             />
         </fieldset>
         <p class="muted">
-            "Each zebrad release stops working some months after it is published (its end of support), so Zeal stops syncing once it is never updated. You can change this later in Settings."
+            "Zeal bundles Zebra, and each Zebra release stops working some months after it is published, so a Zeal that is never updated stops syncing. You can change this later in Zeal settings."
         </p>
     }
 }
@@ -171,33 +194,26 @@ pub(super) fn updates_step(wizard: Wizard) -> impl IntoView {
 /// The notes step: the firewall prompt, where the logs are, and a summary of the choices.
 pub(super) fn notes_step(wizard: Wizard) -> impl IntoView {
     let network = wizard.network;
+    let pick = wizard.pick.get_untracked();
     let mode_label = update_mode_text(wizard.update_mode.get_untracked()).0;
+    let mut rows = vec![("Nodes", pick.label().into_any())];
+    if pick.runs_zebra() {
+        rows.push((
+            if pick.adds_zakura() {
+                "Zebra's data folder"
+            } else {
+                "Data folder"
+            },
+            view! { <code>{move || wizard.current_dir().map(|(dir, _, _)| dir)}</code> }.into_any(),
+        ));
+    }
+    rows.push(("Network", (move || network.get().as_str()).into_any()));
+    rows.push(("Updates", mode_label.into_any()));
     view! {
-        <h3>"Firewall"</h3>
         <p>
-            "When the node starts, your system may ask whether zebrad may accept incoming connections. zebrad talks to other Zcash nodes on port 8233 (18233 on Testnet). Allowing it helps the network; the node still syncs if you deny it."
+            "When a node starts, your system may ask whether it may accept incoming connections. Allowing it helps the Zcash network; the node still syncs if you deny it."
         </p>
-        <h3>"Logs"</h3>
-        <p>
-            "Zeal and zebrad logs are in Zeal's log folder: "
-            <code>"~/.local/share/org.zfnd.zeal/logs"</code>" (Linux), "
-            <code>"~/Library/Logs/org.zfnd.zeal"</code>" (macOS), "
-            <code>"%LOCALAPPDATA%\\org.zfnd.zeal\\logs"</code>
-            " (Windows). If something goes wrong, Settings → Copy diagnostics collects what a bug report needs."
-        </p>
-        <div class="buttons">
-            <button type="button" on:click=move |_| wizard.open_logs()>
-                "Open the log folder"
-            </button>
-        </div>
-        <h3>"Summary"</h3>
-        <Rows rows=vec![
-            (
-                "Data folder",
-                view! { <code>{move || wizard.current_dir().map(|(dir, _, _)| dir)}</code> }.into_any(),
-            ),
-            ("Network", (move || network.get().as_str()).into_any()),
-            ("Updates", mode_label.into_any()),
-        ] />
+        <p>"Logs: Zeal settings → Help → Open logs folder."</p>
+        <Rows rows />
     }
 }
