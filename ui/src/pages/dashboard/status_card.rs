@@ -125,19 +125,22 @@ pub fn stage_prefix(
     }
 }
 
-/// The hero's line: the stage words, the summary's own line and the last block's age, with
-/// middle dots between them. A waiting line (no sample yet) stands alone.
+/// The hero's line: the stage words, the percentage while behind the tip (`synced`), the
+/// summary's own line and the last block's age, with middle dots between them. A waiting line
+/// (no sample yet) stands alone.
 pub fn hero_line(
     line: &str,
     waiting: bool,
     stage: Option<&str>,
+    synced: Option<&str>,
     last_block: Option<&str>,
 ) -> String {
     if waiting {
         return line.to_owned();
     }
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(4);
     parts.extend(stage);
+    parts.extend(synced);
     parts.push(line);
     parts.extend(last_block);
     parts.join(" · ")
@@ -157,19 +160,11 @@ pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> O
     }
 }
 
-/// The card's figures line: `42.5 % synced · 8 peers · up 2 h 14 min · chain 245.3 GB`, each
-/// part left out while it is unknown: `synced` while the node is behind the tip, `peers` and
-/// `uptime` while it runs, `chain` once the metrics or the RPC gave the state's size.
-pub fn facts_line(
-    synced: Option<&str>,
-    peers: Option<u32>,
-    uptime: Option<Duration>,
-    chain: Option<u64>,
-) -> String {
-    let mut parts = Vec::with_capacity(4);
-    if let Some(synced) = synced {
-        parts.push(format!("{synced} synced"));
-    }
+/// The card's figures line: `8 peers · up 2 h 14 min · chain 245.3 GB`, each part left out
+/// while it is unknown: `peers` and `uptime` while the node runs, `chain` once the metrics or
+/// the RPC gave the state's size. The sync figures are on the hero line, beside the meter.
+pub fn facts_line(peers: Option<u32>, uptime: Option<Duration>, chain: Option<u64>) -> String {
+    let mut parts = Vec::with_capacity(3);
     match peers {
         Some(1) => parts.push("1 peer".to_owned()),
         Some(peers) => parts.push(format!("{peers} peers")),
@@ -351,10 +346,12 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     });
     let line = Memo::new(move |_| {
         hero.with(|hero| {
+            let synced = (!hero.at_tip).then_some(hero.figure.as_str());
             hero_line(
                 &hero.line,
                 hero.waiting,
                 stage.get(),
+                synced,
                 last_block.get().as_deref(),
             )
         })
@@ -381,10 +378,9 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
         full_since.with(|since| verification_note(checkpoint, since.as_deref()))
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
-    // The figures line: sync while behind, peers and uptime while running, the chain's size.
+    // The figures line: peers and uptime while running, the chain's size.
     let facts = Memo::new(move |_| {
         let running = dash.running();
-        let synced = hero.with(|hero| (!hero.waiting && !hero.at_tip).then(|| hero.figure.clone()));
         let peers = dash
             .latest
             .get()
@@ -401,7 +397,7 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             .get()
             .and_then(|facts| facts.disk_bytes)
             .or_else(|| dash.details.with(|details| details.as_ref()?.size_on_disk));
-        facts_line(synced.as_deref(), peers, uptime, chain)
+        facts_line(peers, uptime, chain)
     });
 
     view! {
@@ -430,9 +426,12 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
                     </span>
                 </span>
             </div>
-            <p class="dash-verdict-reason">
-                {move || verdict.with(|verdict| verdict.reason.clone())}
-            </p>
+            // A reason that is only the sync figures would repeat the hero line.
+            <Show when=move || verdict.with(|verdict| !verdict.reason_is_sync_figures())>
+                <p class="dash-verdict-reason">
+                    {move || verdict.with(|verdict| verdict.reason.clone())}
+                </p>
+            </Show>
             <p class="dash-facts" class:muted=move || !dash.running()>{move || facts.get()}</p>
             // At the tip the bar would be full: the line says so instead.
             <Show when=move || hero.with(|hero| !hero.at_tip && !hero.waiting)>
@@ -638,7 +637,13 @@ mod tests {
     #[test]
     fn hero_lines() {
         assert_eq!(
-            hero_line("Waiting for zebrad's RPC…", true, Some("x"), Some("y")),
+            hero_line(
+                "Waiting for zebrad's RPC…",
+                true,
+                Some("x"),
+                Some("z"),
+                Some("y")
+            ),
             "Waiting for zebrad's RPC…"
         );
         assert_eq!(
@@ -646,14 +651,16 @@ mod tests {
                 "2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left",
                 false,
                 None,
+                Some("94.6 %"),
                 Some("last block 5 s ago")
             ),
-            "2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left · last block 5 s ago"
+            "94.6 % · 2,952,680 of 3,120,000 blocks · 3,747 blocks/min · about 44 min left · last block 5 s ago"
         );
         assert_eq!(
             hero_line(
                 "At the chain tip · height 3,120,012",
                 false,
+                None,
                 None,
                 Some("last block 48 s ago")
             ),
@@ -664,9 +671,10 @@ mod tests {
                 "2,952,680 of 3,120,000 blocks · estimating…",
                 false,
                 Some("Close to the chain tip"),
+                Some("99.9 %"),
                 None
             ),
-            "Close to the chain tip · 2,952,680 of 3,120,000 blocks · estimating…"
+            "Close to the chain tip · 99.9 % · 2,952,680 of 3,120,000 blocks · estimating…"
         );
     }
 
@@ -674,20 +682,19 @@ mod tests {
     fn the_facts_line_leaves_out_what_is_unknown() {
         assert_eq!(
             facts_line(
-                Some("42.5 %"),
                 Some(8),
                 Some(Duration::from_secs(2 * 3600 + 14 * 60)),
                 Some(245_300_000_000)
             ),
-            "42.5 % synced · 8 peers · up 2 h 14 min · chain 245.3 GB"
+            "8 peers · up 2 h 14 min · chain 245.3 GB"
         );
-        // At the tip, stopped: only the chain's size.
+        // Stopped: only the chain's size.
         assert_eq!(
-            facts_line(None, None, None, Some(245_300_000_000)),
+            facts_line(None, None, Some(245_300_000_000)),
             "chain 245.3 GB"
         );
-        assert_eq!(facts_line(None, Some(1), None, None), "1 peer");
-        assert_eq!(facts_line(None, None, None, None), "");
+        assert_eq!(facts_line(Some(1), None, None), "1 peer");
+        assert_eq!(facts_line(None, None, None), "");
     }
 
     #[test]

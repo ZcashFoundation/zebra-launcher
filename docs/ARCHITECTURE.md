@@ -1260,9 +1260,10 @@ the page.
 chart data and the page order; the cards are in `ui/src/pages/dashboard/`. The page gives
 each figure one home: the status strip above every node tab has the state, height, peers,
 version and the Start, Stop and Restart buttons; the Dashboard has the rest. `status_card.rs`
-shows the verdict with its actions and the Copy summary button, one figures line (sync while
-behind the tip, peers and uptime while running, the chain's size; `facts_line`), and the
-sync progress: a meter hidden at the tip, and the line with the rate, ETA and last block, then
+shows the verdict with its actions and the Copy summary button (a reason that is only the
+sync figures, `Verdict::reason_is_sync_figures`, is left out), one figures line (peers and
+uptime while running, the chain's size; `facts_line`), and the sync progress: a meter hidden
+at the tip, and the line with the percentage, blocks, rate, ETA and last block, then
 the checkpoint or full-validation line from the metrics and the log. A node runs for days, so the times that are often from an earlier day
 (full validation since, here, in the Details and in This run; the mempool's start in This
 run; the process table's Started) give their day once it is over: `14:02` on the day itself,

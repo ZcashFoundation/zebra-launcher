@@ -202,6 +202,13 @@ impl Verdict {
         Verdict::new(Level::Neutral, 0, "Connecting to Zeal…", "", Vec::new())
     }
 
+    /// True when the reason is only the sync figures (`94.6 % · 3,747 blocks/min · about
+    /// 44 min left`): rule 13, "Syncing slowly", and rule 17's "Syncing". The Dashboard's status
+    /// card shows those figures beside its meter, so it leaves such a reason out.
+    pub fn reason_is_sync_figures(&self) -> bool {
+        self.rule == 13 || (self.rule == 17 && self.headline == "Syncing")
+    }
+
     /// The chip and the headline as one line: `Problem · Sync stalled`, or `Syncing`.
     pub fn title(&self) -> String {
         match self.level.word() {
@@ -2982,6 +2989,18 @@ mod tests {
         assert_eq!(verdict.headline, "Syncing slowly");
         assert_eq!(verdict.reason, "94.5 % · 96 blocks/min · about 29 h left");
         assert!(verdict.actions.is_empty());
+        assert!(verdict.reason_is_sync_figures());
+    }
+
+    #[test]
+    fn only_the_sync_verdicts_have_the_sync_figures_as_their_reason() {
+        let verdict = Scene::syncing(600).verdict();
+        assert_eq!((verdict.rule, verdict.headline.as_str()), (17, "Syncing"));
+        assert!(verdict.reason_is_sync_figures());
+        let mut stopped = Scene::syncing(600);
+        stopped.status = Status::default();
+        assert!(!stopped.verdict().reason_is_sync_figures());
+        assert!(!Verdict::connecting().reason_is_sync_figures());
     }
 
     #[test]
