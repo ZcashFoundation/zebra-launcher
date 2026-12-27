@@ -46,7 +46,7 @@ const FRESH: Duration = Duration::from_secs(60);
 /// its tooltip.
 const ABSENT_LINE: &str = "downloads 84 MB";
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs and are never sent anywhere.";
-const NO_CRAWL: &str = "Turn on Network crawling in Settings";
+const NO_CRAWL: &str = "Turn on Network crawling in Zeal settings";
 /// [`NO_CRAWL`] where headless.toml sets crawling.
 const NO_CRAWL_FILE: &str = "Network crawling is off in headless.toml ([map] crawl)";
 /// The collapsed card's row where headless.toml's `[map] geoip` fetches the table itself.
@@ -789,7 +789,7 @@ mod tests {
         }
         assert_eq!(NOTHING, "No peers to place yet");
         assert_eq!(crawl_off(false, false, Network::Mainnet), Some(NO_CRAWL));
-        assert_eq!(NO_CRAWL, "Turn on Network crawling in Settings");
+        assert_eq!(NO_CRAWL, "Turn on Network crawling in Zeal settings");
         // Where headless.toml sets crawling, the hint names the file: Settings cannot change it.
         assert_eq!(
             crawl_off(false, true, Network::Mainnet),

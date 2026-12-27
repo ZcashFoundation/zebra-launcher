@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with **Settings → Copy diagnostics**: it copies the launcher and bundled zebrad
+Start with **Zeal settings → Help → Copy diagnostics**: it copies the launcher and bundled zebrad
 versions, the OS, the settings, the last 200 lines of the launcher log and, for every node,
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
 zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
@@ -33,7 +33,7 @@ If the library is missing, the launcher logs that it could not create the tray i
 and closing the window quits (stopping every node) instead of hiding it. If the library is
 present but the desktop does not show the icon, closing the window hides it while zebrad
 keeps running: start the launcher again to bring the window back, or turn off
-**Settings → Close to tray**.
+**Zeal settings → General → Keep running in the tray when the window is closed**.
 
 Without a session D-Bus (WSL without systemd, a session started without `dbus`), closing
 the window quits too, and the launcher log says so: a second launch cannot reach the
@@ -113,8 +113,8 @@ Until then the node reads "An earlier zebrad is still running" on its overview c
 "blocked" in the sidebar, with a red status dot there and in its header, and the tray
 counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
-again once the node is stopped, so the removal never leaves it running unseen. Settings →
-Delete node data is refused too, even before a start has met it: that zebrad has the chain
+again once the node is stopped, so the removal never leaves it running unseen. The node's Settings →
+Delete chain data is refused too, even before a start has met it: that zebrad has the chain
 open, so deleting it would free none of its space. Both refusals name its program
 (zakurad for a Zakura node) and pid.
 

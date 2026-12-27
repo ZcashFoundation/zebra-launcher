@@ -132,7 +132,7 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
   crawl found, and the block origins every block of the range, each with those not placed in
   brackets: "reachable nodes 114 (114 not placed)" before a table.
 - **Toggles.** Reachable nodes and Block origins, both on whenever the tab opens. While Network
-  crawling is off both are disabled, and the card says "Turn on Network crawling in Settings";
+  crawling is off both are disabled, and the card says "Turn on Network crawling in Zeal settings";
   on Testnet, which is never crawled, it says "Network crawling covers Mainnet only".
 - **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names the countries of
   its layers shown, and its entries in each, a bubble's blocks among them ("connected peers:

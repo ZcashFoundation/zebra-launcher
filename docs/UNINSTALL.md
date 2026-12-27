@@ -43,7 +43,7 @@ identifier (`src-tauri/src/paths.rs`), so they follow Tauri's path resolver on e
 | Data dir | Chain state (`state.cache_dir`) |
 | --- | --- |
 | Default | `<app_local_data_dir>/state`, for example `~/.local/share/org.zfnd.zeal/state` (Linux), `~/Library/Application Support/org.zfnd.zeal/state` (macOS), `%LOCALAPPDATA%\org.zfnd.zeal\state` (Windows) |
-| Chosen at first run or in Settings | `<chosen dir>/state` |
+| Chosen at first run or in the node's Settings | `<chosen dir>/state` |
 
 zebrad creates `state/v<N>/<network>` below that. Changing the data dir does not move
 existing state; the old directory stays until you delete it.

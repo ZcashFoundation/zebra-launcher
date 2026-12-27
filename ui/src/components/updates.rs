@@ -42,7 +42,7 @@ fn banner_kind(state: &UpdateState) -> BannerKind {
             BannerKind::Hidden
         }
         // Keyed by version: dismissing an available update also hides its download and the
-        // "ready" note, which the user can still find in Settings.
+        // "ready" note, which the user can still find in Zeal settings.
         UpdateState::Available { version, .. }
         | UpdateState::Downloading { version, .. }
         | UpdateState::ReadyToInstall {
@@ -492,7 +492,7 @@ pub fn CheckForUpdate(
     }
 }
 
-/// The updater in Settings: the running version, the state, "Check now", the update buttons,
+/// The updater in Zeal settings: the running version, the state, "Check now", the update buttons,
 /// the stale-check warning and, after a failed update, the recovery options.
 #[component]
 pub fn UpdateStatus() -> impl IntoView {
@@ -560,7 +560,7 @@ pub fn UpdateStatus() -> impl IntoView {
 }
 
 /// The header banner after an update that did not come back healthy; the details and recovery
-/// options are in Settings.
+/// options are in Zeal settings.
 #[component]
 pub fn HealthFailureBanner() -> impl IntoView {
     let state = AppState::get();
