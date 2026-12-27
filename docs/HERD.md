@@ -1175,6 +1175,13 @@ Serde defaults mean files written before it load unchanged:
 
 ### The overview panel
 
+As shipped, the herd shows on the Overview in two places ([MULTI-NODE.md](MULTI-NODE.md#overview)):
+the header line ends with "agree on 2,500,001" while the nodes agree, or the herd's state in a
+few words ("Problem: the nodes disagree"), and says nothing while the herd checks or is Off.
+When the herd's level asks for attention, its sentence and a line per split (with Copy) open
+the problems strip. A visually hidden live region speaks the sentence only when the network,
+the herd's state or its level changes. The panel below is the design it grew from.
+
 The panel shows for a network with two or more running nodes with a vote. With fewer, a
 second node that is stopped included, the herd is Off and the network shows no panel, line
 or herd word ([A round](#a-round)). With two or more running and only one witness at the

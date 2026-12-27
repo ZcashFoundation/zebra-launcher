@@ -1,7 +1,8 @@
-//! The Overview's comparison of the network's nodes (docs/MULTI-NODE.md, "Overview"): a row
-//! per node in the list's order until a header sorts them, then Zeal's own row, with the columns
-//! of one group at a time. Each node's state, height and peer count follow its tick; the rest
-//! follows the status document, which the Overview asks for every 30 s while it is shown.
+//! The network's nodes in tables (docs/MULTI-NODE.md, "Overview"): the Overview's Now table, a
+//! row per node in the list's order with a Total row (all of them and Zeal), and the Performance
+//! page's analysis table, Efficiency or Peers, whose headers sort it. Each node's state, height and
+//! peer count follow its tick; the rest follows the status document, which the page asks for
+//! every 30 s while it is shown.
 
 use std::{
     cmp::Ordering,
@@ -9,22 +10,21 @@ use std::{
 };
 
 use launcher_types::{
-    NodeId, NodeStats, Platform,
+    NodeId, NodeStats, Phase, Platform,
     status::{NodeStatus, PerBlock, StatusDoc, ZealStatus},
 };
-use leptos::{prelude::*, task::spawn_local};
+use leptos::prelude::*;
 
 use crate::{
     app::{AppState, Tab},
-    backend,
     charts::node_class,
     components::{
         log_insights::local_hhmm, radio_choice::RadioChoice, zebrad_channel::ProgramChip,
     },
-    format::{bytes, controls, cores, cores_number, mem_bytes, rough_duration},
+    format::{bytes, cores, cores_number, mem_bytes, rough_duration},
     herd_view,
     node_state::NodeState,
-    node_summary::summarize,
+    node_summary::{Summary, summarize},
     series::time_of,
 };
 use launcher_types::thousands;
@@ -33,7 +33,6 @@ use launcher_types::thousands;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Group {
     #[default]
-    Now,
     Efficiency,
     Peers,
 }
@@ -55,14 +54,12 @@ fn dash(why: String) -> Cell {
     }
 }
 
-/// What a node's cells read: its entry in the status document, its newest tick, the top of its
-/// network's herd, and its QUIC (P2P v2) connections.
+/// What a node's cells read: its entry in the status document and its QUIC (P2P v2)
+/// connections.
 pub struct Facts<'a> {
     pub doc: Option<&'a NodeStatus>,
     /// When the status document was written (Unix seconds): a sync not done yet runs to it.
     pub at: u64,
-    pub stats: Option<&'a NodeStats>,
-    pub top: Option<u64>,
     pub v2: Option<u32>,
 }
 
@@ -142,60 +139,6 @@ fn tcp(text: String, key: f64, title: String, v2: Option<u32>) -> Option<Cell> {
         ..cell(text, key)?
     })
 }
-
-const NOW: [Column; 8] = [
-    ("Height", "Below the network's top: −n", Best::No, |f| {
-        let height = f.stats?.height;
-        let behind = f
-            .top
-            .and_then(|top| top.checked_sub(height))
-            .filter(|b| *b > 0);
-        let behind = behind.map_or_else(String::new, |b| format!(" −{}", thousands(b)));
-        cell(format!("{}{behind}", thousands(height)), num(height))
-    }),
-    ("Sync", "Blocks a minute over 10 minutes", Best::No, |f| {
-        let d = f.doc?;
-        if d.ready == Some(true) {
-            return cell("at tip".to_owned(), 0.0);
-        }
-        let rate = d.now?.blocks_per_min?;
-        cell(format!("{rate:.0}/min"), rate)
-    }),
-    ("Peers", "Connected; inbound · outbound", Best::No, |f| {
-        let peers = f.stats?.peers;
-        let set = f.doc.and_then(|d| d.peer_set);
-        let set = set.map_or_else(String::new, |p| {
-            format!(" · {} in · {} out", p.inbound, p.outbound)
-        });
-        cell(format!("{peers}{set}"), f64::from(peers))
-    }),
-    ("CPU", "Cores over the last minute", Best::No, |f| {
-        let cpu = f.doc?.now?.cpu_cores?;
-        cell(cores(cpu), cpu)
-    }),
-    ("Memory", "Now · its run's peak", Best::No, |f| {
-        let d = f.doc?;
-        let peak = d.lifetime.and_then(|l| l.peak_rss);
-        let peak = peak.map_or_else(String::new, |p| format!(" · peak {}", mem_bytes(p)));
-        let rss = d.now?.rss?;
-        cell(format!("{}{peak}", mem_bytes(rss)), num(rss))
-    }),
-    ("Disk", "Its data · written a second", Best::No, |f| {
-        let d = f.doc?;
-        let data = d.data_bytes.map_or_else(|| "—".to_owned(), bytes);
-        let text = format!("{data} · {}", per_sec(d.now.and_then(|n| n.write_bps)));
-        cell(text, d.data_bytes.map(num))
-    }),
-    ("Read", "Read a second", Best::No, |f| {
-        let read = f.doc?.now?.read_bps?;
-        cell(per_sec(Some(read)), num(read))
-    }),
-    ("Network", "Received · sent a second", Best::No, |f| {
-        let now = f.doc?.now?;
-        let text = format!("{} · {}", per_sec(now.net_in_bps), per_sec(now.net_out_bps));
-        cell(text, now.net_in_bps.map(num))
-    }),
-];
 
 const EFFICIENCY: [Column; 8] = [
     (
@@ -368,7 +311,6 @@ const PEERS: [Column; 5] = [
 /// The columns of `group`.
 fn columns(group: Group) -> &'static [Column] {
     match group {
-        Group::Now => &NOW,
         Group::Efficiency => &EFFICIENCY,
         Group::Peers => &PEERS,
     }
@@ -497,28 +439,268 @@ pub fn zeal_text(
     parts.join(" · ")
 }
 
-/// The network's nodes compared in one table, and Zeal's own row, from `doc`.
+/// A node's figures now, as the Now table and its Total row add them: its CPU, memory, data,
+/// disk I/O (read and written) and network traffic (in and out), each a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NowFigures {
+    pub cpu: Option<f64>,
+    pub rss: Option<u64>,
+    pub data: Option<u64>,
+    pub disk: Option<u64>,
+    pub net: Option<u64>,
+}
+
+/// The sum of the values known, `None` while none is.
+fn add<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    }
+}
+
+impl NowFigures {
+    /// A node's, from its entry in the status document; only its data while it does not run
+    /// (`live`), as its last run's rates are not now.
+    pub fn of(doc: Option<&NodeStatus>, live: bool) -> Self {
+        let data = doc.and_then(|d| d.data_bytes);
+        let Some(now) = doc.and_then(|d| d.now).filter(|_| live) else {
+            return NowFigures {
+                data,
+                ..NowFigures::default()
+            };
+        };
+        NowFigures {
+            cpu: now.cpu_cores,
+            rss: now.rss,
+            data,
+            disk: add(now.read_bps, now.write_bps),
+            net: add(now.net_in_bps, now.net_out_bps),
+        }
+    }
+
+    /// Zeal's own: it writes, and its reads and traffic are not measured.
+    pub fn zeal(zeal: &ZealStatus) -> Self {
+        NowFigures {
+            cpu: zeal.cpu_cores,
+            rss: zeal.rss,
+            disk: zeal.written_bps,
+            ..NowFigures::default()
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        NowFigures {
+            cpu: add(self.cpu, other.cpu),
+            rss: add(self.rss, other.rss),
+            data: add(self.data, other.data),
+            disk: add(self.disk, other.disk),
+            net: add(self.net, other.net),
+        }
+    }
+
+    /// The sum of `all`.
+    pub fn total(all: impl IntoIterator<Item = Self>) -> Self {
+        all.into_iter().fold(NowFigures::default(), Self::plus)
+    }
+
+    /// Its cells: CPU, Memory, Chain size, Disk I/O, Network.
+    pub fn cells(&self) -> [String; 5] {
+        let dash = || "—".to_owned();
+        [
+            self.cpu.map_or_else(dash, cores),
+            self.rss.map_or_else(dash, mem_bytes),
+            self.data.map_or_else(dash, bytes),
+            per_sec(self.disk),
+            per_sec(self.net),
+        ]
+    }
+}
+
+/// A node's Sync cell and its title, from its live state, so the two never disagree: its height
+/// and how far it is ("3,160,000 · at tip", "2,950,000 · 94 %"), or its state in a word.
+pub fn sync_cell(summary: &Summary, stats: Option<&NodeStats>) -> (String, String) {
+    let height = stats
+        .filter(|_| summary.progress.is_some())
+        .map(|s| s.height);
+    let text = match height {
+        Some(height) => format!("{} · {}", thousands(height), summary.short),
+        None => summary.short.clone(),
+    };
+    (text, summary.text.clone())
+}
+
+/// A node's Peers cell and its title: how many, then inbound and outbound.
+pub fn peers_cell(stats: Option<&NodeStats>, doc: Option<&NodeStatus>) -> (String, String) {
+    let Some(stats) = stats else {
+        return ("—".to_owned(), String::new());
+    };
+    let set = doc.and_then(|d| d.peer_set);
+    let title = set.map_or_else(String::new, |p| {
+        format!("{} inbound · {} outbound", p.inbound, p.outbound)
+    });
+    (stats.peers.to_string(), title)
+}
+
+/// The columns of the Now table after Node.
+const NOW_COLUMNS: [(&str, &str); 7] = [
+    ("Sync", "Its height and how far it has synced"),
+    (
+        "Peers",
+        "Connected peers; inbound and outbound in the tooltip",
+    ),
+    ("CPU", "Cores over the last minute"),
+    ("Memory", "In use now"),
+    ("Chain size", "Its data folder on disk"),
+    ("Disk I/O", "Read and written a second"),
+    ("Network", "Received and sent a second"),
+];
+
+/// What the network's nodes do and cost now: a row each, a Total row of all of them and Zeal,
+/// and Zeal's own figures in one line under it.
+#[component]
+pub fn NowTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
+    let state = AppState::get();
+    let live = |node: &NodeState| {
+        node.status
+            .with(|s| matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping))
+    };
+    let total = Memo::new(move |_| {
+        let nodes = state.scoped_nodes();
+        doc.with(|doc| {
+            let doc = doc.as_ref();
+            let entry = |id: &NodeId| doc?.nodes.iter().find(|n| n.id == *id);
+            let figures = (nodes.iter()).map(|n| NowFigures::of(entry(&n.id()), live(n)));
+            let zeal = doc.map(|doc| NowFigures::zeal(&doc.zeal));
+            NowFigures::total(figures.chain(zeal)).cells()
+        })
+    });
+    let zeal = move || {
+        let platform = state
+            .scoped_nodes()
+            .first()?
+            .resources
+            .with(|r| Some(r.as_ref()?.platform));
+        doc.with(|doc| {
+            doc.as_ref()
+                .map(|doc| zeal_text(&doc.zeal, doc.updated_at, platform, local_hhmm))
+        })
+    };
+    view! {
+        <section class="card overview-now" aria-labelledby="overview-now">
+            <h3 id="overview-now">"Now"</h3>
+            <div class="table-scroll"><table class="chart-table overview-now-table">
+                <thead><tr>
+                    <th scope="col">"Node"</th>
+                    {NOW_COLUMNS.map(|(name, title)| view! { <th scope="col" title=title>{name}</th> }).collect_view()}
+                </tr></thead>
+                <tbody>
+                    <For each=move || state.scoped_nodes() key=NodeState::id let:node>
+                        <NowRow node doc />
+                    </For>
+                    <tr class="overview-total">
+                        <th scope="row">"Total"</th>
+                        <td></td>
+                        <td></td>
+                        {move || total.get().map(|cell| view! { <td>{cell}</td> }).collect_view()}
+                    </tr>
+                </tbody>
+            </table></div>
+            <p class="muted overview-caption">{move || zeal().map(|text| format!("Total includes Zeal: {text}"))}</p>
+        </section>
+    }
+}
+
+/// A node's row of the Now table: its dot, in its problem's tone or its state's, and its name,
+/// which opens its Dashboard; then its figures.
+#[component]
+fn NowRow(node: NodeState, doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
+    let state = AppState::get();
+    let id = node.id();
+    let summary = Memo::new(move |_| {
+        let (now, woke_at) = (state.now.get(), state.woke_at.get());
+        node.status.with(|status| {
+            node.stats
+                .with(|stats| summarize(status, stats.as_ref(), now, woke_at))
+        })
+    });
+    let tone = Memo::new(move |_| {
+        let problem = doc.with(|doc| super::problems::problem_of(state, node, doc.as_ref()));
+        problem.map_or_else(|| summary.with(|s| s.tone.class()), |p| p.class())
+    });
+    let cells = Memo::new(move |_| {
+        let live = node
+            .status
+            .with(|s| matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping));
+        doc.with(|doc| {
+            let entry = doc
+                .as_ref()
+                .and_then(|d| d.nodes.iter().find(|n| n.id == id));
+            node.stats.with(|stats| {
+                let sync = summary.with(|s| sync_cell(s, stats.as_ref()));
+                let peers = peers_cell(stats.as_ref(), entry);
+                let figures = NowFigures::of(entry, live);
+                let [cpu, rss, data, disk, net] = figures.cells();
+                let titles = entry.and_then(|e| e.now).filter(|_| live).map(|now| {
+                    (
+                        format!(
+                            "Read {} · written {}",
+                            per_sec(now.read_bps),
+                            per_sec(now.write_bps)
+                        ),
+                        format!(
+                            "In {} · out {}",
+                            per_sec(now.net_in_bps),
+                            per_sec(now.net_out_bps)
+                        ),
+                    )
+                });
+                let (disk_title, net_title) = titles.unwrap_or_default();
+                [
+                    sync,
+                    peers,
+                    (cpu, String::new()),
+                    (rss, String::new()),
+                    (data, String::new()),
+                    (disk, disk_title),
+                    (net, net_title),
+                ]
+            })
+        })
+    });
+    let open = move |_| {
+        state.selected.set(node);
+        state.tab.set(Tab::Dashboard);
+    };
+    view! {
+        <tr>
+            <th scope="row" class="overview-node">
+                <span class=move || format!("status-dot {}", tone.get()) aria-hidden="true"></span>
+                <button type="button" class="link" on:click=open>{move || node.info.with(|info| info.name.clone())}</button>
+            </th>
+            {move || cells.get().map(|(text, title)| view! { <td title=title>{text}</td> }).collect_view()}
+        </tr>
+    }
+}
+
+/// The network's nodes compared by efficiency or by their peers, a column at a time sortable,
+/// from `doc`: the Performance page's.
 #[component]
 pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
     let state = AppState::get();
     let group = state.overview_group;
     let sort = RwSignal::new(None::<(usize, bool)>);
     let table = Memo::new(move |_| {
-        let top = state.herd_of(state.network.get()).and_then(|h| h.top);
-        let top = top.map(|top| u64::from(top.height));
         let v2 = |n: &NodeState| n.metrics.with(|m| m.as_ref()?.peers.as_ref()?.v2);
         let ticks: Vec<_> = (state.scoped_nodes().iter())
-            .map(|n| (n.id(), n.stats.get(), v2(n)))
+            .map(|n| (n.id(), v2(n)))
             .collect();
         doc.with(|doc| {
             let entry = |id: &NodeId| doc.as_ref()?.nodes.iter().find(|n| n.id == *id);
             let facts: Vec<(NodeId, Facts)> = (ticks.iter())
-                .map(|(id, stats, v2)| {
+                .map(|(id, v2)| {
                     let facts = Facts {
                         doc: entry(id),
                         at: doc.as_ref().map_or(0, |doc| doc.updated_at),
-                        stats: stats.as_ref(),
-                        top,
                         v2: *v2,
                     };
                     (id.clone(), facts)
@@ -528,7 +710,7 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
         })
     });
     let sorted = Memo::new(move |_| table.with(|rows| order(rows, sort.get())));
-    // The nodes in the table's order, each row kept, with its Start or Stop button, as it moves.
+    // The nodes in the table's order, each row kept as it moves.
     let each = move || {
         let nodes = state.scoped_nodes();
         let node = |id: NodeId| nodes.iter().find(|n| n.id() == id).copied();
@@ -553,7 +735,6 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
         view! { <th scope="col" aria-sort=aria title=title><button type="button" class="link" on:click=click>{name}</button></th> }
     };
     let options = vec![
-        (Group::Now, "Now", ""),
         (Group::Efficiency, "Efficiency", ""),
         (Group::Peers, "Peers", ""),
     ];
@@ -561,20 +742,9 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
         group.set(picked);
         sort.set(None);
     });
-    let zeal = move || {
-        let platform = state
-            .scoped_nodes()
-            .first()?
-            .resources
-            .with(|r| Some(r.as_ref()?.platform));
-        doc.with(|doc| {
-            doc.as_ref()
-                .map(|doc| zeal_text(&doc.zeal, doc.updated_at, platform, local_hhmm))
-        })
-    };
     view! {
         <section class="card overview-table overview-wide" aria-labelledby="overview-compare">
-            <h3 id="overview-compare">"Compare"</h3>
+            <h3 id="overview-compare">"Efficiency"</h3>
             <div class="radio-row" role="radiogroup" aria-label="Columns">
                 <RadioChoice name="overview-group" options selected=Signal::derive(move || Some(group.get())) on_select=pick />
             </div>
@@ -588,19 +758,15 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
                     <For each=each key=NodeState::id let:node>
                         <NodeRow node rows=table />
                     </For>
-                    <tr class="overview-zeal">
-                        <th scope="row">"Zeal"</th>
-                        <td colspan=move || columns(group.get()).len() + 1>{zeal}</td>
-                    </tr>
                 </tbody>
             </table></div>
-            <p class="muted">"One machine, shared cores and peers. The lowest efficiency figure is bold among 2 or more: syncs from height 0 only, data among one storage mode. Peer figures count TCP only."</p>
+            <p class="muted">"The lowest figure is bold: syncs from height 0 only, data among one storage mode. Peer figures count TCP only."</p>
         </section>
     }
 }
 
 /// A node's row: its colour, name (which opens its Dashboard), program and storage mode; its
-/// state with Start or Stop; then its cells.
+/// state; then its cells.
 #[component]
 fn NodeRow(node: NodeState, rows: Memo<Vec<Row>>) -> impl IntoView {
     let state = AppState::get();
@@ -616,20 +782,6 @@ fn NodeRow(node: NodeState, rows: Memo<Vec<Row>>) -> impl IntoView {
     let open = move |_| {
         state.selected.set(node);
         state.tab.set(Tab::Dashboard);
-    };
-    let can = move || node.status.with(controls);
-    let toggle = move |_| {
-        let starting = can().start;
-        spawn_local(async move {
-            let result = if starting {
-                node.start().await
-            } else {
-                node.stop().await
-            };
-            if let Err(error) = result {
-                state.backend_error.set(Some(error.to_string()));
-            }
-        });
     };
     let herd = move || {
         let (network, id) = node.info.with(|info| (info.network, info.id.clone()));
@@ -649,14 +801,8 @@ fn NodeRow(node: NodeState, rows: Memo<Vec<Row>>) -> impl IntoView {
             </th>
             <td class="overview-state">
                 <span title=move || summary.with(|s| s.text.clone())>{move || summary.with(|s| s.short.clone())}</span>
-                {move || summary.with(|s| s.progress).map(|p| view! { <meter min="0" max="100" value=p aria-label="Sync progress"></meter> })}
                 {move || herd().map(|(word, sentence, tone)| view! { <span class=tone.class() title=sentence><span class="herd-word">{word}</span></span> })}
                 {move || row.get()?.stalled.then(|| view! { <span class="herd-tone-problem"><span class="herd-word">"STALLED"</span></span> })}
-                {backend::can_write().then(|| view! {
-                    <button type="button" disabled=move || { let can = can(); !(can.start || can.stop) } on:click=toggle>
-                        {move || if can().start { "Start" } else { "Stop" }}
-                    </button>
-                })}
             </td>
             {cells}
         </tr>
@@ -707,8 +853,6 @@ mod tests {
                     Facts {
                         doc: Some(n),
                         at: doc.updated_at,
-                        stats: None,
-                        top: None,
                         v2: None,
                     },
                 )
@@ -818,11 +962,8 @@ mod tests {
         assert_eq!(rows[0].cells[0].0.key, Some(3_600.0));
     }
 
-    /// Now and Peers read the tick and the document; a sort puts empty values last either way.
-    #[test]
-    fn the_rows_sort_by_a_column_with_empty_values_last() {
-        let mut doc = doc();
-        let stats = |height| NodeStats {
+    fn stats(height: u64) -> NodeStats {
+        NodeStats {
             best: None,
             height,
             estimated_height: 3_160_010,
@@ -835,44 +976,28 @@ mod tests {
             ready: None,
             eos: None,
             updated_at: UNIX_EPOCH,
-        };
-        let ticks = [Some(stats(3_160_000)), None, Some(stats(3_159_000))];
+        }
+    }
+
+    /// Peers reads the document; a sort puts empty values last either way.
+    #[test]
+    fn the_rows_sort_by_a_column_with_empty_values_last() {
+        let mut doc = doc();
         doc.nodes[2].peer_set.as_mut().expect("the mock's").rtt_ms = None;
-        let facts: Vec<(NodeId, Facts)> = (doc.nodes.iter().zip(&ticks))
-            .map(|(n, stats)| {
+        let facts: Vec<(NodeId, Facts)> = (doc.nodes.iter())
+            .map(|n| {
                 let facts = Facts {
                     doc: Some(n),
                     at: doc.updated_at,
-                    stats: stats.as_ref(),
-                    top: Some(3_160_010),
                     v2: Some(3),
                 };
                 (n.id.clone(), facts)
             })
             .collect();
-        let now = super::rows(Group::Now, &facts);
-        assert_eq!(
-            texts(&now[0])[..3],
-            ["3,160,000 −10", "at tip", "8 · 0 in · 8 out"]
-        );
-        assert_eq!(texts(&now[1])[0], "—");
-        assert_eq!(texts(&now[0])[4], "3.2 GiB · peak 4.5 GiB");
-        // Each node's figures now are its own: the pruned Zakura uses less, and keeps less data.
-        for k in [3, 4, 5] {
-            assert_ne!(texts(&now[0])[k], texts(&now[1])[k], "column {k}");
-        }
         let ids = |order: Vec<NodeId>| order.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         let names = ["zebrad-mainnet", "zakura-mainnet", "zebrad-testnet"];
-        assert_eq!(ids(order(&now, None)), names);
-        assert_eq!(
-            ids(order(&now, Some((0, false)))),
-            [names[2], names[0], names[1]]
-        );
-        assert_eq!(
-            ids(order(&now, Some((0, true)))),
-            [names[0], names[2], names[1]]
-        );
         let peers = super::rows(Group::Peers, &facts);
+        assert_eq!(ids(order(&peers, None)), names);
         assert_eq!(
             texts(&peers[0]),
             [
@@ -894,6 +1019,70 @@ mod tests {
             ids(order(&peers, Some((2, true)))),
             [names[0], names[1], names[2]]
         );
+        assert_eq!(
+            ids(order(&peers, Some((2, false)))),
+            [names[0], names[1], names[2]],
+            "the empty RTT is last either way"
+        );
+    }
+
+    /// The Now table: a node's Sync from its live state, its figures from the document (only
+    /// its data while it does not run), and a Total of the nodes and Zeal that adds read and
+    /// written, in and out.
+    #[test]
+    fn the_now_table_reads_live_state_and_totals_with_zeal() {
+        let doc = doc();
+        let at_tip = Summary {
+            tone: crate::node_summary::Tone::Ok,
+            text: "At the tip".into(),
+            short: "at tip".into(),
+            progress: Some(100.0),
+        };
+        let tip = stats(3_160_000);
+        assert_eq!(
+            sync_cell(&at_tip, Some(&tip)),
+            ("3,160,000 · at tip".to_owned(), "At the tip".to_owned())
+        );
+        let stopped = Summary {
+            tone: crate::node_summary::Tone::Idle,
+            text: "Stopped".into(),
+            short: "stopped".into(),
+            progress: None,
+        };
+        assert_eq!(sync_cell(&stopped, Some(&tip)).0, "stopped");
+        assert_eq!(
+            peers_cell(Some(&tip), Some(&doc.nodes[0])),
+            ("8".to_owned(), "0 inbound · 8 outbound".to_owned())
+        );
+        assert_eq!(peers_cell(None, Some(&doc.nodes[0])).0, "—");
+
+        let live = NowFigures::of(Some(&doc.nodes[0]), true);
+        let now = doc.nodes[0].now.expect("the mock's");
+        let read_write = now.read_bps.unwrap() + now.write_bps.unwrap();
+        assert_eq!(live.disk, Some(read_write));
+        assert_eq!(
+            live.net,
+            Some(now.net_in_bps.unwrap() + now.net_out_bps.unwrap())
+        );
+        let idle = NowFigures::of(Some(&doc.nodes[0]), false);
+        assert_eq!(
+            idle,
+            NowFigures {
+                data: doc.nodes[0].data_bytes,
+                ..NowFigures::default()
+            }
+        );
+        assert_eq!(idle.cells()[0], "—");
+
+        let total = NowFigures::total([live, idle, NowFigures::zeal(&doc.zeal)]);
+        assert_eq!(total.cpu, add(now.cpu_cores, doc.zeal.cpu_cores));
+        assert_eq!(total.disk, Some(read_write + doc.zeal.written_bps.unwrap()));
+        assert_eq!(
+            total.data,
+            Some(2 * doc.nodes[0].data_bytes.unwrap()),
+            "a stopped node's data counts"
+        );
+        assert_eq!(NowFigures::total([]).cells()[4], "—");
     }
 
     /// Zeal's row: its CPU (not measured on Windows, WebKit not counted on macOS), memory,

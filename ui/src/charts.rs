@@ -284,7 +284,8 @@ pub enum Unit {
     /// A count: `12.3K` on the axis and the end label, `12,345` in full.
     #[default]
     Count,
-    /// Logical CPUs kept busy: `2.4` on the axis and the end label, `2.4 cores` in full.
+    /// Logical CPUs kept busy: `2.4 cores` on the axis, at the end label and in full, as the
+    /// Overview's table reads them.
     Cores,
     /// Bytes of memory in binary units, as the OS tools count them: ticks on whole GiB (whole
     /// MiB below 1 GiB), so the axis reads `5 GiB`, `10 GiB`; `6.1 GiB` at the end and in full.
@@ -322,7 +323,8 @@ impl Unit {
         let max = ticks.iter().fold(0.0f64, |max, tick| max.max(tick.abs()));
         match self {
             Unit::Count => tick_labels(ticks),
-            Unit::Cores | Unit::Ms => scaled_labels(ticks, 1.0, ""),
+            Unit::Cores => scaled_labels(ticks, 1.0, " cores"),
+            Unit::Ms => scaled_labels(ticks, 1.0, ""),
             Unit::Memory if max >= GIB => scaled_labels(ticks, GIB, " GiB"),
             Unit::Memory => scaled_labels(ticks, MIB, " MiB"),
             Unit::BytesPerSec => {
@@ -332,7 +334,7 @@ impl Unit {
         }
     }
 
-    /// A value as the direct label at a line's end: `12.3K`, `2.4`, `6.1 GiB`, `45 MB/s`.
+    /// A value as the direct label at a line's end: `12.3K`, `2.4 cores`, `6.1 GiB`, `45 MB/s`.
     pub fn short(self, value: f64) -> String {
         let value = if value.is_finite() {
             value.max(0.0)
@@ -341,7 +343,7 @@ impl Unit {
         };
         match self {
             Unit::Count => compact(value.round() as u64),
-            Unit::Cores => cores_number(value),
+            Unit::Cores => format!("{} cores", cores_number(value)),
             Unit::Ms => ms_text(value),
             Unit::Memory => mem_bytes(value.round() as u64),
             Unit::BytesPerSec => {
@@ -1782,7 +1784,7 @@ mod tests {
         assert_eq!(Unit::Memory.full(650.0 * MIB), "650 MiB");
         assert_eq!(Unit::Cores.full(2.4), "2.4 cores");
         assert_eq!(Unit::Cores.full(0.05), "0.05 cores");
-        assert_eq!(Unit::Cores.short(5.62), "5.6");
+        assert_eq!(Unit::Cores.short(5.62), "5.6 cores");
         assert_eq!(Unit::BytesPerSec.short(45_000_000.0), "45 MB/s");
         assert_eq!(Unit::BytesPerSec.short(1_234_000.0), "1.2 MB/s");
         assert_eq!(Unit::BytesPerSec.short(400.0), "400 B/s");
@@ -1824,10 +1826,13 @@ mod tests {
         let ticks = Unit::Cores.ticks(0.0, 0.3);
         assert_eq!(
             Unit::Cores.tick_labels(&ticks),
-            vec!["0", "0.1", "0.2", "0.3"]
+            vec!["0", "0.1 cores", "0.2 cores", "0.3 cores"]
         );
         let ticks = Unit::Cores.ticks(0.0, 6.4);
-        assert_eq!(Unit::Cores.tick_labels(&ticks), vec!["0", "5", "10"]);
+        assert_eq!(
+            Unit::Cores.tick_labels(&ticks),
+            vec!["0", "5 cores", "10 cores"]
+        );
         // Counts keep the dashboard's labels.
         let ticks = Unit::Count.ticks(0.0, 200_000.0);
         assert_eq!(Unit::Count.tick_labels(&ticks), tick_labels(&ticks));
@@ -1893,7 +1898,7 @@ mod tests {
         };
         let g = geometry(&data, YAxis::FromZero, Unit::Cores, |_| 0, VIEW_W).unwrap();
         assert_eq!(g.ends, vec![Some(2), Some(3)]);
-        assert_eq!((g.end_label_series, g.end_label.as_str()), (0, "3.0"));
+        assert_eq!((g.end_label_series, g.end_label.as_str()), (0, "3.0 cores"));
         assert!(!g.lines[0].contains("NaN"), "{}", g.lines[0]);
         assert_eq!(g.lines[0].matches('M').count(), 2, "{}", g.lines[0]);
         assert_eq!(

@@ -25,7 +25,7 @@ use crate::{
     components::log_insights::local_hhmm,
     format::share,
     node_state::NodeState,
-    pages::dashboard::ask_while,
+    pages::{dashboard::ask_while, overview},
 };
 use launcher_types::thousands;
 
@@ -525,6 +525,10 @@ pub fn Performance() -> impl IntoView {
         Memo::new(move |_| page.read(state.network.get(), build).unwrap_or_default())
     };
     let (arrival, getblock) = (chart([0, 1], "mean of 15"), chart([2, 3], "median of 15"));
+    // The status document, for the nodes' efficiency and peer figures.
+    let doc = overview::status_doc(Memo::new(move |_| {
+        (state.tab.get() == Tab::Performance && state.shown.get()).then_some(())
+    }));
     let head = move || {
         let (named, picked) = choice.get()?;
         let options = named.into_iter().map(|(id, name)| {
@@ -584,6 +588,10 @@ pub fn Performance() -> impl IntoView {
             <div class="overview-tables">{move || page.read(state.network.get(), |view| tables(state, view))}</div>
             <div class="overview-tables">
                 {move || page.read(state.network.get(), |view| blocks::tables(state, view))}
+            </div>
+            <div class="overview-tables">
+                <overview::NodeTable doc />
+                <overview::CommonRange />
             </div>
             <section class="card" aria-labelledby="perf-method">
                 <h3 id="perf-method">"Method"</h3>

@@ -1,10 +1,8 @@
-//! The Overview's overlay (docs/MULTI-NODE.md, "Overview"): every node's history of one kind on
-//! one chart, by time, or by height for the CPU-seconds and bytes written, with Zeal's own
-//! dashed line where it has one. The lines are read on one grid of at most 720 x values
-//! ([`one_grid`]); by height each starts at 0 where all have begun, so the cursor reads each
-//! node's cost over the same blocks. While it is on screen it asks `get_series` for them at once
-//! and every 30 s, each time only for the rows after those it holds (by height, for the whole
-//! range each time).
+//! The Overview's "Over time" chart (docs/MULTI-NODE.md, "Overview"): every node's CPU, memory,
+//! disk I/O (reads and writes) or network traffic (in and out) on one chart by time, with Zeal's
+//! own dashed line, in the units of the Now table. The lines are read on one grid of at most 720
+//! x values ([`one_grid`]). While it is on screen it asks `get_series` for each kind the figure
+//! adds up at once and every 30 s, each time only for the rows after those it holds.
 
 use launcher_types::history::{SeriesKind, SeriesReply, ZEAL};
 use leptos::{prelude::*, task::spawn_local};
@@ -13,37 +11,101 @@ use crate::{
     api,
     app::{AppState, Tab},
     charts::{
-        ChartData, Range, Unit, XKind, ZEAL_CLASS, line_chart::LineChart, node_class,
-        widgets::RangeControl,
+        ChartData, Range, Unit, XKind, ZEAL_CLASS,
+        line_chart::LineChart,
+        node_class,
+        widgets::{CompactEmpty, RangeControl, focus_sibling},
     },
     pages::dashboard::ask_while,
-    series::{GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, since_last_fall, span_of},
+    series::{
+        GRID_POINTS, Kind, Point, SERIES_INTERVAL, one_grid, since_last_fall, span_of, value_at,
+    },
 };
 
-/// The kinds the overlay offers, each with its name and unit. Every one but the height starts
-/// at 0.
-const KINDS: [(SeriesKind, &str, Unit); 12] = [
-    (SeriesKind::CpuCores, "CPU", Unit::Cores),
-    (SeriesKind::Memory, "Memory", Unit::Memory),
-    (SeriesKind::Height, "Height", Unit::Count),
-    (SeriesKind::Behind, "Blocks behind", Unit::Count),
-    (SeriesKind::WriteRate, "Writes", Unit::BytesPerSec),
-    (SeriesKind::ReadRate, "Reads", Unit::BytesPerSec),
-    (SeriesKind::NetInRate, "Network in", Unit::BytesPerSec),
-    (SeriesKind::NetOutRate, "Network out", Unit::BytesPerSec),
-    (SeriesKind::DataSize, "Data size", Unit::Memory),
-    (SeriesKind::Peers, "Peers", Unit::Count),
-    (
-        SeriesKind::CpuByHeight,
-        "CPU-seconds by height",
-        Unit::Count,
-    ),
-    (
-        SeriesKind::WrittenByHeight,
-        "Bytes written by height",
-        Unit::Memory,
-    ),
-];
+/// What the chart shows: a figure of the Now table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Figure {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+impl Figure {
+    const ALL: [Figure; 4] = [Figure::Cpu, Figure::Memory, Figure::Disk, Figure::Network];
+
+    /// Its name on the switch and the chart.
+    fn name(self) -> &'static str {
+        match self {
+            Figure::Cpu => "CPU",
+            Figure::Memory => "Memory",
+            Figure::Disk => "Disk I/O",
+            Figure::Network => "Network",
+        }
+    }
+
+    /// The kinds it adds up: one, or two whose values are summed.
+    fn kinds(self) -> (SeriesKind, Option<SeriesKind>) {
+        match self {
+            Figure::Cpu => (SeriesKind::CpuCores, None),
+            Figure::Memory => (SeriesKind::Memory, None),
+            Figure::Disk => (SeriesKind::ReadRate, Some(SeriesKind::WriteRate)),
+            Figure::Network => (SeriesKind::NetInRate, Some(SeriesKind::NetOutRate)),
+        }
+    }
+
+    fn unit(self) -> Unit {
+        match self {
+            Figure::Cpu => Unit::Cores,
+            Figure::Memory => Unit::Memory,
+            Figure::Disk | Figure::Network => Unit::BytesPerSec,
+        }
+    }
+
+    /// The chart's subtitle.
+    fn subtitle(self) -> &'static str {
+        match self {
+            Figure::Cpu | Figure::Memory => "Each node, and Zeal dashed",
+            Figure::Disk => "Read and written, each node, and Zeal dashed",
+            Figure::Network => "Received and sent, each node, and Zeal dashed",
+        }
+    }
+}
+
+/// `a`'s lines with `b`'s line of the same name added at each of their points: a point is drawn
+/// where both lines are ([`value_at`]), a gap elsewhere. The reads and writes of one node come
+/// from the same rows, so their points sit at the same times.
+pub fn sum_kinds(a: &Kind, b: &Kind) -> Kind {
+    let other = |name: &str| {
+        b.lines
+            .iter()
+            .find(|(line, _)| line == name)
+            .map_or(&[][..], |(_, points)| points.as_slice())
+    };
+    let lines = (a.lines.iter())
+        .map(|(name, points)| {
+            let other = other(name);
+            let summed = (points.iter())
+                .map(|&(x, y)| {
+                    let with = value_at(other, x);
+                    (x, y.filter(|_| with.is_finite()).map(|y| y + with))
+                })
+                .collect();
+            (name.clone(), summed)
+        })
+        .collect();
+    Kind { at: a.at, lines }
+}
+
+/// `data` with every line that has no value named "<name> · no history yet".
+fn mark_empty(mut data: ChartData) -> ChartData {
+    for series in &mut data.series {
+        if !series.values.iter().any(|v| v.is_finite()) {
+            series.name = format!("{} · no history yet", series.name);
+        }
+    }
+    data
+}
 
 /// What the overlay asks for: a kind over a range, of these names.
 type Ask = (SeriesKind, Range, Vec<String>);
@@ -149,24 +211,10 @@ fn land(
     }
 }
 
-/// Every node's line of the kind picked, over the range picked.
-#[component]
-pub fn Overlay() -> impl IntoView {
+/// Asks for `wanted` while it is something, at once and every 30 s; what it holds.
+fn lane(wanted: Memo<Option<Ask>>) -> RwSignal<Option<(Ask, Kind)>> {
     let state = AppState::get();
-    let (kind, range) = (
-        RwSignal::new(SeriesKind::CpuCores),
-        RwSignal::new(Range::Hour1),
-    );
     let (held, failing) = (RwSignal::new(None::<(Ask, Kind)>), StoredValue::new(false));
-    let wanted = Memo::new(move |_| {
-        let shown = state.tab.get() == Tab::Overview && state.shown.get();
-        let ids = state
-            .scoped_nodes()
-            .iter()
-            .map(|n| n.id().to_string())
-            .collect();
-        shown.then(|| (kind.get(), range.get(), names(kind.get(), ids)))
-    });
     let ask = move |want: &Ask, fresh: bool| {
         let want = want.clone();
         let span = span_of(want.1);
@@ -188,46 +236,121 @@ pub fn Overlay() -> impl IntoView {
         move |want| ask(want, true),
         move |want| ask(want, false),
     );
+    held
+}
+
+/// The switch of figures, a radio group operable with the arrow keys, as [`RangeControl`].
+#[component]
+fn FigureSwitch(value: RwSignal<Figure>) -> impl IntoView {
+    let button = move |option: Figure| {
+        let selected = move || value.get() == option;
+        view! {
+            <button
+                type="button"
+                role="radio"
+                aria-checked=move || selected().to_string()
+                tabindex=move || if selected() { "0" } else { "-1" }
+                on:click=move |_| value.set(option)
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    let by: i32 = match ev.key().as_str() {
+                        "ArrowRight" | "ArrowDown" => 1,
+                        "ArrowLeft" | "ArrowUp" => -1,
+                        _ => return,
+                    };
+                    ev.prevent_default();
+                    let at = Figure::ALL.iter().position(|f| *f == option).unwrap_or(0);
+                    // Cast: 4 figures.
+                    let next = (at as i32 + by).rem_euclid(Figure::ALL.len() as i32) as usize;
+                    value.set(Figure::ALL[next]);
+                    focus_sibling(&ev, by);
+                }
+            >
+                {option.name()}
+            </button>
+        }
+    };
+    view! {
+        <div class="dash-segmented" role="radiogroup" aria-label="Figure">
+            {Figure::ALL.into_iter().map(button).collect_view()}
+        </div>
+    }
+}
+
+/// Every node's line of the figure picked, over the range picked.
+#[component]
+pub fn Overlay() -> impl IntoView {
+    let state = AppState::get();
+    let (figure, range) = (RwSignal::new(Figure::Cpu), RwSignal::new(Range::Hour1));
+    let want = move |kind: Option<SeriesKind>| {
+        let shown = state.tab.get() == Tab::Overview && state.shown.get();
+        let ids = state
+            .scoped_nodes()
+            .iter()
+            .map(|n| n.id().to_string())
+            .collect();
+        let kind = kind.filter(|_| shown)?;
+        Some((kind, range.get(), names(kind, ids)))
+    };
+    let first = Memo::new(move |_| want(Some(figure.get().kinds().0)));
+    let second = Memo::new(move |_| want(figure.get().kinds().1));
+    let (first_held, second_held) = (lane(first), lane(second));
     let data = Memo::new(move |_| {
         let nodes = state.scoped_nodes();
         let label = |name: &str| match nodes.iter().position(|n| n.id().as_str() == name) {
             Some(place) => (nodes[place].info.with(|info| info.name.clone()), place),
             None => ("Zeal".to_owned(), 0),
         };
-        let wanted = wanted.get();
-        held.with(|held| {
-            let ((kind, range, _), lines) = drawn(held, wanted.as_ref())?;
-            Some(overlay(*kind, *range, lines, label))
-        })
-        .unwrap_or_default()
-    });
-    let pick = move |event: leptos::ev::Event| {
-        let picked = event_target_value(&event).parse::<usize>().ok();
-        if let Some(&(picked, ..)) = picked.and_then(|i| KINDS.get(i)) {
-            kind.set(picked);
-        }
-    };
-    let options = KINDS.iter().enumerate().map(|(i, &(option, name, ..))| {
-        view! { <option value=i.to_string() selected=move || kind.get() == option>{name}</option> }
-    });
-    let chart = move || {
-        let kind = kind.get();
-        let &(_, name, unit) = KINDS.iter().find(|(k, ..)| *k == kind)?;
-        let from_zero = kind != SeriesKind::Height;
-        let subtitle = if kind.x_is_height() {
-            "Each node's from the height all have reached, against the height"
-        } else {
-            "Each node's, and Zeal's own where it has one, dashed"
+        let (first, second) = (first.get(), second.get());
+        let drawn_first = first_held.with(|held| drawn(held, first.as_ref()).cloned());
+        let ((kind, range, names), lines) = drawn_first?;
+        let lines = match &second {
+            None => lines,
+            Some(_) => {
+                let other = second_held.with(|held| drawn(held, second.as_ref()).cloned())?;
+                sum_kinds(&lines, &other.1)
+            }
         };
-        Some(view! {
-            <LineChart title=name subtitle data empty="Reading the nodes' history… updates every 30 s" unit from_zero separate=true />
-        })
+        // Every node asked for has a line, if only in the legend.
+        let mut lines = lines;
+        for name in names {
+            if !lines.lines.iter().any(|(line, _)| *line == name) {
+                lines.lines.push((name, Vec::new()));
+            }
+        }
+        Some(mark_empty(overlay(kind, range, &lines, label)))
+    });
+    // Only these remount the chart: a new point keeps its hover and its Table toggle.
+    let enough = Memo::new(move |_| data.with(|d| d.as_ref().map_or(0, |d| d.xs.len()) >= 2));
+    let reading = Memo::new(move |_| data.with(Option::is_none));
+    let chart = move || {
+        let figure = figure.get();
+        if !enough.get() {
+            let text = if reading.get() {
+                "Reading the nodes' history…"
+            } else {
+                "No history yet: the first points come within a minute."
+            };
+            return view! { <CompactEmpty text /> }.into_any();
+        }
+        let data = Signal::derive(move || data.get().unwrap_or_default());
+        view! {
+            <LineChart
+                title=figure.name()
+                subtitle=figure.subtitle()
+                data
+                empty="Reading the nodes' history…"
+                unit=figure.unit()
+                from_zero=true
+                separate=true
+            />
+        }
+        .into_any()
     };
     view! {
-        <section class="overview-wide" aria-labelledby="overview-overlay">
-            <h3 id="overview-overlay">"Compare over time"</h3>
+        <section class="overview-over-time" aria-labelledby="overview-overlay">
             <div class="overview-head">
-                <label class="field"><span>"Show"</span><select on:change=pick>{options.collect_view()}</select></label>
+                <h3 id="overview-overlay">"Over time"</h3>
+                <FigureSwitch value=figure />
                 <RangeControl value=range />
             </div>
             {chart}
@@ -238,6 +361,56 @@ pub fn Overlay() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Disk I/O and Network add two kinds at each point of the first: a point is drawn where
+    /// both lines have one, a gap where either has none; a node without points is named "no
+    /// history yet" in the legend.
+    #[test]
+    fn two_kinds_add_up_point_by_point() {
+        let reads = Kind {
+            at: Some(90),
+            lines: vec![
+                (
+                    "a".to_owned(),
+                    vec![(0.0, Some(1.0)), (30.0, Some(2.0)), (60.0, Some(3.0))],
+                ),
+                ("b".to_owned(), vec![(0.0, Some(5.0))]),
+            ],
+        };
+        let writes = Kind {
+            at: Some(90),
+            lines: vec![(
+                "a".to_owned(),
+                vec![(0.0, Some(10.0)), (30.0, None), (60.0, Some(30.0))],
+            )],
+        };
+        let sum = sum_kinds(&reads, &writes);
+        assert_eq!(sum.at, Some(90));
+        assert_eq!(
+            sum.lines[0].1,
+            [(0.0, Some(11.0)), (30.0, None), (60.0, Some(33.0))]
+        );
+        assert_eq!(sum.lines[1].1, [(0.0, None)], "b has no writes");
+
+        let data = mark_empty(ChartData {
+            x_kind: XKind::Time,
+            xs: vec![0.0, 60.0],
+            series: vec![
+                crate::charts::Series {
+                    name: "Zebra".into(),
+                    class: "chart-series-1",
+                    values: vec![1.0, 2.0],
+                },
+                crate::charts::Series {
+                    name: "Zakura".into(),
+                    class: "chart-series-2",
+                    values: vec![f64::NAN, f64::NAN],
+                },
+            ],
+        });
+        assert_eq!(data.series[0].name, "Zebra");
+        assert_eq!(data.series[1].name, "Zakura · no history yet");
+    }
 
     /// Two nodes and Zeal by time: each node in its colour, Zeal muted and dashed, every line
     /// kept to its range; by height, each starts at 0 where both have begun, and Zeal has no

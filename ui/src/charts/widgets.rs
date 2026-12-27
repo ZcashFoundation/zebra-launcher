@@ -48,6 +48,14 @@ pub fn RangeControl(value: RwSignal<Range>) -> impl IntoView {
     }
 }
 
+/// What a chart's place says until it has two samples to draw: one muted line in a card about
+/// 80 px high, so a page without history yet keeps its layout calm. The Overview's, Compare's
+/// and the Dashboard's charts share it.
+#[component]
+pub fn CompactEmpty(#[prop(into)] text: Signal<String>) -> impl IntoView {
+    view! { <div class="card chart-empty-compact muted" role="status">{move || text.get()}</div> }
+}
+
 /// Moves focus to the next (`by` > 0) or previous radio, wrapping around the group.
 pub(crate) fn focus_sibling(ev: &web_sys::KeyboardEvent, by: i32) {
     let Some(current) = ev

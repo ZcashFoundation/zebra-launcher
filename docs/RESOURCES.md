@@ -1380,6 +1380,17 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
 
 ### Overview (`ui/src/pages/overview.rs`)
 
+As shipped ([MULTI-NODE.md](MULTI-NODE.md#overview)), the Overview's Now table gives each node's
+CPU (cores over the last minute), memory, chain size, disk I/O (read plus written a second) and
+network traffic (in plus out a second) from the status document, and a bold Total row of all the
+nodes plus Zeal, with Zeal's own figures in one line under it. A node that does not run shows
+only its chain size. "Over time" draws the same four figures for every node and Zeal over the
+Dashboard's ranges, in the table's units on the axis and at each line's end (cores included:
+"2 cores", as on the Dashboard). A full disk (rule 19's problem) and a disk running low (its
+warning) put the node in the problems strip. The status document carries no host totals, so the
+Overview shows no machine headroom; the Dashboard's Resources card has the computer's figures.
+The rest of this section is the design it grew from.
+
 ```text
   This computer · CPU 63 % of 16 · Memory 19.4 of 32 GiB in use (12.6 GiB available) · Swap 0.3 GiB
   /             212.4 GB free of 1,000.2 GB     Zebra · Mainnet

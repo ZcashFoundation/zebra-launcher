@@ -226,6 +226,10 @@
   border: 2px solid var(--muted);
 }
 
+.status-dot.tone-warn {
+  background: var(--warn);
+}
+
 .status-dot.tone-problem {
   background: var(--error);
 }
@@ -391,10 +395,87 @@
   color: var(--text-secondary);
 }
 
-.overview-folder {
-  font-family: var(--mono);
-  font-size: 12px;
-  overflow-wrap: anywhere;
+/* The problems strip: a line per problem, or one line that all is well; past alerts folded. */
+.overview-problems {
+  margin-bottom: 16px;
+}
+
+.problem-list,
+.alert-history ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.problem-list li,
+.alert-history li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.problem-list .status-dot {
+  align-self: center;
+}
+
+.problems-ok {
+  margin: 0;
+}
+
+.alert-history {
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.alert-history summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+/* The Now table: compact, its Total row bold. */
+.overview-now {
+  margin-bottom: 16px;
+}
+
+.overview-now h3,
+.overview-over-time h3 {
+  margin: 0;
+}
+
+.overview-now-table .overview-node > * {
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.overview-now-table .status-dot {
+  display: inline-block;
+}
+
+.overview-now-table td {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-now-table th[scope="col"]:not(:first-child) {
+  text-align: right;
+}
+
+.overview-total th,
+.overview-total td {
+  font-weight: 700;
+  border-top: 1px solid var(--border);
+}
+
+.overview-caption {
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+
+.overview-over-time .overview-head {
+  align-items: center;
+  margin-bottom: 8px;
 }
 
 /* The add-node dialog */
