@@ -2265,3 +2265,145 @@ fn geoip_cancel_follows_the_file_zeal_started_with() {
         setup.stderr()
     );
 }
+
+/// `zeal-headless top --once` with `args` and `env`, at 100 columns, without `$ZEAL_TOKEN`
+/// unless `env` sets it.
+fn top(args: &[&str], env: &[(&str, &str)]) -> Output {
+    Command::new(BIN)
+        .arg("top")
+        .arg("--once")
+        .args(args)
+        .env("COLUMNS", "100")
+        .env_remove("ZEAL_TOKEN")
+        .env_remove("NO_COLOR")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .expect("top runs")
+}
+
+/// [`top`] until its stdout satisfies `done`, within a minute: the status document is built
+/// every few seconds, so the nodes' states take a while to show.
+fn top_until(args: &[&str], env: &[(&str, &str)], done: impl Fn(&str) -> bool) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let output = top(args, env);
+        if done(&texts(&output).0) {
+            return output;
+        }
+        assert!(Instant::now() < deadline, "{output:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Whether `stdout` shows both fake nodes.
+fn shows_both(stdout: &str) -> bool {
+    stdout.contains("fake-0") && stdout.contains("fake-1")
+}
+
+#[test]
+fn top_once_reads_the_local_status_document() {
+    let setup = Setup::new(2, "");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let config = setup.config.to_str().expect("a temporary path is text");
+    let args = ["--config", config];
+    let output = top_until(&args, &[], |out| {
+        shows_both(out) && out.contains("2 running")
+    });
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("bench · local"), "{stdout}");
+    assert!(stdout.contains("  Total"), "{stdout}");
+    assert!(stdout.contains("Zeal: "), "{stdout}");
+    // Plain text: no colours, no cursor moves, no alternate screen.
+    assert!(!output.stdout.contains(&0x1b), "{stdout}");
+    assert!(
+        stdout.lines().all(|line| line.chars().count() <= 100),
+        "{stdout}"
+    );
+
+    sigterm(&child);
+    let status = wait(&mut child, Duration::from_secs(100));
+    assert_eq!(status.code(), Some(0), "{}", setup.stderr());
+}
+
+#[test]
+fn top_once_reads_a_remote_zeal_through_the_website_with_a_token() {
+    let setup = Setup::new(0, "");
+    let ports = free_ports(9);
+    let port = ports[0];
+    let (admin, viewer, web) = web_table(port);
+    let nodes: String = (ports[1..].chunks(4).enumerate())
+        .map(|(index, ports)| node(index, ports))
+        .collect();
+    setup.write(&(web + &nodes));
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let url = format!("http://127.0.0.1:{port}/");
+
+    // A viewer reads it, read-only.
+    let args = ["--url", url.as_str()];
+    let as_viewer = [("ZEAL_TOKEN", viewer.as_str())];
+    let output = top_until(&args, &as_viewer, shows_both);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("viewer (read-only)"), "{stdout}");
+    assert!(stdout.contains("  Total"), "{stdout}");
+    assert!(!output.stdout.contains(&0x1b), "{stdout}");
+
+    // An admin's token from a file, with the newline an editor leaves.
+    let file = setup.dir.path().join("admin.token");
+    fs::write(&file, format!("{admin}\n")).expect("the token file can be written");
+    let file = file.to_str().expect("a temporary path is text");
+    let output = top(&["--url", &url, "--token-file", file], &[]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!("127.0.0.1:{port} · admin")),
+        "{stdout}"
+    );
+    assert!(shows_both(&stdout), "{stdout}");
+
+    // A wrong token is refused, and never printed.
+    let wrong = format!("zeal_v_{}", "W".repeat(43));
+    let output = top(&args, &[("ZEAL_TOKEN", wrong.as_str())]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("the token was refused"), "{stderr}");
+    assert!(
+        !stderr.contains(&wrong) && !stdout.contains(&wrong),
+        "{stderr}"
+    );
+
+    // A token on the command line is refused before anything is sent.
+    let output = top(&["--url", &url, "--token", &admin], &[]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("never goes on the command line"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&admin), "{stderr}");
+
+    let logged = setup.stderr();
+    for secret in [&admin, &viewer, &wrong] {
+        assert!(!logged.contains(&secret[7..]), "{logged}");
+    }
+    sigterm(&child);
+    let status = wait(&mut child, Duration::from_secs(100));
+    assert_eq!(status.code(), Some(0), "{}", setup.stderr());
+}
+
+#[test]
+fn top_once_without_a_status_server_exits_1() {
+    // Nothing runs, so nothing listens on the config's status port.
+    let setup = Setup::new(0, "");
+    let config = setup.config.to_str().expect("a temporary path is text");
+    let output = top(&["--config", config], &[]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    let addr = format!("127.0.0.1:{}", setup.port);
+    assert!(stderr.contains(&addr), "{stderr}");
+}
