@@ -357,7 +357,7 @@ fn print_once(snaps: watch::Receiver<Snapshot>, state: &State, quit: &AtomicBool
         .ok()
         .and_then(|cols| cols.parse().ok());
     let width = width
-        .filter(|cols| (40..=1000).contains(cols))
+        .filter(|cols| (view::MIN_WIDTH..=1000).contains(cols))
         .unwrap_or(WIDTH);
     println!("{}", plain(&snap, state, width));
     0

@@ -303,16 +303,18 @@ Node                           Sync           Peers CPU   Memory    Chain      D
 Zeal: 0.05 cores · 61 MiB · writes 2.1 kB/s
 ```
 
-- **Header:** Zeal's name, the source (`local`, `admin` or `viewer`), the network shown, how
+- **Header:** Zeal's name, the source (`local`, or over `--url` the host and the role, such as
+  `127.0.0.1:9901 · admin` or `127.0.0.1:9901 · viewer (read-only)`), the network shown, how
   many nodes are running and in each other state, the herd ("agree on 3,160,000", or a few
-  words for a split or a stall), and the document's age. With no answer for 15 s it says
-  "no answer since HH:MM:SS" and keeps the last document on screen.
+  words for a split or a stall), and the document's age. With no answer for 15 s it starts
+  with "no answer since HH:MM:SS UTC" and keeps the last document on screen. When the line is
+  too wide, Zeal's name goes first, then the herd, then the counts.
 - **Problems line:** each node that is not healthy, cause first (`failed:<class>`, restarting,
   RPC not answering, no peers, stalled), then the herd's split, stall or degraded state, then
   the open alerts. "No problems" when there are none, and "+N more" past two lines.
 - **Now table:** the Overview page's columns (Node, Sync, Peers, CPU, Memory, Chain, Disk I/O,
   Network) for the network shown, a Total row of the nodes and Zeal, and a line with Zeal's
-  own CPU, memory and writes.
+  own CPU, memory and writes. Rates below 1 kB/s read `B/s`, so each fits its column.
 - **Footer:** the keys, or "read-only" without an admin's controls.
 
 | Key | What it does |
@@ -353,9 +355,10 @@ kept), so `top` makes at most about one request a second, less than one website 
 Logs page.
 
 **Scripts.** With `--once`, or when stdout is not a terminal, it prints one frame as plain text,
-without the footer, `$COLUMNS` wide (else 100), and exits.
+without the footer, `$COLUMNS` wide (at least 80, else 100), and exits.
 
-**Terminal.** It fits 80x24 and works over ssh. `NO_COLOR` (set and not empty) turns the
+**Terminal.** It fits 80x24 and works over ssh. In a smaller terminal it says how big the
+table needs it rather than showing cut-off figures; the detail still shows. `NO_COLOR` (set and not empty) turns the
 colours off: the selected row is shown by reverse video and a `>`, and every verdict is a word.
 It uses the alternate screen and no mouse, and restores the terminal when it quits, on a panic,
 and on SIGINT, SIGTERM or SIGHUP. Node names, alerts and log lines have their control

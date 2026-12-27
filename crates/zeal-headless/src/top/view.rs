@@ -21,7 +21,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Paragraph, Row, Table, Widget},
+    widgets::{Paragraph, Row, Table, Widget, Wrap},
 };
 
 use super::{
@@ -33,6 +33,8 @@ use super::{
 const STALE: Duration = Duration::from_secs(15);
 /// How long the footer shows how the last action ended.
 const SAID: Duration = Duration::from_secs(10);
+/// The table's width: its columns and the spaces between them.
+pub const MIN_WIDTH: u16 = 80;
 /// The problems strip's most rows.
 const PROBLEM_ROWS: usize = 2;
 /// The Now table's columns, which fit 80 columns with the spaces between them.
@@ -110,6 +112,17 @@ pub fn render(
             Style::new()
         }
     };
+    let need = height(snap, state, area.width.max(MIN_WIDTH)).saturating_add(u16::from(footer));
+    if area.width < MIN_WIDTH || area.height < need {
+        // A clipped cell would read as a value: "tes/s", or nodes missing.
+        let (width, height) = (area.width, area.height);
+        let text =
+            format!("Too small: {width}x{height}; the table needs {MIN_WIDTH}x{need}. q quits");
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .render(area, buf);
+        return;
+    }
     let problems = problem_lines(snap, state, area.width);
     let rows = rows(snap, state);
     let rows_height = u16::try_from(rows.len() + 1).unwrap_or(u16::MAX);
@@ -272,33 +285,51 @@ fn utc(secs: u64) -> String {
     format!("{} UTC", text.get(..19).unwrap_or(&text).replace('T', " "))
 }
 
-/// "name · local · Testnet · 1 running · 1 failed · agree on 3,160,000 · updated 2 s ago",
-/// without Zeal's name when that is wider than `width`.
+/// "name · local · Testnet · 1 running · 1 failed · agree on 3,160,000 · updated 2 s ago", or
+/// "no answer since 10:00:00 UTC · name · local · …" first once it is [`STALE`]; Zeal's name,
+/// then the herd, then the counts dropped while it is wider than `width`.
 pub fn header_line(snap: &Snapshot, state: &State, width: u16) -> String {
     let Some(doc) = &snap.doc else {
         return format!("Zeal · {} · waiting for the status document", snap.label);
     };
-    let mut parts = vec![clean(&doc.zeal.name), snap.label.clone()];
-    if let Some(network) = shown(state, doc) {
-        parts.push(network.to_string());
-        let states = doc.nodes.iter().filter(|node| node.network == network);
-        let states: Vec<_> = states.map(|node| node.state.as_str()).collect();
-        parts.extend(count_line(&states));
-        let net = doc.networks.iter().find(|net| net.network == network);
-        parts.extend(net.and_then(|net| herd_words(net.herd, net.top.as_ref())));
-    }
+    let network = shown(state, doc);
+    let net = network.and_then(|network| doc.networks.iter().find(|n| n.network == network));
+    let states = doc
+        .nodes
+        .iter()
+        .filter(|node| Some(node.network) == network);
+    let states: Vec<_> = states.map(|node| node.state.as_str()).collect();
     let age = snap.got_at.map(|at| at.elapsed());
-    parts.push(match age {
-        Some(age) if age >= STALE => format!("no answer since {}", clock(age)),
-        Some(age) => format!("updated {} s ago", age.as_secs()),
-        None => "not updated".into(),
-    });
-    let line = parts.join(" · ");
-    if line.chars().count() > usize::from(width) {
-        parts[1..].join(" · ")
-    } else {
-        line
+    let (stale, age) = match age {
+        Some(age) if age >= STALE => (true, format!("no answer since {}", clock(age))),
+        Some(age) => (false, format!("updated {} s ago", age.as_secs())),
+        None => (false, "not updated".into()),
+    };
+    // Name, label, network, counts, herd, age: the age first when stale.
+    let mut parts = vec![
+        Some(clean(&doc.zeal.name)),
+        Some(snap.label.clone()),
+        network.map(|network| network.to_string()),
+        count_line(&states),
+        net.and_then(|net| herd_words(net.herd, net.top.as_ref())),
+        Some(age),
+    ];
+    let mut drops = [0, 4, 3];
+    if stale {
+        parts.rotate_right(1);
+        drops = drops.map(|at| at + 1);
     }
+    let join = |parts: &[Option<String>]| {
+        let parts: Vec<_> = parts.iter().flatten().map(String::as_str).collect();
+        parts.join(" · ")
+    };
+    for at in drops {
+        if join(&parts).chars().count() <= usize::from(width) {
+            break;
+        }
+        parts[at] = None;
+    }
+    join(&parts)
 }
 
 /// "2 running · 1 restarting · 1 failed · 1 stopped" from the nodes' states, each count only
@@ -489,11 +520,29 @@ pub fn rows(snap: &Snapshot, state: &State) -> Vec<([String; 8], bool)> {
     rows
 }
 
-/// A row's cells, with CPU as a bare number of cores.
+/// A row's cells, with CPU as a bare number of cores and rates in [`rate`]'s short form.
 fn cells(name: String, sync: String, peers: String, now: NowFigures) -> [String; 8] {
-    let [_, memory, chain, disk, net] = now.cells();
+    let [_, memory, chain, ..] = now.cells();
     let cpu = now.cpu.map_or_else(|| "—".into(), cores_number);
-    [name, sync, peers, cpu, memory, chain, disk, net]
+    [
+        name,
+        sync,
+        peers,
+        cpu,
+        memory,
+        chain,
+        rate(now.disk),
+        rate(now.net),
+    ]
+}
+
+/// [`per_sec`] in at most 10 characters, a column's width: `663 B/s` below 1 kB/s, where it
+/// says `663 bytes/s`, which a right-aligned cell would cut to `63 bytes/s`.
+pub fn rate(value: Option<u64>) -> String {
+    match value {
+        Some(value) if value < 1_000 => format!("{value} B/s"),
+        value => per_sec(value),
+    }
 }
 
 /// "Zeal: 0.05 cores · 61 MiB · writes 2.1 kB/s".

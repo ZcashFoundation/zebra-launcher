@@ -103,6 +103,50 @@ fn the_screen_fits_80_by_24() {
 }
 
 #[test]
+fn small_rates_fit_their_cells() {
+    assert_eq!(view::rate(Some(663)), "663 B/s");
+    assert_eq!(view::rate(Some(999)), "999 B/s");
+    assert_eq!(view::rate(Some(949_000)), "949.0 kB/s");
+    assert_eq!(view::rate(None), "—");
+    let mut doc: StatusDoc = serde_json::from_str(TWO_NODES).expect("a status document");
+    doc.zeal.written_bps = Some(663);
+    if let Some(now) = doc.nodes[0].now.as_mut() {
+        (now.read_bps, now.write_bps) = (Some(0), Some(0));
+        (now.net_in_bps, now.net_out_bps) = (Some(0), Some(999));
+    }
+    let snap = Snapshot {
+        doc: Some(Arc::new(doc)),
+        ..snap(TWO_NODES)
+    };
+    let lines = lines(&screen(&snap, &State::default(), false, (80, 24)));
+    let total = find(&lines, "Total");
+    assert!(total.ends_with("  663 B/s    999 B/s"), "{total}");
+}
+
+#[test]
+fn a_small_terminal_says_so_instead_of_clipping() {
+    for size in [(60, 15), (30, 6), (80, 8)] {
+        let lines = lines(&screen(&snap(TWO_NODES), &State::default(), false, size));
+        let text = lines.join(" ");
+        assert!(text.starts_with("Too small: "), "{size:?}: {text}");
+        assert!(
+            !text.contains("Zebra"),
+            "{size:?}: no fragments of the table"
+        );
+    }
+    let lines = lines(&screen(
+        &snap(TWO_NODES),
+        &State::default(),
+        false,
+        (60, 15),
+    ));
+    assert_eq!(
+        lines[0].trim_end(),
+        "Too small: 60x15; the table needs 80x10. q quits"
+    );
+}
+
+#[test]
 fn a_wide_screen_shows_the_names_whole() {
     let lines = lines(&screen(&snap(MAINNET), &State::default(), true, (120, 40)));
     assert!(lines[0].starts_with("zeal-example · local · Mainnet · 1 running · 1 restarting"));
@@ -137,11 +181,37 @@ fn an_old_document_says_so() {
     old.got_at = Instant::now().checked_sub(Duration::from_secs(20));
     old.error = Some("no answer from http://127.0.0.1:9900/status: refused".into());
     let lines = lines(&screen(&old, &State::default(), true, (80, 24)));
-    assert!(lines[0].contains("no answer since "), "{}", lines[0]);
+    assert!(lines[0].starts_with("no answer since "), "{}", lines[0]);
+    assert!(lines[0].contains("UTC · local · Testnet"), "{}", lines[0]);
     assert!(lines[1].starts_with("no answer from"), "{}", lines[1]);
     assert!(
         find(&lines, "Zebra").contains("3,160,000 tip"),
         "the last document stays"
+    );
+}
+
+#[test]
+fn a_remote_header_drops_parts_before_the_age() {
+    let mut old = snap(TWO_NODES);
+    old.label = "127.0.0.1:38712 · viewer (read-only)".into();
+    old.got_at = Instant::now().checked_sub(Duration::from_secs(20));
+    let state = State::default();
+    let line = view::header_line(&old, &state, 80);
+    assert!(line.starts_with("no answer since "), "{line}");
+    assert!(
+        line.ends_with(" UTC · 127.0.0.1:38712 · viewer (read-only) · Testnet"),
+        "{line}"
+    );
+    old.got_at = Some(Instant::now());
+    let line = view::header_line(&old, &state, 80);
+    assert_eq!(
+        line,
+        "127.0.0.1:38712 · viewer (read-only) · Testnet · updated 0 s ago"
+    );
+    let line = view::header_line(&old, &state, 100);
+    assert_eq!(
+        line,
+        "127.0.0.1:38712 · viewer (read-only) · Testnet · 1 running · 1 failed · updated 0 s ago"
     );
 }
 
