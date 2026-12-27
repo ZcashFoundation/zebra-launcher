@@ -6,7 +6,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use launcher_types::{
-    NO_PEERS_FOR, Network, NodeId, NodeStats, Phase, Status,
+    NO_PEERS_FOR, NodeId, NodeStats, Phase, Status,
     alerts::{Alert, AlertKind, about, kind_label, open, rest},
     status::StatusDoc,
 };
@@ -367,7 +367,7 @@ fn SplitLine(line: Signal<(String, String)>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::{ExitClass, NodeInfo};
+    use launcher_types::{ExitClass, Network, NodeInfo};
 
     use super::*;
 
