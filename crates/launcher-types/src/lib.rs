@@ -15,6 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub mod alerts;
+pub mod format;
 mod health;
 pub mod herd;
 pub mod history;
