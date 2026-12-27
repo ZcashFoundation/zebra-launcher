@@ -8,7 +8,9 @@ use std::{
 };
 
 use launcher_core::http::DEFAULT_ADDR;
-use launcher_types::{Network, NodeId, status::StatusDoc};
+use launcher_types::{
+    Network, NodeId, NodeInfo, NodePort, NodeProgram, PortRole, status::StatusDoc,
+};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -18,7 +20,7 @@ use ratatui::{
 };
 
 use super::{
-    keys::{Effect, State, on_key},
+    keys::{Effect, Mode, State, on_key, settle},
     source::{Ask, Snapshot},
     status_addr, view,
 };
@@ -34,8 +36,8 @@ fn snap(json: &str) -> Snapshot {
     Snapshot {
         doc: Some(Arc::new(doc)),
         label: "local".into(),
-        error: None,
         got_at: Some(Instant::now()),
+        ..Snapshot::default()
     }
 }
 
@@ -253,4 +255,174 @@ fn once_prints_plain_text() {
         lines.last(),
         Some(&"Zeal: 0.05 cores · 61 MiB · writes 2.1 kB/s")
     );
+}
+
+fn id(text: &str) -> NodeId {
+    NodeId::new(text).expect("an id")
+}
+
+/// The fixture's Zebra as `launcher.json` would list it.
+fn zebra_info() -> NodeInfo {
+    let port = |role, port| NodePort { role, port };
+    NodeInfo {
+        id: id("zebrad-testnet"),
+        name: "Zebra · Testnet".into(),
+        kind: launcher_types::NodeKind::Zebrad,
+        network: Network::Testnet,
+        data_dir: "/var/lib/zeal/nodes/zebrad-testnet".into(),
+        own_folder: None,
+        ports: vec![
+            port(PortRole::P2p, 18233),
+            port(PortRole::Rpc, 18232),
+            port(PortRole::Metrics, 9999),
+        ],
+        program: NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        },
+        autostart: true,
+        stop_grace_secs: 30,
+    }
+}
+
+#[test]
+fn the_detail_fits_80_by_24() {
+    let mut snap = snap(TWO_NODES);
+    snap.infos = Arc::new(vec![zebra_info()]);
+    let state = State {
+        mode: Mode::Detail(id("zebrad-testnet")),
+        ..State::default()
+    };
+    let lines = lines(&screen(&snap, &state, false, (80, 24)));
+    assert!(lines[0].contains("1 running · 1 failed"), "{}", lines[0]);
+    assert!(lines[1].starts_with("Zebra · Testnet (zebrad-testnet)"));
+    assert!(find(&lines, "release v7.3.0").starts_with("Zebra 7.3.0"));
+    assert!(find(&lines, "State:").contains("running · up 1 h 0 m · 0 restarts"));
+    assert!(find(&lines, "Sync:").contains("height 3,160,000 · headers 3,160,000 · behind 0"));
+    assert!(find(&lines, "Peers:").contains("8"));
+    assert_eq!(
+        find(&lines, "Ports:").trim_end(),
+        "Ports: p2p 18233 · rpc 18232 · metrics 9999"
+    );
+    assert_eq!(
+        find(&lines, "Data:").trim_end(),
+        "Data: /var/lib/zeal/nodes/zebrad-testnet · 25.0 GB"
+    );
+    assert!(find(&lines, "Logs:").contains("journalctl -u zeal-headless"));
+    assert!(lines[23].starts_with("Esc back"), "{}", lines[23]);
+    assert!(
+        !lines.join("\n").contains("Total"),
+        "no table under the detail"
+    );
+}
+
+#[test]
+fn the_detail_without_infos_or_logs() {
+    let mut snap = snap(TWO_NODES);
+    snap.label = "viewer".into();
+    let state = State {
+        mode: Mode::Detail(id("zebrad-testnet")),
+        ..State::default()
+    };
+    let lines = lines(&screen(&snap, &state, true, (80, 24)));
+    assert_eq!(find(&lines, "Ports:").trim_end(), "Ports: —");
+    assert!(find(&lines, "Data:").starts_with("Data: — · 25.0 GB"));
+    assert_eq!(find(&lines, "Logs:").trim_end(), "Logs: loading");
+}
+
+#[test]
+fn the_detail_shows_the_newest_log_lines_that_fit() {
+    let mut snap = snap(TWO_NODES);
+    snap.label = "admin".into();
+    let line = |seq: u64| launcher_types::LogLine {
+        seq,
+        stream: launcher_types::LogStream::Stdout,
+        timestamp: Some("2026-12-27T10:00:00Z".into()),
+        level: Some(launcher_types::LogLevel::Info),
+        spans: None,
+        target: None,
+        message: format!("line {seq}\u{1b}[2J"),
+        dropped: None,
+        event: None,
+    };
+    snap.logs = Some((id("zebrad-testnet"), (0..100).map(line).collect()));
+    let state = State {
+        mode: Mode::Detail(id("zebrad-testnet")),
+        ..State::default()
+    };
+    let lines = lines(&screen(&snap, &state, true, (80, 24)));
+    assert_eq!(
+        lines[22].trim_end(),
+        "2026-12-27T10:00:00Z INFO line 99?[2J"
+    );
+    assert!(
+        !lines.join("\n").contains("line 80 "),
+        "older lines do not fit"
+    );
+}
+
+#[test]
+fn enter_opens_the_detail_and_esc_closes_it() {
+    let ids = [id("a"), id("b")];
+    let mut state = State::default();
+    let press = |state: &mut State, code| on_key(state, key(code), &ids, &[]);
+    press(&mut state, KeyCode::Down);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter),
+        Some(Effect::Ask(Ask::Focus(Some(id("b")))))
+    );
+    assert_eq!(state.mode, Mode::Detail(id("b")));
+    assert_eq!(
+        press(&mut state, KeyCode::Down),
+        None,
+        "no selection in the detail"
+    );
+    assert_eq!(state.selected, 1);
+    for back in [KeyCode::Esc, KeyCode::Enter, KeyCode::Backspace] {
+        state.mode = Mode::Detail(id("b"));
+        assert_eq!(press(&mut state, back), Some(Effect::Ask(Ask::Focus(None))));
+        assert_eq!(state.mode, Mode::Table);
+    }
+    state.mode = Mode::Detail(id("b"));
+    assert_eq!(press(&mut state, KeyCode::Char('q')), Some(Effect::Quit));
+    assert_eq!(
+        on_key(&mut State::default(), key(KeyCode::Enter), &[], &[]),
+        None,
+        "no row, no detail"
+    );
+}
+
+#[test]
+fn a_node_gone_from_the_document_returns_to_the_table() {
+    let doc: StatusDoc = serde_json::from_str(TWO_NODES).expect("a status document");
+    let mut state = State {
+        mode: Mode::Detail(id("zebrad-testnet")),
+        ..State::default()
+    };
+    assert_eq!(settle(&mut state, Some(&doc)), None);
+    assert_eq!(settle(&mut state, None), None, "no document keeps it");
+    state.mode = Mode::Detail(id("gone"));
+    assert_eq!(settle(&mut state, Some(&doc)), Some(Ask::Focus(None)));
+    assert_eq!(state.mode, Mode::Table);
+}
+
+#[test]
+fn the_local_infos_come_from_launcher_json() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    assert!(
+        super::source::infos(dir.path()).is_empty(),
+        "no launcher.json"
+    );
+    let mut node = launcher_core::nodes::NodeSpec::first(Network::Testnet);
+    node.data_dir = Some(dir.path().join("chain").display().to_string());
+    let mut file =
+        serde_json::to_value(launcher_types::Settings::default()).expect("settings as JSON");
+    file["nodes"] = serde_json::json!([node]);
+    let json = serde_json::to_vec(&file).expect("JSON");
+    std::fs::write(dir.path().join("launcher.json"), json).expect("written");
+    let infos = super::source::infos(dir.path());
+    assert_eq!(infos.len(), 1, "{infos:?}");
+    assert_eq!(infos[0].id, node.id);
+    assert_eq!(infos[0].ports, node.ports);
+    std::fs::write(dir.path().join("launcher.json"), "{").expect("written");
+    assert!(super::source::infos(dir.path()).is_empty(), "unreadable");
 }

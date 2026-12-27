@@ -15,6 +15,16 @@ pub struct State {
     pub selected: usize,
     /// A line for the problems strip, such as why `headless.toml` was not read.
     pub message: Option<String>,
+    /// The table, or a node's detail.
+    pub mode: Mode,
+}
+
+/// The table, or the detail of the node with this id (Enter).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Table,
+    Detail(NodeId),
 }
 
 /// What a key asks the loop to do besides changing the state.
@@ -41,6 +51,19 @@ pub fn shown(state: &State, doc: &StatusDoc) -> Option<Network> {
         .or_else(|| all.into_iter().find(has_node))
 }
 
+/// Goes back to the table when the detail's node has left the document, and says to stop
+/// following it.
+pub fn settle(state: &mut State, doc: Option<&StatusDoc>) -> Option<Ask> {
+    let (Mode::Detail(id), Some(doc)) = (&state.mode, doc) else {
+        return None;
+    };
+    if doc.nodes.iter().any(|node| &node.id == id) {
+        return None;
+    }
+    state.mode = Mode::Table;
+    Some(Ask::Focus(None))
+}
+
 /// Applies `key` to `state`, with `nodes` the shown network's rows and `networks` the
 /// document's ([`networks`]).
 pub fn on_key(
@@ -53,9 +76,23 @@ pub fn on_key(
         return None;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let detail = matches!(state.mode, Mode::Detail(_));
     match key.code {
         KeyCode::Char('c') if ctrl => return Some(Effect::Quit),
-        KeyCode::Char('q') | KeyCode::Esc => return Some(Effect::Quit),
+        KeyCode::Char('q') => return Some(Effect::Quit),
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace if detail => {
+            state.mode = Mode::Table;
+            return Some(Effect::Ask(Ask::Focus(None)));
+        }
+        KeyCode::Char('r') => return Some(Effect::Ask(Ask::Refresh)),
+        // The detail has no other keys.
+        _ if detail => return None,
+        KeyCode::Esc => return Some(Effect::Quit),
+        KeyCode::Enter => {
+            let id = nodes.get(state.selected)?.clone();
+            state.mode = Mode::Detail(id.clone());
+            return Some(Effect::Ask(Ask::Focus(Some(id))));
+        }
         KeyCode::Up | KeyCode::Char('k') => state.selected = state.selected.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => {
             state.selected = (state.selected + 1).min(nodes.len().saturating_sub(1));
@@ -68,7 +105,6 @@ pub fn on_key(
             state.network = Some(networks[(at.unwrap_or(0) + 1) % networks.len()]);
             state.selected = 0;
         }
-        KeyCode::Char('r') => return Some(Effect::Ask(Ask::Refresh)),
         _ => {}
     }
     state.selected = state.selected.min(nodes.len().saturating_sub(1));

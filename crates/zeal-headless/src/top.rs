@@ -58,7 +58,7 @@ pub fn main(args: &[OsString]) -> u8 {
         }
     };
     // A file that cannot be read leaves the default address, and says why on the screen.
-    let (addr, message) = match config::load(&config_path(path)) {
+    let (addr, data, message) = match config::load(&config_path(path)) {
         Ok(config) => {
             let file = config.zeal.status_addr;
             let saved = file.is_none().then(|| {
@@ -66,17 +66,21 @@ pub fn main(args: &[OsString]) -> u8 {
                 saved.ok().and_then(|(settings, _)| settings.status_addr)
             });
             match status_addr(file, saved.flatten()) {
-                Ok(addr) => (addr, None),
+                Ok(addr) => (addr, Some(config.data_dir), None),
                 Err(err) => {
                     eprintln!("zeal-headless top: {err}");
                     return INVALID;
                 }
             }
         }
-        Err(err) => (DEFAULT_ADDR, Some(format!("headless.toml not read: {err}"))),
+        Err(err) => (
+            DEFAULT_ADDR,
+            None,
+            Some(format!("headless.toml not read: {err}")),
+        ),
     };
     let quit = Arc::new(AtomicBool::new(false));
-    let (asks, snaps) = match source::spawn(Source::Local(addr), Arc::clone(&quit)) {
+    let (asks, snaps) = match source::spawn(Source::Local { addr, data }, Arc::clone(&quit)) {
         Ok(spawned) => spawned,
         Err(err) => {
             eprintln!("zeal-headless top: could not start the fetcher: {err}");
@@ -181,6 +185,9 @@ fn run(
     while !quit.load(Ordering::Relaxed) {
         dirty |= snaps.has_changed().unwrap_or(false);
         let snap = snaps.borrow_and_update().clone();
+        if let Some(ask) = keys::settle(&mut state, snap.doc.as_deref()) {
+            let _ = asks.send(ask);
+        }
         if dirty || drawn.is_none_or(|at| at.elapsed() >= REDRAW) {
             terminal.draw(|frame| view::draw(frame, &snap, &state, colors))?;
             (drawn, dirty) = (Some(Instant::now()), false);

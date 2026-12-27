@@ -4,11 +4,12 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use launcher_core::clock::rfc3339;
 use launcher_types::{
-    Network, NodeId,
+    LogLine, Network, NodeId, NodeInfo, NodeProgram,
     alerts::{about, kind_label, open, rest},
     at_tip_behind,
-    format::{NowFigures, cores, cores_number, mem_bytes, per_sec},
+    format::{NowFigures, bytes, cores, cores_number, mem_bytes, per_sec},
     herd::HerdState,
     status::{NodeStatus, StatusDoc},
     thousands,
@@ -23,8 +24,8 @@ use ratatui::{
 };
 
 use super::{
-    keys::{State, shown},
-    source::Snapshot,
+    keys::{Mode, State, shown},
+    source::{LOCAL, Snapshot},
 };
 
 /// The age past which the header says the document is old.
@@ -79,6 +80,26 @@ pub fn render(
     colors: bool,
     footer: bool,
 ) {
+    if let Mode::Detail(id) = &state.mode
+        && let Some(doc) = &snap.doc
+        && let Some(node) = doc.nodes.iter().find(|node| &node.id == id)
+    {
+        let [head, body, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(u16::from(footer)),
+        ])
+        .areas(area);
+        Line::from(header_line(snap, state, area.width))
+            .style(Style::new().add_modifier(Modifier::BOLD))
+            .render(head, buf);
+        let info = snap.infos.iter().find(|info| &info.id == id);
+        let logs = snap.logs.as_ref().filter(|(of, _)| of == id);
+        let logs = logs.map(|(_, lines)| lines.as_slice());
+        detail(body, buf, node, info, logs, snap.label == LOCAL);
+        Line::from("Esc back · q quit · r refresh · read-only").render(keys, buf);
+        return;
+    }
     let paint = |color: Color| {
         if colors {
             Style::new().fg(color)
@@ -134,6 +155,115 @@ pub fn render(
         Line::from(zeal_line(doc)).render(zeal, buf);
     }
     Line::from(footer_line()).render(keys, buf);
+}
+
+/// A node's detail in `area`: what it is, its state, sync, peers, ports and folder, then as
+/// many of `logs`' newest lines as fit; the local source has none and says where they are.
+pub fn detail(
+    area: Rect,
+    buf: &mut Buffer,
+    node: &NodeStatus,
+    info: Option<&NodeInfo>,
+    logs: Option<&[LogLine]>,
+    local: bool,
+) {
+    let unknown = || "—".to_string();
+    let number = |value: Option<u64>| value.map_or_else(unknown, thousands);
+    let program = &node.program;
+    let mut from = match &program.program {
+        NodeProgram::Bundled => "bundled".into(),
+        NodeProgram::BundledBeta => "bundled beta".into(),
+        NodeProgram::BundledNightly => "bundled nightly".into(),
+        NodeProgram::Release { tag } => format!("release {}", clean(tag)),
+        NodeProgram::File { path } => format!("file {}", clean(path)),
+    };
+    if let Some(verified) = &program.verified {
+        from.push_str(&format!(", verified by {}", clean(verified)));
+    }
+    let mut state = format!("State: {}", clean(&node.state));
+    if let Some(up) = node.uptime_secs {
+        state.push_str(&format!(" · up {}", rough(up)));
+    }
+    state.push_str(&format!(" · {} restarts", node.restarts));
+    if let Some(kind) = node.rpc_error {
+        let kind = serde_json::to_string(&kind).unwrap_or_default();
+        state.push_str(&format!(
+            " · RPC not answering: {}",
+            clean(kind.trim_matches('"'))
+        ));
+    }
+    let rate = node.now.and_then(|now| now.blocks_per_min);
+    let synced = node.sync.as_ref().and_then(|sync| sync.synced_at);
+    let peers = match (node.peer_set.as_ref(), node.peers) {
+        (Some(set), _) => format!("{} in · {} out", set.inbound, set.outbound),
+        (None, peers) => number(peers.map(u64::from)),
+    };
+    let ports = info.map_or_else(unknown, |info| {
+        let ports = info.ports.iter();
+        let ports = ports.map(|port| format!("{} {}", port.role.label().to_lowercase(), port.port));
+        ports.collect::<Vec<_>>().join(" · ")
+    });
+    let folder = info.map_or_else(unknown, |info| clean(&info.data_dir));
+    let size = node.data_bytes.map_or_else(unknown, bytes);
+    let mut lines = vec![
+        Line::from(format!("{} ({})", clean(&node.name), node.id))
+            .style(Style::new().add_modifier(Modifier::BOLD)),
+        Line::from(format!(
+            "{} {} · {from} · {}",
+            node.kind.label(),
+            node.version.as_deref().map_or_else(unknown, clean),
+            node.network
+        )),
+        Line::from(state),
+        Line::from(format!(
+            "Sync: height {} · headers {} · behind {}",
+            number(node.height),
+            number(node.headers),
+            number(node.behind)
+        )),
+        Line::from(format!(
+            "      {} blocks/min · synced {}",
+            rate.map_or_else(unknown, |rate| format!("{rate:.1}")),
+            synced.map_or_else(|| "not yet".into(), utc)
+        )),
+        Line::from(format!("Peers: {peers}")),
+        Line::from(format!("Ports: {ports}")),
+        Line::from(format!("Data: {folder} · {size}")),
+        Line::from(""),
+    ];
+    let room = usize::from(area.height).saturating_sub(lines.len());
+    match logs {
+        _ if local => lines.push(Line::from(
+            "Logs: not in the status document; use --url or journalctl -u zeal-headless",
+        )),
+        None => lines.push(Line::from("Logs: loading")),
+        Some([]) => lines.push(Line::from("Logs: none yet")),
+        Some(logs) => lines.extend(logs[logs.len().saturating_sub(room)..].iter().map(|line| {
+            let parts = [
+                line.timestamp.as_deref().map(clean),
+                line.level.map(|level| level.to_string()),
+                Some(clean(&line.message)),
+            ];
+            Line::from(parts.into_iter().flatten().collect::<Vec<_>>().join(" "))
+        })),
+    }
+    Paragraph::new(lines).render(area, buf);
+}
+
+/// `secs` roughly: `2 d 3 h`, `1 h 5 m`, `4 m`.
+fn rough(secs: u64) -> String {
+    let (days, hours, mins) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    match (days, hours) {
+        (0, 0) => format!("{mins} m"),
+        (0, _) => format!("{hours} h {mins} m"),
+        _ => format!("{days} d {hours} h"),
+    }
+}
+
+/// Unix seconds as `2026-12-27 10:00:00 UTC`.
+fn utc(secs: u64) -> String {
+    let text = rfc3339(UNIX_EPOCH + Duration::from_secs(secs));
+    format!("{} UTC", text.get(..19).unwrap_or(&text).replace('T', " "))
 }
 
 /// "name · local · Testnet · 1 running · 1 failed · agree on 3,160,000 · updated 2 s ago",
