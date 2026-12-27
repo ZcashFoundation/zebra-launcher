@@ -70,6 +70,9 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)). Its website serves this same
   interface to a browser signed in with a token: an admin has every control, a viewer reads
   ([WEB.md](docs/WEB.md)).
+- **Terminal view:** `zeal-headless top` shows the nodes like `top`, locally or over ssh,
+  from this computer's status document or another Zeal's website
+  ([HEADLESS.md](docs/HEADLESS.md#terminal-view)).
 - **Zeal settings:** app-wide settings only; each node's are on its Settings tab and the
   Grafana URL on the Grafana page. Zeal updates (off, notify, automatic) with the updater's
   state in one line; the tray and the theme (on the website, each browser's own); opt-in
