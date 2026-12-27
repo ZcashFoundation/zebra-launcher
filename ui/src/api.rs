@@ -303,7 +303,7 @@ struct PerfViewArgs {
     since: Option<u64>,
 }
 
-/// `network`'s Performance page ([`PerfView`]) with only the chart points after `since` (a
+/// `network`'s Compare page ([`PerfView`]) with only the chart points after `since` (a
 /// point's `seq`; when the page's `rev` changes, ask again without one); `None` without a record.
 pub async fn get_perf_view(network: Network, since: Option<u64>) -> ApiResult<Option<PerfView>> {
     if is_mock() {

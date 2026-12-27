@@ -51,6 +51,10 @@ const CRAWL_HINT: &str = "Finds reachable nodes and who announces blocks first; 
 const PERF_HINT: &str = "Compares when your nodes hear of each new block, while 2 synced nodes \
                          share a network.";
 
+/// The id of the line with the switch that measures block arrival, which the Compare page's
+/// "Arrival measuring is off" links to.
+pub(crate) const MEASURE_SWITCH_ID: &str = "settings-measure";
+
 /// The alert fields that are typed as text, with the status server's switch, validated on Save.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextFields {
@@ -457,12 +461,14 @@ fn NetworkData() -> impl IntoView {
                 <p class="muted">{move || crawl_text(&running())}</p>
                 <p class="muted">{cost}</p>
             </details>
-            {applier.check(
-                "Measure block arrival",
-                Some(PERF_HINT),
-                |s| s.perf.enabled,
-                |s, on| s.perf.enabled = on,
-            )}
+            <div id=MEASURE_SWITCH_ID>
+                {applier.check(
+                    "Measure block arrival",
+                    Some(PERF_HINT),
+                    |s| s.perf.enabled,
+                    |s, on| s.perf.enabled = on,
+                )}
+            </div>
             <OutcomeNote outcome=applier.note.signal() block=true />
         </fieldset>
     }
@@ -931,7 +937,7 @@ mod tests {
                 ..connected.clone()
             })
         );
-        // Measuring turned off here is sent, over a baseline the Performance page set since.
+        // Measuring turned off here is sent, over a baseline the Compare page set since.
         let mut picked = connected.clone();
         picked.perf.baseline.mainnet = launcher_types::NodeId::new("zakura-mainnet");
         let mut off = base.clone();

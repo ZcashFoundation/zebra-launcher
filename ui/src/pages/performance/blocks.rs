@@ -1,4 +1,4 @@
-//! The Performance page's parts by block (docs/PERF.md, "The Performance page"): the tables by
+//! The Compare page's parts by block (docs/PERF.md, "The Compare page"): the tables by
 //! size and by transactions over the week, and the latest 10 blocks.
 
 use std::iter::once;
@@ -121,7 +121,7 @@ pub fn tables(state: AppState, view: &PerfView) -> AnyView {
         <section class="card overview-table overview-wide" aria-labelledby="perf-bins">
             <h3 id="perf-bins">"By size and by transactions (7 days)"</h3>
             <p class="muted">
-                "Blocks: those every measured node has a getblock time for, as in the distribution. Per node: median getblock over them (a node not measured now, over its own) · mean lag over its own. Baseline vs each other node, as the headline words it: getblock's ratio · how much sooner or later the baseline shows a block on average."
+                "Per node: median getblock · mean lag. Baseline vs each other node: getblock's ratio · how much sooner or later the baseline shows a block."
             </p>
             {node_table("Size", columns.clone(), bins(&view.by_size))}
             {node_table("Transactions", columns, bins(&view.by_tx))}

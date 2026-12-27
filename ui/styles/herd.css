@@ -640,3 +640,17 @@
 .herd-line.herd-tone-problem {
   border-color: var(--error);
 }
+
+/* The Compare page: its sections stand apart, and the method opens on its summary line. */
+.compare > .card,
+.compare > .chart-grid {
+  margin-top: 12px;
+}
+
+.compare > .overview-head {
+  margin-top: 16px;
+}
+
+.compare-method summary {
+  cursor: pointer;
+}

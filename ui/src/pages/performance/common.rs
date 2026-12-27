@@ -1,5 +1,5 @@
-//! The Overview's common range (docs/MULTI-NODE.md, "Overview"): asked for on demand, never on a
-//! timer, each node's cost over the block range all of the network's nodes synced
+//! The Compare page's common range (docs/PERF.md, "The Compare page"): asked for on demand, never
+//! on a timer, each node's cost over the block range all of the network's nodes synced
 //! (`compare_nodes`), so every figure covers the same blocks.
 
 use launcher_types::{
@@ -108,10 +108,10 @@ pub fn CommonRange() -> impl IntoView {
         })
     };
     view! {
-        <section class="card overview-table overview-wide" aria-labelledby="overview-common">
-            <h3 id="overview-common">"Over the same blocks"</h3>
-            <p class="muted">"Each node's cost over the block range all of them synced, from its stored history: it reads every stored row, so it is asked only here."</p>
-            <button type="button" on:click=ask>"Compare"</button>
+        <section class="card overview-table overview-wide" aria-labelledby="compare-common">
+            <h3 id="compare-common">"Over the same blocks"</h3>
+            <p class="muted">"Each node's cost over the blocks all of them synced."</p>
+            <button type="button" title="Reads every stored row of their history, so it runs only when asked" on:click=ask>"Calculate"</button>
             {shown}
         </section>
     }

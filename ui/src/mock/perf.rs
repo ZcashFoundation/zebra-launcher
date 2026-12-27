@@ -1,8 +1,9 @@
-//! The mock's Performance page (`get_perf_view`): each network with 2 nodes or more (`?herd`)
-//! has a block every 25 s, made up from its seq alone, so that every call agrees on the blocks
-//! it shares with the one before. The baseline is the one Settings name for the network (the
-//! Performance page's picker), else the zebrad node listed first, and a new baseline makes a new
-//! `rev`; Settings' `perf.enabled` is whether the network is measured: while it is off no block
+//! The mock's block timings for the Compare page (`get_perf_view`): each network with 2 nodes or
+//! more whose nodes are at the tip (`?herd&attip`, `?herd&agree`) has a block every 25 s, made
+//! up from its seq alone, so that every call agrees on the blocks it shares with the one before;
+//! without the tip the nodes sync and no block is measured (`None`). The baseline is the one
+//! Settings name for the network (the Compare page's picker), else the zebrad node listed
+//! first, and a new baseline makes a new `rev`; Settings' `perf.enabled` is whether the network is measured: while it is off no block
 //! comes after the one it was turned off at, and the page has another `rev`, as the backend's.
 //! Every node draws its lags and `getblock` times from one distribution, each with its own noise,
 //! and has the same reliability figures, so that no node reads as faster than another (the public
@@ -120,10 +121,12 @@ pub async fn get_perf_view(network: Network, since: Option<u64>) -> Option<PerfV
         .map(|info| (info.id, info.kind))
         .collect();
     ids.sort_by_key(|(_, kind)| *kind != NodeKind::Zebrad);
-    if ids.len() < 2 {
+    let mock = super::mock();
+    // The backend measures only synced nodes: without `?attip` (or `?agree`, `?tip=`) the
+    // herd's nodes sync, and no block is ever measured.
+    if ids.len() < 2 || mock.flags.tip.is_none() {
         return None;
     }
-    let mock = super::mock();
     let perf = mock
         .settings
         .with_untracked(|settings| settings.perf.clone());

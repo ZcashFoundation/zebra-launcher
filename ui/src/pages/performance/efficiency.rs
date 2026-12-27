@@ -1,5 +1,6 @@
-//! The Performance page's analysis table: the network's nodes compared by efficiency or by
-//! their peers, from the status document, whose headers sort it.
+//! The Compare page's Efficiency table (docs/PERF.md, "The Compare page"): the network's nodes
+//! compared by efficiency or by their peers, from the status document, whose headers sort it.
+//! Each cell is the figure alone; its title says what it counts.
 
 use std::{cmp::Ordering, time::Duration};
 
@@ -98,20 +99,28 @@ fn ms(value: f64) -> String {
     }
 }
 
-/// Bytes a block: `1.2 MB/block`.
-fn per_block(value: u64) -> String {
-    format!("{}/block", bytes(value))
+/// A cell of `text`, sorted and bolded by `key`, with `title` saying what it counts.
+fn titled(text: String, key: impl Into<Option<f64>>, title: String) -> Option<Cell> {
+    Some(Cell {
+        title,
+        ..cell(text, key)?
+    })
 }
 
-/// A cost per block over the sync, `pick`ed; under its 1,000 blocks, why not.
-fn sync_cost(f: &Facts, pick: fn(&PerBlock) -> Option<u64>) -> Option<Cell> {
+/// A cost per block over the sync, `pick`ed, `what` it counts; under its 1,000 blocks, why not.
+fn sync_cost(f: &Facts, pick: fn(&PerBlock) -> Option<u64>, what: &str) -> Option<Cell> {
     let d = f.doc?;
     let Some(costs) = d.efficiency.and_then(|e| e.sync) else {
         let so_far = thousands(d.height?.saturating_sub(d.sync?.start_height?));
         return Some(dash(format!("{so_far} blocks so far; it needs 1,000")));
     };
     let value = pick(&costs)?;
-    cell(per_block(value), num(value))
+    let text = bytes(value);
+    titled(
+        text.clone(),
+        num(value),
+        format!("{text} {what} per block over its sync"),
+    )
 }
 
 /// A TCP-only peer cell, whose title counts the QUIC (P2P v2) connections it leaves out.
@@ -120,36 +129,36 @@ fn tcp(text: String, key: f64, title: String, v2: Option<u32>) -> Option<Cell> {
     let quic = quic.map_or_else(String::new, |n| {
         format!(" {n} QUIC (P2P v2) connections are not counted here.")
     });
-    Some(Cell {
-        title: format!("{title}{quic}"),
-        ..cell(text, key)?
-    })
+    titled(text, key, format!("{title}{quic}"))
 }
 
+/// The efficiency columns. Each cell is the figure alone; its title says what it counts and
+/// how it was measured.
 const EFFICIENCY: [Column; 8] = [
     (
         "Sync time",
-        "To SYNCED, or to now: wall · running",
+        "To SYNCED, or to now while syncing",
         Best::No,
         |f| {
             let s = f.doc?.sync?;
             let Some(wall) = s.wall_secs else {
                 // Still syncing: from its first start to now, its running time not known yet.
                 let wall = f.at.saturating_sub(s.first_started_at);
-                return cell(format!("{} so far", dur(wall)), num(wall));
+                let title = format!("Still syncing: {} since its first start", dur(wall));
+                return titled(dur(wall), num(wall), title);
             };
             let running = s.run_secs.map_or_else(|| "—".to_owned(), dur);
-            let mut text = format!("{} · {running} running", dur(wall));
+            let mut title = format!("{} to SYNCED · {running} of it running", dur(wall));
             if let Some(from) = s.start_height.filter(|h| *h > 0) {
-                text.push_str(&format!(" · partial from {}", thousands(from)));
+                title.push_str(&format!(" · partial, from {}", thousands(from)));
             }
             if let (Some(sibling), Some(other)) = (s.sibling_cores, s.elsewhere_cores) {
                 let (sibling, other) = (cores_number(sibling), cores_number(other));
-                text.push_str(&format!(
+                title.push_str(&format!(
                     " · +{sibling} cores from your other nodes · +{other} elsewhere"
                 ));
             }
-            cell(text, num(wall))
+            titled(dur(wall), num(wall), title)
         },
     ),
     (
@@ -159,23 +168,24 @@ const EFFICIENCY: [Column; 8] = [
         |f| {
             let d = f.doc?;
             let Some(costs) = d.efficiency.and_then(|e| e.sync) else {
-                return sync_cost(f, |_| None);
+                return sync_cost(f, |_| None, "");
             };
             let cpu = costs.cpu_secs_per_kblock;
-            cell(format!("{cpu:.1} CPU-s"), cpu)
+            let title = format!("{cpu:.1} CPU-seconds per 1,000 blocks over its sync");
+            titled(format!("{cpu:.1} CPU-s"), cpu, title)
         },
     ),
     (
         "Sync written",
         "Bytes written per block",
         Best::FullSyncs,
-        |f| sync_cost(f, |p| Some(p.written_per_block)),
+        |f| sync_cost(f, |p| Some(p.written_per_block), "written"),
     ),
     (
         "Sync net in",
         "Bytes received per block",
         Best::FullSyncs,
-        |f| sync_cost(f, |p| p.net_in_per_block),
+        |f| sync_cost(f, |p| p.net_in_per_block, "received"),
     ),
     (
         "CPU at tip",
@@ -184,11 +194,11 @@ const EFFICIENCY: [Column; 8] = [
         |f| {
             let day = f.doc?.day?;
             let (pct, peak) = (day.cpu_pct?, mem_bytes(day.window.rss_peak));
-            let title = format!("Peak memory {peak} over {:.1} h at the tip", day.hours);
-            Some(Cell {
-                title,
-                ..cell(format!("{pct:.1} %"), pct)?
-            })
+            let title = format!(
+                "{pct:.1} % of a core over {:.1} h at the tip · peak memory {peak}",
+                day.hours
+            );
+            titled(format!("{pct:.1} %"), pct, title)
         },
     ),
     (
@@ -203,15 +213,17 @@ const EFFICIENCY: [Column; 8] = [
                     "{blocks} blocks at the tip so far; it needs 100"
                 )));
             };
-            let written = tip.written_per_block;
-            cell(per_block(written), num(written))
+            let written = bytes(tip.written_per_block);
+            let title = format!("{written} written per block at the tip in 24 h");
+            titled(written, num(tip.written_per_block), title)
         },
     ),
     ("Data", "Its data per block", Best::SameMode, |f| {
         let d = f.doc?;
         let per = d.efficiency?.data_per_block?;
         let mode = if d.pruned { "pruned" } else { "archive" };
-        cell(format!("{} · {mode}", per_block(per)), num(per))
+        let title = format!("{} of data per block · {mode}", bytes(per));
+        titled(bytes(per), num(per), title)
     }),
     (
         "Restarts",
@@ -219,11 +231,13 @@ const EFFICIENCY: [Column; 8] = [
         Best::Lowest,
         |f| {
             let restarts = f.doc?.restarts;
-            cell(restarts.to_string(), f64::from(restarts))
+            let title = format!("{restarts} automatic restarts since Zeal started");
+            titled(restarts.to_string(), f64::from(restarts), title)
         },
     ),
 ];
 
+/// The peer columns, each cell the figure alone, as the efficiency ones.
 const PEERS: [Column; 5] = [
     (
         "Turned away (TCP)",
@@ -244,28 +258,22 @@ const PEERS: [Column; 5] = [
         Best::No,
         |f| {
             let ms = f.doc?.peer_set?.handshake_ms_24h?;
-            tcp(
-                format!("{} ms", thousands(ms)),
-                num(ms),
-                String::new(),
-                f.v2,
-            )
+            let title = "Mean of the successful handshakes in 24 h.".to_owned();
+            tcp(format!("{} ms", thousands(ms)), num(ms), title, f.v2)
         },
     ),
-    (
-        "Ping RTT",
-        "p50 · p90, and pings waiting over 10 s",
-        Best::No,
-        |f| {
-            let set = f.doc?.peer_set?;
-            let [p50, p90] = set.rtt_ms?;
-            let text = format!("{p50} · {p90} ms · stalled {}", set.ping_stalled);
-            cell(text, f64::from(p50))
-        },
-    ),
+    ("Ping RTT", "Median ping round trip", Best::No, |f| {
+        let set = f.doc?.peer_set?;
+        let [p50, p90] = set.rtt_ms?;
+        let title = format!(
+            "p50 {p50} ms · p90 {p90} ms · {} pings waiting over 10 s",
+            set.ping_stalled
+        );
+        titled(format!("{p50} ms"), f64::from(p50), title)
+    }),
     (
         "Per peer at tip",
-        "Per peer·minute, and its mean peers",
+        "Bytes per peer·minute at the tip in 24 h",
         Best::Lowest,
         |f| {
             let w = f.doc?.day?.window;
@@ -280,17 +288,20 @@ const PEERS: [Column; 5] = [
             let peers = num(w.peer_secs) / num(w.secs);
             // Cast: not negative here, and `as` saturates.
             let bytes = bytes(net.round() as u64);
-            let text = format!("{bytes}/peer·min · {cpu} CPU-ms · {peers:.1} peers");
-            cell(text, net)
+            let title = format!(
+                "{bytes} and {cpu} CPU-ms per peer·minute at the tip · {peers:.1} peers on average"
+            );
+            titled(bytes, net, title)
         },
     ),
-    ("Open files", "Open now / its soft limit", Best::No, |f| {
+    ("Open files", "Open now, of its soft limit", Best::No, |f| {
         let now = f.doc?.now?;
         let fds = now.fds?;
-        let limit = now
-            .fd_limit
-            .map_or_else(String::new, |l| format!(" / {}", thousands(l)));
-        cell(format!("{}{limit}", thousands(fds)), f64::from(fds))
+        let limit = now.fd_limit.map_or_else(String::new, |l| {
+            format!(" of a soft limit of {}", thousands(l))
+        });
+        let title = format!("{} open{limit}", thousands(fds));
+        titled(thousands(fds), f64::from(fds), title)
     }),
 ];
 
@@ -362,7 +373,7 @@ pub fn rows(group: Group, facts: &[(NodeId, Facts)]) -> Vec<Row> {
     let hi = elsewhere.iter().copied().fold(0.0, f64::max);
     if group == Group::Efficiency && hi - lo > 1.0 && hi - lo > 0.25 * hi {
         for row in rows.iter_mut().filter(|row| row.full) {
-            let sync_time = &mut row.cells[0].0.text;
+            let sync_time = &mut row.cells[0].0.title;
             sync_time.push_str(" · synced under different load");
         }
     }
@@ -387,11 +398,11 @@ pub fn order(rows: &[Row], by: Option<(usize, bool)>) -> Vec<NodeId> {
 }
 
 /// The network's nodes compared by efficiency or by their peers, a column at a time sortable,
-/// from `doc`: the Performance page's.
+/// from `doc`: the Compare page's first section.
 #[component]
 pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
     let state = AppState::get();
-    let group = state.overview_group;
+    let group = state.compare_group;
     let sort = RwSignal::new(None::<(usize, bool)>);
     let table = Memo::new(move |_| {
         let v2 = |n: &NodeState| n.metrics.with(|m| m.as_ref()?.peers.as_ref()?.v2);
@@ -439,7 +450,7 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
         view! { <th scope="col" aria-sort=aria title=title><button type="button" class="link" on:click=click>{name}</button></th> }
     };
     let options = vec![
-        (Group::Efficiency, "Efficiency", ""),
+        (Group::Efficiency, "Costs", ""),
         (Group::Peers, "Peers", ""),
     ];
     let pick = Callback::new(move |picked| {
@@ -447,10 +458,10 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
         sort.set(None);
     });
     view! {
-        <section class="card overview-table overview-wide" aria-labelledby="overview-compare">
-            <h3 id="overview-compare">"Efficiency"</h3>
+        <section class="card overview-table overview-wide" aria-labelledby="compare-efficiency">
+            <h3 id="compare-efficiency">"Efficiency"</h3>
             <div class="radio-row" role="radiogroup" aria-label="Columns">
-                <RadioChoice name="overview-group" options selected=Signal::derive(move || Some(group.get())) on_select=pick />
+                <RadioChoice name="compare-group" options selected=Signal::derive(move || Some(group.get())) on_select=pick />
             </div>
             <div class="table-scroll"><table class="chart-table overview-compare">
                 <thead><tr>
@@ -464,7 +475,7 @@ pub fn NodeTable(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
                     </For>
                 </tbody>
             </table></div>
-            <p class="muted">"The lowest figure is bold: syncs from height 0 only, data among one storage mode. Peer figures count TCP only."</p>
+            <p class="muted">"The lowest figure is bold, among syncs from height 0 and within one storage mode. Point at a figure for what it counts."</p>
         </section>
     }
 }
@@ -585,9 +596,13 @@ mod tests {
         );
         assert_eq!(
             texts(&rows[1])[1..4],
-            ["50.0 CPU-s", "250.0 kB/block", "100.0 kB/block"]
+            ["50.0 CPU-s", "250.0 kB", "100.0 kB"]
         );
-        assert_eq!(texts(&rows[1])[6], "100.0 kB/block · pruned");
+        assert_eq!(texts(&rows[1])[6], "100.0 kB", "the figure alone");
+        assert_eq!(
+            rows[1].cells[6].0.title,
+            "100.0 kB of data per block · pruned"
+        );
         let cheaper = |node: &mut NodeStatus, by: f64, data: u64| {
             let costs = node
                 .efficiency
@@ -630,14 +645,15 @@ mod tests {
     fn syncs_under_different_loads_are_marked() {
         let mut doc = doc();
         let rows = super::rows(Group::Efficiency, &facts(&doc));
-        assert!(texts(&rows[0])[0].ends_with("+1.0 cores from your other nodes · +0.5 elsewhere"));
+        let title = |row: &Row| row.cells[0].0.title.clone();
+        assert!(title(&rows[0]).ends_with("+1.0 cores from your other nodes · +0.5 elsewhere"));
         doc.nodes[1]
             .sync
             .as_mut()
             .expect("the mock's")
             .elsewhere_cores = Some(1.4);
         assert!(
-            !texts(&super::rows(Group::Efficiency, &facts(&doc))[0])[0].contains("different load")
+            !title(&super::rows(Group::Efficiency, &facts(&doc))[0]).contains("different load")
         );
         doc.nodes[1]
             .sync
@@ -647,7 +663,7 @@ mod tests {
         let rows = super::rows(Group::Efficiency, &facts(&doc));
         assert!(
             rows.iter()
-                .all(|row| texts(row)[0].ends_with("synced under different load"))
+                .all(|row| title(row).ends_with("synced under different load"))
         );
     }
 
@@ -662,7 +678,11 @@ mod tests {
         (sync.wall_secs, sync.run_secs) = (None, None);
         (sync.sibling_cores, sync.elsewhere_cores) = (None, None);
         let rows = super::rows(Group::Efficiency, &facts(&doc));
-        assert_eq!(texts(&rows[0])[0], "1 h so far");
+        assert_eq!(texts(&rows[0])[0], "1 h");
+        assert_eq!(
+            rows[0].cells[0].0.title,
+            "Still syncing: 1 h since its first start"
+        );
         assert_eq!(rows[0].cells[0].0.key, Some(3_600.0));
     }
 
@@ -687,13 +707,15 @@ mod tests {
         assert_eq!(ids(order(&peers, None)), names);
         assert_eq!(
             texts(&peers[0]),
-            [
-                "2.5/h",
-                "180 ms",
-                "95 · 310 ms · stalled 1",
-                "520.8 kB/peer·min · 3,750 CPU-ms · 8.0 peers",
-                "412 / 16,384"
-            ]
+            ["2.5/h", "180 ms", "95 ms", "520.8 kB", "412"]
+        );
+        assert_eq!(
+            peers[0].cells[3].0.title,
+            "520.8 kB and 3,750 CPU-ms per peer·minute at the tip · 8.0 peers on average"
+        );
+        assert_eq!(
+            peers[0].cells[4].0.title,
+            "412 open of a soft limit of 16,384"
         );
         assert!(
             peers[0].cells[0]
@@ -701,7 +723,7 @@ mod tests {
                 .title
                 .ends_with("3 QUIC (P2P v2) connections are not counted here.")
         );
-        assert_eq!(texts(&peers[1])[4], "310 / 1,024");
+        assert_eq!(texts(&peers[1])[4], "310");
         assert_eq!(
             ids(order(&peers, Some((2, true)))),
             [names[0], names[1], names[2]]

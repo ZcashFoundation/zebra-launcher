@@ -51,10 +51,10 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   from a GeoIP table downloaded on request and read on this computer, with the reachable nodes
   and where each new block was first announced, with its pool tag, while the opt-in Network
   crawling is on ([MAP.md](docs/MAP.md)).
-- **Performance:** with several nodes, a sidebar page per network on how soon each synced node
-  sees a new block and how fast it answers `getblock`, against a baseline you pick: the last
-  24 hours' headline, distribution and reliability, 7-day tables by block size and by
-  transactions, and the latest 10 blocks ([PERF.md](docs/PERF.md)).
+- **Compare:** with several nodes, a sidebar page per network that sets them side by side:
+  each node's efficiency (sync time and cost per block, the cost at the tip), its cost over the
+  blocks all of them synced, and how soon each synced node sees a new block and how fast it
+  answers `getblock`, against a baseline you pick ([PERF.md](docs/PERF.md)).
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
   and an analysis panel (sync stage, deduplicated warnings and errors, lines per
   minute, the startup timeline of the current run).

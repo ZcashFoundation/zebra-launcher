@@ -429,7 +429,7 @@ A sidebar beside the page, for any number of nodes:
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
 |  Overview          2/3 | |                                                        | |
-|  Performance           | |                                                        | |
+|  Compare               | |                                                        | |
 |  * Zebra          94 % | |                                                        | |
 |  * Zakura         97 % | |                                                        | |
 |  o Zebra 2     stopped | |                                                        | |
@@ -452,7 +452,7 @@ A sidebar beside the page, for any number of nodes:
   The window shows the backend node's network and moves with it when that changes; the
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
-- Under the overview, the Performance page compares the network's nodes, so the sidebar
+- Under the overview, the Compare page compares the network's nodes, so the sidebar
   offers it only while the network has two or more.
 - The sidebar lists the network's nodes with a status dot, the name and one fact (sync percentage,
   "at tip", "stopped", "downloading" while a start downloads its release, or "no answer"
@@ -473,7 +473,7 @@ A sidebar beside the page, for any number of nodes:
   date and warning stay visible with the node's identity.
 - Grafana and Zeal settings (the app-wide ones) stay global, at the foot of the sidebar.
 - Ctrl (Cmd on macOS) and a digit follow the sidebar's order: 1 the overview, 2 the
-  Performance page, 3 to 7 the node's tabs (Dashboard, Peers, Logs, Docs, Settings). Grafana
+  Compare page, 3 to 7 the node's tabs (Dashboard, Peers, Logs, Docs, Settings). Grafana
   and Zeal settings have no digit.
 - The pages' breakpoints follow the page's width, not the window's (CSS container queries
   on the page area), so the sidebar narrows them as it narrows the page: a window of
@@ -545,8 +545,8 @@ chart's kinds at once and every 30 s, each time only for the rows after those it
 node's state, height and peer count follow its tick. The analysis that compares the nodes,
 Efficiency and Peers (a sortable table: sync time and cost per block, the cost at the tip,
 data per block, restarts; TCP turn-aways, handshakes, ping, per-peer cost and open files,
-each with its tooltip) and "Over the same blocks" (`compare_nodes`, asked only on its Compare
-button), is on the Performance page ([PERF.md](PERF.md#the-performance-page)). Each node's
+each cell the figure alone with what it counts in its tooltip) and "Over the same blocks"
+(`compare_nodes`, asked only on its Calculate button), is on the Compare page ([PERF.md](PERF.md#the-compare-page)). Each node's
 ports and data folder are in its Settings.
 
 Start all starts the nodes side by side, since each start

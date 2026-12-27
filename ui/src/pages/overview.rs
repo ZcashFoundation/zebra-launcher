@@ -24,7 +24,7 @@ use crate::{
 };
 use launcher_types::thousands;
 
-/// How often the Overview, or the Performance page, asks for the status document while shown.
+/// How often the Overview, or the Compare page, asks for the status document while shown.
 const DOC_EVERY: Duration = Duration::from_secs(30);
 
 /// "2 running · 1 restarting · 1 failed · 1 stopped": how the nodes are doing, each count only

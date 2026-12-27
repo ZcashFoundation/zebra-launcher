@@ -54,7 +54,7 @@ use crate::{
     web,
 };
 
-/// The pages: the overview and the Performance page of the network shown, the selected node's
+/// The pages: the overview and the Compare page of the network shown, the selected node's
 /// pages under the node header, and Grafana and Settings at the foot of the sidebar
 /// (docs/MULTI-NODE.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ impl Tab {
 
     /// The page the shell shows for `self` with `nodes` nodes, `scoped` of them on the network
     /// shown, on `backend`: `self` if `backend` has it ([`Tab::visible`]), unless it is a node
-    /// page and there is no node, or the Performance page and the network has fewer than two
+    /// page and there is no node, or the Compare page and the network has fewer than two
     /// nodes to compare. Else the overview, which says so when there is nothing to show.
     pub fn or_home(self, nodes: usize, scoped: usize, backend: Backend) -> Tab {
         let missing =
@@ -148,7 +148,7 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
-            Tab::Performance => "Performance",
+            Tab::Performance => "Compare",
             Tab::Dashboard => "Dashboard",
             Tab::Peers => "Peers",
             Tab::Logs => "Logs",
@@ -329,8 +329,8 @@ pub struct AppState {
     pub memory_carrier: Memo<Option<NodeId>>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
-    /// The columns the Overview's table shows, kept for the session.
-    pub overview_group: RwSignal<crate::pages::performance::Group>,
+    /// The columns the Compare page's Efficiency table shows, kept for the session.
+    pub compare_group: RwSignal<crate::pages::performance::Group>,
     /// The `set_ui_visible` calls ([`AppState::send_shown`]).
     shown_calls: Serial,
 }
@@ -1196,7 +1196,7 @@ pub fn App() -> impl IntoView {
         machine_history: RwSignal::new(machine_history()),
         memory_carrier,
         herds: RwSignal::new(Vec::new()),
-        overview_group: RwSignal::new(Default::default()),
+        compare_group: RwSignal::new(Default::default()),
         shown_calls: Serial::new(),
     };
     provide_context(state);
@@ -1427,7 +1427,7 @@ pub fn App() -> impl IntoView {
         }
         network
     });
-    // The Performance page needs two nodes on the network shown. The website has no Grafana or
+    // The Compare page needs two nodes on the network shown. The website has no Grafana or
     // Docs page, and no node page while its server runs no node ([`Tab::or_home`]).
     Effect::new(move |_| {
         let tab = state.tab.get();
@@ -1547,7 +1547,7 @@ pub fn App() -> impl IntoView {
                         class="page"
                         role="region"
                         id=Tab::Performance.page_id()
-                        aria-label="Performance"
+                        aria-label=Tab::Performance.label()
                         hidden=hidden(Tab::Performance)
                     >
                         <Performance />
@@ -2266,7 +2266,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Simplify: the shortcuts follow the sidebar, the overview and the Performance page and
+    /// Simplify: the shortcuts follow the sidebar, the overview and the Compare page and
     /// then the node's tabs; Grafana and Settings, at the sidebar's foot, have none.
     #[test]
     fn tabs_are_numbered_in_the_sidebars_order() {
@@ -2419,7 +2419,7 @@ pub(crate) mod tests {
     }
 
     /// Simplify: one shell for any number of nodes. One node has the overview too, and every
-    /// page but the Performance page, which needs two nodes on the network shown to compare.
+    /// page but the Compare page, which needs two nodes on the network shown to compare.
     #[test]
     fn one_node_has_every_page_but_the_performance_page() {
         for tab in EVERY {
@@ -2439,7 +2439,7 @@ pub(crate) mod tests {
         assert_eq!(
             Tab::from_shortcut("2", "", 1, 1, Backend::Tauri),
             None,
-            "the Performance page's shortcut changes nothing"
+            "the Compare page's shortcut changes nothing"
         );
         assert_eq!(Tab::Performance.page_id(), "page-performance");
     }
@@ -2538,7 +2538,7 @@ pub(crate) mod tests {
             machine_history: RwSignal::new(MachineHistory::default()),
             memory_carrier: Memo::new(|_| None),
             herds: RwSignal::new(Vec::new()),
-            overview_group: RwSignal::new(Default::default()),
+            compare_group: RwSignal::new(Default::default()),
             shown_calls: Serial::new(),
         }
     }

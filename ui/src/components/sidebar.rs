@@ -1,6 +1,6 @@
 //! The sidebar, for any number of nodes (docs/MULTI-NODE.md): a tab for each network with
 //! nodes, which scopes the whole window to it, the overview and, with two nodes or more there,
-//! the Performance page, that network's nodes with a status dot and one fact each, adding a
+//! the Compare page, that network's nodes with a status dot and one fact each, adding a
 //! node, and the pages that are not about one node.
 
 use launcher_types::{Network, NodeInfo};

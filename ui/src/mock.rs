@@ -4,7 +4,7 @@
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
 //! [`updates`], the `zebrad.toml` simulation in [`config`], the resource samples and the
-//! stored history `get_series` reads in [`resources`], and the Performance page in [`perf`].
+//! stored history `get_series` reads in [`resources`], and the Compare page in [`perf`].
 //!
 //! # URL flags
 //!
@@ -41,7 +41,7 @@
 //! | `?lowmem=restart` | As `?lowmem`, on an 8 GiB computer whose syncing zebrad holds most of it, as in zebra#9699: the verdict offers Restart. |
 //! | `?nofit` | The volume with the main node's data has 40 GB free beside its 248.3 GB of state while it syncs Mainnet: "The chain may not fit" after a minute, at once with `?backfill`. |
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
-//! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). The status document's alerts and peer sets give the Overview's alert list and both of Churn's captions ([`nodes::status_doc`]). |
+//! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). The status document's alerts and peer sets give the Overview's alert list and both of Churn's captions ([`nodes::status_doc`]). Its nodes sync, so the Compare page has no block timings and says why; with `?attip` or `?agree` they are at the tip and it has them ([`perf`]). |
 //! | `?map` | The map's GeoIP table is installed from the start; without it the map offers its download, which the mock runs in 10 s ([`peers`]). |
 //! | `?viewer` | The page plays a website viewer's session: [`backend::can_write`](crate::backend::can_write) is false, so the pages show what a viewer sees (plain values in Zeal settings, no save bars or node commands). The commands still reach the mock. |
 //! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, Block origins a Mainnet block every 25 s ([`peers`]), and Settings the crawler's cost. |

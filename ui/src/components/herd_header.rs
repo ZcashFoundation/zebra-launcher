@@ -1,5 +1,5 @@
 //! The header row beside the sidebar, for any number of nodes: on a node's pages, the node (its
-//! status, name, kind, channel and network) and its tabs; on the overview and the Performance
+//! status, name, kind, channel and network) and its tabs; on the overview and the Compare
 //! page, the page's name and the network; on the launcher's own pages, the page's name. The
 //! launcher's version and Sign out end it.
 
@@ -27,7 +27,7 @@ fn node_tabs(bundled: bool) -> Vec<Tab> {
 }
 
 /// Whether the header of a page not about one node names the network: the overview and the
-/// Performance page are about one; Grafana and Settings are the launcher's own.
+/// Compare page are about one; Grafana and Settings are the launcher's own.
 fn names_network(tab: Tab) -> bool {
     matches!(tab, Tab::Overview | Tab::Performance)
 }
@@ -182,7 +182,7 @@ mod tests {
         );
     }
 
-    /// S12 review: the Performance page, scoped to the network shown like the overview, named no
+    /// S12 review: the Compare page, scoped to the network shown like the overview, named no
     /// network in its header.
     #[test]
     fn the_overview_and_the_performance_page_name_the_network() {
