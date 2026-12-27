@@ -45,6 +45,7 @@ which embeds the UI for [the website](#the-website).
 | `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, with the [warnings](#warnings) on stderr, then exits 0, or 2 with the mistake, a `launcher.json` from a newer Zeal included. A `launcher.json` this user cannot read is only noted |
 | `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It uses the alert settings a start would: `launcher.json`'s, the file's `[alerts]` over them, then the environment's URLs |
 | `zeal-headless token admin\|viewer` | Prints a new random token for the website, `zeal_a_` (or `zeal_v_`) and 43 characters, once, and under it the line for `[web]`: `admin_token = "sha256:<64 hex>"`, the token's sha256. Only that line goes in the file: the token is for the browser's sign-in, and is shown nowhere else. It reads and writes no file, and needs no running Zeal |
+| `zeal-headless top [--config PATH] [--url URL [--token-file PATH]] [--once]` | Shows the nodes in the terminal, like `top`: this computer's status document, or with `--url` another Zeal's website ([Terminal view](#terminal-view)). Exits 0 when quit (or `--once` printed its frame), 1 when no document came within 10 s, the sign-in was refused or there is no terminal, 2 for a wrong argument, a URL or token it refuses, or `status_addr = ""` without `--url` |
 | `zeal-headless --version` | Prints the version, and on a second line the UI the website serves: `ui <16 hex>`, or `ui: placeholder` for a build without one ([The website](#the-website)) |
 
 The config is `--config`, else `$ZEAL_CONFIG`, else `/etc/zeal/headless.toml` if it exists, else
@@ -284,6 +285,84 @@ index without exactly one inline script breaks the rules. Only `$ZEAL_WEB_DIST` 
 breaks them fail the build. Without it, no `ui/dist`, or a `ui/dist` that breaks them (`trunk
 serve` leaves one, with its reload script), makes the build warn, the website serve a page that
 says so, and `--version` say `ui: placeholder`. Release builds embed the release's UI.
+
+## Terminal view
+
+`zeal-headless top` is a small view of the nodes, like `top`, for a terminal or an ssh session.
+It is part of the same binary, needs no running website, and only reads, except an admin's
+start, stop and restart over `--url`.
+
+```text
+zeal-example · local · Testnet · 1 running · 1 failed · agree on 3,160,000 · updated 0 s ago
+bench-1: failed:port_in_use · STALLED bench-1: failed at 3,100,000 after 3 restarts
+
+Node                           Sync           Peers CPU   Memory    Chain      Disk I/O   Network
+> zebrad-testnet               3,160,000 tip      8   1.2     1 GiB    25.0 GB   3.0 kB/s   4.0 kB/s
+  bench-1                      failed             —     —         —     4.0 GB          —          —
+  Total                                               1.3   1.1 GiB    29.0 GB   5.1 kB/s   4.0 kB/s
+Zeal: 0.05 cores · 61 MiB · writes 2.1 kB/s
+```
+
+- **Header:** Zeal's name, the source (`local`, or over `--url` the host and the role, such as
+  `127.0.0.1:9901 · admin` or `127.0.0.1:9901 · viewer (read-only)`), the network shown, how
+  many nodes are running and in each other state, the herd ("agree on 3,160,000", or a few
+  words for a split or a stall), and the document's age. With no answer for 15 s it starts
+  with "no answer since HH:MM:SS UTC" and keeps the last document on screen. When the line is
+  too wide, Zeal's name goes first, then the herd, then the counts.
+- **Problems line:** each node that is not healthy, cause first (`failed:<class>`, restarting,
+  RPC not answering, no peers, stalled), then the herd's split, stall or degraded state, then
+  the open alerts. "No problems" when there are none, and "+N more" past two lines.
+- **Now table:** the Overview page's columns (Node, Sync, Peers, CPU, Memory, Chain, Disk I/O,
+  Network) for the network shown, a Total row of the nodes and Zeal, and a line with Zeal's
+  own CPU, memory and writes. Rates below 1 kB/s read `B/s`, so each fits its column.
+- **Footer:** the keys, or "read-only" without an admin's controls.
+
+| Key | What it does |
+|---|---|
+| `q`, Ctrl-C | Quits (`Esc` too, on the table) |
+| `↑`/`↓`, `k`/`j` | Selects a node |
+| `Enter` | The node's detail: status, version, program, uptime, restarts, sync, peers in and out, ports, data folder and size, and as many recent log lines as fit |
+| `Esc` | Back to the table |
+| `n` | The next network |
+| `r` | Fetches at once, though not within 1 s of the last fetch |
+| `s`, `x`, `R` | Start, stop or restart the selected node, after `y` to confirm (any other key cancels). Only for an admin token over `--url` |
+
+**This computer.** By default it reads the status server's document, `GET /status`. The
+config is found as for `zeal-headless` itself ([Commands](#commands)), and the address is
+headless.toml's `status_addr`, else launcher.json's, else `127.0.0.1:9900`; a wildcard address
+is read on loopback. With `status_addr = ""` there is no status server: use `--url`. The
+ports and data folder come from launcher.json, read every 30 s, and show as — when this user
+cannot read it. The status document has no logs: the detail says to use `--url` or
+`journalctl -u zeal-headless`.
+
+**Another Zeal.** `--url` reads it through [its website](WEB.md), at `https://` or plain
+`http://` to this computer only. To reach a server's website on its loopback, tunnel it:
+
+```sh
+ssh -N -L 9901:127.0.0.1:9901 server &
+ZEAL_TOKEN=... zeal-headless top --url http://127.0.0.1:9901
+```
+
+The token comes from `$ZEAL_TOKEN` or `--token-file PATH` (trimmed), never from an argument,
+which other users can read: `--token` is refused. `top` signs in as a page does
+([WEB.md](WEB.md#sign-in-and-sessions)), with the website's origin, keeps the token in memory
+only to sign in again when the session ends, and never prints it. A viewer token is
+read-only; an admin token adds `s`, `x` and `R`.
+
+**Load.** One request at a time, every 2 s: the status document, and every 30 s the node list.
+Over `--url`, the open detail also asks for its node's new log lines every 2 s (at most 200
+kept), so `top` makes at most about one request a second, less than one website tab on its
+Logs page.
+
+**Scripts.** With `--once`, or when stdout is not a terminal, it prints one frame as plain text,
+without the footer, `$COLUMNS` wide (at least 80, else 100), and exits.
+
+**Terminal.** It fits 80x24 and works over ssh. In a smaller terminal it says how big the
+table needs it rather than showing cut-off figures; the detail still shows. `NO_COLOR` (set and not empty) turns the
+colours off: the selected row is shown by reverse video and a `>`, and every verdict is a word.
+It uses the alternate screen and no mouse, and restores the terminal when it quits, on a panic,
+and on SIGINT, SIGTERM or SIGHUP. Node names, alerts and log lines have their control
+characters replaced, so they cannot move the cursor.
 
 ## Follow mode
 

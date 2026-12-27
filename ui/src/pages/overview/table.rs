@@ -19,12 +19,10 @@ use crate::{
     node_summary::{Summary, summarize},
     series::time_of,
 };
-use launcher_types::thousands;
-
-/// Bytes a second, `—` when not measured.
-fn per_sec(value: Option<u64>) -> String {
-    value.map_or_else(|| "—".to_owned(), |v| format!("{}/s", bytes(v)))
-}
+use launcher_types::{
+    format::{NowFigures, per_sec},
+    thousands,
+};
 
 /// Zeal's own row: its CPU, memory and write rate, its requests to the nodes, and what network
 /// crawling cost: today's bytes, and its CPU since it started; on macOS its WebKit processes are not counted, and Windows
@@ -63,83 +61,6 @@ pub fn zeal_text(
         ));
     }
     parts.join(" · ")
-}
-
-/// A node's figures now, as the Now table and its Total row add them: its CPU, memory, data,
-/// disk I/O (read and written) and network traffic (in and out), each a second.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NowFigures {
-    pub cpu: Option<f64>,
-    pub rss: Option<u64>,
-    pub data: Option<u64>,
-    pub disk: Option<u64>,
-    pub net: Option<u64>,
-}
-
-/// The sum of the values known, `None` while none is.
-fn add<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a + b),
-        (a, b) => a.or(b),
-    }
-}
-
-impl NowFigures {
-    /// A node's, from its entry in the status document; only its data while it does not run
-    /// (`live`), as its last run's rates are not now.
-    pub fn of(doc: Option<&NodeStatus>, live: bool) -> Self {
-        let data = doc.and_then(|d| d.data_bytes);
-        let Some(now) = doc.and_then(|d| d.now).filter(|_| live) else {
-            return NowFigures {
-                data,
-                ..NowFigures::default()
-            };
-        };
-        NowFigures {
-            cpu: now.cpu_cores,
-            rss: now.rss,
-            data,
-            disk: add(now.read_bps, now.write_bps),
-            net: add(now.net_in_bps, now.net_out_bps),
-        }
-    }
-
-    /// Zeal's own: it writes, and its reads and traffic are not measured.
-    pub fn zeal(zeal: &ZealStatus) -> Self {
-        NowFigures {
-            cpu: zeal.cpu_cores,
-            rss: zeal.rss,
-            disk: zeal.written_bps,
-            ..NowFigures::default()
-        }
-    }
-
-    fn plus(self, other: Self) -> Self {
-        NowFigures {
-            cpu: add(self.cpu, other.cpu),
-            rss: add(self.rss, other.rss),
-            data: add(self.data, other.data),
-            disk: add(self.disk, other.disk),
-            net: add(self.net, other.net),
-        }
-    }
-
-    /// The sum of `all`.
-    pub fn total(all: impl IntoIterator<Item = Self>) -> Self {
-        all.into_iter().fold(NowFigures::default(), Self::plus)
-    }
-
-    /// Its cells: CPU, Memory, Chain size, Disk I/O, Network.
-    pub fn cells(&self) -> [String; 5] {
-        let dash = || "—".to_owned();
-        [
-            self.cpu.map_or_else(dash, cores),
-            self.rss.map_or_else(dash, mem_bytes),
-            self.data.map_or_else(dash, bytes),
-            per_sec(self.disk),
-            per_sec(self.net),
-        ]
-    }
 }
 
 /// A node's Sync cell and its title, from its live state, so the two never disagree: its height
@@ -410,7 +331,10 @@ mod tests {
         assert_eq!(idle.cells()[0], "—");
 
         let total = NowFigures::total([live, idle, NowFigures::zeal(&doc.zeal)]);
-        assert_eq!(total.cpu, add(now.cpu_cores, doc.zeal.cpu_cores));
+        assert_eq!(
+            total.cpu,
+            Some(now.cpu_cores.unwrap() + doc.zeal.cpu_cores.unwrap())
+        );
         assert_eq!(total.disk, Some(read_write + doc.zeal.written_bps.unwrap()));
         assert_eq!(
             total.data,

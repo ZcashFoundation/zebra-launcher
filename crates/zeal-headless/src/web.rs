@@ -420,4 +420,4 @@ async fn read<B: In>(body: B, (max, within): (usize, Duration)) -> Result<Bytes,
 #[cfg(test)]
 mod embed;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

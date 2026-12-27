@@ -116,6 +116,103 @@ pub enum AlertKind {
     Test,
 }
 
+/// A kind's name in words: its label in the alert's text ("CHAIN SPLIT") in sentence case.
+pub fn kind_label(kind: AlertKind) -> &'static str {
+    use AlertKind::*;
+    match kind {
+        ChainSplit => "Chain split",
+        SplitResolved => "Split resolved",
+        ChainStalled => "Chain stalled",
+        ChainResumed => "Chain resumed",
+        Stalled => "Stalled",
+        Recovered => "Recovered",
+        Synced => "Synced",
+        SyncTimeout => "Sync timeout",
+        EndOfSupport => "End of support",
+        Retired => "Retired",
+        GaveUp => "Gave up",
+        DiskLow => "Disk low",
+        DiskOk => "Disk OK",
+        VerifyFailed => "Verify failed",
+        ZealError => "Zeal error",
+        NoOutbound => "No outbound",
+        PeersOk => "Peers OK",
+        Concentrated => "Concentrated",
+        Spread => "Spread",
+        Unreachable => "Unreachable",
+        Reachable => "Reachable",
+        Versions => "Versions",
+        Digest => "Digest",
+        Test => "Test",
+    }
+}
+
+/// The alert that closes `kind`, for a kind that stays open until then.
+pub fn closed_by(kind: AlertKind) -> Option<AlertKind> {
+    use AlertKind::*;
+    Some(match kind {
+        ChainSplit => SplitResolved,
+        ChainStalled => ChainResumed,
+        Stalled => Recovered,
+        DiskLow => DiskOk,
+        NoOutbound => PeersOk,
+        Concentrated => Spread,
+        Unreachable => Reachable,
+        _ => return None,
+    })
+}
+
+/// `alert`'s text after its kind's label, and after its node's id when it names one.
+pub fn rest(alert: &Alert) -> &str {
+    let label = kind_label(alert.kind).to_uppercase();
+    let text = alert
+        .text
+        .strip_prefix(&label)
+        .unwrap_or(&alert.text)
+        .trim_start();
+    let text = match &alert.node {
+        Some(id) => text.strip_prefix(id.as_str()).unwrap_or(text),
+        None => text,
+    };
+    text.trim_start_matches(':').trim()
+}
+
+/// What an alert is about besides its node: the volume or nodes before the colon of an alert
+/// about no node (DISK LOW's), so DISK OK closes the DISK LOW of its volume only.
+fn subject(alert: &Alert) -> &str {
+    match alert.node {
+        Some(_) => "",
+        None => rest(alert).split(':').next().unwrap_or(""),
+    }
+}
+
+/// The alerts about `network` or about none (Zeal, a volume), newest first.
+pub fn about(alerts: &[Alert], network: Network) -> Vec<&Alert> {
+    let about = |alert: &&Alert| alert.network.is_none_or(|of| of == network);
+    alerts.iter().rev().filter(about).collect()
+}
+
+/// The alerts of `alerts` (newest first) still open: raised, and not closed since by the alert
+/// that closes them for the same node, network and volume. Newest first.
+pub fn open(alerts: &[&Alert]) -> Vec<Alert> {
+    let mut open: Vec<&Alert> = Vec::new();
+    let same = |a: &Alert, b: &Alert, kind| {
+        a.kind == kind && a.node == b.node && a.network == b.network && subject(a) == subject(b)
+    };
+    for alert in alerts.iter().rev() {
+        if closed_by(alert.kind).is_some() {
+            open.retain(|held| !same(held, alert, alert.kind));
+            open.push(alert);
+        } else if let Some(raised) = (open.iter())
+            .find(|held| closed_by(held.kind) == Some(alert.kind) && same(held, alert, held.kind))
+            .map(|held| held.kind)
+        {
+            open.retain(|held| !same(held, alert, raised));
+        }
+    }
+    open.into_iter().rev().cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

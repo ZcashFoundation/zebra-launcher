@@ -36,6 +36,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "registry",
     "std",
 ] }
+# `zeal-headless top`'s screen, with crossterm used through `ratatui::crossterm`. Pinned to its
+# minor: 0.29 brings lru 0.12, which has an advisory.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# `top`'s HTTP client for the status document and a remote website. Already in the tree through
+# launcher-core.
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = { workspace = true }

@@ -136,6 +136,10 @@ last answer, and holds its clock there, so no node reads "RPC not answering" for
 silence, until an answer comes. A page shown again, or signed in again, holds its clock from the
 show until its first answer, and counts its 15 s from the show.
 
+`zeal-headless top --url` ([HEADLESS.md](HEADLESS.md#terminal-view)) uses `get_status_doc`,
+`list_nodes`, `log_history` and, for an admin, `start_node`, `stop_node` and `restart_node`,
+with the same sign-in, Origin and session rules as a page.
+
 | Role | Commands |
 |---|---|
 | Viewer and admin | `list_nodes`, `get_status`, `log_history`, `read_config`, `get_settings`, `get_node_peers`, `get_peers`, `get_origins`, `get_series`, `compare_nodes`, `get_peer_history`, `get_herd`, `get_status_doc`, `get_perf_view`, `list_releases`, `node_ids_with_files`, `web_poll` |
