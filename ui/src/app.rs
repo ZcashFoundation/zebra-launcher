@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use launcher_types::{
     ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
     NodeTick, Settings, Status, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState,
-    herd::HerdView,
+    herd::HerdView, web::FileOwns,
 };
 use leptos::{
     ev,
@@ -329,6 +329,9 @@ pub struct AppState {
     pub memory_carrier: Memo<Option<NodeId>>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
+    /// What `headless.toml` owns, which the website shows read-only ([`api::on_owns`]): nothing
+    /// on the desktop.
+    pub owns: RwSignal<FileOwns>,
     /// The columns the Compare page's Efficiency table shows, kept for the session.
     pub compare_group: RwSignal<crate::pages::performance::Group>,
     /// The `set_ui_visible` calls ([`AppState::send_shown`]).
@@ -338,6 +341,13 @@ pub struct AppState {
 impl AppState {
     pub fn get() -> Self {
         expect_context()
+    }
+
+    /// Whether `headless.toml` owns the selected node: its program, ports, network, data folder
+    /// and start when Zeal opens read-only, and no Remove.
+    pub fn node_declared(&self) -> bool {
+        let id = self.node().id();
+        self.owns.with(|owns| owns.node(&id))
     }
 
     /// Opens the selected node's config editor: the Advanced section of its Settings tab.
@@ -1202,6 +1212,7 @@ pub fn App() -> impl IntoView {
         machine_history: RwSignal::new(machine_history()),
         memory_carrier,
         herds: RwSignal::new(Vec::new()),
+        owns: RwSignal::new(FileOwns::default()),
         compare_group: RwSignal::new(Default::default()),
         shown_calls: Serial::new(),
     };
@@ -1336,6 +1347,10 @@ pub fn App() -> impl IntoView {
         "Reading the update state",
         move |info| state.record_update(info),
     ));
+    spawn_local(async move {
+        let result = api::on_owns(move |owns| state.owns.set(owns), state.payload_error()).await;
+        state.report("Listening for what headless.toml owns", result);
+    });
     // Each network's herd comes as an event of its own, plus a snapshot of both: the snapshot
     // keeps only the networks no event has brought yet.
     spawn_local(async move {
@@ -2559,6 +2574,7 @@ pub(crate) mod tests {
             machine_history: RwSignal::new(MachineHistory::default()),
             memory_carrier: Memo::new(|_| None),
             herds: RwSignal::new(Vec::new()),
+            owns: RwSignal::new(FileOwns::default()),
             compare_group: RwSignal::new(Default::default()),
             shown_calls: Serial::new(),
         }

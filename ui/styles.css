@@ -900,6 +900,13 @@ summary:focus-visible,
   border-top: 1px solid var(--border);
 }
 
+/* Alone in Remove, on a node headless.toml keeps: no line above it. */
+legend + .delete-node-data {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
 .data-dir-free {
   display: inline-flex;
   align-items: center;

@@ -160,19 +160,23 @@ between runs, ports given at the first start included:
   unless the file turns it off.
 
 What the file names is the file's, and changes only through the file and a reload. The website
-refuses a change to it with 422 and the reason; nodes and settings carry no owner of their own.
+shows it read-only, tagged "set in headless.toml" (each `web_poll` says what the file owns:
+[WEB.md](WEB.md#what-headlesstoml-owns)), and refuses a change to it with 422 and the reason.
+Nodes and settings carry no owner of their own in `launcher.json`: the owner is worked out from
+the file applied each time.
 
 - On a node the file names, or one follow mode made while it runs the node's kind on its
   network, an admin may start, stop and restart it, rename it, edit its zebrad.toml and delete its
   data. Removing it, moving its data folder, changing its program, ports or network, or turning
-  off its start at launch, gets 422. Follow mode keeps the `[releases]` keys Zeal started with: a
+  off its start at launch, gets 422: its Settings tab shows those read-only and has no Remove
+  node. Follow mode keeps the `[releases]` keys Zeal started with: a
   change waits for a restart.
 - A node added on the website, or one follow mode made and no longer runs, is the website's:
   neither a start nor a reload touches it.
 - `status_addr`, `[alerts]`, `[perf]` and `[map] crawl` can be seen but not changed when the file
   sets them; left out, the website changes them and a reload keeps them.
-- `[map] geoip = true` in the file Zeal started with lets an admin fetch the newest table; Cancel
-  gets 422.
+- `[map] geoip = true` in the file Zeal started with keeps the table current: the map offers no
+  download or Cancel (Cancel gets 422).
 - The webhook and heartbeat URLs, from the file, the environment or `launcher.json`, are neither
   shown nor changed on the website.
 

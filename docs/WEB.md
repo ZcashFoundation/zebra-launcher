@@ -54,6 +54,10 @@ listens only once `admin_token` is set, and binds at the start: the first token 
 
 The sign-in page sends the token once, only from a secure context (https, or `localhost`), and
 keeps it nowhere but its field. The server never takes a token in a URL: `?token=` is ignored.
+Under its title it says where a token comes from: "Use the admin or viewer token from
+`zeal-headless token`". A first sign-in reads "Sign in to Zeal": without a session the server
+names nothing. When it shows over a page whose session ended, that page was told the server's
+name, and the title gives it: "Sign in to Zeal: bench-1".
 
 | Request | Answer |
 |---|---|
@@ -124,8 +128,8 @@ out.
 
 The interface runs the desktop's commands as `POST /api/v1/invoke/<command>`, with the
 argument object the desktop's interface sends (camelCase keys; others are ignored). Its log
-comes from `log_history` every second, and the node list, statuses, herds and a full tick from
-`web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
+comes from `log_history` every second, and the node list, statuses, herds, a full tick and what
+headless.toml owns from `web_poll` every 5 s, only while its page is shown. With no answer for 15 s (Zeal stopped,
 the network dropped, or the proxy answers an error) the page says it lost contact since its
 last answer, and holds its clock there, so no node reads "RPC not answering" for the server's
 silence, until an answer comes. A page shown again, or signed in again, holds its clock from the
@@ -185,8 +189,24 @@ and its node only, never an argument or a path: `web: s3 admin stop_node node=ze
 
 ### What headless.toml owns
 
-A change to what headless.toml names is refused with 422 and the reason, which the interface
-shows as it shows any error; [HEADLESS.md](HEADLESS.md#the-file-and-launcherjson) has the rules.
+A change to what headless.toml names is refused with 422 and the reason;
+[HEADLESS.md](HEADLESS.md#the-file-and-launcherjson) has the rules. The interface does not send
+one: each `web_poll` answer's `owns` says what the file owns now (launcher-types' `FileOwns`),
+and the pages show it read-only with a "set in headless.toml" tag.
+
+| `owns` key | What the page shows read-only |
+|---|---|
+| `nodes`: the ids of the nodes the file names, or follow mode runs | On the node's Settings: its start when Zeal opens, program, network, data folder (no "Change…") and ports. Remove node is gone; "Delete chain data" stays |
+| `crawl` (`[map] crawl`) | Zeal settings' Network crawling. The Peers map says "Network crawling is off in headless.toml" instead of "Turn on Network crawling in Settings" |
+| `perf` (`[perf]`) | Zeal settings' Measure block arrival, and the Compare page's baseline, as its name. Compare's empty card says "Arrival measuring is off in headless.toml" instead of linking to Zeal settings |
+| `alerts` (`[alerts]`) | The Alerts choices (JSON, digest, UNREACHABLE) |
+| `status_addr` | The status server's address, as one line |
+| `geoip` (`[map] geoip = true` in the file Zeal started with) | The map has no download, update or Cancel button: Zeal keeps the table current itself |
+
+A save sends no change to an owned key, even from a form filled before a reload made it the
+file's: Zeal settings keeps those keys as stored, and node Settings leaves the program, ports,
+network and turning off the start out of `update_node`. Alerts' Save bar goes when the file sets
+both `[alerts]` and `status_addr`.
 
 `set_settings` also refuses a `status_addr` that is `[web] listen`, or its port where either is
 `0.0.0.0` or `[::]` (422): one of the two could not listen there.

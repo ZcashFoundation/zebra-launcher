@@ -304,6 +304,9 @@ pub fn ProgramPicker(
     /// only then does the channel choice warn about the database.
     #[prop(optional)]
     existing: bool,
+    /// Whether headless.toml sets the program: the picker reads as it is, with no "Choose…".
+    #[prop(into, optional)]
+    locked: Signal<bool>,
 ) -> impl IntoView {
     let offered = api::releases_offered();
     let runs = Signal::derive(move || {
@@ -442,7 +445,12 @@ pub fn ProgramPicker(
         match (choice.file.get(), choice.check.get()) {
             (None, _) => None,
             (Some(path), None) if choice.keeps(&NodeProgram::File { path: path.clone() }) => Some(view! {
-                <p class="muted form-note">"The node runs this file. Unverified: picked by you."</p>
+                <p class="muted form-note">
+                    {move || match locked.get() {
+                        true => "The node runs this file. Unverified: named in headless.toml.",
+                        false => "The node runs this file. Unverified: picked by you.",
+                    }}
+                </p>
             }.into_any()),
             (Some(_), None) => Some(view! { <p class="muted form-note">"Checking it with --version…"</p> }.into_any()),
             (Some(_), Some(Ok(version))) => Some(view! {
@@ -457,7 +465,7 @@ pub fn ProgramPicker(
         view! {
             <div class="form-row">
                 <code>{move || choice.file.get().unwrap_or_else(|| "No file chosen".to_owned())}</code>
-                {backend::can_write().then(|| view! { <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button> })}
+                {move || (backend::can_write() && !locked.get()).then(|| view! { <button type="button" disabled=move || picking.get() on:click=pick>"Choose…"</button> })}
             </div>
             {file_note}
         }

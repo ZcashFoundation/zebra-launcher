@@ -115,10 +115,10 @@ fn read_free_space(
 }
 
 /// The node's data folder with its free space, "Change…" (folder picker, then
-/// `choose_data_dir`) while the node is stopped, and "Open" on the desktop. A change is saved
-/// right away, not by the save bar.
+/// `choose_data_dir`) while the node is stopped, unless headless.toml names it (`declared`), and
+/// "Open" on the desktop. A change is saved right away, not by the save bar.
 #[component]
-pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
+pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>, declared: Memo<bool>) -> impl IntoView {
     let state = AppState::get();
     let allowed = data_change_open(state);
     let outcome = Transient::<Result<String, String>>::new();
@@ -201,7 +201,7 @@ pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
                     .map(free_space_view)
             }}
             <div class="buttons">
-                {backend::can_write().then(|| view! {
+                {move || (backend::can_write() && !declared.get()).then(|| view! {
                     <button
                         type="button"
                         disabled=move || busy.get().is_some() || !allowed()
@@ -214,7 +214,7 @@ pub(crate) fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
                 {(!backend::is_web()).then(|| view! {
                     <button type="button" on:click=open>"Open"</button>
                 })}
-                {backend::can_write().then(|| view! {
+                {move || (backend::can_write() && !declared.get()).then(|| view! {
                     <span class="muted">
                         {move || {
                             if allowed() {

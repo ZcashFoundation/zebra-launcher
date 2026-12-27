@@ -4,7 +4,9 @@
 //! the config editor) and removing it or deleting its chain data. One sticky save bar saves
 //! the node's fields with `update_node` and then the config draft; a program or ports saved
 //! while the node runs wait for its next start ("Restart now"). The data folder and the
-//! removals act at once, each behind its own button.
+//! removals act at once, each behind its own button. On the website, a node headless.toml names
+//! shows its program, ports, network, data folder and start when Zeal opens read-only, tagged
+//! "set in headless.toml", and has no Remove node ([`sendable`]).
 
 pub(crate) mod fields;
 
@@ -18,6 +20,7 @@ use crate::{
     app::{AppState, Tab},
     backend,
     components::{
+        file_tag::file_tag,
         outcome_note::OutcomeNote,
         ports_editor::{PortsEditor, ports_problem},
         program_picker::{ProgramChoice, ProgramPicker},
@@ -93,6 +96,24 @@ impl Fields {
         .filter_map(|(changed, name)| changed.then_some(name))
         .collect()
     }
+}
+
+/// `update` without what headless.toml owns on a node it names (`declared`): its program, ports
+/// and network, and turning off its start when Zeal opens, which the website's server refuses
+/// (422). The form shows those read-only, but one filled before a reload made the node the
+/// file's may hold an edit. `None` when nothing is left to send.
+fn sendable(update: NodeUpdate, declared: bool) -> Option<NodeUpdate> {
+    let update = match declared {
+        true => NodeUpdate {
+            program: None,
+            ports: None,
+            network: None,
+            autostart: update.autostart.filter(|on| *on),
+            ..update
+        },
+        false => update,
+    };
+    (update != NodeUpdate::default()).then_some(update)
 }
 
 /// The save bar's count of the node's fields that changed, joined with the config draft's
@@ -217,6 +238,10 @@ pub fn NodeSettings() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
     let kind = Memo::new(move |_| node().info.with(|info| info.kind));
+    // headless.toml names the node: what the file sets reads as it is ([`sendable`]).
+    let declared = Memo::new(move |_| state.node_declared());
+    let tag = move || declared.get().then(file_tag);
+    let write = backend::can_write();
     // The page stays mounted (Tab::stays_mounted), so its picker reads the releases each time
     // it comes on screen, and as a start of the node downloads its release.
     let on_screen = Memo::new(move |_| state.tab.get() == Tab::NodeSettings && state.shown.get());
@@ -294,7 +319,8 @@ pub fn NodeSettings() -> impl IntoView {
     let blocked = move || problem().is_some() || grace_error().is_some() || bad_ports().is_some();
     let update = move || {
         let fields = edited()?.ok()?;
-        node().info.with(|stored| fields.update(stored))
+        let update = node().info.with(|stored| fields.update(stored))?;
+        sendable(update, declared.get())
     };
     // The fields that differ from what is stored, for the bar and Discard.
     let changed = move || {
@@ -490,7 +516,7 @@ pub fn NodeSettings() -> impl IntoView {
                     save();
                 }
             >
-                <fieldset disabled=!backend::can_write()>
+                <fieldset disabled=!write>
                     <legend>"General"</legend>
                     <label class="field">
                         <span>"Name"</span>
@@ -510,6 +536,7 @@ pub fn NodeSettings() -> impl IntoView {
                     <label class="check">
                         <input
                             type="checkbox"
+                            disabled=declared
                             prop:checked=move || fields.with(|f| f.as_ref().is_some_and(|f| f.autostart))
                             on:change=move |event| {
                                 let on = event_target_checked(&event);
@@ -517,6 +544,7 @@ pub fn NodeSettings() -> impl IntoView {
                             }
                         />
                         "Start this node when Zeal opens"
+                        {tag}
                     </label>
                     <label class="field">
                         <span>"Stop grace period (seconds)"</span>
@@ -537,17 +565,17 @@ pub fn NodeSettings() -> impl IntoView {
                         {move || grace_error().map(|e| view! { <span class="error">{e}</span> })}
                     </label>
                 </fieldset>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Program and updates"</legend>
-                    <ProgramPicker choice kind on_screen downloading beta_unavailable existing=true />
+                <fieldset disabled=move || !write || declared.get()>
+                    <legend>"Program and updates"{tag}</legend>
+                    <ProgramPicker choice kind on_screen downloading beta_unavailable existing=true locked=declared />
                     {refusal(Field::Program)}
                 </fieldset>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Network and storage"</legend>
+                <fieldset disabled=!write>
+                    <legend>"Network and storage"{tag}</legend>
                     <label class="field">
                         <span>"Network"</span>
                         <select
-                            disabled=move || !network_open()
+                            disabled=move || !network_open() || declared.get()
                             prop:value=move || {
                                 fields.with(|f| match f.as_ref().map(|f| f.network) {
                                     Some(Network::Testnet) => "testnet",
@@ -566,14 +594,14 @@ pub fn NodeSettings() -> impl IntoView {
                             <option value="testnet">"Testnet"</option>
                         </select>
                         {move || {
-                            (!network_open())
+                            (!network_open() && !declared.get())
                                 .then(|| view! { <span class="muted">"Stop the node to change"</span> })
                         }}
                     </label>
-                    <DataDirRow busy />
+                    <DataDirRow busy declared />
                 </fieldset>
-                <fieldset disabled=!backend::can_write()>
-                    <legend>"Ports"</legend>
+                <fieldset disabled=move || !write || declared.get()>
+                    <legend>"Ports"{tag}</legend>
                     <PortsEditor
                         ports=Signal::derive(move || {
                             fields.with(|f| f.as_ref().map(|f| f.ports.clone()).unwrap_or_default())
@@ -611,7 +639,8 @@ pub fn NodeSettings() -> impl IntoView {
                 <section class="settings node-settings">
                     <fieldset>
                         <legend>"Remove"</legend>
-                        <RemoveNode />
+                        // headless.toml keeps the node it names: only its chain data goes.
+                        {move || (!declared.get()).then(|| view! { <RemoveNode /> })}
                         <DeleteNodeData busy />
                     </fieldset>
                 </section>
@@ -932,6 +961,50 @@ mod tests {
             }),
             "nor the ports it has"
         );
+    }
+
+    /// The website's server refuses a change to what headless.toml owns on a node it names
+    /// (422): no save sends one, from a form filled before the file named the node either. The
+    /// name, the stop grace and turning its start on are still the website's.
+    #[test]
+    fn no_save_changes_what_headless_toml_owns_on_a_declared_node() {
+        let stored = info();
+        let mut ports = stored.ports.clone();
+        ports[1].port = 28_232;
+        let edited = Fields {
+            name: "Test bench".into(),
+            autostart: false,
+            stop_grace: "120".into(),
+            network: Network::Mainnet,
+            ports,
+            program: NodeProgram::Release {
+                tag: "v7.3.0".into(),
+            },
+        };
+        let update = edited.update(&stored).expect("every field changed");
+        assert_eq!(sendable(update.clone(), false), Some(update.clone()));
+        assert_eq!(
+            sendable(update, true),
+            Some(NodeUpdate {
+                name: Some("Test bench".into()),
+                stop_grace_secs: Some(120),
+                ..NodeUpdate::default()
+            })
+        );
+        let owned_only = Fields {
+            name: stored.name.clone(),
+            stop_grace: stored.stop_grace_secs.to_string(),
+            ..edited
+        };
+        let update = owned_only
+            .update(&stored)
+            .expect("the file's fields changed");
+        assert_eq!(sendable(update, true), None, "nothing to send");
+        let start = NodeUpdate {
+            autostart: Some(true),
+            ..NodeUpdate::default()
+        };
+        assert_eq!(sendable(start.clone(), true), Some(start));
     }
 
     #[test]

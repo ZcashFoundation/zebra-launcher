@@ -11,7 +11,7 @@
 //! the ring.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     rc::Rc,
     sync::atomic::Ordering,
@@ -104,6 +104,25 @@ thread_local! {
     /// Bumped by every `subscribe_logs` and `unsubscribe_logs`: as the backend's registry, the
     /// window streams one node's log, and a subscription stops once it is not the newest.
     static LOG_SUBSCRIPTION: Cell<u64> = const { Cell::new(0) };
+    /// `?declared`: the nodes the page started with, which headless.toml names.
+    static DECLARED: OnceCell<Vec<NodeId>> = const { OnceCell::new() };
+}
+
+/// The nodes `?declared` makes headless.toml's: those the page started with.
+pub(super) fn declared() -> Vec<NodeId> {
+    DECLARED.with(|declared| {
+        let ids = || list().into_iter().map(|info| info.id).collect();
+        declared.get_or_init(ids).clone()
+    })
+}
+
+/// Refuses a change to `node` as the website's server refuses one to a node headless.toml
+/// names, under `?declared`.
+fn refuse_declared(node: &NodeId) -> Result<(), String> {
+    match mock().flags.declared && declared().contains(node) {
+        true => Err("declared in headless.toml: edit the file and reload".into()),
+        false => Ok(()),
+    }
 }
 
 fn main_removed() -> bool {
@@ -665,6 +684,7 @@ pub async fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
 }
 
 pub async fn choose_data_dir(node: &NodeId, path: String) -> Result<NodeDataDirChoice, String> {
+    refuse_declared(node)?;
     if is_main(node) {
         let choice = super::choose_data_dir(path).await?;
         emit_nodes();
@@ -1030,6 +1050,16 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
         .cloned()
         .ok_or_else(|| not_found(node))?;
     let others: Vec<NodeInfo> = nodes.into_iter().filter(|info| &info.id != node).collect();
+    if update
+        .program
+        .as_ref()
+        .is_some_and(|p| *p != current.program)
+        || update.ports.as_ref().is_some_and(|p| *p != current.ports)
+        || update.network.is_some_and(|n| n != current.network)
+        || update.autostart.is_some_and(|on| !on && current.autostart)
+    {
+        refuse_declared(node)?;
+    }
     let mut next = current.clone();
     if let Some(name) = &update.name {
         next.name = check_name(name, &others)?;
@@ -1088,6 +1118,7 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
 
 pub async fn remove_node(node: &NodeId, delete_data: bool) -> Result<u64, String> {
     sleep(300).await;
+    refuse_declared(node)?;
     if let [only] = list().as_slice() {
         return Err(format!(
             "Zeal needs a node: add another before removing {}",

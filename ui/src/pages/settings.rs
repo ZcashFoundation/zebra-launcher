@@ -8,7 +8,9 @@
 //! change made elsewhere meanwhile (the Grafana page's URL, another website tab).
 //!
 //! On the website the theme is this browser's own (`localStorage`, see [`crate::theme`]), so
-//! viewers choose it too; every other field reads as plain text for a viewer.
+//! viewers choose it too; every other field reads as plain text for a viewer. A key that
+//! headless.toml sets (crawling, measuring, the alerts, the status server) reads as it is, with
+//! a "set in headless.toml" tag, and no save sends a change to it ([`keep_owned`]).
 
 use std::net::SocketAddr;
 
@@ -18,6 +20,7 @@ use launcher_types::{
     map::CrawlLayer,
     peers::{PEERS_EVERY, PeerSetKind, PeersQuery},
     status::Mode,
+    web::FileOwns,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -27,8 +30,8 @@ use crate::{
     backend,
     clipboard::copy_to_clipboard,
     components::{
-        outcome_note::OutcomeNote, radio_choice::RadioChoice, rows::Rows, transient::Transient,
-        update_mode_choice::UpdateModeChoice, updates::UpdateStatus,
+        file_tag::file_tag, outcome_note::OutcomeNote, radio_choice::RadioChoice, rows::Rows,
+        transient::Transient, update_mode_choice::UpdateModeChoice, updates::UpdateStatus,
     },
     node_state::NodeState,
     pages::{dashboard::ask_while, peers::cost_line},
@@ -176,12 +179,33 @@ fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Op
     (send != *stored).then_some(send)
 }
 
+/// `send` with each key headless.toml `owns` as `stored` has it: the website's server refuses a
+/// change to one (422), so no save sends it, even from a form filled before a reload made the
+/// key the file's.
+fn keep_owned(owns: &FileOwns, stored: &Settings, mut send: Settings) -> Settings {
+    if owns.alerts {
+        send.alerts = stored.alerts.clone();
+    }
+    if owns.status_addr {
+        send.status_addr = stored.status_addr;
+    }
+    if owns.perf {
+        send.perf = stored.perf.clone();
+    }
+    if owns.crawl {
+        send.crawl_network = stored.crawl_network;
+    }
+    send
+}
+
 /// Saves the form's fields `edited`, filled from `base`, over the settings stored now, read
 /// again first (`get`), and returns them as stored (`set`'s answer). The copy the page holds is
 /// older: a website tab is not told of another tab's Save, a Compare baseline or a reload's
 /// headless.toml, and sending that copy's untouched fields would undo them, or be refused as
-/// headless.toml's keys. Without a `base`, `edited` is sent whole.
+/// headless.toml's keys, which it `owns` ([`keep_owned`]). Without a `base`, `edited` is sent
+/// whole.
 async fn save_settings<G, S>(
+    owns: &FileOwns,
     base: Option<Settings>,
     edited: Settings,
     get: impl FnOnce() -> G,
@@ -195,7 +219,9 @@ where
         return set(edited).await;
     };
     let stored = get().await?;
-    match settings_to_send(&base, &edited, &stored) {
+    let send =
+        settings_to_send(&base, &edited, &stored).map(|send| keep_owned(owns, &stored, send));
+    match send.filter(|send| *send != stored) {
         Some(send) => set(send).await,
         None => Ok(stored),
     }
@@ -265,6 +291,10 @@ impl Applier {
                 let stored = api::get_settings().await?;
                 let mut next = stored.clone();
                 change(&mut next);
+                let next = self
+                    .state
+                    .owns
+                    .with_untracked(|owns| keep_owned(owns, &stored, next));
                 match next == stored {
                     true => Ok(stored),
                     false => api::set_settings(next).await,
@@ -286,24 +316,28 @@ impl Applier {
     }
 
     /// A check box stored as it changes, with a one-line `hint`; a viewer reads `label: on`.
+    /// Where headless.toml sets it (`owned`), it cannot change and says so.
     fn check(
         self,
         label: &'static str,
         hint: Option<&'static str>,
+        owned: fn(&FileOwns) -> bool,
         get: fn(&Settings) -> bool,
         set: fn(&mut Settings, bool),
     ) -> AnyView {
-        let settings = self.state.settings;
+        let (settings, owns) = (self.state.settings, self.state.owns);
         let value = move || settings.with(|s| s.as_ref().is_some_and(get));
+        let file = move || owns.with(owned);
+        let tag = move || file().then(file_tag);
         if !backend::can_write() {
-            return view! { <p class="readonly">{move || format!("{label}: {}", on_off(value()))}</p> }
+            return view! { <p class="readonly">{move || format!("{label}: {}", on_off(value()))}{tag}</p> }
                 .into_any();
         }
         view! {
             <label class="check">
                 <input
                     type="checkbox"
-                    disabled=move || self.busy.get()
+                    disabled=move || self.busy.get() || file()
                     prop:checked=value
                     on:change=move |event| {
                         let on = event_target_checked(&event);
@@ -311,6 +345,7 @@ impl Applier {
                     }
                 />
                 {label}
+                {tag}
             </label>
             {hint.map(|hint| view! { <p class="muted hint">{hint}</p> })}
         }
@@ -396,6 +431,7 @@ fn General() -> impl IntoView {
             {(!web).then(|| applier.check(
                 "Keep running in the tray when the window is closed",
                 None,
+                |_| false,
                 |s| s.close_to_tray,
                 |s, on| s.close_to_tray = on,
             ))}
@@ -453,6 +489,7 @@ fn NetworkData() -> impl IntoView {
             {applier.check(
                 "Network crawling",
                 Some(CRAWL_HINT),
+                |owns| owns.crawl,
                 |s| s.crawl_network,
                 |s, on| s.crawl_network = on,
             )}
@@ -465,6 +502,7 @@ fn NetworkData() -> impl IntoView {
                 {applier.check(
                     "Measure block arrival",
                     Some(PERF_HINT),
+                    |owns| owns.perf,
                     |s| s.perf.enabled,
                     |s, on| s.perf.enabled = on,
                 )}
@@ -549,7 +587,8 @@ fn Alerts() -> impl IntoView {
         busy.set(true);
         outcome.clear();
         spawn_local(async move {
-            match save_settings(base, settings, api::get_settings, api::set_settings).await {
+            let owns = state.owns.get_untracked();
+            match save_settings(&owns, base, settings, api::get_settings, api::set_settings).await {
                 Ok(stored) => {
                     state.settings.set(Some(stored));
                     reset();
@@ -590,6 +629,20 @@ fn Alerts() -> impl IntoView {
         None => "Webhook: kept on the server".to_owned(),
     };
     let mode = if web { Mode::Headless } else { Mode::Desktop };
+    // What headless.toml sets reads as it is, tagged: the alerts' choices, the status server.
+    let alerts_file = move || state.owns.with(|owns| owns.alerts);
+    let status_file = move || state.owns.with(|owns| owns.status_addr);
+    let alerts_tag = move || alerts_file().then(file_tag);
+    let status_tag = move || status_file().then(file_tag);
+    let status_line = move || {
+        state.settings.with(|s| {
+            let addr = s.as_ref().and_then(|s| s.status_addr);
+            format!(
+                "Status server: {}",
+                addr.map_or_else(|| "off".to_owned(), |addr| addr.to_string())
+            )
+        })
+    };
 
     if !write {
         // A viewer: plain values, no controls.
@@ -602,7 +655,7 @@ fn Alerts() -> impl IntoView {
         };
         return view! {
             <fieldset>
-                <legend>"Alerts"</legend>
+                <legend>"Alerts"{alerts_tag}</legend>
                 {match web {
                     true => view! { <p class="readonly">{hook_line}</p> }.into_any(),
                     false => view! {
@@ -625,12 +678,7 @@ fn Alerts() -> impl IntoView {
                 <p class="readonly">
                     {stored(|s| format!("UNREACHABLE alerts: {}", on_off(s.alerts.unreachable)))}
                 </p>
-                <p class="readonly">
-                    {stored(|s| format!(
-                        "Status server: {}",
-                        s.status_addr.map_or_else(|| "off".to_owned(), |addr| addr.to_string()),
-                    ))}
-                </p>
+                <p class="readonly">{status_line}{status_tag}</p>
             </fieldset>
         }
         .into_any();
@@ -639,9 +687,9 @@ fn Alerts() -> impl IntoView {
     view! {
         <form class="alerts-form" on:submit=save>
             <fieldset disabled=move || busy.get()>
-                <legend>"Alerts"</legend>
+                <legend>"Alerts"{alerts_tag}</legend>
                 {web.then(|| view! { <p class="readonly">{hook_line}</p> })}
-                {(!web).then(|| text_field(
+                {move || (!web && !alerts_file()).then(|| text_field(
                     ["Webhook URL", "https://hooks.slack.com/services/…", "Alerts are POSTed here (docs/ALERTS.md)."],
                     (fields, outcome),
                     |f| &f.webhook_url,
@@ -649,11 +697,11 @@ fn Alerts() -> impl IntoView {
                     |f| parse_alert_url(&f.webhook_url).err(),
                 ))}
                 <label class="check">
-                    <input type="checkbox" prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
+                    <input type="checkbox" disabled=alerts_file prop:checked=read(|s| s.alerts.webhook_format == WebhookFormat::Json)
                         on:change=move |event| update(|s, json| s.alerts.webhook_format = if json { WebhookFormat::Json } else { WebhookFormat::Text }, event_target_checked(&event)) />
                     "Send JSON instead of text (Slack, Google Chat)"
                 </label>
-                {(!web).then(|| text_field(
+                {move || (!web && !alerts_file()).then(|| text_field(
                     ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
                     (fields, outcome),
                     |f| &f.heartbeat_url,
@@ -661,16 +709,20 @@ fn Alerts() -> impl IntoView {
                     |f| parse_alert_url(&f.heartbeat_url).err(),
                 ))}
                 <label class="check">
-                    <input type="checkbox" prop:checked=read(|s| s.alerts.digest)
+                    <input type="checkbox" disabled=alerts_file prop:checked=read(|s| s.alerts.digest)
                         on:change=move |event| update(|s, v| s.alerts.digest = v, event_target_checked(&event)) />
                     "Send a daily digest of every node"
                 </label>
                 <label class="check">
-                    <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
+                    <input type="checkbox" disabled=alerts_file prop:checked=read(|s| s.alerts.unreachable)
                         on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
                     "Send UNREACHABLE too"
                 </label>
                 <p class="muted hint">{unreachable_hint(mode)}</p>
+                <Show
+                    when=move || !status_file()
+                    fallback=move || view! { <p class="readonly">{status_line}{status_tag}</p> }
+                >
                 <label class="check">
                     <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
                         on:change=move |event| {
@@ -679,7 +731,8 @@ fn Alerts() -> impl IntoView {
                         } />
                     "Serve the status document over HTTP"
                 </label>
-                <Show when=move || fields.with(|f| f.status_on)>
+                </Show>
+                <Show when=move || fields.with(|f| f.status_on) && !status_file()>
                     {text_field(
                         ["Status server address", STATUS_ADDR, "Read as Zeal starts. It has no authentication: keep it on 127.0.0.1."],
                         (fields, outcome),
@@ -689,8 +742,12 @@ fn Alerts() -> impl IntoView {
                     )}
                 </Show>
             </fieldset>
-            // Sticky at the page's bottom while the form is on screen, as on a node's Settings.
-            <div class="cfg-footer">
+            // Sticky at the page's bottom while the form is on screen, as on a node's Settings;
+            // gone while headless.toml sets all it holds.
+            <div
+                class="cfg-footer"
+                style:display=move || (alerts_file() && status_file()).then_some("none")
+            >
                 <div class="cfg-bar">
                     <div class="cfg-changes">
                         <span>{move || if dirty() { "Unsaved alert changes" } else { "No changes" }}</span>
@@ -970,6 +1027,7 @@ mod tests {
             task::{Context, Poll, Waker},
         };
 
+        let none = FileOwns::default();
         let tab_a = Settings::default();
         let tab_b = Settings {
             crawl_network: true,
@@ -989,7 +1047,7 @@ mod tests {
             sent.replace(Some(settings.clone()));
             async { Ok(settings) }
         };
-        let save = pin!(save_settings(Some(tab_a.clone()), dark, get, set));
+        let save = pin!(save_settings(&none, Some(tab_a.clone()), dark, get, set));
         let Poll::Ready(stored) = save.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("the answers are ready at once");
         };
@@ -1006,12 +1064,69 @@ mod tests {
             sent.replace(Some(settings.clone()));
             async { Ok(settings) }
         };
-        let save = pin!(save_settings(Some(tab_a.clone()), tab_a, get, set));
+        let save = pin!(save_settings(&none, Some(tab_a.clone()), tab_a, get, set));
         let Poll::Ready(stored) = save.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("the answers are ready at once");
         };
         assert_eq!(stored, Ok(tab_b.clone()));
         assert_eq!(sent.take(), None);
+    }
+
+    /// The website's server refuses a change to a key headless.toml sets (422): no save sends
+    /// one, from a form filled before the file set it either, so that 422 cannot be reached from
+    /// the page. The keys the file leaves out are still sent.
+    #[test]
+    fn no_save_changes_a_key_headless_toml_owns() {
+        use std::{
+            cell::RefCell,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let owns = FileOwns {
+            status_addr: true,
+            alerts: true,
+            perf: true,
+            crawl: true,
+            ..FileOwns::default()
+        };
+        let stored = Settings::default();
+        let mut edited = stored.clone();
+        edited.alerts.digest = !stored.alerts.digest;
+        edited.alerts.unreachable = !stored.alerts.unreachable;
+        edited.status_addr = None;
+        edited.perf.enabled = !stored.perf.enabled;
+        edited.crawl_network = !stored.crawl_network;
+        let kept = keep_owned(&owns, &stored, edited.clone());
+        assert_eq!(kept, stored, "every edit was to a key the file owns");
+        assert_eq!(
+            keep_owned(&FileOwns::default(), &stored, edited.clone()),
+            edited
+        );
+        // The theme is the website's: it goes, with the file's keys as stored.
+        let mut themed = edited.clone();
+        themed.theme = Theme::Dark;
+        let want = Settings {
+            theme: Theme::Dark,
+            ..stored.clone()
+        };
+        assert_eq!(keep_owned(&owns, &stored, themed.clone()), want);
+
+        let poll = |edited: Settings| {
+            let sent = RefCell::new(None);
+            let get = || async { Ok(stored.clone()) };
+            let set = |settings: Settings| {
+                sent.replace(Some(settings.clone()));
+                async { Ok(settings) }
+            };
+            let save = pin!(save_settings(&owns, Some(stored.clone()), edited, get, set));
+            let Poll::Ready(_) = save.poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("the answers are ready at once");
+            };
+            sent.take()
+        };
+        assert_eq!(poll(edited), None, "nothing to send");
+        assert_eq!(poll(themed), Some(want));
     }
 
     #[test]

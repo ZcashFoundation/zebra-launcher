@@ -1,8 +1,8 @@
 //! The website's backend (docs/WEB.md). A command goes as `POST /api/v1/invoke/<cmd>` with
 //! Tauri's argument object. While the page is shown, `web_poll` comes every 5 s (every second
 //! while one of its writes runs, and once after) and answers `{server_now_ms, nodes, statuses,
-//! herds, tick}`: the `nodes`, `status` (`{node, value}`) and `herd` handlers get what changed,
-//! then `tick` the full tick; and `log_history` comes every second for the log streamed. Nothing
+//! herds, owns, tick}`: the `nodes`, `status` (`{node, value}`), `herd` and `owns` (what
+//! headless.toml owns) handlers get what changed, then `tick` the full tick; and `log_history` comes every second for the log streamed. Nothing
 //! feeds the other events: no stale process (`Status.stale` says it), update or window.
 
 use std::{
@@ -14,7 +14,7 @@ use std::{
 use launcher_types::events::{HERD, NODES, STATUS, TICK};
 use launcher_types::{
     FirstRunInfo, NodeId, OpenTarget, UpdateInfo, UpdateMode, UpdateState,
-    web::{WRITES, WebSession},
+    web::{OWNS, WRITES, WebSession},
 };
 use leptos::task::spawn_local;
 use wasm_bindgen::{JsCast, JsValue};
@@ -35,10 +35,11 @@ const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/re
 
 /// The events `web_poll` feeds, each with its key in the answer and whether that key holds a
 /// list of them. The tests list the events it does not feed.
-const FED: [(&str, &str, bool); 4] = [
+const FED: [(&str, &str, bool); 5] = [
     (NODES, "nodes", false),
     (STATUS, "statuses", true),
     (HERD, "herds", true),
+    (OWNS, OWNS, false),
     (TICK, "tick", false),
 ];
 
@@ -554,6 +555,12 @@ pub fn is_admin() -> bool {
 /// Zebra and Zakura publish binaries, so once the session is read it always does.
 pub fn releases_offered() -> bool {
     with(|feed| feed.session.is_some())
+}
+
+/// The name the server's config gives this Zeal, once a session told it: a sign-in after one
+/// ended names the server, a first one cannot (without a session the server tells nothing).
+pub fn server_name() -> Option<String> {
+    Some(session(|s| s.name.clone())).filter(|name| !name.is_empty())
 }
 
 /// A text of the session's, `""` before it is read.

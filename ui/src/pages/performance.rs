@@ -26,7 +26,7 @@ use crate::{
     app::{AppState, Tab},
     backend,
     charts::{ChartData, Series, Unit, XKind, line_chart::LineChart, node_class},
-    components::log_insights::local_hhmm,
+    components::{file_tag::file_tag, log_insights::local_hhmm},
     format::{is_synced, share},
     node_state::NodeState,
     node_summary::summarize,
@@ -321,9 +321,14 @@ fn open_measuring(state: AppState) {
     });
 }
 
-/// The words of `cause`, linking to the measuring switch when it is off.
+/// Why nothing is measured where headless.toml turns measuring off: Zeal settings cannot.
+const OFF_IN_FILE: &str = "Arrival measuring is off in headless.toml ([perf] enabled)";
+
+/// The words of `cause`, linking to the measuring switch when it is off, or naming
+/// headless.toml when the file sets it.
 fn cause_view(state: AppState, cause: Cause) -> AnyView {
     match cause {
+        Cause::Off if state.owns.with(|owns| owns.perf) => OFF_IN_FILE.into_any(),
         Cause::Off => view! {
             "Arrival measuring is off · "
             <button type="button" class="link" on:click=move |_| open_measuring(state)>"Zeal settings"</button>
@@ -631,8 +636,8 @@ pub fn Performance() -> impl IntoView {
             </div>
         })
     };
-    // A pick that was not stored (on the website, an admin while `headless.toml` sets `[perf]`):
-    // the picker goes back to the baseline stored, which no signal it follows changed.
+    // A pick that was not stored (another tab saved meanwhile, or a reload made `[perf]`
+    // headless.toml's): the picker goes back to the baseline stored, which no signal it follows changed.
     let unsaved = Trigger::new();
     let pick = move |event: leptos::ev::Event| {
         let network = state.network.get_untracked();
@@ -679,16 +684,21 @@ pub fn Performance() -> impl IntoView {
     let doc = overview::status_doc(Memo::new(move |_| {
         (state.tab.get() == Tab::Performance && state.shown.get()).then_some(())
     }));
-    // The baseline: a picker for those who may change it, its name for a viewer.
+    // The baseline: a picker for those who may change it, its name for a viewer and where
+    // headless.toml sets `[perf]`.
     let baseline = move || {
         let (named, picked) = choice.get()?;
-        if !backend::can_write() {
+        let file = state.owns.with(|owns| owns.perf);
+        if !backend::can_write() || file {
             let name = named
                 .into_iter()
                 .find(|(id, _)| picked.as_ref() == Some(id))
                 .map(|(_, name)| name)?;
             return Some(
-                view! { <p class="overview-line">{format!("Baseline: {name}")}</p> }.into_any(),
+                view! {
+                    <p class="overview-line">{format!("Baseline: {name}")}{file.then(file_tag)}</p>
+                }
+                .into_any(),
             );
         }
         let options = named.into_iter().map(|(id, name)| {
@@ -1017,6 +1027,9 @@ mod tests {
             cause(false, true, Measured::Page(false), ready, net),
             Some(Cause::Off)
         );
+        // Where headless.toml turns measuring off, the card names the file, not Zeal settings,
+        // which cannot change it.
+        assert!(OFF_IN_FILE.contains("headless.toml") && !OFF_IN_FILE.contains("settings"));
         assert_eq!(
             cause(true, true, Measured::Page(true), ready, net),
             words("Measuring is paused: chain split on Testnet.")

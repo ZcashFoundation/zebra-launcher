@@ -27,7 +27,7 @@ use launcher_types::{
     history::Span,
     map::GeoCmd,
     peers::PeersQuery,
-    web::{Role, WRITES, WebPoll},
+    web::{FileOwns, Role, WRITES, WebPoll},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{sync::mpsc::error::TrySendError, task::spawn_blocking, time::timeout};
@@ -250,7 +250,7 @@ pub async fn run(
             let paths = paths.clone();
             json(spawn_blocking(move || nodes::ids_with_files(&paths)).await?)
         }
-        WebPoll => json(poll(zeal)),
+        WebPoll => json(poll(zeal, file_owns(zeal, &file, started))),
         AddNode => {
             let draft = has(a.draft)?;
             bundled(draft.program.channel())?;
@@ -460,8 +460,38 @@ fn cut(lines: &[Arc<LogLine>], role: Role) -> Vec<u8> {
     list
 }
 
-/// `web_poll`'s answer: the list, each node's status, the herds and a full tick, now.
-fn poll(zeal: &Zeal) -> WebPoll {
+/// What `file`, the `headless.toml` applied, owns now, with `started`'s follow mode and GeoIP:
+/// what [`owned`] and [`check_settings`] refuse, which the page shows read-only.
+fn file_owns(zeal: &Zeal, file: &Config, started: &Config) -> FileOwns {
+    let specs = zeal
+        .registry
+        .nodes()
+        .iter()
+        .map(|node| node.spec())
+        .collect();
+    owns(specs, file, started)
+}
+
+/// [`file_owns`] of the nodes `specs`.
+fn owns(specs: Vec<NodeSpec>, file: &Config, started: &Config) -> FileOwns {
+    let follow = &started.zeal.follow;
+    let sets = &file.zeal;
+    FileOwns {
+        nodes: (specs.into_iter())
+            .filter(|spec| owned(spec, sets, follow).is_err())
+            .map(|spec| spec.id)
+            .collect(),
+        status_addr: sets.status_addr.is_some(),
+        alerts: sets.alerts.is_some(),
+        perf: sets.perf.is_some(),
+        crawl: sets.crawl.is_some(),
+        geoip: started.geoip,
+    }
+}
+
+/// `web_poll`'s answer: the list, each node's status, the herds, a full tick and what the file
+/// `owns`, now.
+fn poll(zeal: &Zeal, owns: FileOwns) -> WebPoll {
     let registry = &zeal.registry;
     let statuses = (registry.nodes().iter())
         .map(|node| NodeEvent {
@@ -476,6 +506,7 @@ fn poll(zeal: &Zeal) -> WebPoll {
         statuses,
         herds: zeal.herd.views(),
         tick: TickBuilder::new(nodes, machine, registry.hub().zeal()).build(true),
+        owns,
     }
 }
 
@@ -699,6 +730,58 @@ mod tests {
         for (web, addr) in [("", "127.0.0.2:9901"), ("", "0.0.0.0:9902")] {
             let accepted = check_settings(&file(web), &current, &to(addr));
             assert_eq!(said(accepted), "accepted", "{addr}");
+        }
+    }
+
+    /// The page shows read-only exactly what the server refuses: a flag for each key the file
+    /// sets, and for each node it names or follow mode runs.
+    #[test]
+    fn the_file_owns_what_the_website_refuses() {
+        let none = file("");
+        let all = file(
+            "status_addr = \"127.0.0.1:9900\"\n[alerts]\ndigest = true\n[perf]\n\
+             [map]\ncrawl = true\ngeoip = true\n",
+        );
+        assert_eq!(owns(Vec::new(), &none, &none), FileOwns::default());
+        let flags = owns(Vec::new(), &all, &all);
+        assert!(flags.status_addr && flags.alerts && flags.perf && flags.crawl && flags.geoip);
+        // GeoIP is the started file's: a reload that sets it waits for a restart.
+        assert!(!owns(Vec::new(), &all, &none).geoip);
+
+        let mut current = Settings::default();
+        all.zeal
+            .reconcile(&mut current, &mut Vec::new())
+            .expect("it fits");
+        let changes: [(fn(&FileOwns) -> bool, fn(&mut Settings)); 4] = [
+            (|o| o.status_addr, |s| s.status_addr = None),
+            (|o| o.alerts, |s| s.alerts.digest = !s.alerts.digest),
+            (|o| o.perf, |s| s.perf.enabled = !s.perf.enabled),
+            (|o| o.crawl, |s| s.crawl_network = !s.crawl_network),
+        ];
+        for (config, refuses) in [(&none, false), (&all, true)] {
+            let flags = owns(Vec::new(), config, config);
+            for (flag, change) in changes {
+                let mut incoming = blank(current.clone());
+                change(&mut incoming);
+                let refused = said(check_settings(config, &current, &incoming)) != "accepted";
+                assert_eq!((flag(&flags), refused), (refuses, refuses));
+            }
+        }
+
+        let mut named = NodeSpec::first(Network::Testnet);
+        named.from_file = true;
+        let website = NodeSpec {
+            id: NodeId::new("zakura-testnet").expect("a valid id"),
+            ..NodeSpec::first(Network::Testnet)
+        };
+        let mut config = file("");
+        config.zeal.nodes = vec![named.clone()];
+        let specs = vec![named.clone(), website.clone()];
+        let flags = owns(specs.clone(), &config, &config);
+        assert_eq!(flags.nodes, [named.id.clone()]);
+        for spec in &specs {
+            let refused = owned(spec, &config.zeal, &config.zeal.follow).is_err();
+            assert_eq!(flags.node(&spec.id), refused, "{}", spec.id);
         }
     }
 

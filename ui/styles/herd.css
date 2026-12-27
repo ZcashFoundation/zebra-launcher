@@ -654,3 +654,10 @@
 .compare-method summary {
   cursor: pointer;
 }
+
+/* A field headless.toml owns, which the website shows read-only. */
+.file-tag {
+  margin-left: 8px;
+  font-weight: 400;
+  vertical-align: middle;
+}

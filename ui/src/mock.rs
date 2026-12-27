@@ -44,6 +44,7 @@
 //! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). The status document's alerts and peer sets give the Overview's alert list and both of Churn's captions ([`nodes::status_doc`]). Its nodes sync, so the Compare page has no block timings and says why; with `?attip` or `?agree` they are at the tip and it has them ([`perf`]). |
 //! | `?map` | The map's GeoIP table is installed from the start; without it the map offers its download, which the mock runs in 10 s ([`peers`]). |
 //! | `?viewer` | The page plays a website viewer's session: [`backend::can_write`](crate::backend::can_write) is false, so the pages show what a viewer sees (plain values in Zeal settings, no save bars or node commands). The commands still reach the mock. |
+//! | `?declared` | The page plays the website of a zeal-headless whose `headless.toml` owns the nodes the page starts with and every setting it can set ([`file_owns`]): node Settings and Zeal settings show those read-only, with no Remove node or "Change…". `update_node`, `remove_node` and `choose_data_dir` refuse a change to them as the server does. |
 //! | `?crawl` | Network crawling is on, so the map has reachable nodes and the crawler's cost, Block origins a Mainnet block every 25 s ([`peers`]), and Settings the crawler's cost. |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
 //! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
@@ -86,6 +87,7 @@ use launcher_types::{
     UpdateMode, UpdateState,
     history::{CompareReply, NodeRange},
     metrics::METRICS_INTERVAL,
+    web::FileOwns,
 };
 use leptos::prelude::*;
 
@@ -241,6 +243,8 @@ struct Flags {
     crawl: bool,
     /// `?viewer`.
     viewer: bool,
+    /// `?declared`.
+    declared: bool,
 }
 
 impl Flags {
@@ -296,6 +300,7 @@ impl Flags {
             map: flag("map"),
             crawl: flag("crawl"),
             viewer: flag("viewer"),
+            declared: flag("declared"),
             tip: value("tip")
                 .and_then(|tip| tip.parse().ok())
                 .or_else(|| (flag("attip") || flag("agree")).then_some(AT_TIP_HEIGHT)),
@@ -425,6 +430,22 @@ fn mock() -> Mock {
 /// Whether `?beta=unavailable` overrides Beta's pin in the browser mock.
 pub fn force_beta_unavailable() -> bool {
     mock().flags.beta_unavailable
+}
+
+/// What `?declared` makes `headless.toml` own: the nodes the page starts with, and every setting
+/// the file can set. Without the flag, nothing, as on the desktop.
+pub fn file_owns() -> FileOwns {
+    if !mock().flags.declared {
+        return FileOwns::default();
+    }
+    FileOwns {
+        nodes: nodes::declared(),
+        status_addr: true,
+        alerts: true,
+        perf: true,
+        crawl: true,
+        geoip: true,
+    }
 }
 
 /// Whether `?viewer` makes the browser mock play a website viewer.
@@ -1395,7 +1416,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable&map&crawl&viewer"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable&map&crawl&viewer&declared"
             ),
             Flags {
                 first_run: true,
@@ -1427,6 +1448,7 @@ mod tests {
                 map: true,
                 crawl: true,
                 viewer: true,
+                declared: true,
             }
         );
         // A scenario of the herd's agreement brings the herd and the tip along.
