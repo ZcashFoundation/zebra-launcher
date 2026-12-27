@@ -2573,7 +2573,7 @@ async fn refuse_if_stale(node: &NodeHandle, then: &str) -> Result<(), NodeError>
     {
         let program = node.spec().kind.program();
         return Err(NodeError::Failed(format!(
-            "a {program} from an earlier launcher run is still running (pid {}){then}",
+            "a {program} from an earlier Zeal run is still running (pid {}){then}",
             stale.pid
         )));
     }

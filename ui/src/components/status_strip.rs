@@ -207,13 +207,8 @@ pub fn StatusStrip() -> impl IntoView {
                     <dd>{stat(|s| s.peers.to_string())}</dd>
                 </div>
                 <div>
-                    <dt>
-                        {move || {
-                            state
-                                .node()
-                                .info
-                                .with(|info| info.kind.program())
-                        }}
+                    <dt title=move || state.node().info.with(|info| info.kind.program())>
+                        {move || state.node().info.with(|info| info.kind.label())}
                     </dt>
                     <dd>
                         {move || {
@@ -337,7 +332,7 @@ mod tests {
         };
 
         // Start finds a zebrad from an earlier launcher run and spawns nothing: run 3 stays.
-        let stale = "Could not start zebrad: a zebrad from an earlier launcher run is still \
+        let stale = "Could not start zebrad: a zebrad from an earlier Zeal run is still \
                      running (pid 4242)";
         let start = failed(stale, 3);
         assert_eq!(

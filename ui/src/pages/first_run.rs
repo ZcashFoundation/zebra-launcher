@@ -31,7 +31,7 @@ impl Step {
         match self {
             Step::Welcome => "Welcome to Zeal",
             Step::Data => "Where to keep the chain",
-            Step::Updates => "Launcher updates",
+            Step::Updates => "Zeal updates",
             Step::Notes => "Before the node starts",
         }
     }

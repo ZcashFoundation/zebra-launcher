@@ -89,7 +89,7 @@ pub fn restarts_text(restarts: u32) -> Option<String> {
 
 /// The Data folder row: the chosen folder, or the launcher's own.
 pub fn data_folder_text(data_dir: Option<&str>) -> String {
-    data_dir.map_or_else(|| "the launcher's data folder".to_owned(), str::to_owned)
+    data_dir.map_or_else(|| "Zeal's data folder".to_owned(), str::to_owned)
 }
 
 /// The Network row: `1.2 MB/s in · 300.0 kB/s out`, from bytes per second.
@@ -232,7 +232,7 @@ pub fn chain_rows(
         });
     }
     if let Some(size) = details.and_then(|details| details.size_on_disk) {
-        rows.push(chain_row("Size on disk", bytes(size)));
+        rows.push(chain_row("Chain size", bytes(size)));
     }
     rows.push(chain_row(
         "Mempool",
@@ -326,7 +326,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             });
             if let Some(version) = version.or(last_version) {
                 rows.push((
-                    status.kind.program(),
+                    status.kind.label(),
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
@@ -404,7 +404,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             }
         } else if let Some(version) = version.or(last_version) {
             rows.push((
-                status.kind.program(),
+                status.kind.label(),
                 view! { <span class="muted">{version}</span> }.into_any(),
             ));
         }
@@ -749,7 +749,7 @@ mod tests {
         );
         assert_eq!(network_text(-1.0, 0.4), "0 bytes/s in · 0 bytes/s out");
         assert_eq!(data_folder_text(Some("/mnt/zebra")), "/mnt/zebra");
-        assert_eq!(data_folder_text(None), "the launcher's data folder");
+        assert_eq!(data_folder_text(None), "Zeal's data folder");
     }
 
     #[test]
@@ -878,7 +878,7 @@ mod tests {
                 ("Headers", "2,952,681"),
                 ("Best block", "0000…a3f1"),
                 ("Difficulty", "118,462,378"),
-                ("Size on disk", "248.3 GB"),
+                ("Chain size", "248.3 GB"),
                 ("Mempool", "24 transactions, 44.4 kB"),
                 ("Chain supply", "21,234,567.89 ZEC"),
                 (

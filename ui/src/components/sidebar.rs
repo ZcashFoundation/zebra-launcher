@@ -10,7 +10,7 @@ use crate::{
     app::{AppState, Tab},
     backend,
     charts::widgets::focus_sibling,
-    components::{nav::badge_class, zebrad_channel::program_tag},
+    components::nav::badge_class,
     format::shortcut_label,
     herd_view,
     node_state::NodeState,
@@ -281,9 +281,7 @@ fn NodeItem(node: NodeState) -> impl IntoView {
     // The name with the state and any new problems: what the folded rail, which shows only
     // the dot, offers as the item's name and tooltip.
     let described = move || {
-        let name = node
-            .info
-            .with(|info| format!("{} · {}", info.name, program_tag(&info.program)));
+        let name = node.info.with(|info| info.name.clone());
         let mut text = format!("{} · {}", name, summary.with(|s| s.text.clone()));
         let (network, id) = node.info.with(|info| (info.network, info.id.clone()));
         if let Some(part) = herd_view::title_part(state.herd_of(network).as_ref(), &id) {

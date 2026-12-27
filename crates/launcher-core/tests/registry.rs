@@ -3164,7 +3164,7 @@ async fn a_zakurad_left_by_an_earlier_launcher_run_is_named_as_zakurad() {
     orphan.kill().expect("kill the orphan");
     orphan.wait().expect("reap the orphan");
     let expected = format!(
-        "a zakurad from an earlier launcher run is still running (pid {})",
+        "a zakurad from an earlier Zeal run is still running (pid {})",
         orphan.id()
     );
     for refused in [

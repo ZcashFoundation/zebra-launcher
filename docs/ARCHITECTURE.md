@@ -743,7 +743,10 @@ comments at the pinned commit). The form reads the file with `toml_edit`, shows 
 value or its default, validates per kind (bounds, loopback addresses, humantime durations,
 peer lists) and renders only the changed keys back into the same document, so comments and
 unknown keys survive and a field reset to its default is removed from the file. Managed
-keys and the keys the launcher forces through environment variables are read-only. The form
+keys and the keys Zeal forces through environment variables are read-only ("Set by Zeal").
+Only Network starts open; the other sections are folded until opened or a filter matches
+them, and each section's `debug_*` keys sit under its own Advanced. A key's TOML path is in
+its (?) tooltip, and a field shows its default and "Reset to default" only once it is set. The form
 and the text view edit one draft; saving goes through `apply_config`, with conflict
 detection and rollback. A unit test pins the schema to the `zebrad generate`
 fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo test -p ui`

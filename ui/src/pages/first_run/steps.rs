@@ -24,7 +24,7 @@ pub(super) fn welcome_step() -> impl IntoView {
             "A full node downloads and verifies the whole Zcash chain. On Mainnet that is hundreds of GB, and the first sync can take a day or more."
         </p>
         <p class="muted">
-            "The next steps choose where the chain is kept, the network, and how the launcher updates itself. Nothing is downloaded until you finish."
+            "The next steps choose where the chain is kept, the network, and how Zeal updates itself. Nothing is downloaded until you finish."
         </p>
     }
 }
@@ -153,7 +153,7 @@ pub(super) fn data_step(wizard: Wizard) -> impl IntoView {
 pub(super) fn updates_step(wizard: Wizard) -> impl IntoView {
     let update_mode = wizard.update_mode;
     view! {
-        <p>"How should the launcher keep itself up to date?"</p>
+        <p>"How should Zeal keep itself up to date?"</p>
         <fieldset class="choices">
             <legend>"Updates"</legend>
             <UpdateModeChoice
@@ -163,7 +163,7 @@ pub(super) fn updates_step(wizard: Wizard) -> impl IntoView {
             />
         </fieldset>
         <p class="muted">
-            "Each zebrad release stops working some months after it is published (its end of support), so a launcher that is never updated eventually stops syncing. You can change this later in Settings."
+            "Each zebrad release stops working some months after it is published (its end of support), so Zeal stops syncing once it is never updated. You can change this later in Settings."
         </p>
     }
 }
@@ -179,7 +179,7 @@ pub(super) fn notes_step(wizard: Wizard) -> impl IntoView {
         </p>
         <h3>"Logs"</h3>
         <p>
-            "The launcher and zebrad logs are in the launcher's log folder: "
+            "Zeal and zebrad logs are in Zeal's log folder: "
             <code>"~/.local/share/org.zfnd.zeal/logs"</code>" (Linux), "
             <code>"~/Library/Logs/org.zfnd.zeal"</code>" (macOS), "
             <code>"%LOCALAPPDATA%\\org.zfnd.zeal\\logs"</code>

@@ -707,7 +707,7 @@ pub fn Dashboard() -> impl IntoView {
                     </strong>
                     {move || {
                         state.node().info.with(|info| match info.program.channel() {
-                            Some(_) => "It refuses to run, and restarting cannot help. A launcher update brings a newer zebrad.",
+                            Some(_) => "It refuses to run, and restarting cannot help. A Zeal update brings a newer zebrad.",
                             None => "It refuses to run, and restarting cannot help. Pick a newer release or file in the node's Settings.",
                         })
                     }}
@@ -916,7 +916,7 @@ mod tests {
         let bundled = crate::node_state::placeholder();
         assert_eq!(
             eos_banner_text(&bundled, "7.0.0", &eos, "3 Dec 2026", now),
-            "End of support in 12 days. zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update the launcher before then."
+            "End of support in 12 days. zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update Zeal before then."
         );
         // M4 review: a Zeal update does not move a release or a picked file on.
         let zakura = NodeInfo {

@@ -94,10 +94,14 @@ fn place(icon: Rect, width: f64, height: f64, bounds: Rect) -> (Side, f64) {
     (side, left - centred_left)
 }
 
-/// A help icon with `text` in a tooltip. `id` must be unique on the page: it links the icon
-/// to its tooltip for assistive technology.
+/// A help icon with `text` in a tooltip, and the setting's `key` in code under it when given.
+/// `id` must be unique on the page: it links the icon to its tooltip for assistive technology.
 #[component]
-pub fn Help(id: String, text: &'static str) -> impl IntoView {
+pub fn Help(
+    id: String,
+    text: &'static str,
+    #[prop(optional, into)] key: Option<String>,
+) -> impl IntoView {
     let tooltip_id = format!("{id}-tip");
     let icon = NodeRef::<html::Button>::new();
     let tip = NodeRef::<html::Span>::new();
@@ -195,6 +199,7 @@ pub fn Help(id: String, text: &'static str) -> impl IntoView {
                 node_ref=tip
             >
                 {text}
+                {key.map(|key| view! { <code class="help-key">{key}</code> })}
             </span>
         </span>
     }

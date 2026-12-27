@@ -1,8 +1,9 @@
 //! The header row beside the sidebar, for any number of nodes: on a node's pages, the node (its
-//! status, name, kind, channel and network) and its tabs; on the overview and the Compare
-//! page, the page's name and the network; on the launcher's own pages, the page's name. The
-//! launcher's version and Sign out end it.
+//! status, name, channel, and its kind and network unless its name holds them) and its tabs; on
+//! the overview and the Compare page, the page's name and the network; on Zeal's own pages, the
+//! page's name. Zeal's version and Sign out end it.
 
+use launcher_types::{Network, NodeKind};
 use leptos::prelude::*;
 
 use crate::{
@@ -30,6 +31,15 @@ fn node_tabs(bundled: bool) -> Vec<Tab> {
 /// Compare page are about one; Grafana and Settings are the launcher's own.
 fn names_network(tab: Tab) -> bool {
     matches!(tab, Tab::Overview | Tab::Performance)
+}
+
+/// Which of the kind and network chips a node's header shows: only those its `name` does not
+/// already hold ("Zakura · Mainnet" holds both).
+fn chips(name: &str, kind: NodeKind, network: Network) -> (bool, bool) {
+    (
+        !name.contains(kind.label()),
+        !name.contains(network.as_str()),
+    )
 }
 
 /// Whether the node runs a bundled zebrad, which has offline documentation, where the backend
@@ -74,15 +84,18 @@ pub fn HerdHeader() -> impl IntoView {
                         aria-hidden="true"
                     ></span>
                     <h1>{move || node.info.with(|info| info.name.clone())}</h1>
-                    <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
                     {move || {
                         node.info.with(|info| {
-                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
+                            let (kind, network) = chips(&info.name, info.kind, info.network);
+                            view! {
+                                {kind.then(|| view! { <span class="chip">{info.kind.label()}</span> })}
+                                <ProgramChip kind=info.kind program=info.program.clone() />
+                                {network.then(|| view! {
+                                    <span class=network_class(info.network)>{info.network.as_str()}</span>
+                                })}
+                            }
                         })
                     }}
-                    <span class=move || node.info.with(|info| network_class(info.network))>
-                        {move || node.info.with(|info| info.network.as_str())}
-                    </span>
                 </div>
                 <nav class="tabs" role="tablist" aria-label="Node pages">
                     {node_tabs(bundled(&node))
@@ -190,6 +203,15 @@ mod tests {
         assert!(names_network(Tab::Performance));
         assert!(!names_network(Tab::Grafana));
         assert!(!names_network(Tab::Settings));
+    }
+
+    /// Step 10: the header repeated "Zakura · Mainnet" in a Zakura chip and a Mainnet chip.
+    #[test]
+    fn the_header_drops_the_chips_its_title_holds() {
+        let (zakura, mainnet) = (NodeKind::Zakura, Network::Mainnet);
+        assert_eq!(chips("Zakura · Mainnet", zakura, mainnet), (false, false));
+        assert_eq!(chips("Zakura", zakura, mainnet), (false, true));
+        assert_eq!(chips("archive box", zakura, mainnet), (true, true));
     }
 
     #[test]

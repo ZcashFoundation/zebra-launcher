@@ -197,7 +197,7 @@ pub fn UpdateBanner() -> impl IntoView {
             .into_any(),
             Headline::Ready { version } => view! {
                 <strong>{format!("Zeal {version} is ready to install.")}</strong>
-                " It is downloaded and its signature verified. Installing stops the node and restarts the launcher."
+                " It is downloaded and its signature verified. Installing stops the node and restarts Zeal."
             }
             .into_any(),
             Headline::Countdown { version } => view! {
@@ -216,12 +216,12 @@ pub fn UpdateBanner() -> impl IntoView {
                     </span>
                     "."
                 </strong>
-                " This zebrad release is near its end of support. The node will be stopped and the launcher restarts. Cancel to install later."
+                " This zebrad release is near its end of support. The node will be stopped and Zeal restarts. Cancel to install later."
             }
             .into_any(),
             Headline::Installing { version } => view! {
                 <strong>{format!("Installing Zeal {version}…")}</strong>
-                " The node is being stopped; the launcher restarts next."
+                " The node is being stopped; Zeal restarts next."
             }
             .into_any(),
             Headline::Error { step, message, at } => view! {
@@ -261,7 +261,7 @@ pub fn UpdateBanner() -> impl IntoView {
             (!info.can_install && matches!(info.state, UpdateState::Available { .. })).then(|| {
                 view! {
                     <p class="muted">
-                        "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself: download the new version from the releases page."
+                        "This installation (the .deb package, a development build, or a Zeal in a folder it cannot write, such as its disk image) cannot update itself: download the new version from the releases page."
                     </p>
                 }
             })
@@ -528,7 +528,7 @@ pub fn UpdateStatus() -> impl IntoView {
                     .then(|| {
                         view! {
                             <p class="muted">
-                                "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself. When an update is available, download it from the releases page."
+                                "This installation (the .deb package, a development build, or a Zeal in a folder it cannot write, such as its disk image) cannot update itself. When an update is available, download it from the releases page."
                             </p>
                         }
                     })}
@@ -537,7 +537,7 @@ pub fn UpdateStatus() -> impl IntoView {
                     .then(|| {
                         view! {
                             <div class="banner banner-warn stale-check" role="status">
-                                "This zebrad release is near its end of support, and the launcher has not reached the update server for more than 14 days. Check now for a launcher with a newer zebrad."
+                                "This zebrad release is near its end of support, and Zeal has not reached the update server for more than 14 days. Check now for a Zeal update with a newer zebrad."
                             </div>
                         }
                     })}
@@ -628,7 +628,7 @@ fn HealthFailurePanel() -> impl IntoView {
                 <button type="button" on:click=move |_| open(OpenTarget::LogDir, None, "the log folder")>
                     "Open the log folder"
                 </button>
-                <span class="muted">"The launcher and zebrad logs show what went wrong."</span>
+                <span class="muted">"Zeal and zebrad logs show what went wrong."</span>
             </li>
         }
         .into_any(),
@@ -652,7 +652,7 @@ fn HealthFailurePanel() -> impl IntoView {
                                 <span>
                                     "Or reset the zebrad configuration by hand: remove the keys you added in the node's Settings → Advanced, or delete "
                                     <code>"zebrad.toml"</code>
-                                    " from the config folder and restart the launcher, which then writes a fresh default file."
+                                    " from the config folder and restart Zeal, which then writes a fresh default file."
                                 </span>
                                 <div class="buttons">
                                     <button
@@ -704,7 +704,7 @@ fn HealthFailurePanel() -> impl IntoView {
         Some(view! {
             <div class="banner banner-error health-panel" role="alert">
                 <p>
-                    <strong>"The last launcher update did not come back healthy."</strong>
+                    <strong>"The last Zeal update did not come back healthy."</strong>
                 </p>
                 <p>{failure.message}</p>
                 <Rows rows=text_rows([

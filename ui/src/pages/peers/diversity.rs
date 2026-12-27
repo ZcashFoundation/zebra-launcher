@@ -17,6 +17,8 @@ const IMPLEMENTATIONS: [&str; 4] = ["Zebra", "Zakura", "zcashd", "other"];
 /// A 100 % bar's pieces take a pattern each, then the bare track, so none rests on colour alone.
 const COLOURS: [&str; 3] = ["live", "new", "failed"];
 const PATTERNS: [&str; 5] = ["solid", "dots", "hatch", "light", "outline"];
+/// The card's one line; [`CAPTION`] is its tooltip.
+const LINE: &str = "Groups are /16 (IPv4) and /32 (IPv6) networks";
 const CAPTION: &str = "Groups are an IPv4 address's /16 and an IPv6 address's /32. The \
     canonical port is 8233, or 18233 on Testnet: an inbound entry has the remote's ephemeral \
     one. Inbound shares are lower bounds for a book. Implementations and user agents count each \
@@ -183,7 +185,7 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
             <div class="peers-head"><h2>"Diversity"</h2>
                 <button class="chart-toggle" aria-pressed=move || table.get().to_string()
                     on:click=move |_| table.update(|table| *table = !*table)>"Table"</button></div>
-            <p class="muted">{CAPTION}</p>
+            <p class="muted" title=CAPTION>{LINE}</p>
             {card}
         </section>
     }

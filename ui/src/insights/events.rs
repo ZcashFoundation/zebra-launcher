@@ -227,7 +227,7 @@ pub fn update_events(
         events.push(event(
             now,
             EventKind::Update,
-            format!("Launcher updated to {}", next.current_version),
+            format!("Zeal updated to {}", next.current_version),
             Tone::Good,
         ));
     }
@@ -239,25 +239,25 @@ pub fn update_events(
         UpdateState::Available { version, .. } => events.push(event(
             now,
             EventKind::Update,
-            format!("Launcher update available: {version}"),
+            format!("Zeal update available: {version}"),
             Tone::Neutral,
         )),
         UpdateState::Downloading { version, .. } => events.push(event(
             now,
             EventKind::Update,
-            format!("Downloading launcher {version}"),
+            format!("Downloading Zeal {version}"),
             Tone::Neutral,
         )),
         UpdateState::ReadyToInstall { version, .. } => events.push(event(
             now,
             EventKind::Update,
-            format!("Launcher {version} ready to install"),
+            format!("Zeal {version} ready to install"),
             Tone::Neutral,
         )),
         UpdateState::Installing { version } => events.push(event(
             now,
             EventKind::Update,
-            format!("Installing launcher {version}"),
+            format!("Installing Zeal {version}"),
             Tone::Neutral,
         )),
         UpdateState::Error { step, message, at } => events.push(event(
@@ -616,7 +616,7 @@ mod tests {
         let events = update_events(Some(&idle), &available, now);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::Update);
-        assert_eq!(events[0].text, "Launcher update available: 0.2.0");
+        assert_eq!(events[0].text, "Zeal update available: 0.2.0");
         let downloading = |downloaded| {
             info(
                 UpdateState::Downloading {
@@ -628,7 +628,7 @@ mod tests {
             )
         };
         let events = update_events(Some(&available), &downloading(0), now);
-        assert_eq!(events[0].text, "Downloading launcher 0.2.0");
+        assert_eq!(events[0].text, "Downloading Zeal 0.2.0");
         // Progress keeps the state: no event per chunk.
         assert!(update_events(Some(&downloading(0)), &downloading(50), now).is_empty());
         let ready = |countdown| {
@@ -641,7 +641,7 @@ mod tests {
             )
         };
         let events = update_events(Some(&downloading(100)), &ready(Some(60)), now);
-        assert_eq!(events[0].text, "Launcher 0.2.0 ready to install");
+        assert_eq!(events[0].text, "Zeal 0.2.0 ready to install");
         assert!(update_events(Some(&ready(Some(60))), &ready(Some(59)), now).is_empty());
         let installing = info(
             UpdateState::Installing {
@@ -650,7 +650,7 @@ mod tests {
             "0.1.0",
         );
         let events = update_events(Some(&ready(None)), &installing, now);
-        assert_eq!(events[0].text, "Installing launcher 0.2.0");
+        assert_eq!(events[0].text, "Installing Zeal 0.2.0");
         let failed = info(
             UpdateState::Error {
                 step: UpdateStep::Check,
@@ -662,7 +662,7 @@ mod tests {
         let events = update_events(Some(&info(UpdateState::Checking, "0.1.0")), &failed, now);
         assert_eq!(
             events[0].text,
-            "Launcher update check failed: could not fetch latest.json"
+            "Zeal update check failed: could not fetch latest.json"
         );
         assert_eq!(events[0].tone, Tone::Warning);
         assert_eq!(events[0].at, at(95));
@@ -675,11 +675,11 @@ mod tests {
             "0.1.0",
         );
         let events = update_events(Some(&downloading(100)), &failed, now);
-        assert_eq!(events[0].text, "Launcher update failed: connection reset");
+        assert_eq!(events[0].text, "Zeal update failed: connection reset");
         // The new version running: the update landed.
         let events = update_events(Some(&installing), &info(UpdateState::Idle, "0.2.0"), now);
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].text, "Launcher updated to 0.2.0");
+        assert_eq!(events[0].text, "Zeal updated to 0.2.0");
         assert_eq!(events[0].tone, Tone::Good);
         assert!(
             update_events(

@@ -30,16 +30,17 @@ use launcher_types::thousands;
 
 use super::{Dash, tiles::MEMORY_RULES};
 
-/// The card's subtitle: `zebrad and the processes it started · every 5 s`. On Windows the job
+/// The card's subtitle, with the node's product name: `Zebra and the processes it started ·
+/// every 5 s`; the program's name is its tooltip. On Windows the job
 /// holds every process the node starts, so it says `every process`; on Unix a process that
 /// leaves the group and is orphaned before it is first seen is missed.
-pub fn subtitle(root: &str, platform: Platform) -> String {
+pub fn subtitle(product: &str, platform: Platform) -> String {
     let which = if platform.tree_is_exact() {
         "every process"
     } else {
         "the processes"
     };
-    format!("{root} and {which} it started · every 5 s")
+    format!("{product} and {which} it started · every 5 s")
 }
 
 /// What the figures mean on `platform`, said once instead of on every number.
@@ -607,6 +608,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                     .node()
                     .info
                     .with_untracked(|info| info.kind.program().to_owned());
+                let label = state.node().info.with_untracked(|info| info.kind.label());
                 let idle_root = root.clone();
                 let threads = platform != Platform::Windows;
                 let columns = if threads { "8" } else { "7" };
@@ -638,7 +640,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                     <section class="card dash-resources" aria-labelledby="dash-resources-title">
                         <div class="dash-resources-head">
                             <h3 id="dash-resources-title">"Resources"</h3>
-                            <p class="chart-subtitle">{subtitle(&root, platform)}</p>
+                            <p class="chart-subtitle" title=root.clone()>{subtitle(label, platform)}</p>
                         </div>
                         <p class="chart-subtitle dash-resources-basis">{basis_line(platform)}</p>
                         <div class="tile-row dash-resources-tiles" role="group" aria-label="Resources of this node">
@@ -673,7 +675,7 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                                 let text = chart_empty(ChartKind::Memory, memory_chart);
                                 view! {
                                     <CompactEmpty text=Signal::derive(move || {
-                                        format!("CPU, memory and disk charts · {}", text.get())
+                                        format!("CPU, memory and disk I/O charts · {}", text.get())
                                     }) />
                                 }
                             }
@@ -799,12 +801,12 @@ mod tests {
     #[test]
     fn titles_say_what_is_measured() {
         assert_eq!(
-            subtitle("zebrad", Platform::Linux),
-            "zebrad and the processes it started · every 5 s"
+            subtitle("Zebra", Platform::Linux),
+            "Zebra and the processes it started · every 5 s"
         );
         assert_eq!(
-            subtitle("zebrad", Platform::Windows),
-            "zebrad and every process it started · every 5 s"
+            subtitle("Zebra", Platform::Windows),
+            "Zebra and every process it started · every 5 s"
         );
         assert_eq!(
             basis_line(Platform::Linux),

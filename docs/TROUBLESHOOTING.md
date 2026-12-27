@@ -105,8 +105,8 @@ retry. Close the other zebrad.
 
 If it is the launcher's own zebrad from an earlier run (the launcher crashed or was
 killed), the launcher finds it through its pid file at the next start and shows a banner
-instead of starting a second one: "A zebrad from an earlier launcher run is still running
-(pid …), so the launcher cannot start its own." (a zakurad, for a Zakura node). Its **Stop
+instead of starting a second one: "A zebrad from an earlier Zeal run is still running
+(pid …), so Zeal cannot start its own." (a zakurad, for a Zakura node). Its **Stop
 it and start** button terminates that zebrad and starts a fresh one; or wait for it to exit
 by itself, or end it yourself: the banner goes away within a second of it exiting.
 Until then the node reads "An earlier zebrad is still running" on its overview card and

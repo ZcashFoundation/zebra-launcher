@@ -710,6 +710,9 @@ pub fn display_default_value(kind: Kind, default: Option<&str>) -> String {
     match (default, kind) {
         (None, _) => "not set".to_owned(),
         (Some(default), Kind::StringList) => default.lines().collect::<Vec<_>>().join(", "),
+        // The words of the BoolOrPath select, not the TOML values behind them.
+        (Some("true"), Kind::BoolOrPath) => "default location".to_owned(),
+        (Some("false"), Kind::BoolOrPath) => "off".to_owned(),
         (Some(default), _) => default.to_owned(),
     }
 }

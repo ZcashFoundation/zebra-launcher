@@ -191,7 +191,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                         disabled=move || state.add_refused().is_some()
                         on:click=move |_| on_add.run(())
                     >
-                        {format!("Add a {} node", network.as_str())}
+                        "Add node"
                     </button>
                 })}
             </div>

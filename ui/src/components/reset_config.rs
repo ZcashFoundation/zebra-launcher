@@ -95,7 +95,7 @@ pub fn ResetConfigButton(
                     {move || {
                         if allowed() {
                             format!(
-                                "Replaces {} with the launcher's minimal file; the keys you added are removed.",
+                                "Replaces {} with Zeal's minimal file; the keys you added are removed.",
                                 file(),
                             )
                         } else {
@@ -109,7 +109,7 @@ pub fn ResetConfigButton(
                     <p>
                         {move || {
                             format!(
-                                "This removes every key you added to {} and keeps only the ones the launcher manages. The current file is kept as ",
+                                "This removes every key you added to {} and keeps only the ones Zeal manages. The current file is kept as ",
                                 file(),
                             )
                         }}

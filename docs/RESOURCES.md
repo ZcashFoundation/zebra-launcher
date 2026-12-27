@@ -1436,7 +1436,7 @@ The rest of this section is the design it grew from.
 
 ### Copy summary and diagnostics
 
-`summary_text` (`health.rs`) adds two lines after "State on disk":
+`summary_text` (`health.rs`) adds two lines after "Chain size":
 
 ```text
 Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 · 1 process · 35 MB/s read, 95 MB/s written

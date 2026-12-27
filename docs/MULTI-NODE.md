@@ -96,10 +96,11 @@ The Zcash Foundation's node is bundled in three pinned channels: **Stable**
 **Beta** (7.1.0-alpha.0 at commit `9889683`, dated 2026-10-30), and **Nightly**
 (7.1.0-alpha.0 at commit `7ae1a82`, dated 2026-11-02). Stable is the default and
 recommended choice. Beta and Nightly are each offered only when their semantic
-version is newer than stable's; otherwise the channel is visible as unavailable
-and disabled, a non-fatal state that leaves Stable selectable, and a node
-already on it keeps running it. Beta and Nightly both show their version, short
-commit, pin date and an explicit development-software warning. At these pins
+version is newer than stable's; otherwise they share one line, "Beta/Nightly: none
+newer than Stable", a non-fatal state that leaves Stable selectable, and a node
+already on one keeps running it. Each channel is one radio line: its name, version and
+a short tag (recommended, preview, development build), with the short commit and pin
+date in its tooltip. At these pins
 both are older than Stable, so neither is offered: they halt on Mainnet after
 block 3,684,728 (about 17 Dec 2026 01:30 UTC), do not follow NU8, and have been
 off Testnet since block 4,726,000. See
@@ -107,8 +108,8 @@ off Testnet since block 4,726,000. See
 
 Every zebrad node uses its selected channel's binary with its own config, data
 folder and ports. The channel is picked as the node is added and can be switched
-in the node's Settings, where the database format matters, and the UI explains the
-risk in both places. Stable 8.0.0 moves a node's `state/v29` database to
+in the node's Settings, where the database format matters: there the database
+warning shows once, under the channels, when the pick changes the node's channel. Stable 8.0.0 moves a node's `state/v29` database to
 `state/v30`, which the older Beta and Nightly pins do not read: a node on
 either can be switched to Stable, but not back. In general, a newer Zebra can
 upgrade the database to a format that an older one cannot reopen.
@@ -465,7 +466,7 @@ A sidebar beside the page, for any number of nodes:
   General (name, start when Zeal opens, stop grace), Program and updates, Network and storage
   (the network while the node is stopped, the data folder with Change… and Open), Ports,
   "Advanced: zebrad.toml" (the config editor, closed by default; the ports Zeal assigns are
-  read-only there) and Remove (remove the node, or delete its chain data and keep it). One
+  read-only there, "Set by Zeal") and Remove (remove the node, or delete its chain data and keep it). One
   sticky save bar saves the fields and the config draft together. Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
@@ -513,7 +514,7 @@ The Overview answers "how are my nodes doing and what do they cost" for the netw
   not, nothing while it checks or without a herd. The network is not repeated: the sidebar
   and the page header name it. A visually hidden live region speaks only when the herd's state
   or level changes, never a second copy of the line. Start all and Stop all sit beside it; Add
-  node is in the sidebar, and in the empty state, "No Testnet nodes yet. [Add a Testnet node]".
+  node is in the sidebar, and in the empty state, "No Testnet nodes yet. [Add node]".
 - **Problems strip** (`ui/src/pages/overview/problems.rs`). One line per node that is not
   healthy, cause before symptom as the Dashboard's verdict orders them: a crash loop (3
   crashes in a row), a full disk (under 2 GB free), a failure or a silent RPC (the sidebar's
@@ -566,8 +567,8 @@ A dialog in three steps, each validated as it is filled in:
      time the dialog opens), so a removed node's kept folder is not shown as the new node's.
      Change… picks another folder.
    - **Program.** A bundled channel (Zebra only): Stable by default, or Beta or Nightly
-     only when semver-newer than Stable; prerelease choices show version, short commit, pin
-     date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
+     only when semver-newer than Stable, one radio line each with its version and a short
+     tag. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
      Zakura publish Linux binaries only"): the kind's releases from `list_releases`, each with
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
      download failed and when it is tried again, failed verification, does not run here), or a

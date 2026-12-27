@@ -221,23 +221,39 @@ fn subject(alert: &Alert) -> &str {
     }
 }
 
-/// `alert` as a row, its node and any node ids in its subject named by `name`.
-pub fn alert_row(alert: &Alert, name: impl Fn(&NodeId) -> String) -> AlertRow {
-    let at = UNIX_EPOCH.checked_add(Duration::from_secs(alert.at));
-    let mut detail = rest(alert).to_owned();
-    if alert.node.is_none()
-        && let Some((ids, after)) = detail.split_once(':')
-    {
-        let named: Vec<String> = (ids.split(", "))
-            .map(|id| NodeId::new(id).map_or_else(|| id.to_owned(), |id| name(&id)))
-            .collect();
-        detail = format!("{}:{after}", named.join(", "));
+/// `text` with every word that is the id of a node `name` knows replaced by its name, so that an
+/// alert names nodes as the rest of the page does: the volume's nodes of DISK LOW, the sides of
+/// CHAIN SPLIT. A word is a run of letters, digits, `-` and `_`.
+fn named_ids(text: &str, name: &impl Fn(&NodeId) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let named = NodeId::new(word.as_str()).and_then(|id| name(&id));
+        out.push_str(named.as_deref().unwrap_or(word));
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
     }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// `alert` as a row, its node and any node ids in its text named by `name`, which knows the
+/// nodes Zeal has; a node it does not know (removed since) keeps its id.
+pub fn alert_row(alert: &Alert, name: impl Fn(&NodeId) -> Option<String>) -> AlertRow {
+    let at = UNIX_EPOCH.checked_add(Duration::from_secs(alert.at));
     AlertRow {
         at: local_datetime_short(at.unwrap_or(UNIX_EPOCH)),
         kind: kind_label(alert.kind),
-        node: alert.node.as_ref().map(|id| (id.clone(), name(id))),
-        detail,
+        node: (alert.node.as_ref())
+            .map(|id| (id.clone(), name(id).unwrap_or_else(|| id.to_string()))),
+        detail: named_ids(rest(alert), &name),
     }
 }
 
@@ -287,7 +303,12 @@ pub fn spoken(
 #[component]
 pub fn Problems(doc: RwSignal<Option<StatusDoc>>) -> impl IntoView {
     let state = AppState::get();
-    let name = move |id: &NodeId| crate::pages::performance::node_name(state, id);
+    let name = move |id: &NodeId| {
+        let node = state
+            .nodes
+            .with(|nodes| nodes.iter().find(|n| n.id() == *id).copied());
+        node.map(|node| node.info.with(|info| info.name.clone()))
+    };
     let nodes = Memo::new(move |_| {
         let nodes = state.scoped_nodes();
         doc.with(|doc| {
@@ -552,7 +573,8 @@ mod tests {
             ..doc.alerts[0].clone()
         };
         doc.alerts.push(disk);
-        let name = |id: &NodeId| format!("Name of {id}");
+        let name =
+            |id: &NodeId| (nodes.iter().any(|n| n.id == *id)).then(|| format!("Name of {id}"));
         let kinds = |alerts: &[Alert]| alerts.iter().map(|a| a.kind).collect::<Vec<_>>();
 
         let mainnet = about(&doc.alerts, Network::Mainnet);
@@ -644,5 +666,25 @@ mod tests {
             lines.set(vec![]);
             assert_eq!(line.get_untracked(), Default::default());
         });
+    }
+
+    /// Step 10: an alert names every node it mentions by its display name, as the herd's split
+    /// lines do, and leaves other words and unknown ids alone.
+    #[test]
+    fn an_alert_names_every_node_it_mentions() {
+        let name = |id: &NodeId| match id.as_str() {
+            "zakura-a" => Some("Zakura · Mainnet".to_owned()),
+            "zebrad-b" => Some("Zebra · Mainnet".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            named_ids(
+                "Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b, gone-node (tip 7): \
+                 first divergent block 9: zakura-a=ab",
+                &name
+            ),
+            "Mainnet: Zakura · Mainnet (tip 3,551,204 1a2b3c4d) vs Zebra · Mainnet, gone-node \
+             (tip 7): first divergent block 9: Zakura · Mainnet=ab"
+        );
     }
 }

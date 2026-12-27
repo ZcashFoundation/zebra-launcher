@@ -372,12 +372,6 @@
   font-weight: 600;
 }
 
-.cfg-key {
-  margin-left: auto;
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
 .cfg-badge {
   padding: 0 7px;
   border: 1px solid var(--border);
@@ -608,4 +602,19 @@
 .cfg-settings-pointer {
   margin: 6px 0 0;
   font-size: 12px;
+}
+
+.help-key {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
+.cfg-advanced {
+  margin-top: 8px;
+}
+
+.cfg-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
 }

@@ -672,8 +672,8 @@ async fn health_gate(
                         releases_url,
                         format!(
                             "zebrad could not start after the update: a zebrad from an earlier \
-                             launcher run is still running (pid {}, {}). Stop it, or start zebrad \
-                             and let the launcher stop it.",
+                             Zeal run is still running (pid {}, {}). Stop it, or start zebrad \
+                             and let Zeal stop it.",
                             stale.pid, stale.binary
                         ),
                         vec![RecoveryAction::OpenLogs],

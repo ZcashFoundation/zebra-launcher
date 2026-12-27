@@ -949,7 +949,7 @@ impl ConfigEditor {
             .with_untracked(|saved| typed_forbidden(FIELDS.iter(), saved, &current));
         if let Some((section, key)) = typed {
             self.render_error.set(Some(format!(
-                "`{section}.{key}` is not allowed by the launcher; remove it from the file."
+                "`{section}.{key}` is not allowed by Zeal; remove it from the file."
             )));
             return;
         }

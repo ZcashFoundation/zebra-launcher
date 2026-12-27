@@ -332,7 +332,7 @@ pub enum SupervisorError {
     Spawn(#[source] io::Error),
     /// A zebrad from an earlier launcher run is still alive; see
     /// [`StartOptions::kill_stale`].
-    #[error("a zebrad from an earlier launcher run is still running (pid {})", .0.pid)]
+    #[error("a zebrad from an earlier Zeal run is still running (pid {})", .0.pid)]
     StaleProcess(StaleProcess),
     /// zebrad exited before it finished starting.
     #[error("zebrad exited while starting ({:?}){}", .0.class, detail_suffix(.0))]

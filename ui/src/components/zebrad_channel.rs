@@ -109,89 +109,103 @@ pub fn ZebradChannelChip(channel: ZebradChannel) -> impl IntoView {
 }
 
 /// The few words for a node's program beside its name: its channel, a release's tag, or
-/// "unverified" for a picked file.
+/// "file" for a picked file, whose tooltip says it is unverified ([`ProgramChip`]).
 pub fn program_tag(program: &NodeProgram) -> String {
     match (program.channel(), program) {
         (Some(channel), _) => channel.label().to_owned(),
         (None, NodeProgram::Release { tag }) => tag.clone(),
-        (None, _) => "unverified".to_owned(),
+        (None, _) => "file".to_owned(),
     }
 }
 
 /// A node's program beside its name: its channel's chip, or [`program_tag`] with the program's
-/// label as the tooltip ("zakurad (unverified, picked by you)").
+/// label as the tooltip ("zakurad (unverified, picked by you)"). A picked file is not a problem,
+/// so its chip stays neutral.
 #[component]
 pub fn ProgramChip(kind: NodeKind, program: NodeProgram) -> impl IntoView {
     if let Some(channel) = program.channel() {
         return view! { <ZebradChannelChip channel /> }.into_any();
     }
-    let picked = matches!(program, NodeProgram::File { .. });
     view! {
-        <span class="chip channel-chip" class:program-file=picked title=program.label(kind)>
+        <span class="chip channel-chip" title=program.label(kind)>
             {program_tag(&program)}
         </span>
     }
     .into_any()
 }
 
-/// Native radios provide the arrow-key behavior and disabled semantics of the channel group.
+/// A channel's few words beside its version in the picker.
+fn channel_tag(channel: ZebradChannel) -> &'static str {
+    match channel {
+        ZebradChannel::Stable => "recommended",
+        ZebradChannel::Beta => "preview",
+        ZebradChannel::Nightly => "development build",
+    }
+}
+
+/// The one line for the prerelease channels that cannot be picked, instead of a row each:
+/// "Beta/Nightly: none newer than Stable". `None` when every prerelease can be picked.
+pub fn unavailable_line(unavailable: &[ZebradChannel]) -> Option<String> {
+    let names: Vec<&str> = (unavailable.iter())
+        .filter(|channel| **channel != ZebradChannel::Stable)
+        .map(|channel| channel.label())
+        .collect();
+    (!names.is_empty()).then(|| format!("{}: none newer than Stable", names.join("/")))
+}
+
+/// The database warning for a pick that moves a node from channel `runs` to `picked`: the
+/// prerelease's of the two, and none when the channel stays or the node is new (`runs` is
+/// `None`).
+pub fn switch_warning(runs: Option<ZebradChannel>, picked: ZebradChannel) -> Option<&'static str> {
+    let runs = runs.filter(|runs| *runs != picked)?;
+    channel_warning(picked).or_else(|| channel_warning(runs))
+}
+
+/// One radio line per channel that can be picked: its name, version and a short tag; the
+/// channels that cannot collapse to one line ([`unavailable_line`]). Native radios provide the
+/// arrow-key behaviour. `runs` is the channel the node runs, `None` for a new node: the database
+/// warning shows only when the pick changes it ([`switch_warning`]).
 #[component]
 pub fn ZebradChannelPicker(
     selected: RwSignal<ZebradChannel>,
     beta_unavailable: bool,
+    #[prop(into)] runs: Signal<Option<ZebradChannel>>,
 ) -> impl IntoView {
+    let (available, unavailable): (Vec<_>, Vec<_>) = (ZebradChannel::ALL.into_iter())
+        .partition(|channel| channel_available(*channel, beta_unavailable));
+    let stable_missing = (!available.contains(&ZebradChannel::Stable))
+        .then(|| availability_note(ZebradChannel::Stable, beta_unavailable))
+        .flatten();
     view! {
-        <div class="channel-picker">
-            <div class="channel-options" role="radiogroup" aria-label="Zebra channel">
-                {ZebradChannel::ALL
-                    .into_iter()
-                    .map(|channel| {
-                        let available = channel_available(channel, beta_unavailable);
-                        let description_id =
-                            format!("add-node-channel-{}-description", channel.as_str());
-                        let note = availability_note(channel, beta_unavailable);
-                        let guidance = channel_warning(channel).unwrap_or(
-                            "The tested release bundled with Zeal, recommended for everyday use.",
-                        );
-                        view! {
-                            <label
-                                class="channel-option"
-                                class:selected=move || selected.get() == channel
-                                class:unavailable=!available
-                            >
-                                <input
-                                    type="radio"
-                                    name="add-node-zebrad-channel"
-                                    value=channel.as_str()
-                                    prop:checked=move || selected.get() == channel
-                                    disabled=!available
-                                    aria-describedby=description_id.clone()
-                                    on:change=move |_| {
-                                        selected.update(|current| {
-                                            *current = select_channel(*current, channel, beta_unavailable);
-                                        });
-                                    }
-                                />
-                                <span class="channel-option-body" id=description_id>
-                                    <span class="channel-option-heading">
-                                        <strong>{channel.label()}</strong>
-                                        {(channel == ZebradChannel::Stable)
-                                            .then(|| view! { <span class="chip">"Recommended"</span> })}
-                                    </span>
-                                    <span class="channel-option-version">{channel_build(channel)}</span>
-                                    <span class="channel-option-guidance">{guidance}</span>
-                                    {note.map(|note| {
-                                        view! { <span class="channel-option-unavailable">{note}</span> }
-                                    })}
-                                </span>
-                            </label>
-                        }
-                    })
-                    .collect_view()}
-            </div>
-            <p class="muted form-note">
-                "A newer zebrad may upgrade the node's database for good: try another channel on a separate node."
-            </p>
+        <div class="channel-picker" role="radiogroup" aria-label="Zebra channel">
+            {available
+                .into_iter()
+                .map(|channel| {
+                    view! {
+                        <label class="radio channel-row" title=channel_tooltip(channel)>
+                            <input
+                                type="radio"
+                                name="zebrad-channel"
+                                value=channel.as_str()
+                                prop:checked=move || selected.get() == channel
+                                on:change=move |_| {
+                                    selected.update(|current| {
+                                        *current = select_channel(*current, channel, beta_unavailable);
+                                    });
+                                }
+                            />
+                            <strong>{channel.label()}</strong>
+                            <span>{channel.version()}</span>
+                            <span class="muted">{channel_tag(channel)}</span>
+                        </label>
+                    }
+                })
+                .collect_view()}
+            {unavailable_line(&unavailable).map(|line| view! { <p class="muted form-note">{line}</p> })}
+            {stable_missing.map(|note| view! { <p class="muted form-note">{note}</p> })}
+            {move || switch_warning(runs.get(), selected.get()).map(|warning| view! {
+                <p class="form-note warn" role="status">{warning}</p>
+            })}
         </div>
     }
 }
@@ -274,11 +288,11 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_file_is_named_unverified_beside_its_node() {
+    fn a_picked_file_is_tagged_file_beside_its_node() {
         let file = NodeProgram::File {
             path: "/opt/zakurad".into(),
         };
-        assert_eq!(program_tag(&file), "unverified");
+        assert_eq!(program_tag(&file), "file");
         let release = NodeProgram::Release {
             tag: "v1.9.1".into(),
         };
@@ -313,5 +327,28 @@ mod tests {
             assert!(build.contains(channel.short_commit()), "{build}");
             assert!(build.contains(channel.date()), "{build}");
         }
+    }
+
+    /// Step 10: the channels that cannot be picked share one line, and the database warning
+    /// shows only when a node's pick changes its channel.
+    #[test]
+    fn unavailable_channels_share_a_line_and_only_a_switch_warns() {
+        use ZebradChannel::*;
+        assert_eq!(
+            unavailable_line(&[Beta, Nightly]).as_deref(),
+            Some("Beta/Nightly: none newer than Stable")
+        );
+        assert_eq!(
+            unavailable_line(&[Nightly]).as_deref(),
+            Some("Nightly: none newer than Stable")
+        );
+        assert_eq!(unavailable_line(&[]), None);
+        assert_eq!(switch_warning(None, Nightly), None);
+        assert_eq!(switch_warning(Some(Beta), Beta), None);
+        assert_eq!(switch_warning(Some(Stable), Beta), channel_warning(Beta));
+        assert_eq!(
+            switch_warning(Some(Nightly), Stable),
+            channel_warning(Nightly)
+        );
     }
 }

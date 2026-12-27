@@ -2486,7 +2486,7 @@ mod tests {
         insights.record_session_event(RunEvent {
             at: at("2026-10-23T18:00:00Z"),
             kind: EventKind::Update,
-            text: "Launcher updated to 0.2.0".into(),
+            text: "Zeal updated to 0.2.0".into(),
             tone: Tone::Good,
         });
         assert!(

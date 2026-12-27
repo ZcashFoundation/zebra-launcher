@@ -1078,7 +1078,7 @@ async fn start_zebrad() -> Result<(), String> {
     let mock = mock();
     if let Some(stale) = mock.status.with_untracked(|status| status.stale.clone()) {
         return Err(format!(
-            "a zebrad from an earlier launcher run is still running (pid {})",
+            "a zebrad from an earlier Zeal run is still running (pid {})",
             stale.pid
         ));
     }

@@ -14,7 +14,7 @@ use crate::clock;
 
 /// The config document the mock starts with: what the launcher's minimal managed file looks like.
 pub(super) const SAMPLE_CONFIG: &str = r#"# Managed by Zeal. Keys you add are kept; the RPC, metrics and
-# network keys below are enforced by the launcher.
+# network keys below are enforced by Zeal.
 
 [network]
 network = "Mainnet"
@@ -51,7 +51,7 @@ pub(super) fn minimal_config(info: &NodeInfo, cookie_dir: &str) -> String {
     format!(
         r#"# zebrad configuration managed by Zeal.
 #
-# The launcher keeps network.network, the port of network.listen_addr,
+# Zeal keeps network.network, the port of network.listen_addr,
 # network.cache_dir, rpc.listen_addr, rpc.enable_cookie_auth,
 # rpc.cookie_dir, metrics.endpoint_addr, health.listen_addr,
 # health.enforce_on_test_networks and state.cache_dir up to date.

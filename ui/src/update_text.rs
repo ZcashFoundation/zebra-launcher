@@ -12,11 +12,11 @@ pub fn update_mode_text(mode: UpdateMode) -> (&'static str, &'static str) {
     match mode {
         UpdateMode::Off => (
             "Off",
-            "Never check for launcher updates. The launcher makes no update requests.",
+            "Never check for Zeal updates. Zeal makes no update requests.",
         ),
         UpdateMode::Notify => (
             "Notify",
-            "Check for launcher updates and tell you when one is available. \
+            "Check for Zeal updates and tell you when one is available. \
              Nothing is installed until you click Install.",
         ),
         UpdateMode::Auto => (
@@ -138,7 +138,7 @@ pub fn update_state_text(state: &UpdateState, now: SystemTime) -> String {
             countdown_secs: Some(secs),
         } => format!("Zeal {version} installs in {secs} s."),
         UpdateState::Installing { version } => {
-            format!("Installing Zeal {version}; the launcher restarts next.")
+            format!("Installing Zeal {version}; Zeal restarts next.")
         }
         UpdateState::UpToDate { checked_at } => {
             format!("Up to date. Last checked {}.", relative(*checked_at, now))
@@ -157,8 +157,8 @@ pub fn update_state_text(state: &UpdateState, now: SystemTime) -> String {
 /// called a failed update.
 pub fn update_failure_title(step: UpdateStep) -> &'static str {
     match step {
-        UpdateStep::Check => "Launcher update check failed",
-        UpdateStep::Download | UpdateStep::Install => "Launcher update failed",
+        UpdateStep::Check => "Zeal update check failed",
+        UpdateStep::Download | UpdateStep::Install => "Zeal update failed",
     }
 }
 
@@ -319,15 +319,15 @@ mod tests {
         // The banner's headline.
         assert_eq!(
             update_failure_title(UpdateStep::Check),
-            "Launcher update check failed"
+            "Zeal update check failed"
         );
         assert_eq!(
             update_failure_title(UpdateStep::Download),
-            "Launcher update failed"
+            "Zeal update failed"
         );
         assert_eq!(
             update_failure_title(UpdateStep::Install),
-            "Launcher update failed"
+            "Zeal update failed"
         );
     }
 

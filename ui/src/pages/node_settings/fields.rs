@@ -269,7 +269,7 @@ pub(crate) fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView 
         state
             .chosen_data_dir(state.node())
             .map(|dir| state_dir(&dir))
-            .unwrap_or_else(|| "the state folder in the launcher's data folder".into())
+            .unwrap_or_else(|| "the state folder in Zeal's data folder".into())
     };
     let delete = move || {
         if busy.get_untracked().is_some() {

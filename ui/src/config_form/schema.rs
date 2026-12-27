@@ -74,11 +74,11 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("network", "new_peer_interval", "crawl_new_peer_interval"),
 ];
 
-const COLOUR_NOTE: &str = "The launcher turns colour off so the Logs page can parse the output.";
-const OUTPUT_NOTE: &str = "The launcher refuses a file that sets it: zebrad's output stays on the \
-                           Logs page and in the launcher's log file. Saving removes it.";
-const CREDENTIALS_NOTE: &str = "The launcher refuses a file that sets it: static credentials turn \
-                                off the RPC cookie the launcher signs in with. Saving removes it.";
+const COLOUR_NOTE: &str = "Zeal turns colour off so the Logs page can parse the output.";
+const OUTPUT_NOTE: &str = "Zeal refuses a file that sets it: zebrad's output stays on the \
+                           Logs page and in Zeal's log file. Saving removes it.";
+const CREDENTIALS_NOTE: &str = "Zeal refuses a file that sets it: static credentials turn \
+                                off the RPC cookie Zeal signs in with. Saving removes it.";
 
 /// The sections, in display order.
 pub const SECTIONS: &[Section] = &[
@@ -112,7 +112,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         key: "rpc",
         title: "RPC",
-        doc: "The JSON-RPC interface that wallets, tools and the launcher use to talk to the \
+        doc: "The JSON-RPC interface that wallets, tools and Zeal use to talk to the \
               node.",
     },
     Section {
@@ -153,7 +153,7 @@ pub const FIELDS: &[Field] = &[
         default: Some("[::]:8233"),
         doc: "The address and port on which the node accepts connections from other nodes. \
               The default [::]:8233 listens on every IPv4 and IPv6 address of this machine; \
-              Testnet nodes use port 18233. The launcher keeps the port it gave the node, so \
+              Testnet nodes use port 18233. Zeal keeps the port it gave the node, so \
               that two nodes never share one; change the address only, to listen on one \
               address of this machine.",
         control: Control::User,
@@ -224,7 +224,7 @@ pub const FIELDS: &[Field] = &[
               folder. The cache lets the node reconnect quickly even when the DNS seeders are \
               unavailable.",
         control: Control::Managed {
-            note: "The launcher points each node at its own folder, so your nodes find \
+            note: "Zeal points each node at its own folder, so your nodes find \
                    different peers. A node that had false or a folder of its own before keeps \
                    that value; change it in the text editor.",
         },
@@ -282,7 +282,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Path,
         default: None,
         doc: "The folder where the node stores the blockchain it has downloaded. Unset, zebrad \
-              uses its own cache directory; the launcher always writes this key. Deleting the \
+              uses its own cache directory; Zeal always writes this key. Deleting the \
               folder makes the node sync again from the start.",
         control: Control::Managed {
             note: "Set in Network and storage above.",
@@ -474,7 +474,7 @@ pub const FIELDS: &[Field] = &[
         label: "Listen address",
         kind: LOOPBACK,
         default: None,
-        doc: "The address and port of the JSON-RPC server. Unset, the RPC is off; the launcher \
+        doc: "The address and port of the JSON-RPC server. Unset, the RPC is off; Zeal \
               sets it so that it can talk to the node. Anyone who can reach this port can read \
               the node's state and send transactions through it.",
         control: Control::Managed {
@@ -488,7 +488,7 @@ pub const FIELDS: &[Field] = &[
         kind: LOOPBACK,
         default: None,
         doc: "The address and port of the indexer RPC, which only works when zebrad is built \
-              with the indexer feature. Unset by default, so it is off. The launcher requires \
+              with the indexer feature. Unset by default, so it is off. Zeal requires \
               a loopback address.",
         control: Control::User,
     },
@@ -500,7 +500,7 @@ pub const FIELDS: &[Field] = &[
         default: None,
         doc: "The address and port of the experimental lightwalletd-compatible gRPC server, \
               which lets light wallets connect directly to the node. Unset by default, so it \
-              is off. It has no encryption or authentication, so the launcher requires a \
+              is off. It has no encryption or authentication, so Zeal requires a \
               loopback address.",
         control: Control::User,
     },
@@ -531,9 +531,9 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Path,
         default: None,
         doc: "The folder where the node writes the cookie file that RPC clients must present. \
-              Unset, zebrad uses its cache directory; the launcher always writes this key.",
+              Unset, zebrad uses its cache directory; Zeal always writes this key.",
         control: Control::Managed {
-            note: "Where the launcher reads the RPC cookie.",
+            note: "Where Zeal reads the RPC cookie.",
         },
     },
     Field {
@@ -545,7 +545,7 @@ pub const FIELDS: &[Field] = &[
         doc: "When true RPC clients must send the cookie from the cookie directory with every \
               request, so only programs on this machine that can read the file get access.",
         control: Control::Managed {
-            note: "Always on: the launcher authenticates to the RPC with the cookie.",
+            note: "Always on: Zeal authenticates to the RPC with the cookie.",
         },
     },
     Field {
@@ -652,7 +652,7 @@ pub const FIELDS: &[Field] = &[
         kind: LOOPBACK,
         default: None,
         doc: "The address and port where the node serves Prometheus metrics. Unset, metrics \
-              are off; the launcher sets it so that the Grafana tab has data.",
+              are off; Zeal sets it so that the Grafana tab has data.",
         control: Control::Managed {
             note: "Zeal keeps metrics on 127.0.0.1. Set in Ports above.",
         },
@@ -714,7 +714,7 @@ pub const FIELDS: &[Field] = &[
         default: None,
         doc: "The address and port of an HTTP endpoint for changing the log filter while the \
               node runs. Only works when zebrad is built with the filter-reload feature; unset \
-              by default, so it is off. The launcher requires a loopback address because the \
+              by default, so it is off. Zeal requires a loopback address because the \
               endpoint has no authentication.",
         control: Control::User,
     },
@@ -756,7 +756,7 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["text"]),
         default: Some("text"),
         doc: "The format of the node's log lines. zebrad can also write json, one JSON object \
-              per line, but the launcher refuses it: the Logs page reads text lines.",
+              per line, but Zeal refuses it: the Logs page reads text lines.",
         control: Control::User,
     },
     Field {
@@ -810,7 +810,7 @@ pub const FIELDS: &[Field] = &[
         kind: LOOPBACK,
         default: None,
         doc: "The address and port of the health HTTP server with its /healthy and /ready \
-              endpoints. Unset by default, so it is off. The launcher requires a loopback \
+              endpoints. Unset by default, so it is off. Zeal requires a loopback \
               address.",
         control: Control::Managed {
             note: "Zeal keeps the health server on 127.0.0.1 and reads /ready from it. Set in \
@@ -849,7 +849,7 @@ pub const FIELDS: &[Field] = &[
         doc: "When false, /ready always succeeds on Testnet and regtest. Turn it on to apply \
               the readiness checks there too.",
         control: Control::Managed {
-            note: "The launcher keeps it on, so /ready says whether a Testnet node is synced too.",
+            note: "Zeal keeps it on, so /ready says whether a Testnet node is synced too.",
         },
     },
     Field {

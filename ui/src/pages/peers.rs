@@ -494,13 +494,13 @@ fn history_charts(page: PeersPage, compared: Signal<Vec<NodeState>>, charts: Dra
     (compared, all)
 }
 
-/// The compared node `id`'s chart in `all`, which holds each compared node's in their order,
-/// once per `side` (Churn: inbound, then outbound), as a memo of its own.
-fn pick((compared, all): Charts, id: NodeId, side: usize) -> Memo<Option<Columns>> {
+/// The compared node `id`'s chart in `all`, which holds each compared node's in their order, as
+/// a memo of its own.
+fn pick((compared, all): Charts, id: NodeId) -> Memo<Option<Columns>> {
     Memo::new(move |_| {
         let nodes = compared.get();
         let at = nodes.iter().position(|node| node.id() == id)?;
-        all.with(|all| all.get(at + side * nodes.len())?.clone())
+        all.with(|all| all.get(at)?.clone())
     })
 }
 
@@ -1033,8 +1033,8 @@ mod tests {
         });
     }
 
-    /// A node's chart is built once and follows it by id, on either side, across a chip change
-    /// that moves the other nodes' charts.
+    /// A node's chart is built once and follows it by id across a chip change that moves the
+    /// other nodes' charts.
     #[test]
     fn a_nodes_chart_follows_it_by_id_across_a_chip_change() {
         Owner::new().with(|| {
@@ -1047,17 +1047,16 @@ mod tests {
                 })
             };
             let compared = RwSignal::new(nodes.to_vec());
-            let charts = ["a in", "b in", "a out", "b out"].map(named).to_vec();
-            let charts = RwSignal::new(charts);
+            let charts = RwSignal::new(["a", "b"].map(named).to_vec());
             let all: Charts = (compared.into(), Memo::new(move |_| charts.get()));
-            let (a_in, b_out) = (pick(all, id("zebra-a"), 0), pick(all, id("zebra-b"), 1));
+            let (a, b) = (pick(all, id("zebra-a")), pick(all, id("zebra-b")));
             let names = |data: Memo<Option<Columns>>| data.get_untracked().map(|data| data.names);
-            assert_eq!(names(a_in), Some(vec!["a in".to_owned()]));
-            assert_eq!(names(b_out), Some(vec!["b out".to_owned()]));
+            assert_eq!(names(a), Some(vec!["a".to_owned()]));
+            assert_eq!(names(b), Some(vec!["b".to_owned()]));
             compared.set(vec![nodes[1]]);
-            charts.set(["b in", "b out"].map(named).to_vec());
-            assert_eq!(names(b_out), Some(vec!["b out".to_owned()]));
-            assert_eq!(names(a_in), None, "its chip is off");
+            charts.set(["b"].map(named).to_vec());
+            assert_eq!(names(b), Some(vec!["b".to_owned()]));
+            assert_eq!(names(a), None, "its chip is off");
         });
     }
 

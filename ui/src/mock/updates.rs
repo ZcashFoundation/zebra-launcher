@@ -25,7 +25,7 @@ pub(super) const MOCK_RELEASES_URL: &str =
     "https://github.com/ZcashFoundation/zebra-launcher/releases";
 
 const MOCK_NOTES: &str = "Bundles zebrad 7.1.0, whose end of support is about four months after \
-its release, and makes the launcher check for updates once more before it halts. Also fixes the \
+its release, and makes Zeal check for updates once more before it halts. Also fixes the \
 log view jumping when lines are dropped, and shows the free space of a data folder chosen in an \
 earlier, unfinished first run.\n\n## Changes\n\n- zebrad 7.1.0\n- Fewer redraws in the log view";
 

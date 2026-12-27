@@ -110,10 +110,10 @@ impl Platform {
         }
     }
 
-    /// "Disk" on Linux and macOS; "I/O" on Windows, which also counts network and devices.
+    /// "Disk I/O" on Linux and macOS; "I/O" on Windows, which also counts network and devices.
     pub fn io_label(self) -> &'static str {
         match self {
-            Platform::Linux | Platform::Macos => "Disk",
+            Platform::Linux | Platform::Macos => "Disk I/O",
             Platform::Windows => "I/O",
         }
     }
@@ -367,7 +367,7 @@ mod tests {
     fn labels_say_what_each_platform_measures() {
         assert_eq!(Platform::Linux.memory_label(), "Resident memory (RSS)");
         assert_eq!(Platform::Windows.io_label(), "I/O");
-        assert_eq!(Platform::Macos.io_label(), "Disk");
+        assert_eq!(Platform::Macos.io_label(), "Disk I/O");
         assert_eq!(Platform::Linux.descriptors_label(), "open files");
         assert_eq!(Platform::Windows.descriptors_label(), "handles");
         assert!(Platform::Windows.tree_is_exact());

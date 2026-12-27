@@ -539,7 +539,7 @@ pub fn NodeSettings() -> impl IntoView {
                 </fieldset>
                 <fieldset disabled=!backend::can_write()>
                     <legend>"Program and updates"</legend>
-                    <ProgramPicker choice kind on_screen downloading beta_unavailable />
+                    <ProgramPicker choice kind on_screen downloading beta_unavailable existing=true />
                     {refusal(Field::Program)}
                 </fieldset>
                 <fieldset disabled=!backend::can_write()>
@@ -813,7 +813,7 @@ fn RemoveNode() -> impl IntoView {
                                     ". The node leaves the list."
                                 }
                                 .into_any(),
-                                None => "; its stored history goes too, and the rest of its data folder and the launcher's own files stay. The node leaves the list."
+                                None => "; its stored history goes too, and the rest of its data folder and Zeal's own files stay. The node leaves the list."
                                     .into_any(),
                             }
                         }}

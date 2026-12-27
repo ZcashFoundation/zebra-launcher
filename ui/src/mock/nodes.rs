@@ -1128,7 +1128,7 @@ async fn remove_main(delete_data: bool) -> Result<u64, String> {
     let mock = mock();
     if let Some(stale) = mock.status.with_untracked(|status| status.stale.clone()) {
         return Err(format!(
-            "a zebrad from an earlier launcher run is still running (pid {}): stop it, or start \
+            "a zebrad from an earlier Zeal run is still running (pid {}): stop it, or start \
              the node and let Zeal stop it, then remove the node",
             stale.pid
         ));

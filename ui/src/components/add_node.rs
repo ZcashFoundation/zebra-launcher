@@ -17,7 +17,7 @@ use crate::{
     components::{
         ports_editor::{PortsEditor, ports_problem},
         program_picker::{ProgramChoice, ProgramPicker},
-        zebrad_channel::{ZebradChannelChip, availability_note, channel_build, channel_warning},
+        zebrad_channel::{ZebradChannelChip, availability_note, channel_build},
     },
     pages::node_settings::fields::{free_space_text, free_space_view},
 };
@@ -631,9 +631,6 @@ pub fn AddNode(
                 <dt>"Id"</dt>
                 <dd><code>{info.id.to_string()}</code></dd>
             </dl>
-            {channel
-                .and_then(channel_warning)
-                .map(|warning| view! { <div class="banner banner-warn">{warning}</div> })}
         }
     };
 
@@ -643,7 +640,7 @@ pub fn AddNode(
         Step::Review => review_step().into_any(),
     };
     let title = move || match step.get() {
-        Step::Kind => "Add a node".to_owned(),
+        Step::Kind => "Add node".to_owned(),
         Step::Details => format!("A {} node", kind.get().label()),
         Step::Review => format!("Add {}?", draft.with(|info| info.name.clone())),
     };

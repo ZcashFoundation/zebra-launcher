@@ -258,7 +258,11 @@ automatic restarts since the digest before. The digest goes only to the webhook.
   alerts still open about the network it shows and about no network (Zeal, a volume): a raise
   whose clear (RECOVERED, CHAIN RESUMED, SPLIT RESOLVED, DISK OK, PEERS OK, SPREAD, REACHABLE)
   has not followed for the same node, network and volume. Each shows its time, its kind, its
-  node by display name and the rest of its text. Every alert, newest first, is behind History.
+  node by display name and the rest of its text, where every other node id (a DISK LOW's
+  nodes, a CHAIN SPLIT's sides) is a display name too, as in the herd's split lines; a node
+  removed since keeps its id. The alert's `text` keeps the ids, so the webhook and
+  `events.jsonl` stay stable when a node is renamed. Every alert, newest first, is behind
+  History.
   It asks for the document at once and every 30 s
   while it is on screen in a visible window, with the `get_status_doc {alerts}` command, which
   answers from the Alerts task's newest document and asks no node.

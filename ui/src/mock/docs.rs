@@ -66,7 +66,7 @@ pub fn srcdoc(channel: ZebradChannel, section: DocsSection, dark: bool) -> Strin
              <h2>Running a node</h2>\
              <p>Zeal manages the <code>zebrad</code> process, its configuration and its chain state. Use the Dashboard to follow synchronization and the Logs page to inspect the process output.</p>\
              <h2>Networks</h2>\
-             <p>Mainnet and Testnet nodes have separate configurations and chain databases. Testnet remains clearly marked throughout the launcher.</p>\
+             <p>Mainnet and Testnet nodes have separate configurations and chain databases. Testnet remains clearly marked throughout Zeal.</p>\
              <h2>Data safety</h2>\
              <p>Keep separate data directories for separate nodes. Zebra releases can upgrade the database format; use the channel chosen when the node was created.</p>"
         ),

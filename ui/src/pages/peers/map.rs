@@ -42,6 +42,9 @@ const ORIGINS_EVERY: Duration = Duration::from_secs(10);
 /// How long after its first announcement a block still pulses when drawn: Origins adds it 10 to
 /// 20 s after that, and the page asks every 10 s.
 const FRESH: Duration = Duration::from_secs(60);
+/// The one row of the card while Zeal has no GeoIP database, beside its button; [`ABSENT`] is
+/// its tooltip.
+const ABSENT_LINE: &str = "downloads 84 MB";
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up where Zeal runs and are never sent anywhere.";
 const NO_CRAWL: &str = "Turn on Network crawling in Settings";
 const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
@@ -181,8 +184,8 @@ fn geo_line(state: &GeoState) -> (String, Option<(&'static str, GeoCmd)>) {
     };
     match *state {
         GeoState::Absent => (
-            ABSENT.into(),
-            Some(("Show peers on the map", GeoCmd::Fetch)),
+            ABSENT_LINE.into(),
+            Some(("Show peers on a map", GeoCmd::Fetch)),
         ),
         GeoState::Fetching { done, total } => {
             let of = total.map_or(String::new(), |total| format!(" of {}", bytes(total)));
@@ -446,7 +449,26 @@ pub(super) fn MapCard(
     };
     let month =
         move || layer.with(|held| Some(format!(" · GeoIP {}", held.as_ref()?.1.month.as_ref()?)));
+    // Without a GeoIP database nothing can be placed: the card is one row with its button.
+    let absent =
+        move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.geo == GeoState::Absent));
+    let collapsed = move || {
+        let fetch = backend::can_write().then(|| {
+            view! { <button type="button" on:click=move |_| send(GeoCmd::Fetch)>"Show peers on a map"</button> }
+        });
+        let text = if fetch.is_some() {
+            ABSENT_LINE
+        } else {
+            "Map: no GeoIP database yet"
+        };
+        view! {
+            <section class="card peers-card map-card map-card-collapsed">
+                <p class="map-state" title=ABSENT>{fetch}" "<span class="muted">{text}</span></p>
+            </section>
+        }
+    };
     view! {
+        <Show when=move || !absent() fallback=collapsed>
         <section class="card peers-card map-card">
             <div class="peers-head">
                 <h2>"Map"</h2>
@@ -484,6 +506,7 @@ pub(super) fn MapCard(
             {move || crawl().map(|crawl| view! { <p class="map-foot muted">{cost_line(&crawl)}</p> })}
             {move || shown.get()[4].then(|| view! { <BlockList blocks first_by /> })}
         </section>
+        </Show>
     }
 }
 
@@ -709,8 +732,8 @@ mod tests {
         assert_eq!(
             text(GeoState::Absent),
             (
-                ABSENT.into(),
-                Some(("Show peers on the map", GeoCmd::Fetch))
+                ABSENT_LINE.into(),
+                Some(("Show peers on a map", GeoCmd::Fetch))
             )
         );
         assert!(ABSENT.starts_with("Downloads DB-IP City Lite once (84 MB, CC BY 4.0)."));

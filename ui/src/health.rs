@@ -199,13 +199,7 @@ impl Verdict {
     /// The verdict before the launcher's first status arrives: rule 0, no actions. The page
     /// shows it until then; [`health_verdict`] needs a status.
     pub fn connecting() -> Self {
-        Verdict::new(
-            Level::Neutral,
-            0,
-            "Connecting to the launcher…",
-            "",
-            Vec::new(),
-        )
+        Verdict::new(Level::Neutral, 0, "Connecting to Zeal…", "", Vec::new())
     }
 
     /// The chip and the headline as one line: `Problem · Sync stalled`, or `Syncing`.
@@ -246,7 +240,7 @@ pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
     match info.program.channel() {
         Some(_) => (
             "zebrad",
-            "Update the launcher before then.",
+            "Update Zeal before then.",
             Action::CheckForUpdates,
         ),
         None => (
@@ -310,7 +304,7 @@ fn first_rule(input: &HealthInput<'_>) -> Verdict {
         return Verdict::new(
             Level::Problem,
             1,
-            "Launcher update failed",
+            "Zeal update failed",
             failure.message.clone(),
             actions,
         );
@@ -949,7 +943,7 @@ impl<'a> Facts<'a> {
                 11,
                 "Update installs automatically",
                 format!(
-                    "Launcher {version} installs in {secs} s · the launcher restarts and brings zebrad back"
+                    "Zeal {version} installs in {secs} s · Zeal restarts and brings zebrad back"
                 ),
                 vec![Action::Install, Action::CancelUpdate],
             ));
@@ -1196,7 +1190,7 @@ fn crashes_text(crashes: u32) -> String {
 /// `pid 4242, /opt/zebrad, from an earlier launcher run`.
 fn stale_text(stale: &StaleProcessInfo) -> String {
     format!(
-        "pid {}, {}, from an earlier launcher run",
+        "pid {}, {}, from an earlier Zeal run",
         stale.pid, stale.binary
     )
 }
@@ -1275,7 +1269,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     let run = input.insights.current_run();
     let mut versions = Vec::new();
     if let Some(update) = input.update {
-        versions.push(format!("launcher {}", update.current_version));
+        versions.push(format!("Zeal {}", update.current_version));
     }
     let zebrad = input
         .stats
@@ -1401,7 +1395,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
     if let Some(disk) = facts.metric_count(names::DISK_BYTES) {
-        lines.push(format!("State on disk: {}", bytes(disk)));
+        lines.push(format!("Chain size: {}", bytes(disk)));
     }
     lines.extend(input.resources.summary_lines(now, status.pid));
 
@@ -1975,7 +1969,7 @@ mod tests {
         let verdict = Verdict::connecting();
         assert_eq!(verdict.rule, 0);
         assert_eq!(verdict.level, Level::Neutral);
-        assert_eq!(verdict.title(), "Connecting to the launcher…");
+        assert_eq!(verdict.title(), "Connecting to Zeal…");
         assert!(verdict.actions.is_empty());
     }
 
@@ -1989,7 +1983,7 @@ mod tests {
             health_failure: Some(UpdateHealthFailure {
                 expected_version: "0.3.0".into(),
                 running_version: "0.2.0".into(),
-                message: "The launcher 0.3.0 did not start".into(),
+                message: "Zeal 0.3.0 did not start".into(),
                 recovery: vec![
                     RecoveryAction::OpenLogs,
                     RecoveryAction::ResetConfig,
@@ -2003,8 +1997,8 @@ mod tests {
         });
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (1, Level::Problem));
-        assert_eq!(verdict.headline, "Launcher update failed");
-        assert_eq!(verdict.reason, "The launcher 0.3.0 did not start");
+        assert_eq!(verdict.headline, "Zeal update failed");
+        assert_eq!(verdict.reason, "Zeal 0.3.0 did not start");
         assert_eq!(
             verdict.actions,
             vec![
@@ -2013,7 +2007,7 @@ mod tests {
                 Action::OpenReleases
             ]
         );
-        assert_eq!(verdict.title(), "Problem · Launcher update failed");
+        assert_eq!(verdict.title(), "Problem · Zeal update failed");
     }
 
     /// An update info whose post-update gate failed for the node with `id`.
@@ -2175,7 +2169,7 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!(
             verdict.reason,
-            "pid 999, /opt/zebrad, from an earlier launcher run · exited 5 min ago (code 1)"
+            "pid 999, /opt/zebrad, from an earlier Zeal run · exited 5 min ago (code 1)"
         );
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
         // No exit info at all: how long the phase has lasted.
@@ -2268,7 +2262,7 @@ mod tests {
         assert_eq!(verdict.headline, "An earlier zebrad is still running");
         assert_eq!(
             verdict.reason,
-            "pid 999, /opt/zebrad, from an earlier launcher run"
+            "pid 999, /opt/zebrad, from an earlier Zeal run"
         );
         assert_eq!(verdict.actions, vec![Action::StartKillingStale]);
     }
@@ -2922,7 +2916,7 @@ mod tests {
         assert_eq!(verdict.headline, "End of support in 2 days");
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 25 Oct 2026). Update the launcher before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 25 Oct 2026). Update Zeal before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
         assert_eq!(verdict.title(), "Attention · End of support in 2 days");
@@ -2943,7 +2937,7 @@ mod tests {
         assert_eq!(verdict.headline, "Update installs automatically");
         assert_eq!(
             verdict.reason,
-            "Launcher 0.3.0 installs in 42 s · the launcher restarts and brings zebrad back"
+            "Zeal 0.3.0 installs in 42 s · Zeal restarts and brings zebrad back"
         );
         assert_eq!(verdict.actions, vec![Action::Install, Action::CancelUpdate]);
         // Ready without a countdown waits for the user: the shell's banner, not the verdict.
@@ -3193,7 +3187,7 @@ mod tests {
         assert_eq!(verdict.headline, "End of support in 12 days");
         assert_eq!(
             verdict.reason,
-            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update the launcher before then."
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update Zeal before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
         // M4 review: a Zeal update does not move a node on a release or a picked file on.
@@ -3944,7 +3938,7 @@ mod tests {
             &lines[at - 1..=at + 2],
             [
                 "Mempool: 24 transactions",
-                "Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 GiB · 1 process · Disk 35.0 MB/s read, 95.0 MB/s written",
+                "Resources: 5.6 cores (70 % of 8) · 6.1 GiB, peak 6.4 GiB · 1 process · Disk I/O 35.0 MB/s read, 95.0 MB/s written",
                 "This computer: 8 CPUs, 81 % busy · 16 GiB, 4.7 GiB available · swap 0.3 of 2 GiB",
                 "Ports: RPC 127.0.0.1:8232 · metrics 127.0.0.1:9999",
             ]
@@ -4035,13 +4029,13 @@ mod tests {
 Zeal · 23 Oct, 19:20
 Verdict: Attention · Restarted after a crash
   zebrad crashed 21 min ago · thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:
-Versions: launcher 0.2.0 · zebrad 7.0.0 · chain main
+Versions: Zeal 0.2.0 · zebrad 7.0.0 · chain main
 Phase: Running since 23 Oct, 19:00 (pid 4242)
 Last exit: zebrad crashed (code 101), 23 Oct, 18:59 · thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:
 Sync: 2,951,912 of 3,120,000 · 94.6 % · 96 blocks/min · about 29 h left · last block 23 Oct, 19:20 · checkpoints verified to 2,950,000 · RPC answered 23 Oct, 19:20
 Peers: 12 peers · 11 ready
 Mempool: 24 transactions · 44.4 kB
-State on disk: 312.4 GB
+Chain size: 312.4 GB
 Ports: RPC 127.0.0.1:8232 · metrics 127.0.0.1:9999
 End of support: block 3,160,000, about 2 Dec 2026 (in 40 days)
 Recent problems:

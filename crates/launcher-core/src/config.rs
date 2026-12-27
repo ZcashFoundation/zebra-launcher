@@ -84,7 +84,7 @@ fn header(keys: &ManagedKeys) -> Result<String, ConfigError> {
     );
     let last = names.pop().expect("the entries are never empty");
     let text = format!(
-        "The launcher keeps {} and {last} up to date. Add your own settings below; the \
+        "Zeal keeps {} and {last} up to date. Add your own settings below; the \
          reference shows every option with its default. Keys you do not set use {program}'s \
          defaults.",
         names.join(", ")

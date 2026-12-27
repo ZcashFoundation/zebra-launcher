@@ -146,9 +146,10 @@ hidden.
   document the main zebrad has had no inbound peer in 6 h beside a Zakura that has, and no
   Testnet node has had one (UNREACHABLE), so the Peers page's Churn card shows both captions. The dialog adds Zebra or Zakura on
   either network. Zebra's program is a bundled Stable, Beta or Nightly channel, a release or a
-  file; Zakura's a release (picked first) or a file. Stable is recommended; Beta and Nightly show
-  their version, short commit, pin date and warning. When Beta or Nightly is not semver-newer
-  than Stable, it remains visible but disabled as unavailable without blocking the others. The
+  file; Zakura's a release (picked first) or a file. Each channel is one radio line with its
+  version and a short tag (Stable: recommended). When Beta or Nightly is not semver-newer than
+  Stable, they collapse to one line, "Beta/Nightly: none newer than Stable", without blocking
+  the others; in a node's Settings the database warning shows when the pick changes channel. The
   releases are v7.3.0 and v7.2.0 (Zebra) and v1.9.1 and v1.9.0 (Zakura); "Download now" takes
   2 s, listed as downloading, and verifies any tag that starts with `v` (another fails). With
   `?os=macos` or `?os=windows` no release is offered: "Zebra and Zakura publish Linux binaries
@@ -270,12 +271,12 @@ The flags are read from the query string once, when the page loads; the table at
 
 Zebra nodes choose Stable, Beta or Nightly when they are created. Stable is the
 default and recommended channel. Beta and Nightly are each selectable only
-when their semantic version is newer than Stable; otherwise the channel stays
-visible as unavailable and disabled, a non-fatal state that leaves Stable
-selectable, and a node already on it keeps running it. Beta and Nightly display
-their version, short commit, pin date and a development-software warning. Node
-settings can switch a node's channel, with a warning: an older zebrad cannot
-reopen a newer database format. At the current pins Beta and Nightly are older
+when their semantic version is newer than Stable; otherwise they share one
+line, "Beta/Nightly: none newer than Stable", a non-fatal state that leaves
+Stable selectable, and a node already on one keeps running it. Each channel is
+one radio line with its version and a short tag; the short commit and pin date
+are its tooltip. Node settings can switch a node's channel, with a warning shown
+once the pick changes it: an older zebrad cannot reopen a newer database format. At the current pins Beta and Nightly are older
 than Stable and not offered, so a node on either can be switched to Stable but
 not back. A separate node and data folder is the safe way to try another
 channel.

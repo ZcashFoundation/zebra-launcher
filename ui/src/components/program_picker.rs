@@ -300,8 +300,21 @@ pub fn ProgramPicker(
     #[prop(into, optional)]
     downloading: Signal<Option<String>>,
     beta_unavailable: bool,
+    /// Whether the picker shows an existing node's program, whose channel a pick may change:
+    /// only then does the channel choice warn about the database.
+    #[prop(optional)]
+    existing: bool,
 ) -> impl IntoView {
     let offered = api::releases_offered();
+    let runs = Signal::derive(move || {
+        existing
+            .then(|| {
+                choice
+                    .runs
+                    .with(|runs| runs.as_ref().and_then(NodeProgram::channel))
+            })
+            .flatten()
+    });
     let picking = RwSignal::new(false);
     let failure = RwSignal::new(None::<String>);
     // A download or refresh may end after the picker went: it reads nothing then, and the
@@ -488,7 +501,7 @@ pub fn ProgramPicker(
             })}
             {move || match choice.source.get() {
                 Source::Bundled => view! {
-                    <ZebradChannelPicker selected=choice.channel beta_unavailable=beta_unavailable />
+                    <ZebradChannelPicker selected=choice.channel beta_unavailable=beta_unavailable runs />
                 }
                 .into_any(),
                 Source::Release => release_pick().into_any(),

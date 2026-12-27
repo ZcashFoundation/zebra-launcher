@@ -1,5 +1,5 @@
-//! The Churn card (docs/PEERS.md): the peers that joined and left each compared node, inbound
-//! and outbound apart, from the minute polls' differences.
+//! The Churn card (docs/PEERS.md): the peers that joined and left each compared node, from the
+//! minute polls' differences, in one chart per node with inbound and outbound on one axis.
 
 use std::time::SystemTime;
 
@@ -10,34 +10,33 @@ use launcher_types::{
 };
 use leptos::prelude::*;
 
-use super::{PeersPage, Style, chart, charts, history_charts, pick, share};
+use super::{PeersPage, Style, chart, charts, history_charts, pick};
 use crate::{charts::activity::Columns, node_state::NodeState};
 
-/// A direction's layers: the peers that joined, above zero, and those that left, below it.
-const STYLES: [Style; 2] = [
-    ("joined", "peers-joined", "chart-pattern-solid", false),
-    ("left", "peers-left", "chart-pattern-hatch", true),
+/// The layers, in the order of [`PeerColumn::churn`]: the peers that joined, inbound then
+/// outbound, above zero, and those that left below it.
+const STYLES: [Style; 4] = [
+    ("joined in", "peers-joined", "chart-pattern-solid", false),
+    ("joined out", "peers-joined", "chart-pattern-light", false),
+    ("left in", "peers-left", "chart-pattern-hatch", true),
+    ("left out", "peers-left", "chart-pattern-dots", true),
 ];
+/// The card's one-line caption; [`DETAIL`] is its tooltip.
+const CAPTION: &str = "Peers that joined and left each minute · lower bounds";
 /// What zebrad's `getpeerinfo` and the minute polls cannot see (DESIGN-PEERS §2.5).
-const CAPTION: &str = "zebrad lists the peers that answered in the last 119 s, and Zeal asks \
+const DETAIL: &str = "zebrad lists the peers that answered in the last 119 s, and Zeal asks \
     once a minute: a departure shows up to 2 minutes late, and a reconnect inside that window \
-    or a session shorter than a minute is not seen. The counts are lower bounds.";
+    or a session shorter than a minute is not seen.";
 /// Under a node's inbound row while UNREACHABLE is open on its network (docs/PEERS.md).
 const UNREACHABLE: &str = "No inbound peers in 6 h, on this node or your other nodes on this \
     network: other nodes cannot connect to this machine (NAT, a firewall, or a listen address \
     on 127.0.0.1). It reaches only the peers it dials, and seeders cannot list it.";
 
-/// Each node's inbound churn as a chart's columns, in the nodes' order, then each one's
-/// outbound churn, all on one scale.
+/// Each node's churn, inbound and outbound together, as a chart's columns in the nodes' order,
+/// all on one scale.
 fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<Option<Columns>> {
-    // PeerColumn::churn is joined in, joined out, left in, left out.
-    let direction = |out: usize| {
-        let values = |column: &PeerColumn| column.churn.map(|c| [c[out], c[2 + out]]);
-        charts(nodes, STYLES, values, name)
-    };
-    let mut all = [direction(0), direction(1)].concat();
-    share(&mut all);
-    all
+    // PeerColumn::churn is joined in, joined out, left in, left out: the layers' order.
+    charts(nodes, STYLES, |column: &PeerColumn| column.churn, name)
 }
 
 /// Why the node `id`, whose P2P port is `port`, had no inbound peer in its last 6 h of Running,
@@ -93,25 +92,25 @@ pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl I
                 let text = page
                     .status
                     .with(|doc| not_reachable(doc.as_ref()?, &id, port));
-                text.map(|text| view! { <p class="muted">{text}</p> })
+                // The why is long: one line, the rest in its tooltip.
+                text.map(|text| view! { <p class="muted" title=text>"No inbound peers in 6 h"</p> })
             }
         };
         view! {
-            <h3>{move || head(node)}</h3>
-            <div class="peers-multiples">
-                <div><h4>"Inbound"</h4>
-                    {chart(pick(all, id.clone(), 0), "Inbound peers that joined and left", "No inbound peer came or went")}
-                    {reach}</div>
-                <div><h4>"Outbound"</h4>
-                    {chart(pick(all, id, 1), "Outbound peers that joined and left", "No outbound peer came or went")}</div>
+            <div>
+                <h4>{move || head(node)}</h4>
+                {chart(pick(all, id), "Peers that joined and left", "No peer came or went")}
+                {reach}
             </div>
         }
     };
     view! {
         <section class="card peers-card">
             <h2>"Churn"</h2>
-            <p class="muted">{CAPTION}</p>
-            <For each=move || compared.get() key=NodeState::id children=node />
+            <p class="muted" title=DETAIL>{CAPTION}</p>
+            <div class="peers-multiples">
+                <For each=move || compared.get() key=NodeState::id children=node />
+            </div>
         </section>
     }
 }
@@ -175,8 +174,8 @@ mod tests {
         assert!(text.is_some_and(|text| text.contains("Your other node")));
     }
 
-    /// §4.6: per direction, the peers that joined stand above zero and those that left below
-    /// it, and every node's two charts share one scale.
+    /// §4.6: the peers that joined, in and out, stand above zero and those that left below it,
+    /// in one chart per node, and the nodes' charts share one scale.
     #[test]
     fn joins_stand_above_zero_and_departures_below_per_direction() {
         let column = |t, churn| PeerColumn {
@@ -191,32 +190,26 @@ mod tests {
         ];
         let b = [column(0, Some([20, 0, 0, 0])), column(60, Some([0; 4]))];
         let data = churn(&[&a, &b], |_| String::new());
-        // Inbound for a and b, then outbound for a and b.
-        let [Some(inbound), Some(_), Some(outbound), Some(_)] = data.as_slice() else {
-            panic!("two charts each for a and b: {data:?}");
+        let [Some(a), Some(_)] = data.as_slice() else {
+            panic!("one chart each for a and b: {data:?}");
         };
         let layers = |data: &Columns| {
             let layer = |layer: &Layer| (layer.label, layer.below, layer.values.clone());
             data.layers.iter().map(layer).collect::<Vec<_>>()
         };
         assert_eq!(
-            layers(inbound),
+            layers(a),
             [
-                ("joined", false, vec![0, 3, 0]),
-                ("left", true, vec![0, 2, 1])
+                ("joined in", false, vec![0, 3, 0]),
+                ("joined out", false, vec![0, 1, 4]),
+                ("left in", true, vec![0, 2, 1]),
+                ("left out", true, vec![0, 0, 5])
             ]
         );
-        assert_eq!(
-            layers(outbound),
-            [
-                ("joined", false, vec![0, 1, 4]),
-                ("left", true, vec![0, 0, 5])
-            ]
-        );
-        assert_eq!(inbound.unknown, [true, false, false]);
-        // b's 20 joined inbound and a's 5 left outbound set every chart's scale.
-        assert!(data.iter().flatten().all(|data| data.reach == [20.0, 5.0]));
-        let layout = geometry(outbound);
-        assert!(layout.top >= 20 && layout.bottom <= -5, "{layout:?}");
+        assert_eq!(a.unknown, [true, false, false]);
+        // b's 20 joined and a's 6 left (1 in and 5 out) set every chart's scale.
+        assert!(data.iter().flatten().all(|data| data.reach == [20.0, 6.0]));
+        let layout = geometry(a);
+        assert!(layout.top >= 20 && layout.bottom <= -6, "{layout:?}");
     }
 }

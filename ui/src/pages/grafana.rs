@@ -156,7 +156,7 @@ fn Setup(current: Option<String>, on_done: Callback<()>) -> impl IntoView {
                 <h2>{if connected { "Change Grafana" } else { "Connect Grafana" }}</h2>
                 <Show when=move || !connected>
                 <p>
-                    "zebrad exports Prometheus metrics while it runs. The launcher's source repository ships a Prometheus and Grafana stack with 14 Zebra dashboards in "
+                    "zebrad exports Prometheus metrics while it runs. Zeal's source repository ships a Prometheus and Grafana stack with 14 Zebra dashboards in "
                     <code>"docs/observability/"</code>
                     ". Clone or download " <code>{REPO_URL}</code>
                     ", then start the stack with Docker from its root:"
