@@ -31,8 +31,8 @@ thiserror = "2"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"
 tempfile = "3"
-nix = { version = "0.31", default-features = false }
-windows-sys = "0.61"
+nix = { version = "0.32", default-features = false }
+windows-sys = "0.101"
 libc = "0.2"
 toml_edit = "0.25"
 # Loopback JSON-RPC only: plain HTTP, no TLS stack. Held at 0.12: tauri-plugin-updater uses
